@@ -1,0 +1,31 @@
+[package]
+name = "laser_engine"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+resolver = "3"
+members = ["crates/brdf", "crates/color", "crates/drt","crates/pt", "crates/sampling", "crates/shader_build", "crates/shader_math","crates/svdag", "examples/cornell_box", "examples/hello_triangle", "tools/render_analysis"]
+
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = 0
+strip = "symbols"
+
+[workspace.dependencies]
+clap = { version = "4.6", features = ["derive"] }
+wgpu = "30.0.2"
+thiserror = "2.0.21"
+winit = "0.30.13"
+pollster = "1.0.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+[dependencies]
+color = { path = "crates/color" }
+drt = { path = "crates/drt" }
+brdf = { path = "crates/brdf" }
+shader_math = { path = "crates/shader_math" }
+pt = { path = "crates/pt" }
+sampling = { path = "crates/sampling" }

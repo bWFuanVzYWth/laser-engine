@@ -1,0 +1,544 @@
+//! wgpu 只拥有 instance/surface；ash 拥有本例的 device 及其所有子资源。
+//! 不混用 wgpu 的提交/状态跟踪，因此无需在两个 API 间猜测资源状态。
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use crate::Result;
+use crate::error::Error;
+use ash::{khr, vk};
+use std::{
+    ffi::CStr,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use winit::window::Window;
+
+pub static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn debug_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    if !data.is_null() && !(*data).p_message.is_null() {
+        eprintln!(
+            "[Vulkan {severity:?}] {}",
+            CStr::from_ptr((*data).p_message).to_string_lossy()
+        );
+    }
+    vk::FALSE
+}
+
+pub struct Gpu {
+    // 这些 owner 最后自动析构。绝不手动 destroy wgpu 借出的 instance/surface。
+    _surface_owner: Option<wgpu::Surface<'static>>,
+    _instance_owner: wgpu::Instance,
+    pub instance: ash::Instance,
+    pub device: ash::Device,
+    pub physical: vk::PhysicalDevice,
+    pub surface: vk::SurfaceKHR,
+    pub surface_api: khr::surface::Instance,
+    pub swapchain_api: khr::swapchain::Device,
+    pub rt: khr::ray_tracing_pipeline::Device,
+    pub accel: khr::acceleration_structure::Device,
+    pub queue: vk::Queue,
+
+    pub pool: vk::CommandPool,
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
+    pub scratch_alignment: u64,
+    debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+}
+
+impl Gpu {
+    pub fn new(window: Option<Arc<Window>>, validate: bool) -> Result<Rc<Self>> {
+        // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
+        unsafe {
+            let owner = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                flags: if validate {
+                    wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::DEBUG
+                } else {
+                    wgpu::InstanceFlags::empty()
+                },
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let hal = owner
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or(Error::NoHal)?;
+            let shared = hal.shared_instance();
+            if validate
+                && !shared
+                    .entry()
+                    .enumerate_instance_layer_properties()?
+                    .iter()
+                    .any(|p| {
+                        CStr::from_ptr(p.layer_name.as_ptr()) == c"VK_LAYER_KHRONOS_validation"
+                    })
+            {
+                return Err(Error::NoLayer);
+            }
+            let instance = shared.raw_instance().clone();
+            let surface_api = khr::surface::Instance::new(shared.entry(), &instance);
+            let surface_owner = window.map(|w| owner.create_surface(w)).transpose()?;
+            let surface = if let Some(s) = &surface_owner {
+                s.as_hal::<wgpu::hal::api::Vulkan>()
+                    .and_then(|s| s.raw_native_handle())
+                    .ok_or(Error::NoSurface)?
+            } else {
+                vk::SurfaceKHR::null()
+            };
+
+            let base_extensions = [
+                khr::acceleration_structure::NAME,
+                khr::ray_tracing_pipeline::NAME,
+                khr::deferred_host_operations::NAME,
+                khr::swapchain::NAME,
+            ];
+            let mut selected = None;
+            for physical in instance.enumerate_physical_devices()? {
+                let properties = instance.get_physical_device_properties(physical);
+                if properties.api_version < vk::API_VERSION_1_2 {
+                    continue;
+                }
+                let mut extensions = base_extensions.to_vec();
+                // Vulkan 1.3 将 Slang 调试信息所需的非语义指令扩展纳入核心。
+                if cfg!(shader_debug_info) && properties.api_version < vk::API_VERSION_1_3 {
+                    extensions.push(khr::shader_non_semantic_info::NAME);
+                }
+                let available = instance.enumerate_device_extension_properties(physical)?;
+                if !extensions.iter().all(|required| {
+                    available
+                        .iter()
+                        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == *required)
+                }) {
+                    continue;
+                }
+                let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+                let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut rt = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut bda)
+                    .push_next(&mut accel)
+                    .push_next(&mut rt);
+                instance.get_physical_device_features2(physical, &mut features);
+                if bda.buffer_device_address == 0
+                    || accel.acceleration_structure == 0
+                    || rt.ray_tracing_pipeline == 0
+                {
+                    continue;
+                }
+                for (family, q) in instance
+                    .get_physical_device_queue_family_properties(physical)
+                    .iter()
+                    .enumerate()
+                {
+                    if !q
+                        .queue_flags
+                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                    {
+                        continue;
+                    }
+                    if surface != vk::SurfaceKHR::null()
+                        && !surface_api.get_physical_device_surface_support(
+                            physical,
+                            family as u32,
+                            surface,
+                        )?
+                    {
+                        continue;
+                    }
+                    let rank = if properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
+                        2
+                    } else {
+                        1
+                    };
+                    if selected
+                        .as_ref()
+                        .is_none_or(|&(_, _, old_rank, _)| rank > old_rank)
+                    {
+                        selected = Some((physical, family as u32, rank, extensions));
+                    }
+                    break;
+                }
+            }
+            let (physical, family, _, extensions) = selected.ok_or(Error::NoDevice)?;
+            let properties = instance.get_physical_device_properties(physical);
+            println!(
+                "GPU: {}",
+                CStr::from_ptr(properties.device_name.as_ptr()).to_string_lossy()
+            );
+
+            let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+                .buffer_device_address(true);
+            let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(true);
+            let mut rt_features = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default()
+                .ray_tracing_pipeline(true);
+            let priorities = [1.0];
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities)];
+            let extension_ptrs: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&extension_ptrs)
+                .push_next(&mut bda)
+                .push_next(&mut accel_features)
+                .push_next(&mut rt_features);
+            let debug_api = if validate {
+                if !shared.extensions().contains(&ash::ext::debug_utils::NAME) {
+                    return Err(Error::NoDebugUtils);
+                }
+                Some(ash::ext::debug_utils::Instance::new(
+                    shared.entry(),
+                    &instance,
+                ))
+            } else {
+                None
+            };
+            // 自己创建 logical device，明确启用 RT pipeline，而非假定 wgpu device 已启用它。
+            let device = instance.create_device(physical, &info, None)?;
+            let queue = device.get_device_queue(family, 0);
+            let mut rt_properties = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+            let mut as_properties = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut props = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut rt_properties)
+                .push_next(&mut as_properties);
+            instance.get_physical_device_properties2(physical, &mut props);
+            rt_properties.p_next = std::ptr::null_mut();
+            let memory = instance.get_physical_device_memory_properties(physical);
+            let mut gpu = Self {
+                rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
+                accel: khr::acceleration_structure::Device::new(&instance, &device),
+                swapchain_api: khr::swapchain::Device::new(&instance, &device),
+                _surface_owner: surface_owner,
+                _instance_owner: owner,
+                instance,
+                device,
+                physical,
+                surface,
+                surface_api,
+                queue,
+
+                pool: vk::CommandPool::null(),
+                memory,
+                rt_properties,
+                scratch_alignment: as_properties.min_acceleration_structure_scratch_offset_alignment
+                    as u64,
+                debug: None,
+            };
+            // 先让设备归 Gpu 所有，后续创建失败时由同一条析构路径回收。
+            gpu.pool = gpu.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            if let Some(api) = debug_api {
+                let messenger = api.create_debug_utils_messenger(
+                    &vk::DebugUtilsMessengerCreateInfoEXT::default()
+                        .message_severity(
+                            vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                                | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                        )
+                        .message_type(
+                            vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                                | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                                | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                        )
+                        .pfn_user_callback(Some(debug_callback)),
+                    None,
+                )?;
+                gpu.debug = Some((api, messenger));
+            }
+            Ok(Rc::new(gpu))
+        }
+    }
+
+    pub fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+        (0..self.memory.memory_type_count)
+            .find(|&i| {
+                bits & (1 << i) != 0
+                    && self.memory.memory_types[i as usize]
+                        .property_flags
+                        .contains(flags)
+            })
+            .ok_or_else(|| Error::MemoryType(flags))
+    }
+
+    pub fn commands(&self) -> Result<vk::CommandBuffer> {
+        unsafe {
+            Ok(self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0])
+        }
+    }
+
+    // 初始化/读回使用同步的一次性提交；帧循环另外显式展示 fence/semaphore。
+    pub fn immediate(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
+        unsafe {
+            let cmd = scopeguard::guard(self.commands()?, |cmd| {
+                self.device.free_command_buffers(self.pool, &[cmd]);
+            });
+            self.device.begin_command_buffer(
+                *cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            record(*cmd);
+            self.device.end_command_buffer(*cmd)?;
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let fence = scopeguard::guard(fence, |fence| self.device.destroy_fence(fence, None));
+            let commands = [*cmd];
+            self.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                *fence,
+            )?;
+            if let Err(error) = self.device.wait_for_fences(&[*fence], true, u64::MAX) {
+                // 已提交的命令可能尚在执行，释放临时资源前先等待队列。
+                self.device.queue_wait_idle(self.queue)?;
+                return Err(error.into());
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+            if let Some((api, messenger)) = &self.debug {
+                api.destroy_debug_utils_messenger(*messenger, None);
+            }
+        }
+    }
+}
+
+pub struct Buffer {
+    gpu: Rc<Gpu>,
+    pub raw: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+}
+
+impl Buffer {
+    pub fn new(gpu: &Rc<Gpu>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
+        unsafe {
+            let raw = gpu.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let mut buffer = Self {
+                gpu: gpu.clone(),
+                raw,
+                memory: vk::DeviceMemory::null(),
+                size,
+            };
+            let req = gpu.device.get_buffer_memory_requirements(raw);
+            let flags = if host {
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+            } else {
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+            };
+            let mut allocation_flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(gpu.memory_type(req.memory_type_bits, flags)?);
+            if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+                info = info.push_next(&mut allocation_flags);
+            }
+            buffer.memory = gpu.device.allocate_memory(&info, None)?;
+            gpu.device.bind_buffer_memory(raw, buffer.memory, 0)?;
+            Ok(buffer)
+        }
+    }
+
+    pub fn upload(gpu: &Rc<Gpu>, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
+        let buffer = Self::new(gpu, data.len() as u64, usage, true)?;
+        buffer.write(data)?;
+        Ok(buffer)
+    }
+
+    pub fn write(&self, data: &[u8]) -> Result<()> {
+        if data.len() as u64 > self.size {
+            return Err(Error::BufferWrite {
+                bytes: data.len(),
+                capacity: self.size,
+            });
+        }
+        unsafe {
+            let dst = self.gpu.device.map_memory(
+                self.memory,
+                0,
+                self.size,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
+            self.gpu.device.unmap_memory(self.memory);
+        }
+        Ok(())
+    }
+
+    pub fn read(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let src = self.gpu.device.map_memory(
+                self.memory,
+                0,
+                self.size,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let bytes = std::slice::from_raw_parts(src.cast::<u8>(), self.size as usize).to_vec();
+            self.gpu.device.unmap_memory(self.memory);
+            Ok(bytes)
+        }
+    }
+
+    pub fn address(&self) -> u64 {
+        unsafe {
+            self.gpu
+                .device
+                .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(self.raw))
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.gpu.device.destroy_buffer(self.raw, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+pub struct Image {
+    gpu: Rc<Gpu>,
+    pub raw: vk::Image,
+    pub view: vk::ImageView,
+    memory: vk::DeviceMemory,
+}
+
+pub fn color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1)
+}
+
+impl Image {
+    pub fn new(
+        gpu: &Rc<Gpu>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        unsafe {
+            let raw = gpu.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )?;
+            let mut image = Self {
+                gpu: gpu.clone(),
+                raw,
+                view: vk::ImageView::null(),
+                memory: vk::DeviceMemory::null(),
+            };
+            let req = gpu.device.get_image_memory_requirements(raw);
+            image.memory = gpu.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(gpu.memory_type(
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )?),
+                None,
+            )?;
+            gpu.device.bind_image_memory(raw, image.memory, 0)?;
+            image.view = gpu.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(raw)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?;
+            Ok(image)
+        }
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            self.gpu.device.destroy_image_view(self.view, None);
+            self.gpu.device.destroy_image(self.raw, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+pub fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment) * alignment
+}
+
+// 每次显式列出 stage/access/layout，便于和 Vulkan 同步文档对照。
+pub unsafe fn image_barrier(
+    gpu: &Gpu,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    src: (vk::PipelineStageFlags, vk::AccessFlags),
+    dst: (vk::PipelineStageFlags, vk::AccessFlags),
+) {
+    gpu.device.cmd_pipeline_barrier(
+        cmd,
+        src.0,
+        dst.0,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &[vk::ImageMemoryBarrier::default()
+            .image(image)
+            .old_layout(old)
+            .new_layout(new)
+            .src_access_mask(src.1)
+            .dst_access_mask(dst.1)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(color_range())],
+    );
+}

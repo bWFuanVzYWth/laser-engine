@@ -1,0 +1,12 @@
+[package]
+name = "sampling"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+shader_build = { path = "../shader_build" }
+
+[dev-dependencies]
+shader_build = { path = "../shader_build" }
+wgpu = { workspace = true, features = ["spirv"] }
+pollster.workspace = true

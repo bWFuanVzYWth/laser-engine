@@ -1,0 +1,8 @@
+[package]
+name = "drt"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+color = { path = "../color" }
+shader_build = { path = "../shader_build" }
