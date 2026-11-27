@@ -51,6 +51,7 @@ func transform_coordinate(row : float4, p : float3) -> float {
     return coordinate;
 }
 
+/// 用重心坐标和实例变换重建世界空间端点及其位置误差界。
 public func triangle_endpoint(v0 : float3, v1 : float3, v2 : float3, bary : float2,
                               object_to_world : float3x4, world_to_object : float3x4)
     -> TriangleEndpoint {
@@ -83,12 +84,14 @@ public func triangle_endpoint(v0 : float3, v1 : float3, v2 : float3, bary : floa
     return point;
 }
 
+/// 为世界空间三角形重建端点及其位置误差界。
 public func triangle_endpoint(v0 : float3, v1 : float3, v2 : float3, bary : float2)
     -> TriangleEndpoint {
     static const float3x4 identity = float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
     return triangle_endpoint(v0, v1, v2, bary, identity, identity);
 }
 
+/// 计算从该端点发射射线所需的法线偏移量。
 public func surface_point(endpoint : TriangleEndpoint) -> SurfacePoint {
     precise let point : SurfacePoint = {endpoint.position, endpoint.normal,
                                         endpoint.base_offset +
@@ -96,15 +99,18 @@ public func surface_point(endpoint : TriangleEndpoint) -> SurfacePoint {
     return point;
 }
 
+/// 从实例三角形上的重心坐标构造世界空间表面点。
 public func triangle_point(v0 : float3, v1 : float3, v2 : float3, bary : float2,
                            object_to_world : float3x4, world_to_object : float3x4) -> SurfacePoint {
     return surface_point(triangle_endpoint(v0, v1, v2, bary, object_to_world, world_to_object));
 }
 
+/// 从世界空间三角形上的重心坐标构造表面点。
 public func triangle_point(v0 : float3, v1 : float3, v2 : float3, bary : float2) -> SurfacePoint {
     return surface_point(triangle_endpoint(v0, v1, v2, bary));
 }
 
+/// 根据出射方向选择法线侧并偏移射线原点。
 public func offset_origin(point_value : SurfacePoint, direction : float3) -> float3 {
     precise let offset =
         dot(point_value.normal, direction) < 0.0 ? -point_value.offset : point_value.offset;
@@ -112,11 +118,13 @@ public func offset_origin(point_value : SurfacePoint, direction : float3) -> flo
     return origin;
 }
 
+/// 从偏移后的表面点发射给定参数上限的射线。
 public func spawn_ray(point_value : SurfacePoint, direction : float3, t_max : float) -> Ray {
     precise let ray : Ray = {offset_origin(point_value, direction), direction, t_max};
     return ray;
 }
 
+/// 构造用于两端点间可见性测试的射线，无法可靠分离端点时返回空值。
 public func connection_ray(source : SurfacePoint, target : TriangleEndpoint) -> Optional<Ray> {
     static const float T_MAX = asfloat(0x3f7fffffu);
 

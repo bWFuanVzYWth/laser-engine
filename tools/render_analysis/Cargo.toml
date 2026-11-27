@@ -7,3 +7,4 @@ edition = "2024"
 clap.workspace = true
 rustfft = "6.4"
 tempfile = "3"
+laser_capture = { path = "../../crates/laser_capture" }

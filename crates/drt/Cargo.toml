@@ -5,4 +5,5 @@ edition = "2024"
 
 [build-dependencies]
 color = { path = "../color" }
+glam = "0.30"
 shader_build = { path = "../shader_build" }

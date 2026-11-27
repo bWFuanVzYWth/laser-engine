@@ -4,14 +4,16 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+drt = { path = "../../crates/drt" }
+cornell_box_scene = { path = "../../scenes/cornell_box" }
+laser_window = { path = "../../crates/laser_window" }
+laser_vulkan = { path = "../../crates/laser_vulkan" }
+offline_pt = { path = "../../crates/offline_pt" }
+laser_capture = { path = "../../crates/laser_capture" }
 clap.workspace = true
-thiserror.workspace = true
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
-ash = "0.38"
-scopeguard = "1.2"
-winit.workspace = true
 bytemuck.workspace = true
 
 [build-dependencies]
+offline_pt = { path = "../../crates/offline_pt" }
 shader_build = { path = "../../crates/shader_build" }
 laser_engine = { path = "../.." }

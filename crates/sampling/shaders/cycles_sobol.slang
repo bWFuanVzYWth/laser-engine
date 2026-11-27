@@ -45,17 +45,20 @@ public struct CyclesPure {
     internal uint index;
 
     // 一个完整样本组结束后更换扰乱种子，接着累积下一组。
+    /// 按像素、样本编号、种子和组大小初始化 Cycles Pure 采样器。
     public __init(uint2 pixel, uint sample_index, uint seed, uint count) {
         let block = sample_index / count;
         if (block != 0)
             seed ^= cycles_hash(block);
         index = cycles_morton(pixel, cycles_scene_seed(seed)) * count + sample_index % count;
     }
+    /// 返回指定采样域的一维样本。
     public func sample_1d(uint domain) -> float {
         let seed = cycles_hash(domain);
         let i = sobol_bits::owen_reversed(reversebits(index), seed ^ 0xbff95bfeu);
         return cycles_float(sobol_bits::owen_reversed(i, seed ^ 0x635c77bdu));
     }
+    /// 返回指定采样域的一对 Sobol 分量。
     public func sample_2d(uint domain) -> float2 {
         let seed = cycles_hash(domain);
         let i = sobol_bits::owen_reversed(reversebits(index), seed ^ 0xf8ade99au);

@@ -1,72 +1,23 @@
-//! 运行 Cornell Box 路径追踪示例，负责场景、积分循环以及窗口和离屏输出。
-
-mod bench;
-mod error;
-mod gpu;
-mod raytracing;
 mod renderer;
-mod scene;
 
 use clap::Parser;
-use error::{Error, Result};
+use laser_vulkan::Error;
+use laser_window::winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalSize,
+    event::{ElementState, WindowEvent},
+    event_loop::ActiveEventLoop,
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
 use renderer::Renderer;
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
-use winit::{
-    application::ApplicationHandler,
-    dpi::PhysicalSize,
-    event::{ElementState, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
-    window::{Window, WindowId},
+    time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum Sampler {
-    CyclesPure,
-    #[value(name = "pcg4d")]
-    Pcg4d,
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-#[repr(u32)]
-enum Ablation {
-    Baseline,
-    CameraPcg,
-    LightPcg,
-    BsdfPcg,
-    LightBsdfPcg,
-    RoulettePcg,
-    NeeHalf,
-    NeeQuarter,
-    Uniform,
-    PcgAfter0,
-    PcgAfter1,
-    PcgAfter2,
-    PcgAfter3,
-    PcgAfter4,
-    /// 仅显式采样灯面，用于对照双侧 MIS
-    NeeOnly,
-}
-
-#[derive(Clone, Copy, clap::Args)]
-struct Integrator {
-    /// Cycles Pure 每个样本组的排布长度
-    #[arg(long,default_value_t=64,value_parser=clap::value_parser!(u32).range(1..))]
-    cycles_spp: u32,
-    /// 从第几次散射开始轮盘赌（从 1 计数）
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
-    roulette_start: u32,
-    /// 消融实验的积分器变体
-    #[arg(long, value_enum, default_value = "baseline")]
-    ablation: Ablation,
-    /// 将每个样本实际发出的阴影射线数写入 HDR，仅用于独立计数
-    #[arg(long)]
-    count_shadow_rays: bool,
-}
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Parser)]
 #[command(
@@ -87,28 +38,20 @@ struct Options {
     #[arg(long, default_value_t = 0)]
     frames: u64,
     /// 图像宽度
-    #[arg(long, default_value_t = 640, default_value_if("bench", "true", "3840"), value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     width: u32,
     /// 图像高度
-    #[arg(long, default_value_t = 640, default_value_if("bench", "true", "2160"), value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     height: u32,
     /// 最大反弹数
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: u32,
-    #[command(flatten)]
-    integrator: Integrator,
-    /// 保存显示图像（PPM）或线性 HDR（.pfm）
+    /// 保存显示图像（.png）或线性 HDR（.exr，兼容 .pfm）
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// 32 位十进制采样种子
     #[arg(long, default_value_t = 0xC6C9_DC26)]
     seed: u32,
-    /// 每像素采样序列
-    #[arg(long, value_enum, default_value = "cycles-pure")]
-    sampler: Sampler,
-    /// 离屏比较采样器吞吐，默认 4K，每轮各渲染 4 帧
-    #[arg(long, conflicts_with_all = ["sampler", "output", "headless"])]
-    bench: bool,
 }
 
 enum State {
@@ -120,7 +63,7 @@ enum State {
         last_title: Instant,
     },
     Exited,
-    Failed(Error),
+    Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
 struct App {
@@ -129,46 +72,24 @@ struct App {
 }
 
 impl Options {
-    fn create_renderer(
-        &self,
-        window: Option<Arc<Window>>,
-        size: PhysicalSize<u32>,
-    ) -> Result<Renderer> {
-        Renderer::new(
-            window,
-            size,
-            self.bounces,
-            self.validate,
-            self.seed,
-            self.sampler,
-            self.integrator,
-        )
-    }
-
     fn finish(&self, renderer: &Renderer) -> Result<()> {
-        if renderer.spp == 0 {
+        if renderer.samples.get() == 0 {
             return Ok(());
         }
-        renderer.report()?;
-        if let Some(path) = &self.output {
-            renderer.save(path)?;
-        }
+        renderer.finish(self.output.as_deref())?;
         Ok(())
     }
 }
 
 impl App {
     fn start(&self, event_loop: &ActiveEventLoop) -> Result<State> {
-        let window = Arc::new(
-            event_loop.create_window(
-                Window::default_attributes()
-                    .with_title("Cornell Box | R: reset")
-                    .with_inner_size(PhysicalSize::new(self.options.width, self.options.height)),
-            )?,
-        );
-        let renderer = self
-            .options
-            .create_renderer(Some(window.clone()), window.inner_size())?;
+        let window = laser_window::create(
+            event_loop,
+            Window::default_attributes()
+                .with_title("Cornell Box | R: reset")
+                .with_inner_size(PhysicalSize::new(self.options.width, self.options.height)),
+        )?;
+        let renderer = Renderer::new(&self.options, Some(window.clone()), window.inner_size())?;
         window.request_redraw();
         Ok(State::Running {
             renderer: Box::new(renderer),
@@ -224,7 +145,7 @@ impl ApplicationHandler for App {
                         self.exit(event_loop, result);
                         return;
                     }
-                    PhysicalKey::Code(KeyCode::KeyR) => renderer.reset(),
+                    PhysicalKey::Code(KeyCode::KeyR) => renderer.samples = Default::default(),
                     _ => return,
                 }
                 Ok(())
@@ -235,7 +156,10 @@ impl ApplicationHandler for App {
                     *rendered_frames += 1;
                 }
                 if last_title.elapsed().as_millis() >= 250 {
-                    window.set_title(&format!("Cornell Box | {} spp | R: reset", renderer.spp));
+                    window.set_title(&format!(
+                        "Cornell Box | {} spp | R: reset",
+                        renderer.samples.get()
+                    ));
                     *last_title = Instant::now();
                 }
             }),
@@ -250,19 +174,22 @@ impl ApplicationHandler for App {
             self.exit(event_loop, result);
             return;
         }
-        if !renderer.is_minimized() {
+        if !renderer.backend.is_minimized() {
             window.request_redraw();
         }
     }
 }
 
+/// 按命令行选项运行 Cornell 示例的窗口渲染或离屏渲染。
 fn main() -> Result<()> {
     let options = Options::parse();
-    if options.bench {
-        bench::run(&options)?;
-    } else if options.headless {
-        let mut renderer =
-            options.create_renderer(None, PhysicalSize::new(options.width, options.height))?;
+    if options.headless {
+        println!("renderer_kind rgb");
+        let mut renderer = Renderer::new(
+            &options,
+            None,
+            PhysicalSize::new(options.width, options.height),
+        )?;
         let frames = if options.frames == 0 {
             64
         } else {
@@ -272,19 +199,28 @@ fn main() -> Result<()> {
             for _ in 0..16 {
                 renderer.render()?;
             }
-            renderer.wait_for_frame()?;
-            renderer.reset();
+            renderer.backend.wait_for_frame()?;
+            renderer.samples = Default::default();
             let start = Instant::now();
-            let budget = std::time::Duration::from_millis(ms);
+            let budget = Duration::from_millis(ms);
+            let mut previous_frame_end = start;
+            let mut max_frame_time = Duration::ZERO;
             loop {
                 renderer.render()?;
-                renderer.wait_for_frame()?;
-                let elapsed = start.elapsed();
+                renderer.backend.wait_for_frame()?;
+                let frame_end = Instant::now();
+                max_frame_time = max_frame_time.max(frame_end.duration_since(previous_frame_end));
+                previous_frame_end = frame_end;
+                let elapsed = frame_end.duration_since(start);
                 if elapsed >= budget {
                     println!(
                         "budget_result {} {:.3}",
-                        renderer.spp,
+                        renderer.samples.get(),
                         elapsed.as_secs_f64() * 1000.0
+                    );
+                    println!(
+                        "budget_max_frame_ms {:.3}",
+                        max_frame_time.as_secs_f64() * 1000.0
                     );
                     break;
                 }
@@ -296,19 +232,18 @@ fn main() -> Result<()> {
         }
         options.finish(&renderer)?;
     } else {
-        let event_loop = EventLoop::new()?;
         let mut app = App {
             options,
             state: State::WaitingForResume,
         };
-        event_loop.run_app(&mut app)?;
+        laser_window::run(&mut app)?;
         if let State::Failed(error) = app.state {
             return Err(error);
         }
     }
-    let errors = gpu::VALIDATION_ERRORS.load(Ordering::Relaxed);
+    let errors = laser_vulkan::VALIDATION_ERRORS.load(Ordering::Relaxed);
     if errors != 0 {
-        return Err(Error::Validation(errors));
+        return Err(Error::Validation(errors).into());
     }
     Ok(())
 }

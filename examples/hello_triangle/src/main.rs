@@ -1,12 +1,10 @@
 //! 演示窗口中的三角形绘制，涵盖设备初始化、窗口事件和帧呈现。
 
-use std::sync::Arc;
-
-use winit::{
+use laser_window::winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::ActiveEventLoop,
     window::{Window, WindowId},
 };
 
@@ -30,11 +28,7 @@ impl App {
             .with_title("wgpu + Slang triangle")
             .with_inner_size(LogicalSize::new(720.0, 480.0));
 
-        let window = Arc::new(
-            event_loop
-                .create_window(attributes)
-                .map_err(Error::CreateWindow)?,
-        );
+        let window = laser_window::create(event_loop, attributes).map_err(Error::CreateWindow)?;
 
         let vertices = [
             Vertex {
@@ -70,7 +64,7 @@ impl ApplicationHandler for App {
 
         match Self::create_renderer(event_loop) {
             Ok(renderer) => {
-                renderer.request_redraw();
+                renderer.context.request_redraw();
                 *self = Self::Running(renderer);
             }
             Err(error) => self.exit_with_error(event_loop, error),
@@ -87,7 +81,7 @@ impl ApplicationHandler for App {
             return;
         };
 
-        if renderer.window().id() != window_id {
+        if renderer.context.window().id() != window_id {
             return;
         }
 
@@ -96,13 +90,15 @@ impl ApplicationHandler for App {
                 event_loop.exit();
                 return;
             }
-            WindowEvent::Resized(size) => pollster::block_on(renderer.resize(size)),
+            WindowEvent::Resized(size) => {
+                pollster::block_on(renderer.context.resize(size)).map_err(Error::from)
+            }
             WindowEvent::RedrawRequested => pollster::block_on(renderer.render()),
             _ => return,
         };
 
         match result {
-            Ok(()) => renderer.request_redraw(),
+            Ok(()) => renderer.context.request_redraw(),
             Err(error) => self.exit_with_error(event_loop, error),
         }
     }
@@ -116,10 +112,9 @@ impl ApplicationHandler for App {
 }
 
 fn main() -> Result<()> {
-    let event_loop = EventLoop::new().map_err(Error::CreateEventLoop)?;
     let mut app = App::WaitingForResume;
 
-    let result = event_loop.run_app(&mut app).map_err(Error::RunEventLoop);
+    let result = laser_window::run(&mut app).map_err(Error::RunEventLoop);
     match app {
         App::Failed(error) => Err(error),
         _ => result,

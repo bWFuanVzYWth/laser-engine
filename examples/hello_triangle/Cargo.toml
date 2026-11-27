@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-winit = { workspace = true }
+laser_window = { path = "../../crates/laser_window" }
+laser_wgpu = { path = "../../crates/laser_wgpu" }
 wgpu = { workspace = true, features = ["spirv"] }
 pollster = { workspace = true }
 bytemuck = { workspace = true }

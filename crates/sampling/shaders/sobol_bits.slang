@@ -6,6 +6,7 @@
 implementing sampling;
 
 namespace sampling::sobol_bits {
+/// 将低 16 位依次展开到偶数位。
 public func spread(value : uint) -> uint {
     var value = value;
     value &= 0xffffu;
@@ -15,6 +16,7 @@ public func spread(value : uint) -> uint {
     return (value | (value << 1)) & 0x55555555u;
 }
 
+/// 计算位反序表示的第二维 Sobol 坐标。
 public func reversed_y(value : uint) -> uint {
     var value = value;
     value ^= (value >> 1) & 0x55555555u;
@@ -25,6 +27,7 @@ public func reversed_y(value : uint) -> uint {
     return value;
 }
 
+/// 按种子扰乱位反序坐标，再反转位序。
 public func owen_reversed(value : uint, seed : uint) -> uint {
     var value = value;
     value ^= value * 0x3d20adeau;

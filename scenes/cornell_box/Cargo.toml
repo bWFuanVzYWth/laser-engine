@@ -1,0 +1,7 @@
+[package]
+name = "cornell_box_scene"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+color = { path = "../../crates/color" }

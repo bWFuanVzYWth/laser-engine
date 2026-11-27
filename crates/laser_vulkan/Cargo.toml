@@ -1,0 +1,12 @@
+[package]
+name = "laser_vulkan"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
+ash = "0.38"
+scopeguard = "1.2"
+winit.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true

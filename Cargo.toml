@@ -5,7 +5,7 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/brdf", "crates/color", "crates/drt","crates/pt", "crates/sampling", "crates/shader_build", "crates/shader_math","crates/svdag", "examples/cornell_box", "examples/hello_triangle", "tools/render_analysis"]
+members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis"]
 
 [profile.release-lto]
 inherits = "release"
@@ -29,3 +29,14 @@ brdf = { path = "crates/brdf" }
 shader_math = { path = "crates/shader_math" }
 pt = { path = "crates/pt" }
 sampling = { path = "crates/sampling" }
+
+laser_window = { path = "crates/laser_window", optional = true }
+laser_wgpu = { path = "crates/laser_wgpu", optional = true }
+laser_vulkan = { path = "crates/laser_vulkan", optional = true }
+laser_capture = { path = "crates/laser_capture", optional = true }
+
+[features]
+window = ["dep:laser_window"]
+wgpu = ["dep:laser_wgpu"]
+vulkan = ["dep:laser_vulkan"]
+capture = ["dep:laser_capture"]

@@ -1,7 +1,8 @@
+use laser_wgpu::{spirv_source, upload_buffer};
 use std::sync::Arc;
 
+use laser_window::winit::window::Window;
 use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
-use winit::{dpi::PhysicalSize, window::Window};
 
 use crate::error::{Error, Result};
 
@@ -28,13 +29,7 @@ impl Vertex {
 }
 
 pub struct TriangleRenderer {
-    // 释放队列时会等待已提交的工作完成，因此将队列放在呈现表面及其交换链之前释放。
-    queue: wgpu::Queue,
-    instance: wgpu::Instance,
-    device: wgpu::Device,
-    window: Arc<Window>,
-
-    presentation: Presentation,
+    pub context: laser_wgpu::SurfaceContext,
     // 管线依赖呈现格式，几何缓冲区依赖上传的数据。两者都可跨帧复用。
     pipeline: wgpu::RenderPipeline,
     geometry: Geometry,
@@ -43,84 +38,26 @@ pub struct TriangleRenderer {
     clear_color: wgpu::Color,
 }
 
-struct Presentation {
-    surface: wgpu::Surface<'static>,
-    // 目标呈现尺寸。宽或高为零时暂停呈现，恢复后再配置呈现表面。
-    config: wgpu::SurfaceConfiguration,
-}
-
-impl Presentation {
-    fn has_drawable_area(&self) -> bool {
-        self.config.width != 0 && self.config.height != 0
-    }
-}
-
 struct Geometry {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
 }
 
 impl TriangleRenderer {
+    /// 上传三角形顶点和索引，并为窗口创建绘制管线。
     pub async fn new(window: Arc<Window>, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(Error::CreateSurface)?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::empty(),
-                required_limits: if cfg!(target_arch = "wasm32") {
-                    wgpu::Limits::downlevel_webgl2_defaults()
-                } else {
-                    wgpu::Limits::default()
-                },
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                label: None,
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await?;
-
-        let size = window.inner_size();
-
-        let mut config = surface
-            .get_default_config(&adapter, size.width, size.height)
-            .ok_or(Error::UnsupportedSurface)?;
-        if let Some(format) = surface
-            .get_capabilities(&adapter)
-            .formats
-            .into_iter()
-            .find(|format| format.is_srgb())
-        {
-            config.format = format;
-        }
-        if size.width != 0 && size.height != 0 {
-            configure_surface(&surface, &device, &config).await?;
-        }
-
-        let pipeline = create_render_pipeline(&device, config.format).await?;
+        let context = laser_wgpu::SurfaceContext::new(window).await?;
+        let device = &context.device;
+        let pipeline = create_render_pipeline(device, context.format()).await?;
         let vertex_buffer = upload_buffer(
-            &device,
-            &queue,
+            device,
             "triangle vertices",
             wgpu::BufferUsages::VERTEX,
             bytemuck::cast_slice(vertices),
         )
         .await?;
         let index_buffer = upload_buffer(
-            &device,
-            &queue,
+            device,
             "triangle indices",
             wgpu::BufferUsages::INDEX,
             bytemuck::cast_slice(indices),
@@ -128,11 +65,7 @@ impl TriangleRenderer {
         .await?;
 
         Ok(Self {
-            queue,
-            instance,
-            device,
-            window,
-            presentation: Presentation { surface, config },
+            context,
             pipeline,
             geometry: Geometry {
                 vertex_buffer,
@@ -147,77 +80,30 @@ impl TriangleRenderer {
         })
     }
 
-    pub fn window(&self) -> &Window {
-        self.window.as_ref()
-    }
-
-    pub fn request_redraw(&self) {
-        if self.presentation.has_drawable_area() {
-            self.window.request_redraw();
+    /// 获取交换链纹理并绘制一帧，必要时重新配置表面。
+    pub async fn render(&mut self) -> Result<()> {
+        if let Some((frame, suboptimal)) = self.context.acquire().await? {
+            self.draw_frame(frame).await?;
+            if suboptimal {
+                self.context.reconfigure().await?;
+            }
         }
-    }
-
-    // 待办：检查系统缩放。
-    pub async fn resize(&mut self, size: PhysicalSize<u32>) -> Result<()> {
-        let presentation = &mut self.presentation;
-        if (size.width, size.height) == (presentation.config.width, presentation.config.height) {
-            return Ok(());
-        }
-
-        let config = wgpu::SurfaceConfiguration {
-            width: size.width,
-            height: size.height,
-            ..presentation.config.clone()
-        };
-        if size.width != 0 && size.height != 0 {
-            configure_surface(&presentation.surface, &self.device, &config).await?;
-        }
-        presentation.config = config;
         Ok(())
     }
 
-    pub async fn render(&mut self) -> Result<()> {
-        if !self.presentation.has_drawable_area() {
-            return Ok(());
-        }
-
-        let texture = acquire_surface_texture(&self.presentation.surface, &self.device).await?;
-        match texture {
-            wgpu::CurrentSurfaceTexture::Success(frame) => return self.draw_frame(frame).await,
-            // 当前帧仍可呈现，绘制完成后再重新配置。
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => self.draw_frame(frame).await?,
-            wgpu::CurrentSurfaceTexture::Outdated => {}
-            wgpu::CurrentSurfaceTexture::Lost => {
-                self.presentation.surface = self
-                    .instance
-                    .create_surface(self.window.clone())
-                    .map_err(Error::RecreateSurface)?;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => return Err(Error::SurfaceTextureValidation),
-        }
-        configure_surface(
-            &self.presentation.surface,
-            &self.device,
-            &self.presentation.config,
-        )
-        .await
-    }
-
     async fn draw_frame(&self, frame: wgpu::SurfaceTexture) -> Result<()> {
-        let memory = self.device.push_error_scope(OutOfMemory);
-        let validation = self.device.push_error_scope(Validation);
+        let memory = self.context.device.push_error_scope(OutOfMemory);
+        let validation = self.context.device.push_error_scope(Validation);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("triangle encoder"),
-            });
+        let mut encoder =
+            self.context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("triangle encoder"),
+                });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -248,9 +134,9 @@ impl TriangleRenderer {
             pass.draw_indexed(0..index_count, 0, 0..1);
         }
 
-        self.queue.submit(Some(encoder.finish()));
-        self.window.pre_present_notify();
-        self.queue.present(frame);
+        self.context.queue.submit(Some(encoder.finish()));
+        self.context.window().pre_present_notify();
+        self.context.queue.present(frame);
         let validation = validation.pop();
         let memory = memory.pop();
         match memory.await.or(validation.await) {
@@ -265,11 +151,11 @@ async fn create_render_pipeline(
     format: wgpu::TextureFormat,
 ) -> Result<wgpu::RenderPipeline> {
     let vertex_source = spirv_source(
-        "顶点着色器",
+        "vertex shader",
         include_bytes!(concat!(env!("OUT_DIR"), "/triangle.vert.spv")),
     )?;
     let fragment_source = spirv_source(
-        "片元着色器",
+        "fragment shader",
         include_bytes!(concat!(env!("OUT_DIR"), "/triangle.frag.spv")),
     )?;
 
@@ -325,78 +211,5 @@ async fn create_render_pipeline(
     match memory.await.or(internal.await).or(validation.await) {
         Some(source) => Err(Error::CreatePipeline(source)),
         None => Ok(pipeline),
-    }
-}
-
-async fn acquire_surface_texture(
-    surface: &wgpu::Surface<'_>,
-    device: &wgpu::Device,
-) -> Result<wgpu::CurrentSurfaceTexture> {
-    let memory = device.push_error_scope(OutOfMemory);
-    let validation = device.push_error_scope(Validation);
-    let texture = surface.get_current_texture();
-    let validation = validation.pop();
-    let memory = memory.pop();
-    match memory.await.or(validation.await) {
-        Some(source) => Err(Error::AcquireSurfaceTexture(source)),
-        None => Ok(texture),
-    }
-}
-
-async fn configure_surface(
-    surface: &wgpu::Surface<'_>,
-    device: &wgpu::Device,
-    config: &wgpu::SurfaceConfiguration,
-) -> Result<()> {
-    let memory = device.push_error_scope(OutOfMemory);
-    let validation = device.push_error_scope(Validation);
-    surface.configure(device, config);
-    let validation = validation.pop();
-    let memory = memory.pop();
-    match memory.await.or(validation.await) {
-        Some(source) => Err(Error::ConfigureSurface {
-            width: config.width,
-            height: config.height,
-            source,
-        }),
-        None => Ok(()),
-    }
-}
-
-fn spirv_source(stage: &'static str, bytes: &'static [u8]) -> Result<wgpu::ShaderSource<'static>> {
-    let (words, remainder) = bytes.as_chunks::<4>();
-    let has_magic = matches!(words.first(), Some([3, 2, 0x23, 7] | [7, 0x23, 2, 3]));
-    if words.len() < 5 || !remainder.is_empty() || !has_magic {
-        return Err(Error::InvalidShaderBinary {
-            stage,
-            byte_len: bytes.len(),
-        });
-    }
-    Ok(wgpu::util::make_spirv(bytes))
-}
-
-async fn upload_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    usage: wgpu::BufferUsages,
-    data: &[u8],
-) -> Result<wgpu::Buffer> {
-    let memory = device.push_error_scope(OutOfMemory);
-    let validation = device.push_error_scope(Validation);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: data.len() as wgpu::BufferAddress,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !data.is_empty() {
-        queue.write_buffer(&buffer, 0, data);
-    }
-    let validation = validation.pop();
-    let memory = memory.pop();
-    match memory.await.or(validation.await) {
-        Some(source) => Err(Error::CreateGeometryBuffers(source)),
-        None => Ok(buffer),
     }
 }

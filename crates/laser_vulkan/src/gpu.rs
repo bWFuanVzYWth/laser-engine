@@ -1,4 +1,4 @@
-//! wgpu 只拥有 instance/surface；ash 拥有本例的 device 及其所有子资源。
+//! wgpu 只拥有 instance/surface；ash 拥有后端的 device 及其所有子资源。
 //! 不混用 wgpu 的提交/状态跟踪，因此无需在两个 API 间猜测资源状态。
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -57,7 +57,12 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(window: Option<Arc<Window>>, validate: bool) -> Result<Rc<Self>> {
+    /// 选择支持光线追踪的设备，可按窗口启用呈现并按需启用验证层。
+    pub fn new(
+        window: Option<Arc<Window>>,
+        validate: bool,
+        shader_debug_info: bool,
+    ) -> Result<Rc<Self>> {
         // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
         unsafe {
             let owner = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -99,8 +104,12 @@ impl Gpu {
                 khr::acceleration_structure::NAME,
                 khr::ray_tracing_pipeline::NAME,
                 khr::deferred_host_operations::NAME,
-                khr::swapchain::NAME,
             ];
+            let mut queue_flags = vk::QueueFlags::COMPUTE;
+            if surface_owner.is_some() {
+                // 呈现路径上的 vkCmdBlitImage 需要图形队列。
+                queue_flags |= vk::QueueFlags::GRAPHICS;
+            }
             let mut selected = None;
             for physical in instance.enumerate_physical_devices()? {
                 let properties = instance.get_physical_device_properties(physical);
@@ -109,7 +118,10 @@ impl Gpu {
                 }
                 let mut extensions = base_extensions.to_vec();
                 // Vulkan 1.3 将 Slang 调试信息所需的非语义指令扩展纳入核心。
-                if cfg!(shader_debug_info) && properties.api_version < vk::API_VERSION_1_3 {
+                if surface != vk::SurfaceKHR::null() {
+                    extensions.push(khr::swapchain::NAME);
+                }
+                if shader_debug_info && properties.api_version < vk::API_VERSION_1_3 {
                     extensions.push(khr::shader_non_semantic_info::NAME);
                 }
                 let available = instance.enumerate_device_extension_properties(physical)?;
@@ -139,10 +151,7 @@ impl Gpu {
                     .iter()
                     .enumerate()
                 {
-                    if !q
-                        .queue_flags
-                        .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-                    {
+                    if !q.queue_flags.contains(queue_flags) {
                         continue;
                     }
                     if surface != vk::SurfaceKHR::null()
@@ -262,6 +271,7 @@ impl Gpu {
         }
     }
 
+    /// 从允许的内存类型中选择满足全部属性要求的一项。
     pub fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
         (0..self.memory.memory_type_count)
             .find(|&i| {
@@ -273,6 +283,7 @@ impl Gpu {
             .ok_or_else(|| Error::MemoryType(flags))
     }
 
+    /// 从设备命令池分配主命令缓冲区。
     pub fn commands(&self) -> Result<vk::CommandBuffer> {
         unsafe {
             Ok(self.device.allocate_command_buffers(
@@ -285,6 +296,7 @@ impl Gpu {
     }
 
     // 初始化/读回使用同步的一次性提交；帧循环另外显式展示 fence/semaphore。
+    /// 录制一次性命令并等待提交完成。
     pub fn immediate(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
         unsafe {
             let cmd = scopeguard::guard(self.commands()?, |cmd| {
@@ -338,6 +350,7 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// 创建并绑定缓冲区内存，host 指定是否需要主机可见内存。
     pub fn new(gpu: &Rc<Gpu>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
         unsafe {
             let raw = gpu.device.create_buffer(
@@ -373,12 +386,14 @@ impl Buffer {
         }
     }
 
+    /// 用给定字节初始化主机可见缓冲区。
     pub fn upload(gpu: &Rc<Gpu>, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
         let buffer = Self::new(gpu, data.len() as u64, usage, true)?;
         buffer.write(data)?;
         Ok(buffer)
     }
 
+    /// 从偏移零写入主机可见缓冲区，数据须能放入已分配空间。
     pub fn write(&self, data: &[u8]) -> Result<()> {
         if data.len() as u64 > self.size {
             return Err(Error::BufferWrite {
@@ -399,6 +414,7 @@ impl Buffer {
         Ok(())
     }
 
+    /// 将整个主机可见缓冲区复制到 CPU 内存。
     pub fn read(&self) -> Result<Vec<u8>> {
         unsafe {
             let src = self.gpu.device.map_memory(
@@ -413,6 +429,7 @@ impl Buffer {
         }
     }
 
+    /// 取得供着色器或加速结构使用的设备地址。
     pub fn address(&self) -> u64 {
         unsafe {
             self.gpu
@@ -438,6 +455,7 @@ pub struct Image {
     memory: vk::DeviceMemory,
 }
 
+/// 选择颜色图像的首个 mip 级和数组层。
 pub fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -446,6 +464,7 @@ pub fn color_range() -> vk::ImageSubresourceRange {
 }
 
 impl Image {
+    /// 按尺寸、格式和用途分配二维图像及其视图。
     pub fn new(
         gpu: &Rc<Gpu>,
         extent: vk::Extent2D,
@@ -510,11 +529,15 @@ impl Drop for Image {
     }
 }
 
+/// 返回不小于 value 的最小对齐值，alignment 须大于零。
 pub fn align_up(value: u64, alignment: u64) -> u64 {
     value.div_ceil(alignment) * alignment
 }
 
-// 每次显式列出 stage/access/layout，便于和 Vulkan 同步文档对照。
+/// 为颜色子资源记录布局转换和内存依赖。
+///
+/// # Safety
+/// 命令缓冲区须正在录制，图像须属于该设备，布局和访问掩码须与实际使用一致。
 pub unsafe fn image_barrier(
     gpu: &Gpu,
     cmd: vk::CommandBuffer,

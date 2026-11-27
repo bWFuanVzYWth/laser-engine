@@ -17,15 +17,13 @@ struct FragmentOutput {
     float4 color : SV_Target0;
 };
 
-[shader("vertex")] func vertex_main(input : VertexInput) -> VertexOutput {
+[shader("vertex")] VertexOutput vertex_main(VertexInput input) {
     let position = float4(input.position, 0.0, 1.0);
     let output : VertexOutput = {position, input.color};
     return output;
 }
 
-                                                                [shader("fragment")] func
-                                                            fragment_main(input : VertexOutput)
-                                                                ->FragmentOutput {
+    [shader("fragment")] FragmentOutput fragment_main(VertexOutput input) {
     let output : FragmentOutput = {input.color};
     return output;
 }

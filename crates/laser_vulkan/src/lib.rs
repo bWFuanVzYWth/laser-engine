@@ -1,0 +1,36 @@
+//! 封装 Vulkan 设备、光追提交、同步、交换链和图像回读。
+mod dispatch;
+mod error;
+mod gpu;
+mod raytracing;
+
+pub use dispatch::{FrameStatus, RayDispatch};
+pub use error::{Error, Result};
+pub use gpu::VALIDATION_ERRORS;
+
+/// 在 HDR 图像与 RGBA8 图像间执行的二维计算着色器（绑定 1 和 2）。
+#[derive(Clone, Copy)]
+pub struct DisplayProgram<'a> {
+    pub spirv: &'a [u8],
+    pub entry: &'a std::ffi::CStr,
+    pub workgroup: [std::num::NonZeroU32; 2],
+    pub debug_info: bool,
+}
+
+/// 光线生成着色器的绑定依次为 TLAS (0)、RGBA32F 累积图像 (1)、
+/// float4 顶点 (3)、应用存储缓冲区 (4) 和 uniform 缓冲区 (5)。绑定 2 留给显示转换。
+/// 三个 SPIR-V 入口为 `raygen_main`, `miss_main` 和
+/// `closest_hit_main`。光线生成阶段的特化常量使用 u32 ID，
+/// 从零开始连续编号。
+pub struct RayProgram<'a> {
+    pub raygen: &'a [u8],
+    pub miss: &'a [u8],
+    pub closest_hit: &'a [u8],
+    pub specialization: &'a [u32],
+    pub debug_info: bool,
+}
+
+pub struct TriangleScene<'a> {
+    pub triangles: &'a [[[f32; 4]; 3]],
+    pub storage: &'a [u8],
+}

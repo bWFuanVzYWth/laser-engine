@@ -1,0 +1,11 @@
+[package]
+name = "laser_capture"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+exr = "1.74.2"
+png = "0.18"
+
+[dev-dependencies]
+tempfile = "3"

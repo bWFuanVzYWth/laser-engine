@@ -1,0 +1,9 @@
+[package]
+name = "laser_wgpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = { workspace = true, features = ["spirv"] }
+winit.workspace = true
+thiserror.workspace = true

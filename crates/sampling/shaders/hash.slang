@@ -1,6 +1,7 @@
 implementing sampling;
 
 namespace sampling {
+/// 使用 PCG4D 混合四个 32 位无符号整数。
 public func pcg4d(msg : uint4) -> uint4 {
     var v = msg * 1664525u + 1013904223u;
     v += v.yzwx * v.zwxy;
@@ -12,19 +13,21 @@ public func pcg4d(msg : uint4) -> uint4 {
 public struct Pcg4dSampler {
     public uint4 path;
 
+    /// 按随机流和反弹编号生成半开区间 [0, 1) 内的样本。
     public func sample_1d(stream : uint, bounce : uint) -> float {
         let bits = pcg4d(path ^ uint4(stream, bounce, 1, 0));
         return float(bits.x >> 8) * (1.0 / 16777216.0);
     }
 
+    /// 按随机流和反弹编号生成单位正方形内的样本。
     public func sample_2d(stream : uint, bounce : uint) -> float2 {
         let bits = pcg4d(path ^ uint4(stream, bounce, 2, 0));
         return float2(bits.xy >> 8) * (1.0 / 16777216.0);
     }
 }
 
-public func
-pcg4d_sampler(pixel : uint2, sample_index : uint2, seed : uint) -> Pcg4dSampler {
+/// 用像素、64 位样本编号和种子确定路径的随机状态。
+public func pcg4d_sampler(pixel : uint2, sample_index : uint2, seed : uint) -> Pcg4dSampler {
     let address = uint4(pixel, sample_index) ^ uint4(seed, 0, 0, 0);
     let sampler : Pcg4dSampler = {pcg4d(address)};
     return sampler;

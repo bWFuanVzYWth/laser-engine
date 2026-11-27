@@ -18,6 +18,7 @@ pub fn emits_debug_info(out: &Path) -> bool {
     profile.is_none_or(|name| name != "release-lto")
 }
 
+/// 创建 Slang 编译命令，根据输出目录选择调试信息级别。
 pub fn compiler(out: &Path) -> Command {
     let mut command = Command::new(env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()));
     let debug = if emits_debug_info(out) { "-g3" } else { "-g0" };
@@ -32,7 +33,7 @@ pub fn output_dir(imports: &[(&str, &str)]) -> Result<PathBuf> {
     for &(dir, module) in imports {
         println!("cargo:rerun-if-changed={dir}/{module}.slang-module");
     }
-    Ok(env::var_os("OUT_DIR").ok_or("缺少 OUT_DIR")?.into())
+    Ok(env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?.into())
 }
 
 /// 编译单个 SPIR-V 入口；调用者指定阶段、目标配置和变体参数。
@@ -63,7 +64,7 @@ pub fn compile_entry(
         .arg(out.join(output))
         .status()?;
     if !status.success() {
-        return Err(format!("编译 {entry} 着色器失败（{status}）").into());
+        return Err(format!("failed to compile shader entry {entry} ({status})").into());
     }
     Ok(())
 }
@@ -72,6 +73,7 @@ pub fn compile_entry(
 pub fn compile_module(name: &str, imports: &[(&str, &str)]) -> Result<()> {
     let out = output_dir(imports)?;
     let mut compiler = compiler(&out);
+    compiler.arg("-I").arg(&out);
     for &(dir, _) in imports {
         compiler.args(["-I", dir]);
     }
@@ -80,9 +82,9 @@ pub fn compile_module(name: &str, imports: &[(&str, &str)]) -> Result<()> {
         .args(["-I", "shaders", "-o"])
         .arg(out.join(format!("{name}.slang-module")))
         .status()
-        .map_err(|error| format!("无法启动 slangc（{error}）"))?;
+        .map_err(|error| format!("failed to launch slangc ({error})"))?;
     if !status.success() {
-        return Err(format!("编译 {name} 着色器模块失败（{status}）").into());
+        return Err(format!("failed to compile shader module {name} ({status})").into());
     }
     Ok(())
 }

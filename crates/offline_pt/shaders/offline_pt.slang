@@ -1,0 +1,45 @@
+module offline_pt;
+import sampling;
+
+namespace offline_pt {
+/// 每次反弹使用四个独立采样域，stream 取 0 到 3，具体用途由调用方分配。
+public struct PathSampler {
+    private sampling::CyclesPure sequence;
+
+    /// 从像素、低高两个 32 位样本编号、种子和样本组大小初始化。
+    public __init(uint2 pixel, uint2 index, uint seed, uint group_size) {
+        sequence = sampling::CyclesPure(pixel, index.x, seed ^ index.y, group_size);
+    }
+
+    /// 取得指定反弹和采样域的一维样本。
+    public func sample_1d(uint stream, uint bounce) -> float {
+        return sequence.sample_1d((bounce << 2) | stream);
+    }
+
+    /// 取得指定反弹和采样域的二维样本，可用作像素内抖动偏移。
+    public func sample_2d(uint stream, uint bounce) -> float2 {
+        return sequence.sample_2d((bounce << 2) | stream);
+    }
+}
+
+/// 从左上角为原点的像素与 [0,1) 内的偏移生成针孔主射线方向。
+/// right、up 包含传感器半高与焦距的比值，宽高比在水平方向应用。
+public func pinhole_direction(uint2 pixel, uint2 size, float2 jitter, float3 forward, float3 right,
+                              float3 up) -> float3 {
+    let centered = mad(float2(pixel) + jitter, 2.0, -float2(size));
+    let sensor = centered * rcp(float(size.y));
+    return normalize(forward + sensor.x * right - sensor.y * up);
+}
+
+/// 更新调用方持有的线性均值图像；首个样本直接覆盖旧内容。
+public func accumulate(RWTexture2D<float4> film, uint2 pixel, uint2 previous_count,
+                       float3 sample_value) {
+    var mean = sample_value;
+    if ((previous_count.x | previous_count.y) != 0u) {
+        let n = float(previous_count.x) + float(previous_count.y) * 4294967296.0;
+        let previous = film[pixel].xyz;
+        mean = mad(sample_value - previous, rcp(n + 1.0), previous);
+    }
+    film[pixel] = float4(mean, 1.0);
+}
+} // namespace offline_pt

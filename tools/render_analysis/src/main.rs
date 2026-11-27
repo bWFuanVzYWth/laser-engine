@@ -2,10 +2,9 @@
 
 mod analysis;
 mod bench;
-mod image;
+use laser_capture::Image;
 
 use clap::{Parser, Subcommand};
-use image::Image;
 use std::{fs::File, io::BufWriter, num::NonZeroUsize, path::PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -30,7 +29,7 @@ enum Action {
         #[arg(long)]
         tiles_csv: Option<PathBuf>,
     },
-    /// 比较各起赌深度，参考图固定从第 5 次散射起赌
+    /// 用独立种子的高 spp 参考图测量 Cornell Box 的渲染误差
     Bench(bench::Bench),
 }
 
@@ -43,7 +42,12 @@ fn main() -> Result<()> {
             tile,
             tiles_csv,
         } => {
-            let r = analysis::compare(&Image::read(&reference)?, &Image::read(&candidate)?, tile)?;
+            let r = analysis::Analyzer::default().compare(
+                &Image::read(&reference)?,
+                &Image::read(&candidate)?,
+                tile,
+                false,
+            )?;
             println!(
                 "rgb_rmse={} rgb_bias={} y_bias={} y_dc_power={} y_low_power={}",
                 r.mse.sqrt(),

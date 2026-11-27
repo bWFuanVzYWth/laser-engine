@@ -2,9 +2,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    Result,
+    Error, RayProgram, Result, TriangleScene,
     gpu::{Buffer, Gpu, align_up},
-    scene,
 };
 use ash::vk;
 use std::{io::Cursor, rc::Rc};
@@ -16,6 +15,7 @@ pub struct AccelerationStructure {
 }
 
 impl AccelerationStructure {
+    /// 取得加速结构的设备地址。
     pub fn address(&self) -> u64 {
         unsafe {
             self.gpu.accel.get_acceleration_structure_device_address(
@@ -112,30 +112,34 @@ pub struct RtScene {
     pub tlas: AccelerationStructure,
     _blas: AccelerationStructure,
     pub vertices: Buffer,
-    pub materials: Buffer,
+    pub storage: Buffer,
 }
 
 impl RtScene {
-    pub fn new(gpu: &Rc<Gpu>) -> Result<Self> {
+    /// 上传三角形场景并构建底层与顶层加速结构。
+    pub fn new(gpu: &Rc<Gpu>, scene: TriangleScene<'_>) -> Result<Self> {
+        let count = u32::try_from(scene.triangles.len())
+            .ok()
+            .filter(|&n| n > 0 && n <= u32::MAX / 3)
+            .ok_or(Error::InvalidInput("invalid triangle count"))?;
+        if scene.storage.is_empty() {
+            return Err(Error::InvalidInput("empty scene storage"));
+        }
         let vertices = Buffer::upload(
             gpu,
-            &scene::triangles_bytes(),
+            bytemuck::cast_slice(scene.triangles),
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?;
-        let materials = Buffer::upload(
-            gpu,
-            &scene::materials_bytes(),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
+        let storage = Buffer::upload(gpu, scene.storage, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
             .vertex_format(vk::Format::R32G32B32_SFLOAT)
             .vertex_data(vk::DeviceOrHostAddressConstKHR {
                 device_address: vertices.address(),
             })
-            .vertex_stride(16) // xyz + 材质索引 w；AS builder 只读取 xyz。
-            .max_vertex((scene::TRIANGLE_COUNT * 3 - 1) as u32)
+            .vertex_stride(16) // AS builder 只读取 xyz，w 由应用定义。
+            .max_vertex(count * 3 - 1)
             .index_type(vk::IndexType::NONE_KHR);
         let geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
@@ -145,7 +149,7 @@ impl RtScene {
             gpu,
             vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             geometry,
-            scene::TRIANGLE_COUNT as u32,
+            count,
         )?;
 
         let instance = vk::AccelerationStructureInstanceKHR {
@@ -188,16 +192,11 @@ impl RtScene {
             geometry,
             1,
         )?;
-        println!(
-            "Scene: {} triangles, {} materials; BLAS + TLAS built",
-            scene::TRIANGLE_COUNT,
-            scene::MATERIAL_COUNT
-        );
         Ok(Self {
             tlas,
             _blas: blas,
             vertices,
-            materials,
+            storage,
         })
     }
 }
@@ -206,6 +205,7 @@ pub struct RtPipeline {
     gpu: Rc<Gpu>,
     pub raw: vk::Pipeline,
     pub layout: vk::PipelineLayout,
+    pub display: vk::Pipeline,
     pub set: vk::DescriptorSet,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -216,12 +216,14 @@ pub struct RtPipeline {
 }
 
 impl RtPipeline {
+    /// 为光线追踪入口创建管线和着色器绑定表，可按需启用显示转换。
     pub fn new(
         gpu: &Rc<Gpu>,
-        sampler: crate::Sampler,
-        integrator: crate::Integrator,
+        program: &RayProgram<'_>,
+        display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
         unsafe {
+            let use_display = display_program.is_some();
             let types = [
                 vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
                 vk::DescriptorType::STORAGE_IMAGE,
@@ -233,12 +235,19 @@ impl RtPipeline {
             let bindings: Vec<_> = types
                 .iter()
                 .enumerate()
+                .filter(|(binding, _)| use_display || *binding != 2)
                 .map(|(binding, &ty)| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding as u32)
                         .descriptor_type(ty)
                         .descriptor_count(1)
-                        .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
+                        .stage_flags(match binding {
+                            1 if use_display => {
+                                vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
+                            }
+                            2 => vk::ShaderStageFlags::COMPUTE,
+                            _ => vk::ShaderStageFlags::RAYGEN_KHR,
+                        })
                 })
                 .collect();
             let descriptor_layout = gpu.device.create_descriptor_set_layout(
@@ -255,7 +264,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[1],
-                    descriptor_count: 2,
+                    descriptor_count: 1 + u32::from(use_display),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
@@ -287,23 +296,15 @@ impl RtPipeline {
             )?;
 
             let layout = scopeguard::guard(layout, |v| gpu.device.destroy_pipeline_layout(v, None));
-            let raygen: &[u8] = match sampler {
-                crate::Sampler::CyclesPure => {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/raygen_cycles_pure.spv"))
-                }
-                crate::Sampler::Pcg4d => {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/raygen_pcg4d.spv"))
-                }
-            };
             let shaders: [(&[u8], &std::ffi::CStr, vk::ShaderStageFlags); 3] = [
-                (raygen, c"raygen_main", vk::ShaderStageFlags::RAYGEN_KHR),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/miss_main.spv")),
-                    c"miss_main",
-                    vk::ShaderStageFlags::MISS_KHR,
+                    program.raygen,
+                    c"raygen_main",
+                    vk::ShaderStageFlags::RAYGEN_KHR,
                 ),
+                (program.miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
                 (
-                    include_bytes!(concat!(env!("OUT_DIR"), "/closest_hit_main.spv")),
+                    program.closest_hit,
                     c"closest_hit_main",
                     vk::ShaderStageFlags::CLOSEST_HIT_KHR,
                 ),
@@ -330,20 +331,17 @@ impl RtPipeline {
                         .name(name)
                 })
                 .collect();
-            let settings = [
-                integrator.roulette_start,
-                integrator.ablation as u32,
-                integrator.count_shadow_rays as u32,
-                integrator.cycles_spp,
-            ];
-            let entries = [0, 1, 2, 3].map(|id| vk::SpecializationMapEntry {
-                constant_id: id,
-                offset: id * 4,
-                size: 4,
-            });
+            let settings = program.specialization;
+            let entries: Vec<_> = (0..settings.len() as u32)
+                .map(|id| vk::SpecializationMapEntry {
+                    constant_id: id,
+                    offset: id * 4,
+                    size: 4,
+                })
+                .collect();
             let spec = vk::SpecializationInfo::default()
                 .map_entries(&entries)
-                .data(bytemuck::cast_slice(&settings));
+                .data(bytemuck::cast_slice(settings));
             stages[0] = stages[0].specialization_info(&spec);
             let unused = vk::SHADER_UNUSED_KHR;
             // group 0: raygen，1: miss，2: triangle hit group（无 anyhit/intersection）。
@@ -420,9 +418,39 @@ impl RtPipeline {
                 stride,
                 size: stride,
             };
+            let display = if let Some(shader) = display_program {
+                let code = ash::util::read_spv(&mut Cursor::new(shader.spirv))?;
+                let module = gpu.device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                )?;
+                let module =
+                    scopeguard::guard(module, |m| gpu.device.destroy_shader_module(m, None));
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(*module)
+                    .name(shader.entry);
+                gpu.device
+                    .create_compute_pipelines(
+                        vk::PipelineCache::null(),
+                        &[vk::ComputePipelineCreateInfo::default()
+                            .stage(stage)
+                            .layout(*layout)],
+                        None,
+                    )
+                    .map_err(|(partial, err)| {
+                        for p in partial {
+                            gpu.device.destroy_pipeline(p, None);
+                        }
+                        err
+                    })?[0]
+            } else {
+                vk::Pipeline::null()
+            };
             Ok(Self {
                 gpu: gpu.clone(),
                 raw: scopeguard::ScopeGuard::into_inner(raw),
+                display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
                 set,
                 descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
@@ -435,12 +463,13 @@ impl RtPipeline {
         }
     }
 
+    /// 更新场景、帧图像和应用缓冲区的描述符绑定。
     pub fn bind_resources(
         &self,
         scene: &RtScene,
         params: &Buffer,
         hdr: vk::ImageView,
-        display: vk::ImageView,
+        display: Option<vk::ImageView>,
     ) {
         unsafe {
             let acceleration_structures = [scene.tlas.raw];
@@ -451,10 +480,10 @@ impl RtPipeline {
                     .image_view(hdr)
                     .image_layout(vk::ImageLayout::GENERAL)],
                 [vk::DescriptorImageInfo::default()
-                    .image_view(display)
+                    .image_view(display.unwrap_or_default())
                     .image_layout(vk::ImageLayout::GENERAL)],
             ];
-            let buffers = [&scene.vertices, &scene.materials, params].map(|b| {
+            let buffers = [&scene.vertices, &scene.storage, params].map(|b| {
                 [vk::DescriptorBufferInfo::default()
                     .buffer(b.raw)
                     .offset(0)
@@ -474,11 +503,6 @@ impl RtPipeline {
                     .image_info(&images[0]),
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.set)
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&images[1]),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
                     .dst_binding(3)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&buffers[0]),
@@ -494,6 +518,16 @@ impl RtPipeline {
                     .buffer_info(&buffers[2]),
             ];
             self.gpu.device.update_descriptor_sets(&writes, &[]);
+            if display.is_some() {
+                self.gpu.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&images[1])],
+                    &[],
+                );
+            }
         }
     }
 }
@@ -501,6 +535,7 @@ impl RtPipeline {
 impl Drop for RtPipeline {
     fn drop(&mut self) {
         unsafe {
+            self.gpu.device.destroy_pipeline(self.display, None);
             self.gpu.device.destroy_pipeline(self.raw, None);
             self.gpu.device.destroy_pipeline_layout(self.layout, None);
             self.gpu

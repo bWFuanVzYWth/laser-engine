@@ -2,3 +2,6 @@
 
 /// 包含预编译模块 color.slang-module 的目录。
 pub const SHADER_DIR: &str = env!("OUT_DIR");
+
+mod cie1931;
+pub use cie1931::CIE_1931_2_DEG;

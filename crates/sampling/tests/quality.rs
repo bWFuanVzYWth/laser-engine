@@ -37,7 +37,7 @@ fn dispatch(
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("采样质量测试"),
+        label: Some("sampling quality test"),
         source: wgpu::util::make_spirv(&compiled.stdout),
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -180,7 +180,10 @@ fn complete_nets_have_low_discrepancy_and_low_frequency_power() -> Result<(), Bo
                     let mut occupied = [false; SAMPLES];
                     for &[x, y] in &points {
                         let cell = (y * ny as f64) as usize * nx + (x * nx as f64) as usize;
-                        assert!(!occupied[cell], "分层重复：{nx}×{ny}，格子 {cell}");
+                        assert!(
+                            !occupied[cell],
+                            "duplicate sample in {nx}x{ny} stratum {cell}"
+                        );
                         occupied[cell] = true;
                     }
                 }
@@ -192,12 +195,12 @@ fn complete_nets_have_low_discrepancy_and_low_frequency_power() -> Result<(), Bo
     }
     let [sobol, pcg] = means;
     println!(
-        "平均 L2 星偏差及两个频带的功率 (0,4]、(4,12]：Cycles Pure {sobol:.5?}，PCG4D {pcg:.5?}"
+        "mean L2 star discrepancy and band powers (0,4], (4,12]: Cycles Pure {sobol:.5?}, PCG4D {pcg:.5?}"
     );
-    assert!(sobol[0] < pcg[0] * 0.5, "L2 星偏差：{means:?}");
+    assert!(sobol[0] < pcg[0] * 0.5, "L2 star discrepancy: {means:?}");
     assert!(
         sobol[1] < 0.25 && sobol[1] < pcg[1] * 0.5,
-        "低频功率：{means:?}"
+        "low-frequency power: {means:?}"
     );
     Ok(())
 }

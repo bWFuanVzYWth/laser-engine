@@ -1,20 +1,25 @@
 module color;
+#include "aces.slang"
+#include "hsv.slang"
 
 namespace color {
 public struct Bt709 {
     private float3 _color;
 
+    /// 从 sRGB 编码的 BT.709 基色分量构造颜色。
     public __init(float3 raw) {
         _color = raw;
     }
 
+    /// 返回 sRGB 编码的三个分量。
     public func value() -> float3 {
         return _color;
     }
 
+    /// 应用 sRGB 解码曲线，得到线性 BT.709。
     public func to_linear_bt709() -> LinearBt709 {
         let lower = _color * (1.0 / 12.92);
-        let higher = pow(_color * (1.0 / 1.055) + (0.055 / 1.055), 2.4);
+        let higher = pow(mad(_color, 1.0 / 1.055, 0.055 / 1.055), 2.4);
         return LinearBt709(select(_color <= 0.04045, lower, higher));
     }
 }
@@ -22,20 +27,32 @@ public struct Bt709 {
 public struct LinearBt709 {
     private float3 _color;
 
+    /// 从线性 BT.709 分量构造颜色。
     public __init(float3 raw) {
         _color = raw;
     }
 
+    /// 返回线性 BT.709 分量。
     public func value() -> float3 {
         return _color;
     }
 
+    /// 用 sRGB 传递函数编码线性分量。
     public func to_bt709() -> Bt709 {
         let lower = _color * 12.92;
-        let higher = pow(_color, 1.0 / 2.4) * 1.055 - 0.055;
+        let higher = mad(pow(_color, 1.0 / 2.4), 1.055, -0.055);
         return Bt709(select(_color <= 0.0031308, lower, higher));
     }
 
+    /// 将 D65 线性 BT.709 转换为采用 ACES 白点的 AP1（ACEScg）。
+    public func to_acescg() -> AcesCg {
+        return AcesCg(
+            mul(_color, float3x3(0.61309740240118837, 0.070193722469581665, 0.020615592882226998,
+                                 0.33952314618410567, 0.91635387905734134, 0.10956977293813569,
+                                 0.047379451414707369, 0.013452398473073918, 0.86981463417963978)));
+    }
+
+    /// 将线性分量转换到 BT.2020 基色。
     public func to_linear_bt2020() -> LinearBt2020 {
         let red = mad(0.627403896, _color.r, mad(0.329283038, _color.g, 0.043313066 * _color.b));
         let green = mad(0.069097289, _color.r, mad(0.919540395, _color.g, 0.011362316 * _color.b));
@@ -47,14 +64,17 @@ public struct LinearBt709 {
 public struct LinearBt2020 {
     private float3 _color;
 
+    /// 从线性 BT.2020 分量构造颜色。
     public __init(float3 raw) {
         _color = raw;
     }
 
+    /// 返回线性 BT.2020 分量。
     public func value() -> float3 {
         return _color;
     }
 
+    /// 将线性分量转换到 BT.709 基色。
     public func to_linear_bt709() -> LinearBt709 {
         let red = mad(1.660491002, _color.r, mad(-0.587641139, _color.g, -0.072849863 * _color.b));
         let green =

@@ -43,7 +43,7 @@ fn equal_rmse_different_frequencies_and_local_hotspot() -> Result {
             Ok(log
                 .split_whitespace()
                 .find_map(|s| s.strip_prefix(name))
-                .ok_or("缺少指标")?
+                .ok_or("missing metric")?
                 .parse()?)
         };
         assert!((metric("rgb_rmse=")? - 4.5_f64.sqrt()).abs() < 1e-6);
@@ -57,9 +57,9 @@ fn equal_rmse_different_frequencies_and_local_hotspot() -> Result {
             .map(|s| {
                 s.rsplit(',')
                     .next()
-                    .ok_or("缺少功率")?
+                    .ok_or("missing power")?
                     .parse()
-                    .map_err(|_| "无效功率")
+                    .map_err(|_| "invalid power")
             })
             .collect::<std::result::Result<_, _>>()?;
         assert!((powers.iter().sum::<f64>() - 0.5).abs() < 1e-6);
