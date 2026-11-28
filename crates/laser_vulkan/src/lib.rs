@@ -44,3 +44,14 @@ pub struct TriangleInstance {
     pub triangles: std::ops::Range<u32>,
     pub transform: [f32; 12],
 }
+
+/// 同一 Vulkan 宿主借出的实例、物理设备、逻辑设备和图形队列。
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BorrowedDevice {
+    pub instance: u64,
+    pub physical: u64,
+    pub device: u64,
+    pub queue: u64,
+    pub family: u32,
+}

@@ -7,9 +7,16 @@ use crate::{
     gpu::{Buffer, Gpu, Image, image_barrier},
     raytracing::{RtPipeline, RtScene},
 };
-use ash::vk;
+use ash::{vk, vk::Handle};
 use std::{rc::Rc, sync::Arc};
 use winit::{dpi::PhysicalSize, window::Window};
+
+#[derive(Clone, Copy)]
+struct HostImages {
+    color: vk::Image,
+    atlas: vk::ImageView,
+    depth_clear: Option<(vk::Image, f32)>,
+}
 
 struct Film {
     hdr: Image,
@@ -260,6 +267,62 @@ impl RayDispatch {
         uniform_bytes: usize,
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
+        let gpu = Gpu::new(
+            window.clone(),
+            validate,
+            program.debug_info || display_program.is_some_and(|shader| shader.debug_info),
+        )?;
+        Self::with_gpu(
+            gpu,
+            window,
+            size,
+            scene_data,
+            instances,
+            program,
+            any_hit,
+            uniform_bytes,
+            display_program,
+        )
+    }
+
+    /// 在宿主设备上创建离屏光追管线与私有命令池。
+    /// # Safety
+    /// 句柄必须来自启用 BDA、AS 和 RT pipeline 的同一设备，宿主须保持其存活并串行提交同一队列。
+    pub unsafe fn new_borrowed(
+        host: crate::BorrowedDevice,
+        size: PhysicalSize<u32>,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        program: RayProgram<'_>,
+        any_hit: Option<&[u8]>,
+        uniform_bytes: usize,
+        display_program: crate::DisplayProgram<'_>,
+    ) -> Result<Self> {
+        let gpu = unsafe { Gpu::borrow(host) }?;
+        Self::with_gpu(
+            gpu,
+            None,
+            size,
+            scene_data,
+            instances,
+            program,
+            any_hit,
+            uniform_bytes,
+            Some(display_program),
+        )
+    }
+
+    fn with_gpu(
+        gpu: Rc<Gpu>,
+        window: Option<Arc<Window>>,
+        size: PhysicalSize<u32>,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        program: RayProgram<'_>,
+        any_hit: Option<&[u8]>,
+        uniform_bytes: usize,
+        display_program: Option<crate::DisplayProgram<'_>>,
+    ) -> Result<Self> {
         if size.width == 0 || size.height == 0 {
             return Err(Error::InvalidInput("empty initial render extent"));
         }
@@ -272,11 +335,6 @@ impl RayDispatch {
                 "window presentation requires a display shader",
             ));
         }
-        let gpu = Gpu::new(
-            window.clone(),
-            validate,
-            program.debug_info || display_program.is_some_and(|shader| shader.debug_info),
-        )?;
         let mut display_features =
             vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
         if window.is_some() {
@@ -408,6 +466,50 @@ impl RayDispatch {
 
     /// 使用本帧的 uniform 字节提交渲染，返回是否已绘制。
     pub fn submit(&mut self, uniforms: &[u8]) -> Result<FrameStatus> {
+        self.submit_frame(uniforms, None)
+    }
+
+    /// 使用宿主图集采样，在同一队列上把显示结果复制到宿主 RGBA8 颜色附件。
+    /// # Safety
+    /// 颜色附件须支持 TRANSFER_DST 且尺寸与 film 一致。图集视图须支持 sampled image。
+    /// 两个资源须在 GENERAL 布局并存活至本次提交完成，调用前宿主须提交先行的绘制命令。
+    pub unsafe fn submit_to_image(
+        &mut self,
+        uniforms: &[u8],
+        target: u64,
+        atlas_view: u64,
+    ) -> Result<FrameStatus> {
+        unsafe { self.submit_to_image_with_depth(uniforms, target, atlas_view, None) }
+    }
+
+    /// 将显示结果复制到宿主附件，并按需清除宿主深度。
+    /// # Safety
+    /// 颜色和图集须满足 submit_to_image 的契约。深度图像须在 GENERAL 布局、
+    /// 支持 TRANSFER_DST，并且在提交完成前保持有效。
+    pub unsafe fn submit_to_image_with_depth(
+        &mut self,
+        uniforms: &[u8],
+        target: u64,
+        atlas_view: u64,
+        depth: Option<(u64, f32)>,
+    ) -> Result<FrameStatus> {
+        if depth.is_some_and(|(image, value)| image == 0 || !(0.0..=1.0).contains(&value)) {
+            return Err(Error::InvalidInput("invalid host depth clear"));
+        }
+        if target == 0 || atlas_view == 0 || self.display_group.is_none() {
+            return Err(Error::InvalidInput("missing host images"));
+        }
+        self.submit_frame(
+            uniforms,
+            Some(HostImages {
+                color: vk::Image::from_raw(target),
+                atlas: vk::ImageView::from_raw(atlas_view),
+                depth_clear: depth.map(|(image, value)| (vk::Image::from_raw(image), value)),
+            }),
+        )
+    }
+
+    fn submit_frame(&mut self, uniforms: &[u8], host: Option<HostImages>) -> Result<FrameStatus> {
         if self.minimized {
             return Ok(FrameStatus::Skipped);
         }
@@ -419,6 +521,19 @@ impl RayDispatch {
                 return Err(Error::InvalidInput("uniform block size changed"));
             }
             self.params.write(uniforms)?;
+            if let Some(images) = host {
+                let images = [vk::DescriptorImageInfo::default()
+                    .image_view(images.atlas)
+                    .image_layout(vk::ImageLayout::GENERAL)];
+                self.gpu.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.pipeline.set)
+                        .dst_binding(6)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&images)],
+                    &[],
+                );
+            }
             let mut recreate = false;
             let image_index = if let Some(swapchain) = &self.swapchain {
                 match self.gpu.swapchain_api.acquire_next_image(
@@ -455,6 +570,22 @@ impl RayDispatch {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+
+            if host.is_some() {
+                // 宿主可能刚上传动态图集，先让同队列的写入对光追采样可见。
+                let atlas = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                gpu.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                    vk::DependencyFlags::empty(),
+                    &[atlas],
+                    &[],
+                    &[],
+                );
+            }
 
             // 等待上一帧光追写入和显示转换读取 HDR 后再累积。
             image_barrier(
@@ -583,6 +714,118 @@ impl RayDispatch {
                         vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                         vk::AccessFlags::empty(),
                     ),
+                );
+            }
+            if let Some(images) = host {
+                let target = images.color;
+                if let Some((image, value)) = images.depth_clear {
+                    let range = vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                        .level_count(1)
+                        .layer_count(1);
+                    let barrier = vk::MemoryBarrier::default();
+                    let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+                    let transfer = vk::AccessFlags::TRANSFER_WRITE;
+                    let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                    let clear = vk::PipelineStageFlags::TRANSFER;
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        all,
+                        clear,
+                        vk::DependencyFlags::empty(),
+                        &[barrier.src_access_mask(access).dst_access_mask(transfer)],
+                        &[],
+                        &[],
+                    );
+                    gpu.device.cmd_clear_depth_stencil_image(
+                        cmd,
+                        image,
+                        vk::ImageLayout::GENERAL,
+                        &vk::ClearDepthStencilValue {
+                            depth: value,
+                            stencil: 0,
+                        },
+                        &[range],
+                    );
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        clear,
+                        all,
+                        vk::DependencyFlags::empty(),
+                        &[barrier.src_access_mask(transfer).dst_access_mask(access)],
+                        &[],
+                        &[],
+                    );
+                }
+                let display = self.film.display.as_ref().unwrap();
+                self.record_display(cmd, display);
+                let general = vk::ImageLayout::GENERAL;
+                let prior = (
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                );
+                let read = (
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_READ,
+                );
+                let write = (
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    display.raw,
+                    general,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    prior,
+                    read,
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    target,
+                    general,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    prior,
+                    write,
+                );
+                let layer = vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1);
+                let extent = self.film.extent;
+                gpu.device.cmd_copy_image(
+                    cmd,
+                    display.raw,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    target,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageCopy::default()
+                        .src_subresource(layer)
+                        .dst_subresource(layer)
+                        .extent(vk::Extent3D {
+                            width: extent.width,
+                            height: extent.height,
+                            depth: 1,
+                        })],
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    target,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    general,
+                    write,
+                    prior,
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    display.raw,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    general,
+                    read,
+                    prior,
                 );
             }
             gpu.device.end_command_buffer(cmd)?;

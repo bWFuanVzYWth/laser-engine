@@ -4,7 +4,7 @@
 
 use crate::Result;
 use crate::error::Error;
-use ash::{khr, vk};
+use ash::{khr, vk, vk::Handle};
 use std::{
     ffi::CStr,
     rc::Rc,
@@ -38,7 +38,8 @@ unsafe extern "system" fn debug_callback(
 pub struct Gpu {
     // 这些 owner 最后自动析构。绝不手动 destroy wgpu 借出的 instance/surface。
     _surface_owner: Option<wgpu::Surface<'static>>,
-    _instance_owner: wgpu::Instance,
+    _instance_owner: Option<wgpu::Instance>,
+    _loader: Option<ash::Entry>,
     pub instance: ash::Instance,
     pub device: ash::Device,
     pub physical: vk::PhysicalDevice,
@@ -228,7 +229,8 @@ impl Gpu {
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
                 _surface_owner: surface_owner,
-                _instance_owner: owner,
+                _instance_owner: Some(owner),
+                _loader: None,
                 instance,
                 device,
                 physical,
@@ -269,6 +271,48 @@ impl Gpu {
             }
             Ok(Rc::new(gpu))
         }
+    }
+
+    pub(crate) unsafe fn borrow(host: crate::BorrowedDevice) -> Result<Rc<Self>> {
+        let entry = ash::Entry::load().map_err(|_| Error::InvalidInput("missing Vulkan loader"))?;
+        let instance =
+            ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(host.instance));
+        let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(host.device));
+        let physical = vk::PhysicalDevice::from_raw(host.physical);
+        let mut rt_properties = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+        let mut accel = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        instance.get_physical_device_properties2(
+            physical,
+            &mut vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut rt_properties)
+                .push_next(&mut accel),
+        );
+        rt_properties.p_next = std::ptr::null_mut();
+        let pool = device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(host.family)
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+            None,
+        )?;
+        Ok(Rc::new(Self {
+            rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
+            accel: khr::acceleration_structure::Device::new(&instance, &device),
+            swapchain_api: khr::swapchain::Device::new(&instance, &device),
+            surface_api: khr::surface::Instance::new(&entry, &instance),
+            memory: instance.get_physical_device_memory_properties(physical),
+            physical,
+            instance,
+            device,
+            _loader: Some(entry),
+            _instance_owner: None,
+            _surface_owner: None,
+            queue: vk::Queue::from_raw(host.queue),
+            pool,
+            surface: vk::SurfaceKHR::null(),
+            debug: None,
+            rt_properties,
+            scratch_alignment: accel.min_acceleration_structure_scratch_offset_alignment as u64,
+        }))
     }
 
     /// 从允许的内存类型中选择满足全部属性要求的一项。
@@ -334,7 +378,9 @@ impl Drop for Gpu {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_command_pool(self.pool, None);
-            self.device.destroy_device(None);
+            if self._instance_owner.is_some() {
+                self.device.destroy_device(None);
+            }
             if let Some((api, messenger)) = &self.debug {
                 api.destroy_debug_utils_messenger(*messenger, None);
             }

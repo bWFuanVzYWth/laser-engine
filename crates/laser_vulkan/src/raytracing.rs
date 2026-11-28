@@ -125,20 +125,24 @@ impl RtScene {
     ) -> Result<Self> {
         let count = u32::try_from(scene.triangles.len())
             .ok()
-            .filter(|&n| n > 0 && n <= u32::MAX / 3)
+            .filter(|&n| n <= u32::MAX / 3)
             .ok_or(Error::InvalidInput("invalid triangle count"))?;
         if scene.storage.is_empty() {
             return Err(Error::InvalidInput("empty scene storage"));
         }
         let vertices = Buffer::upload(
             gpu,
-            bytemuck::cast_slice(scene.triangles),
+            if count == 0 {
+                &[0; 16]
+            } else {
+                bytemuck::cast_slice(scene.triangles)
+            },
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?;
         let storage = Buffer::upload(gpu, scene.storage, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        if instances.is_empty() || instances.len() > (1 << 24) {
+        if (instances.is_empty() != scene.triangles.is_empty()) || instances.len() > (1 << 24) {
             return Err(Error::InvalidInput("invalid instance count"));
         }
         let mut bottom = Vec::with_capacity(instances.len());
@@ -196,7 +200,12 @@ impl RtScene {
         };
         let instance_buffer = Buffer::upload(
             gpu,
-            instance_bytes,
+            // 空 TLAS 的 primitiveCount 为零，输入地址仍取自有效缓冲区。
+            if records.is_empty() {
+                &[0; 64]
+            } else {
+                instance_bytes
+            },
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?;
@@ -254,6 +263,7 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::UNIFORM_BUFFER,
+                vk::DescriptorType::SAMPLED_IMAGE,
             ];
             let bindings: Vec<_> = types
                 .iter()
@@ -268,7 +278,7 @@ impl RtPipeline {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                             }
-                            4 if any_hit.is_some() => {
+                            4 | 6 if any_hit.is_some() => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
                             2 => vk::ShaderStageFlags::COMPUTE,
@@ -295,6 +305,10 @@ impl RtPipeline {
                 vk::DescriptorPoolSize {
                     ty: types[3],
                     descriptor_count: 2,
+                },
+                vk::DescriptorPoolSize {
+                    ty: types[6],
+                    descriptor_count: 1,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],
