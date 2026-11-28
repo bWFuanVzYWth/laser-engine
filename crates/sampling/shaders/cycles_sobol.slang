@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2011-2022 Blender Foundation
 // SPDX-License-Identifier: Apache-2.0
 // 移植自 Cycles 0dc747e6a92 的 kernel/sample 与 util/hash.h，使用 Cornell 的维度组编号。
+// https://github.com/blender/blender/tree/0dc747e6a92/intern/cycles/kernel/sample
 implementing sampling;
 
 namespace sampling {

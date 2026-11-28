@@ -3,6 +3,10 @@ module color;
 #include "hsv.slang"
 
 namespace color {
+// 基色与白点依 ITU-R BT.709 / BT.2020；此处编码采用 IEC 61966-2-1 sRGB 分段函数。
+// 线性互转矩阵由各自基色及共同的 D65 白点推导。
+// https://www.itu.int/rec/R-REC-BT.709 · https://www.itu.int/rec/R-REC-BT.2020
+// https://www.w3.org/TR/css-color-4/#predefined-sRGB
 public struct Bt709 {
     private float3 _color;
 

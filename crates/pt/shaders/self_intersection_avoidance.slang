@@ -5,6 +5,7 @@
 implementing pt;
 
 namespace pt {
+// c0、c1、c2 依上游三角形重建与遍历误差模型；c1 的求交误差界与硬件有关。
 static const let c0 = 5.9604644775390625E-8;
 static const let c1 = 1.788139769587360206060111522674560546875E-7;
 static const let c2 = 1.19209317972490680404007434844970703125E-7;

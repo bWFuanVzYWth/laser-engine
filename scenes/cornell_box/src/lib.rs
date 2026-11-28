@@ -1,4 +1,5 @@
-//! Cornell Box 的几何、相机、灯具与材质测量值。
+//! Cornell Box 的几何、相机、灯具与材质测量值。原始相机用七个窄带滤镜，本项目使用 CIE 标准观察者。
+//! [Cornell 原始数据页存档](https://web.archive.org/web/20221201223530id_/https://www.graphics.cornell.edu/online/box/data.html)
 
 mod blocks;
 mod light;
@@ -50,8 +51,10 @@ pub fn triangles() -> impl Iterator<Item = [[f32; 4]; 3]> {
         })
 }
 
+// 旧版沿用 Ray Tracing: The Rest of Your Life 的 Cornell 场景 RGB 参数。
+// https://raytracing.github.io/books/RayTracingTheRestOfYourLife.html
 /// RGB 材质的反射率和发射值，顺序与几何的材质索引一致。
-pub const MATERIALS: [[[f32; 4]; 2]; 4] = [
+pub const LEGACY_MATERIALS: [[[f32; 4]; 2]; 4] = [
     [[0.73, 0.73, 0.73, 0.0], [0.0; 4]],
     [[0.65, 0.05, 0.05, 0.0], [0.0; 4]],
     [[0.12, 0.45, 0.15, 0.0], [0.0; 4]],

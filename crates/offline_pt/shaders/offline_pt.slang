@@ -2,7 +2,7 @@ module offline_pt;
 import sampling;
 
 namespace offline_pt {
-/// 每次反弹使用四个独立采样域，stream 取 0 到 3，具体用途由调用方分配。
+/// 每次反弹使用四个分别编号的采样域，stream 取 0 到 3，具体用途由调用方分配。
 public struct PathSampler {
     private sampling::CyclesPure sequence;
 
@@ -32,6 +32,7 @@ public func pinhole_direction(uint2 pixel, uint2 size, float2 jitter, float3 for
 }
 
 /// 更新调用方持有的线性均值图像；首个样本直接覆盖旧内容。
+/// 递推式在精确算术下等价于算术平均，长序列的 float32 累积仍有舍入误差。
 public func accumulate(RWTexture2D<float4> film, uint2 pixel, uint2 previous_count,
                        float3 sample_value) {
     var mean = sample_value;

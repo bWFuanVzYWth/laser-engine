@@ -1,6 +1,8 @@
 // Copyright Contributors to the OpenColorIO Project. SPDX-License-Identifier: BSD-3-Clause
 // 移植自 OpenColorIO 2.6.0 的 ACES 2.0 SDR Rec.709 100 nit 正向输出变换。
 
+// TODO: 用官方实现逐色块核对整个输出域的数值误差。
+// https://github.com/AcademySoftwareFoundation/OpenColorIO/blob/v2.6.0/src/OpenColorIO/ops/fixedfunction/ACES2/Transform.cpp
 namespace drt {
 #include "aces2_tables.slang"
 

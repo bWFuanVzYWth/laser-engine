@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Contributors to the ACES Project.
 // 由 aces-core/lib/Lib.Academy.OutputTransform.ctl 的初始化过程移植。
+// https://github.com/ampas/aces-core/blob/main/lib/Lib.Academy.OutputTransform.ctl
 // 默认输出为 100 nit Rec.709，此时归一化峰值与峰值明度分别为 1 和 100。
 use glam::{Mat3, Vec3, vec3};
 use std::{fmt::Write, path::Path};

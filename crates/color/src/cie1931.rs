@@ -1,5 +1,7 @@
 /// CIE 1931 2° 标准观察者的 x̄、ȳ、z̄。下标为整数波长（nm）减去 360。
 /// 数据来源：https://doi.org/10.25039/CIE.DS.xvudnb9b
+/// [CIE 官方校验和](https://cie.co.at/datatable/cie-1931-colour-matching-functions-2-degree-observer)
+/// 按原十进制字段及 CRLF 重建 471 行 CSV，MD5 为 17cca777db64b17170f06f67ce9d3ab7。
 pub static CIE_1931_2_DEG: [[f64; 3]; 471] = [
     [0.000129900000, 0.0000039170000, 0.000606100000], // 360 nm
     [0.000145847000, 0.0000043935810, 0.000680879200], // 361 nm

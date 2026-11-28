@@ -3,6 +3,9 @@ implementing brdf;
 import math;
 
 namespace brdf {
+// Lambert f = ρ/π；Malley 投影给出 pω = cosθ/π，因此一次散射的 f·cosθ/pω = ρ。
+// 此处用极坐标均匀采圆盘，PBRT 的对应实现用同心圆盘映射。
+// https://pbr-book.org/4ed/Sampling_Algorithms/Sampling_Multidimensional_Functions
 /// 返回给定反射率的 Lambert BRDF 值。
 public func lambertian_eval(albedo : float3) -> float3 {
     return albedo * math::FRAC_1_PI;

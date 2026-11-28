@@ -988,6 +988,7 @@ dependencies = [
  "laser_window",
  "pt",
  "sampling",
+ "shader_build",
  "shader_math",
 ]
 

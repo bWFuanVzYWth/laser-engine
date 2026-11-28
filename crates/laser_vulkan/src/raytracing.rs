@@ -110,14 +110,19 @@ fn build_acceleration_structure(
 pub struct RtScene {
     // TLAS 必须先于其引用的 BLAS 销毁。
     pub tlas: AccelerationStructure,
-    _blas: AccelerationStructure,
+    _blas: Vec<AccelerationStructure>,
     pub vertices: Buffer,
     pub storage: Buffer,
 }
 
 impl RtScene {
     /// 上传三角形场景并构建底层与顶层加速结构。
-    pub fn new(gpu: &Rc<Gpu>, scene: TriangleScene<'_>) -> Result<Self> {
+    pub fn new(
+        gpu: &Rc<Gpu>,
+        scene: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        opaque: bool,
+    ) -> Result<Self> {
         let count = u32::try_from(scene.triangles.len())
             .ok()
             .filter(|&n| n > 0 && n <= u32::MAX / 3)
@@ -133,43 +138,60 @@ impl RtScene {
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?;
         let storage = Buffer::upload(gpu, scene.storage, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-            .vertex_format(vk::Format::R32G32B32_SFLOAT)
-            .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                device_address: vertices.address(),
-            })
-            .vertex_stride(16) // AS builder 只读取 xyz，w 由应用定义。
-            .max_vertex(count * 3 - 1)
-            .index_type(vk::IndexType::NONE_KHR);
-        let geometry = vk::AccelerationStructureGeometryKHR::default()
-            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-            .flags(vk::GeometryFlagsKHR::OPAQUE)
-            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
-        let blas = build_acceleration_structure(
-            gpu,
-            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-            geometry,
-            count,
-        )?;
+        if instances.is_empty() || instances.len() > (1 << 24) {
+            return Err(Error::InvalidInput("invalid instance count"));
+        }
+        let mut bottom = Vec::with_capacity(instances.len());
+        let mut records = Vec::with_capacity(instances.len());
+        for (index, desc) in instances.iter().enumerate() {
+            let range = &desc.triangles;
+            if range.is_empty() || range.end > count {
+                return Err(Error::InvalidInput("invalid instance triangle range"));
+            }
+            let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                .vertex_format(vk::Format::R32G32B32_SFLOAT)
+                .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                    device_address: vertices.address() + u64::from(range.start) * 48,
+                })
+                .vertex_stride(16) // AS builder 只读取 xyz，w 由应用定义。
+                .max_vertex(range.len() as u32 * 3 - 1)
+                .index_type(vk::IndexType::NONE_KHR);
+            let geometry = vk::AccelerationStructureGeometryKHR::default()
+                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+                .flags(if opaque {
+                    vk::GeometryFlagsKHR::OPAQUE
+                } else {
+                    vk::GeometryFlagsKHR::empty()
+                })
+                .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+            let blas = build_acceleration_structure(
+                gpu,
+                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                geometry,
+                range.len() as u32,
+            )?;
 
-        let instance = vk::AccelerationStructureInstanceKHR {
-            transform: vk::TransformMatrixKHR {
-                matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            },
-            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xFF),
-            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                0,
-                vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
-            ),
-            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                device_handle: blas.address(),
-            },
-        };
+            let instance = vk::AccelerationStructureInstanceKHR {
+                transform: vk::TransformMatrixKHR {
+                    matrix: desc.transform,
+                },
+                instance_custom_index_and_mask: vk::Packed24_8::new(index as u32, 0xFF),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                    0,
+                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+                ),
+                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                    device_handle: blas.address(),
+                },
+            };
+            records.push(instance);
+            bottom.push(blas);
+        }
         // Vulkan 定义该结构为紧密布局的 64 字节，所有字段已初始化。
         let instance_bytes = unsafe {
             std::slice::from_raw_parts(
-                (&instance as *const vk::AccelerationStructureInstanceKHR).cast::<u8>(),
-                std::mem::size_of_val(&instance),
+                records.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(records.as_slice()),
             )
         };
         let instance_buffer = Buffer::upload(
@@ -190,11 +212,11 @@ impl RtScene {
             gpu,
             vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             geometry,
-            1,
+            records.len() as u32,
         )?;
         Ok(Self {
             tlas,
-            _blas: blas,
+            _blas: bottom,
             vertices,
             storage,
         })
@@ -220,6 +242,7 @@ impl RtPipeline {
     pub fn new(
         gpu: &Rc<Gpu>,
         program: &RayProgram<'_>,
+        any_hit: Option<&[u8]>,
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
         unsafe {
@@ -244,6 +267,9 @@ impl RtPipeline {
                         .stage_flags(match binding {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
+                            }
+                            4 if any_hit.is_some() => {
+                                vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
                             2 => vk::ShaderStageFlags::COMPUTE,
                             _ => vk::ShaderStageFlags::RAYGEN_KHR,
@@ -296,7 +322,7 @@ impl RtPipeline {
             )?;
 
             let layout = scopeguard::guard(layout, |v| gpu.device.destroy_pipeline_layout(v, None));
-            let shaders: [(&[u8], &std::ffi::CStr, vk::ShaderStageFlags); 3] = [
+            let mut shaders = vec![
                 (
                     program.raygen,
                     c"raygen_main",
@@ -309,6 +335,9 @@ impl RtPipeline {
                     vk::ShaderStageFlags::CLOSEST_HIT_KHR,
                 ),
             ];
+            if let Some(bytes) = any_hit {
+                shaders.push((bytes, c"any_hit_main", vk::ShaderStageFlags::ANY_HIT_KHR));
+            }
             let mut modules = scopeguard::guard(Vec::new(), |modules| {
                 for module in modules {
                     gpu.device.destroy_shader_module(module, None);
@@ -344,7 +373,7 @@ impl RtPipeline {
                 .data(bytemuck::cast_slice(settings));
             stages[0] = stages[0].specialization_info(&spec);
             let unused = vk::SHADER_UNUSED_KHR;
-            // group 0: raygen，1: miss，2: triangle hit group（无 anyhit/intersection）。
+            // group 0: raygen，1: miss，2: triangle hit group（可选 any-hit）。
             let groups = [
                 vk::RayTracingShaderGroupCreateInfoKHR::default()
                     .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
@@ -362,7 +391,7 @@ impl RtPipeline {
                     .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
                     .general_shader(unused)
                     .closest_hit_shader(2)
-                    .any_hit_shader(unused)
+                    .any_hit_shader(if any_hit.is_some() { 3 } else { unused })
                     .intersection_shader(unused),
             ];
             let pipeline_result = gpu.rt.create_ray_tracing_pipelines(

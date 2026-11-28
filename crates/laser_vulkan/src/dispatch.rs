@@ -214,6 +214,7 @@ pub struct RayDispatch {
     fence: vk::Fence,
     acquired: vk::Semaphore,
     display_group: Option<[std::num::NonZeroU32; 2]>,
+    opaque: bool,
     minimized: bool,
 }
 
@@ -225,6 +226,37 @@ impl RayDispatch {
         validate: bool,
         scene_data: TriangleScene<'_>,
         program: RayProgram<'_>,
+        uniform_bytes: usize,
+        display_program: Option<crate::DisplayProgram<'_>>,
+    ) -> Result<Self> {
+        let count = u32::try_from(scene_data.triangles.len())
+            .map_err(|_| Error::InvalidInput("too many triangles"))?;
+        let instance = crate::TriangleInstance {
+            triangles: 0..count,
+            transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+        };
+        Self::new_instanced(
+            window,
+            size,
+            validate,
+            scene_data,
+            &[instance],
+            program,
+            None,
+            uniform_bytes,
+            display_program,
+        )
+    }
+
+    /// 按传入顺序建立实例，每个实例拥有独立 BLAS，可选 any-hit 处理覆盖率。
+    pub fn new_instanced(
+        window: Option<Arc<Window>>,
+        size: PhysicalSize<u32>,
+        validate: bool,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        program: RayProgram<'_>,
+        any_hit: Option<&[u8]>,
         uniform_bytes: usize,
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
@@ -268,7 +300,7 @@ impl RayDispatch {
                 return Err(Error::ImageFormat(format));
             }
         }
-        let scene = RtScene::new(&gpu, scene_data)?;
+        let scene = RtScene::new(&gpu, scene_data, instances, any_hit.is_none())?;
 
         let params = Buffer::new(
             &gpu,
@@ -277,7 +309,7 @@ impl RayDispatch {
             true,
         )?;
         let (film, swapchain) = create_render_targets(&gpu, size, window.is_some(), use_display)?;
-        let pipeline = RtPipeline::new(&gpu, &program, display_program)?;
+        let pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
         pipeline.bind_resources(
             &scene,
             &params,
@@ -296,6 +328,7 @@ impl RayDispatch {
             fence: vk::Fence::null(),
             acquired: vk::Semaphore::null(),
             display_group: display_program.map(|shader| shader.workgroup),
+            opaque: any_hit.is_none(),
             minimized: false,
         };
         renderer.command = renderer.gpu.commands()?;
@@ -312,6 +345,24 @@ impl RayDispatch {
             }
         }
         Ok(renderer)
+    }
+
+    /// 替换实例与三角形，保留已有设备、着色器与输出图像。
+    pub fn replace_scene(
+        &mut self,
+        data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+    ) -> Result<()> {
+        self.wait_for_frame()?;
+        let scene = RtScene::new(&self.gpu, data, instances, self.opaque)?;
+        self.pipeline.bind_resources(
+            &scene,
+            &self.params,
+            self.film.hdr.view,
+            self.film.display.as_ref().map(|d| d.view),
+        );
+        self.scene = scene;
+        Ok(())
     }
 
     /// 返回渲染器是否因窗口尺寸为零而暂停绘制。

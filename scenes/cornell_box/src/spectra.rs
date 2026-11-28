@@ -1,6 +1,7 @@
 //! Cornell 材质反射率依次为白墙、红墙、绿墙和灯面。
 //! https://bowers.cornell.edu/computer-graphics/data
 
+// 已逐项核对 Cornell §2 的 76 组反射率。原列序白、绿、红，GPU 材质索引重排为白、红、绿；灯面 0.78 是 §3 的常量近似。
 const REFLECTANCE: [[f32; 4]; 76] = [
     [0.343, 0.04, 0.092, 0.78],  // 400 nm
     [0.445, 0.046, 0.096, 0.78], // 404 nm
@@ -103,3 +104,91 @@ pub static SAMPLES: [[[f32; 4]; 2]; 301] = {
 
 /// 灯具在 400、500、600、700 nm 的相对发射值。
 pub const EMISSION: [f32; 4] = [0.0, 8.0, 15.6, 18.4];
+
+/// 在当前 Cornell 灯谱下匹配灯面与一次漫反射的线性 BT.709 三刺激值。
+pub fn rgb_materials() -> [[[f32; 4]; 2]; 4] {
+    project_materials(EMISSION)
+}
+
+/// 用固定等能白光标定反射率，Cornell 灯只用于计算发射 RGB。
+pub fn independent_rgb_materials() -> [[[f32; 4]; 2]; 4] {
+    project_materials([1.0; 4])
+}
+
+// P 为 CIE 积分到线性 BT.709 的投影。以参考光 E 计算 P(Eρ)/P(E)，逐通道匹配一次反射。
+// 多次有色反射涉及反射谱连乘，投影到 RGB 后一般无法保持该乘积。
+// Y 使用 PBRT 的全可见域积分，截取 Cornell 波段后单位等能谱的 Y 略小于 1。
+// https://github.com/mmp/pbrt-v4/blob/5f7a606/src/pbrt/util/spectrum.h
+fn project_materials(illuminant: [f32; 4]) -> [[[f32; 4]; 2]; 4] {
+    // 前四项积累参考光谱乘材质反射率，第 5 项为参考白板，第 6 项为独立的场景灯。
+    let mut xyz = [[0.0_f64; 3]; 6];
+    for (nm, rows) in SAMPLES.windows(2).enumerate() {
+        let band = nm / 100;
+        // 每个 1 nm 区间内三个因子均为线性函数，Simpson 对三次乘积精确。
+        for (t, weight) in [(0.0, 1.0), (0.5, 4.0), (1.0, 1.0)] {
+            let lerp = |a: f32, b: f32, u: f64| f64::from(a) + u * (f64::from(b) - f64::from(a));
+            let u = ((nm % 100) as f64 + t) / 100.0;
+            let reference = lerp(illuminant[band], illuminant[band + 1], u);
+            for (material, sum) in xyz.iter_mut().enumerate() {
+                let power = match material {
+                    4 => reference,
+                    5 => lerp(EMISSION[band], EMISSION[band + 1], u),
+                    m => reference * lerp(rows[0][0][m], rows[1][0][m], t),
+                };
+                for (channel, value) in sum.iter_mut().enumerate() {
+                    *value += weight * power * lerp(rows[0][1][channel], rows[1][1][channel], t)
+                        / (6.0 * 106.856895);
+                }
+            }
+        }
+    }
+    let rgb = xyz.map(|[x, y, z]| {
+        [
+            3.24097 * x - 1.53738 * y - 0.49861 * z,
+            -0.96924 * x + 1.87597 * y + 0.04156 * z,
+            0.05563 * x - 0.20398 * y + 1.05697 * z,
+        ]
+    });
+    let mut materials = [[[0.0; 4]; 2]; 4];
+    for (m, row) in materials.iter_mut().enumerate() {
+        for c in 0..3 {
+            row[0][c] = (rgb[m][c] / rgb[4][c]) as f32;
+        }
+    }
+    for c in 0..3 {
+        materials[super::LIGHT as usize][1][c] = rgb[5][c] as f32;
+    }
+    materials
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibrated_rgb_matches_single_reflection_under_cornell_lamp() {
+        // 对发布的灯谱、反射率和 CMF 独立积分后的线性 BT.709 参考值。
+        // 三种有色通道可捕获红绿列互换、遗漏灯谱或 XYZ 矩阵转置。
+        let materials = rgb_materials();
+        let light = materials[super::super::LIGHT as usize][1];
+        let expected_light = [20.717385, 10.854667, 2.770070];
+        let expected_albedo = [
+            [0.738619, 0.735410, 0.750589],
+            [0.450648, 0.036037, 0.011588],
+            [0.118556, 0.382910, 0.023728],
+            [0.78, 0.78, 0.78],
+        ];
+        for (material, expected) in materials.iter().zip(expected_albedo) {
+            for c in 0..3 {
+                let exitance = light[c] * material[0][c];
+                assert!((exitance - expected_light[c] * expected[c]).abs() < 0.00002);
+            }
+        }
+        let independent = independent_rgb_materials();
+        assert_eq!(independent[super::super::LIGHT as usize][1], light);
+        for c in 0..3 {
+            assert!((light[c] - expected_light[c]).abs() < 0.00001);
+            assert!((independent[super::super::LIGHT as usize][0][c] - 0.78).abs() < 1e-6);
+        }
+    }
+}

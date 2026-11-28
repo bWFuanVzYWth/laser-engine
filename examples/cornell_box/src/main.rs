@@ -19,12 +19,23 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RgbParameters {
+    Legacy,
+    LampOnly,
+    Calibrated,
+    Independent,
+}
+
 #[derive(Parser)]
 #[command(
     about = "Cornell Box 渐进式路径追踪",
     after_help = "窗口按 R 重置累积，Esc 退出。"
 )]
 struct Options {
+    /// RGB 消融参数，旧参数、仅校准灯谱、场景灯联合校准或独立等能白光标定
+    #[arg(long, value_enum, default_value = "calibrated")]
+    rgb_parameters: RgbParameters,
     /// 离屏渲染
     #[arg(long)]
     headless: bool,

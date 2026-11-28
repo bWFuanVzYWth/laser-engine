@@ -13,3 +13,6 @@ pub use laser_vulkan as vulkan;
 
 #[cfg(feature = "capture")]
 pub use laser_capture as capture;
+
+#[cfg(feature = "shader-build")]
+pub use shader_build;

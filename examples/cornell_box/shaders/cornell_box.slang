@@ -95,6 +95,9 @@ func resolve_hit(Payload hit) -> SurfaceHit {
     return {point, uint(a.w)};
 }
 
+// Veach 与 Guibas 的 power heuristic，β=2，两策略各一次采样。
+// 均匀面积灯的立体角 PDF 为 r²/(A cosθ灯)，两侧权重用同一测度。
+// https://graphics.stanford.edu/papers/combine/
 // 首次命中灯面时没有竞争采样策略，后续命中与上一顶点的灯面采样配对。
 func emission_weight(PathState path, pt::SurfacePoint point, uint bounce, float light_area)
     -> float {
@@ -167,6 +170,7 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler) -> float3 {
         let surface = resolve_hit(hit);
         let point = surface.point;
         let normal = dot(point.normal, path.direction) < 0.0 ? point.normal : -point.normal;
+        // 达到深度上限时仅保留灯面采样，其 MIS 权重为 1，更长的路径贡献被截断。
         let sample_bsdf = bounce + 1u < params.frame.y;
         let albedo = materials[surface.material * 2u].xyz;
         let emission = materials[surface.material * 2u + 1u].xyz;

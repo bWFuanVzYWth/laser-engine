@@ -1,9 +1,13 @@
 //! 封装 Vulkan 设备、光追提交、同步、交换链和图像回读。
+//! [Vulkan 光追规范](https://docs.vulkan.org/spec/latest/chapters/raytracing.html) ·
+//! [同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)
+mod borrowed;
 mod dispatch;
 mod error;
 mod gpu;
 mod raytracing;
 
+pub use borrowed::submit_empty_on_borrowed_queue;
 pub use dispatch::{FrameStatus, RayDispatch};
 pub use error::{Error, Result};
 pub use gpu::VALIDATION_ERRORS;
@@ -33,4 +37,10 @@ pub struct RayProgram<'a> {
 pub struct TriangleScene<'a> {
     pub triangles: &'a [[[f32; 4]; 3]],
     pub storage: &'a [u8],
+}
+
+/// 连续三角形组成的实例，transform 为行优先的局部到世界仿射变换。
+pub struct TriangleInstance {
+    pub triangles: std::ops::Range<u32>,
+    pub transform: [f32; 12],
 }

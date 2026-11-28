@@ -18,7 +18,7 @@ target/release/render_analysis bench target/release/cornell_box.exe > runs.csv
 
 ## Cornell Box 基准
 
-两个示例都用 Cycles Pure，每 64 个样本更新一次扰乱种子。路径积分使用余弦加权的 Lambert 采样和双侧 MIS，从第 5 次散射开始轮盘赌。光谱示例在 400–700 nm 内均匀分四层，每条路径共享一个层内偏移 `u`，第 `k` 层的分位点为 `(k + u) / 4`。
+两个示例都用 Cycles Pure，每 64 个样本更新一次扰乱种子。路径积分使用余弦加权的 Lambert 采样和双侧 MIS，从第 5 次散射开始轮盘赌。光谱示例在 400–700 nm 内均匀选取主波长，第 `k` 个通道的分位点为 `frac(u + k / 4)`，其中 `k = 0` 对应主波长。
 
 基准默认测量 1920×1080 和 3840×2160，每个分辨率用同一渲染器生成 4096 spp、种子 10101 的参考图。默认按六个独立种子各测 500 ms；`--spp` 可改用固定采样数。标准输出为逐次测量 CSV，普通基准还在标准错误输出跨种子汇总的 RGB RMSE。
 
@@ -30,3 +30,41 @@ target/release/render_analysis bench target/release/cornell_box_spectral.exe --s
 `--spectral-suite` 对每个种子各测一次时间预算和固定 64 spp，另外报告暗部 RMSE 和色差。暗部由参考图的线性 BT.709 亮度区间 [0.01, 0.1) 定义。`ry_*` 和 `by_*` 分别统计线性 R−Y 和 B−Y 的误差，低频功率排除直流。两种基准都可用 `--spectrum-csv` 导出亮度误差的径向频谱。
 
 时间预算包含 CPU 提交和等待 GPU 完成的时间，读回线性 HDR、写入临时 EXR 和误差分析都在预算之外。窗口在呈现前执行显示转换，离屏显示截图（`--output frame.png`）在导出时转换一次。
+
+## Cornell Box 的 RGB 与光谱传输消融
+
+RGB 示例默认使用 `--rgb-parameters calibrated`。以光谱示例的 400–700 nm 灯谱 E、材质反射率 R 和 CIE 1931 2° 配色函数计算线性 BT.709。令 P 表示与配色函数积分、除以 106.856895、再将 XYZ 转换到 RGB 的投影。灯为 P(E)，材质为逐通道 P(E·R)/P(E)。这使当前灯的一次漫反射在期望上与光谱解一致。多次反射会改变入射光谱，固定的三个反射系数只能近似后续的积分。
+
+从仓库根目录复现实验。指标使用显示转换前的浮点图像。
+
+```powershell
+cargo build --release -p cornell_box -p cornell_box_spectral -p render_analysis
+$out = 'target/cornell-ablation'
+New-Item -ItemType Directory -Force $out | Out-Null
+foreach ($depth in 1,16) {
+    $renderArgs = @('--headless','--width',256,'--height',256,'--frames',2048,'--seed',101,'--bounces',$depth)
+    $ref = "$out/$depth-101-spectral.pfm"
+    target/release/cornell_box_spectral.exe @renderArgs --output $ref
+    foreach ($mode in 'legacy','lamp-only','calibrated') {
+        $candidate = "$out/$depth-101-$mode.pfm"
+        target/release/cornell_box.exe @renderArgs --rgb-parameters $mode --output $candidate
+        target/release/render_analysis.exe analyze $ref $candidate
+    }
+}
+```
+
+| 全图线性 RGB RMSE | 仅直接光 | 最多 16 次反射 |
+| --- | ---: | ---: |
+| 旧参数 | 0.610082 | 0.615599 |
+| 校准灯谱 | 0.008501 | 0.014933 |
+| 校准灯谱与材质 | 0.000573 | 0.000795 |
+
+灯面本身在 HDR 指标中权重很大。以独立种子 303 将完整校准和光谱参考分别重渲染到 16384 spp，在参考图最大通道介于 0.01 和 1 的表面像素上，直接光 RMSE 为 0.0000250，多次反射为 0.0004874。16 次反射时，红墙附近区域（x=12..27、y=110..141）的 RGB 减光谱平均红通道差为 −0.001271。上述数值包含有限采样噪声。
+
+### 灯与材质独立压缩
+
+`--rgb-parameters independent` 将灯谱 E 投影为 P(E)，材质使用固定等能参考白光 W 的逐通道比值 P(W·R)/P(W)，其中 W(λ)=1。材质只标定一次，理想白板的反射率为 (1,1,1)。RGB 传输在每次反射时逐通道相乘，光谱参考在路径上逐波长相乘后再投影。
+
+沿用上面的命令，使用种子 303、16384 spp，分别渲染 independent、calibrated 和 spectral 的深度 1 与 16。用深度 16 减深度 1 估计间接光。固定选取深度 16 光谱参考中最大通道介于 0.01 与 1 的像素，分别对直接光、间接光、总光计算 RGB 误差向量的 L2 范数与对应参考范数之比。独立标定得到 3.091%、3.126%、3.018%，使用场景灯联合标定得到 0.035%、1.111%、0.519%。图像统计包含有限采样噪声。
+
+也可直接比较固定路径的光谱积分。省略两种模型共有的几何和 Lambert 因子，将灯谱依次乘上路径中的反射谱后投影，再与 RGB 连乘结果比亮度。独立标定时，一次红墙反射的亮度误差为 +8.15%，两次红墙为 +20.48%，红墙再绿墙为 −24.32%。这些误差由波长积分得到，与图像采样数无关。

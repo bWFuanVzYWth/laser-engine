@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 linlin
 // SPDX-License-Identifier: GPL-3.0-only
 
+// 对照 Smith, Color Gamut Transform Pairs (1978)；直接来源为旧引擎 color_hsv.slang。
+// 此实现的近黑阈值与负分量规则属于工程约定。https://doi.org/10.1145/800248.807361
 /// RGB 与 HSV 的分量转换。
 
 namespace color {

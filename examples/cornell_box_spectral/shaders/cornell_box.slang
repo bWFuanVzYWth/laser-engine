@@ -19,8 +19,13 @@ RaytracingAccelerationStructure scene;
 RWTexture2D<float4> accumulation;
 [[vk::binding(3, 0)]]
 StructuredBuffer<float4> vertices;
+// 对应 Rust spectra::SAMPLES，每 1 nm 一行。
+struct SpectralRow {
+    float4 reflectance;
+    float4 observer;
+};
 [[vk::binding(4, 0)]]
-StructuredBuffer<float4> spectra;
+StructuredBuffer<SpectralRow> spectra;
 
 // 对应 Rust Params。整个块按 16 字节组织，不依赖 float3 的隐式布局。
 struct Params {
@@ -81,19 +86,27 @@ struct WavelengthSample {
     float4 emission;
 };
 
-func sample_wavelengths(float wavelength_u) -> WavelengthSample {
-    // 四个 75 nm 波段共用同一个层内偏移。
+// Wilkie 等，Hero Wavelength Spectral Sampling (2014)，式 (5) 的波长旋转。
+// https://doi.org/10.1111/cgf.12419
+// 此处主波长在 [400, 700) nm 均匀采样；Lambert 方向 PDF 与波长无关，四通道共享方向。
+// 共享分位数影响方差，但每个通道仍有正确的边际密度。色散路径还需考虑条件方向密度与联合 MIS。
+func sample_wavelengths(float hero_u) -> WavelengthSample {
+    // Cornell Box 等时间测试中，四层均匀采样的全图线性 RGB RMSE 最低。
+    // TODO: 在复杂几何、多光源和窄带光谱场景中复测 pbrt 与 AP0 重要性采样。
     WavelengthSample wavelengths;
     [unroll] for (uint lane = 0; lane < 4; ++lane) {
-        let u = (float(lane) + wavelength_u) * 0.25;
-        // GPU 表覆盖 400–700 nm，每 1 nm 一行。
-        let sample_index = u * 300.0;
-        let row = min(uint(sample_index), 299u);
-        let t = sample_index - float(row);
-        wavelengths.reflectance[lane] = lerp(spectra[2u * row], spectra[2u * row + 2u], t);
-        let xyz = lerp(spectra[2u * row + 1u].xyz, spectra[2u * row + 3u].xyz, t);
-        wavelengths.observer[lane] = xyz * (75.0 / 106.856895);
-        let lamp_index = u * 3.0;
+        // 通道 0 为主波长，其余按 75 nm 等距偏移，越过上界时绕回。
+        let wavelength_u = frac(hero_u + float(lane) * 0.25);
+        let offset_nm = wavelength_u * 300.0;
+        let row = min(uint(offset_nm), 299u);
+        let t = offset_nm - float(row);
+        let lo = spectra[row];
+        let hi = spectra[row + 1u];
+        wavelengths.reflectance[lane] = lerp(lo.reflectance, hi.reflectance, t);
+        // 均匀密度的倒数 300 nm 除以四通道得到 75 nm，再用全可见域的 CIE Y 积分归一化。
+        wavelengths.observer[lane] =
+            lerp(lo.observer.xyz, hi.observer.xyz, t) * (75.0 / 106.856895);
+        let lamp_index = wavelength_u * 3.0;
         let band = min(uint(lamp_index), 2u);
         wavelengths.emission[lane] =
             lerp(params.light_emission[band], params.light_emission[band + 1u],
@@ -133,6 +146,9 @@ func resolve_hit(Payload hit) -> SurfaceHit {
     return {point, uint(a.w)};
 }
 
+// Veach 与 Guibas 的 power heuristic，β=2，两策略各一次采样。
+// 均匀面积灯的立体角 PDF 为 r²/(A cosθ灯)，两侧权重用同一测度。
+// https://graphics.stanford.edu/papers/combine/
 // 首次命中灯面时没有竞争采样策略，后续命中与上一顶点的灯面采样配对。
 func emission_weight(PathState path, pt::SurfacePoint point, uint bounce, float light_area)
     -> float {
@@ -213,6 +229,7 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler, WavelengthSam
         let surface = resolve_hit(hit);
         let point = surface.point;
         let normal = dot(point.normal, path.direction) < 0.0 ? point.normal : -point.normal;
+        // 达到深度上限时仅保留灯面采样，其 MIS 权重为 1，更长的路径贡献被截断。
         let sample_bsdf = bounce + 1u < params.frame.y;
         let albedo = material_reflectance(wavelengths, surface.material);
         if (surface.material == 3u) {

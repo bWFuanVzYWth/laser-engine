@@ -35,7 +35,10 @@ laser_wgpu = { path = "crates/laser_wgpu", optional = true }
 laser_vulkan = { path = "crates/laser_vulkan", optional = true }
 laser_capture = { path = "crates/laser_capture", optional = true }
 
+shader_build = { path = "crates/shader_build", optional = true }
+
 [features]
+shader-build = ["dep:shader_build"]
 window = ["dep:laser_window"]
 wgpu = ["dep:laser_wgpu"]
 vulkan = ["dep:laser_vulkan"]

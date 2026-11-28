@@ -1,1 +1,2 @@
 crates/color/data/CIE_xyz_1931_2deg.csv -text
+.githooks/* text eol=lf

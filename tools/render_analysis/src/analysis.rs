@@ -211,6 +211,8 @@ fn spectrum(
         });
         upper *= 0.5;
     }
+    // 未归一化二维 DFT 的 Parseval 恒等式给出 Σ|F|²/N² = 空间均方，N 为像素数。
+    // DC 的归一化功率为均值平方，跳过 DC 后各频带之和对应去均值后的功率。
     let norm = (signal.len() as f64).powi(2);
     for x in 0..w {
         for (y, v) in column.iter_mut().enumerate() {

@@ -1,4 +1,4 @@
-use crate::{Options, Result};
+use crate::{Options, Result, RgbParameters};
 use cornell_box_scene as scene;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -24,6 +24,7 @@ struct Params {
 pub(super) struct Renderer {
     pub backend: laser_vulkan::RayDispatch,
     pub samples: offline_pt::SampleCount,
+    light_emission: [f32; 4],
     seed: u32,
     max_bounces: u32,
 }
@@ -39,9 +40,20 @@ impl Renderer {
             .as_deref()
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
         let triangles = scene::triangles().collect::<Vec<_>>();
+        let materials = match options.rgb_parameters {
+            RgbParameters::Legacy => scene::LEGACY_MATERIALS,
+            RgbParameters::LampOnly => {
+                let mut materials = scene::LEGACY_MATERIALS;
+                let light = scene::LIGHT as usize;
+                materials[light][1] = scene::spectra::rgb_materials()[light][1];
+                materials
+            }
+            RgbParameters::Calibrated => scene::spectra::rgb_materials(),
+            RgbParameters::Independent => scene::spectra::independent_rgb_materials(),
+        };
         let scene = TriangleScene {
             triangles: &triangles,
-            storage: bytemuck::cast_slice(&scene::MATERIALS),
+            storage: bytemuck::cast_slice(&materials),
         };
         let program = RayProgram {
             raygen: include_bytes!(concat!(env!("OUT_DIR"), "/raygen_main.spv")),
@@ -74,6 +86,7 @@ impl Renderer {
         Ok(Self {
             backend,
             samples: Default::default(),
+            light_emission: materials[scene::LIGHT as usize][1],
             seed: options.seed,
             max_bounces: options.bounces,
         })
@@ -100,7 +113,7 @@ impl Renderer {
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         let params = Params {
             frame: [low, self.max_bounces, high, self.seed],
-            light_emission: scene::MATERIALS[scene::LIGHT as usize][1],
+            light_emission: self.light_emission,
             camera_origin: v4(scene::CAMERA_ORIGIN),
             camera_forward: v4(scene::CAMERA_FORWARD),
             camera_right: v4(scene::CAMERA_RIGHT),

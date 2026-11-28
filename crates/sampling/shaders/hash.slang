@@ -1,6 +1,8 @@
 implementing sampling;
 
 namespace sampling {
+// 对照 Jarzynski 与 Olano 的 pcg4d：本变体的乘加读取同一轮旧向量，混合项也不同。
+// 原论文的统计结果不能直接用于此变体。https://jcgt.org/published/0009/03/02/
 /// 使用 PCG4D 混合四个 32 位无符号整数。
 public func pcg4d(msg : uint4) -> uint4 {
     var v = msg * 1664525u + 1013904223u;
