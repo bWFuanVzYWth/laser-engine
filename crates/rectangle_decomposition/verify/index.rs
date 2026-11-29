@@ -18,6 +18,7 @@ fn reject_index_narrowing() {
     let _ = index::u16_index(65_536);
 }
 
-fn main() {}
-
+fn main() {
 }
+
+} // verus!

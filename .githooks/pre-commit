@@ -11,7 +11,12 @@ fi
 while IFS= read -r -d '' path; do
     git show ":$path" > "$tmp/source"
     case "$path" in
-        *.rs) rustfmt --edition 2024 --emit stdout < "$tmp/source" > "$tmp/formatted" && diff --strip-trailing-cr -u --label "$path" --label formatted "$tmp/source" "$tmp/formatted" ;;
+        *.rs)
+            if grep -Eq '^[[:space:]]*verus![[:space:]]*' "$tmp/source"; then
+                verusfmt --edition 2024 < "$tmp/source" > "$tmp/formatted"
+            else
+                rustfmt --edition 2024 --emit stdout < "$tmp/source" > "$tmp/formatted"
+            fi && diff --strip-trailing-cr -u --label "$path" --label formatted "$tmp/source" "$tmp/formatted" ;;
         *.slang) clang-format --dry-run --Werror --assume-filename="$tmp/shader.cpp" < "$tmp/source" ;;
         *.java) clang-format --dry-run --Werror --assume-filename="$tmp/Source.java" < "$tmp/source" ;;
     esac || { printf 'Format check failed: %s\n' "$path" >&2; exit 1; }

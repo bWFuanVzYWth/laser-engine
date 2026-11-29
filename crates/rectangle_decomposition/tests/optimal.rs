@@ -1,6 +1,6 @@
 use std::{error::Error, num::NonZeroU16};
 
-use rectangle_decomposition::optimal::{
+use rectangle_decomposition::{
     DenseLabels64, PackedRectangles64, QuadLeaf64, Rectangle, SparseOptimalScratch64,
     SparseQuadError,
 };

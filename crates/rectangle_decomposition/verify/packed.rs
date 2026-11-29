@@ -1,7 +1,5 @@
 //! 装配真实 packed 存储、借用迭代器、公共错误和索引；不验证分区生产者。
-
 #![allow(dead_code)]
-#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 #[path = "../src/error.rs"]
 mod error;
@@ -82,7 +80,9 @@ fn reject_packed_iter_length() {
 #[cfg(reject_packed_clear_contents)]
 fn reject_packed_clear_contents() {
     let mut output = PackedRectangles64::new();
-    let result = output.push(Rectangle { value: 7, x: RangeU8::new(0, 64), y: RangeU8::new(0, 64) });
+    let result = output.push(
+        Rectangle { value: 7, x: RangeU8::new(0, 64), y: RangeU8::new(0, 64) },
+    );
     assert(result is Ok);
     output.clear();
     let len = output.len();
@@ -91,12 +91,15 @@ fn reject_packed_clear_contents() {
 
 #[cfg(reject_packed_full_push)]
 fn reject_packed_full_push(mut output: PackedRectangles64)
-    requires output.valid(), output@.len() == 4096,
+    requires
+        output.valid(),
+        output@.len() == 4096,
 {
-    let result = output.push(Rectangle { value: 7, x: RangeU8::new(0, 64), y: RangeU8::new(0, 64) });
+    let result = output.push(
+        Rectangle { value: 7, x: RangeU8::new(0, 64), y: RangeU8::new(0, 64) },
+    );
     assert(result is Ok);
 }
 
-}
-
+} // verus!
 fn main() {}

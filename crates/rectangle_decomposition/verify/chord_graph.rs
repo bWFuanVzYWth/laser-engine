@@ -1,7 +1,5 @@
 //! 装配生产闭段掩码及最终标记转换；不导入未验证的图构造和 HK 调度。
-
 #![allow(dead_code)]
-#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 #[path = "../src/chord_graph.rs"]
 mod chord_graph;
@@ -36,16 +34,16 @@ proof fn reject_uncovered_matching() {
 #[cfg(reject_csr_degree_loss)]
 fn reject_csr_degree_loss() {
     let edges = [chord_graph::SparseEdge { left: 0u16, right: 0u16 }];
-    let mut offsets = [0u16; 2];
-    let mut starts = [0u32; 1];
+    let mut offsets = [0u16;2];
+    let mut starts = [0u32;1];
     chord_graph::build_csr_layout(&edges, &mut offsets, &mut starts);
     assert(offsets[1] == 0);
 }
 
 fn zero_degree_right_keeps_zero_start() {
     let edges = [chord_graph::SparseEdge { left: 0u16, right: 0u16 }];
-    let mut offsets = [0u16; 2];
-    let mut starts = [0u32; 2];
+    let mut offsets = [0u16;2];
+    let mut starts = [0u32;2];
     chord_graph::build_csr_layout(&edges, &mut offsets, &mut starts);
     assert(starts[1] == 0);
     #[cfg(reject_csr_unused_start)]
@@ -54,7 +52,7 @@ fn zero_degree_right_keeps_zero_start() {
 
 #[cfg(reject_scatter_capacity)]
 fn reject_scatter_capacity() {
-    let edges = [chord_graph::SparseEdge { left: 0u16, right: 0u16 }; 2];
+    let edges = [chord_graph::SparseEdge { left: 0u16, right: 0u16 };2];
     let offsets = [0u16, 1u16];
     let mut cursors = [0u16];
     let mut output = [0u16];
@@ -66,12 +64,13 @@ fn reject_scatter_prefix() {
     let edges = [chord_graph::SparseEdge { left: 0u16, right: 3u16 }];
     let offsets = [0u16, 2u16];
     let mut cursors = [1u16];
-    let mut output = [9u16; 2];
-    proof { reveal_with_fuel(chord_graph::proof::count_below, 3); }
+    let mut output = [9u16;2];
+    proof {
+        reveal_with_fuel(chord_graph::proof::count_below, 3);
+    }
     chord_graph::scatter_group(&edges, 3, &offsets, &mut cursors, &mut output);
     assert(output[0] == 3);
 }
 
-}
-
+} // verus!
 fn main() {}

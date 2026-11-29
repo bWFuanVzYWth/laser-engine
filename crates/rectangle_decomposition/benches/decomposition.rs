@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use rectangle_decomposition::optimal::{DenseLabels64, QuadLeaf64, SparseOptimalScratch64};
+use rectangle_decomposition::{DenseLabels64, QuadLeaf64, SparseOptimalScratch64};
 
 #[path = "../test_support/corpus.rs"]
 mod corpus;

@@ -1,6 +1,4 @@
 //! 装配 HK 实际调用的初始化与未匹配编号过滤核，不装配增广搜索。
-#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
-
 #[path = "../src/optimal_fixed.rs"]
 pub(crate) mod fixed;
 #[path = "../src/index.rs"]
@@ -15,6 +13,7 @@ mod search;
 use vstd::prelude::*;
 
 verus! {
+
 fn main() {
     let pairs = [u16::MAX, 0, u16::MAX];
     let mut distance = fixed::FixedVec::<u16, 4>::new(0);
@@ -48,4 +47,5 @@ fn main() {
         search::remove_matched(&pairs, &mut unmatched);
     }
 }
-}
+
+} // verus!

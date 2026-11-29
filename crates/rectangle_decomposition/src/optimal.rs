@@ -65,7 +65,7 @@
 //! 特别不能将像素域到几何图的归约作为未说明的假设。
 //! 32-lane `u16` SIMD 比较的位掩码由最小标准库适配绑定；
 //! 调用方的切片、移位及边界 32 的拼接从实际代码证明。
-//! `verify/std.rs` 集中六项可信绑定：固定 vstd 缺失的 `u64`／`u128::count_ones`，
+//! `verus_std_ext` 集中六项可信绑定：固定 vstd 缺失的 `u64`／`u128::count_ones`，
 //! `u16` 片段 fill、64×64 `u16` flatten、32-lane SIMD 比较，以及单次 Rust `FnMut` dispatch。
 //! 后四者只委托标准库比较／借用／赋值或单次调用，不包含输入、搜索或分解算法。
 //! 有限位和与界限另经检查，不假设算法容量或结果。
@@ -94,14 +94,14 @@
 //! 标准库 abort 的不返回行为属于最小适配边界，不假设未验证调用者满足前提。
 //!
 //! ```
-//! use rectangle_decomposition::optimal::{DenseLabels64, PackedRectangles64, SparseOptimalScratch64};
+//! use rectangle_decomposition::{DenseLabels64, PackedRectangles64, SparseOptimalScratch64};
 //! let mut labels = DenseLabels64::new();
 //! labels.rows_mut()[0][0] = 7;
 //! let mut scratch = SparseOptimalScratch64::new();
 //! let mut output = PackedRectangles64::new();
 //! scratch.decompose_labels_packed(&labels, &mut output)?;
 //! assert_eq!(output.labels(), &[7]);
-//! # Ok::<(), rectangle_decomposition::optimal::SparseQuadError>(())
+//! # Ok::<(), rectangle_decomposition::SparseQuadError>(())
 //! ```
 
 #[path = "optimal_fixed.rs"]
@@ -124,4 +124,4 @@ mod types;
 pub use sparse::{DenseLabels64, QuadLeaf64, SparseOptimalScratch64, SparseQuadError};
 pub use types::{PackedRectangles64, RangeU8, Rectangle};
 
-include!("index.rs");
+pub(crate) use crate::index::*;

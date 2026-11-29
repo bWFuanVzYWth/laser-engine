@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU16;
 
-use rectangle_decomposition::optimal::QuadLeaf64;
+use rectangle_decomposition::QuadLeaf64;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Case {

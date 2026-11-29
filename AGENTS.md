@@ -34,4 +34,4 @@
 
 ## 提交检查
 
-克隆后执行 `git config core.hooksPath .githooks`。提交钩子使用 rustfmt 和 clang-format 检查暂存的 Rust、Slang 和 Java 文件。
+克隆后执行 `git config core.hooksPath .githooks`。提交钩子检查暂存内容。包含 `verus!` 的 Rust 文件使用 verusfmt（当前版本 0.7.4），其余 Rust 文件使用 rustfmt，Slang 和 Java 文件使用 clang-format。

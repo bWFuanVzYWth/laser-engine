@@ -1,7 +1,7 @@
 #[path = "../test_support/corpus.rs"]
 mod corpus;
 
-use rectangle_decomposition::optimal::{QuadLeaf64, Rectangle};
+use rectangle_decomposition::{QuadLeaf64, Rectangle};
 
 pub fn verify(leaves: &[QuadLeaf64], rectangles: &[Rectangle]) -> Result<(), String> {
     let mut expected = [0_u16; 4096];
@@ -53,7 +53,7 @@ mod corpus_tests {
 
     use super::corpus::{CASES, Case};
     use super::verify;
-    use rectangle_decomposition::optimal::SparseOptimalScratch64;
+    use rectangle_decomposition::SparseOptimalScratch64;
 
     #[test_case(Case::Solid)]
     #[test_case(Case::Stripes)]

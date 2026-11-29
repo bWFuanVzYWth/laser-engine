@@ -2,7 +2,7 @@
 
 use std::{hint::black_box, num::NonZeroU16};
 
-use rectangle_decomposition::optimal::{QuadLeaf64, SparseOptimalScratch64};
+use rectangle_decomposition::{QuadLeaf64, SparseOptimalScratch64};
 
 type TestResult = Result<(), String>;
 

@@ -1,17 +1,19 @@
 //! 固定 vstd 缺失的标准库与单次 callback 绑定；执行体只委托原方法。
 //!
 //! 验证入口单独导出这些可信绑定，生产证明导入；不包含输入或分解算法。
+#![forbid(unsafe_code)]
 
-#[cfg(verus_only)]
 use vstd::prelude::*;
+
+verus! {
 
 /// 把整个 `u16` 片段赋为同一值，保留长度；不约束所属缓冲之外的存储。
 #[inline]
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(
-    ensures final(values)@ == Seq::new(old(values)@.len(), |_: int| value),
-))]
-pub fn fill_u16(values: &mut [u16], value: u16) {
+#[verifier::external_body]
+pub fn fill_u16(values: &mut [u16], value: u16)
+    ensures
+        final(values)@ == Seq::new(old(values)@.len(), |_: int| value),
+{
     values.fill(value);
 }
 
@@ -21,29 +23,35 @@ pub fn fill_u16(values: &mut [u16], value: u16) {
 /// 两个逻辑块的切片、移位与边界拼接由调用方证明。
 /// 来源：<https://doc.rust-lang.org/std/simd/struct.Mask.html#method.to_bitmask>。
 #[inline]
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(result =>
-    requires a@.len() == 32, b@.len() == 32,
-    ensures result >> 32u64 == 0,
-        forall|bit: u64| bit < 64 ==> #[trigger] ((result >> bit) & 1)
-            == if bit < 32 && a@[bit as int] != b@[bit as int] { 1u64 } else { 0u64 },
-))]
-pub fn compare32(a: &[u16], b: &[u16]) -> u64 {
+#[verifier::external_body]
+pub fn compare32(a: &[u16], b: &[u16]) -> (result: u64)
+    requires
+        a@.len() == 32,
+        b@.len() == 32,
+    ensures
+        result >> 32u64 == 0,
+        forall|bit: u64|
+            bit < 64 ==> #[trigger] ((result >> bit) & 1) == if bit < 32 && a@[bit as int]
+                != b@[bit as int] {
+                1u64
+            } else {
+                0u64
+            },
+{
     use std::simd::{cmp::SimdPartialEq, u16x32};
-    u16x32::from_slice(a)
-        .simd_ne(u16x32::from_slice(b))
-        .to_bitmask()
+    u16x32::from_slice(a).simd_ne(u16x32::from_slice(b)).to_bitmask()
 }
 
 /// 原样取得 64×64 `u16` 的行主序可变视图；借用结束后写入逐像素对应原数组。
 #[inline]
-#[cfg_attr(verus_only, verus_verify(external_body))]
-#[cfg_attr(verus_only, verus_spec(result =>
-    ensures result@.len() == 4096,
+#[verifier::external_body]
+pub const fn flatten64(rows: &mut [[u16; 64]; 64]) -> (result: &mut [u16])
+    ensures
+        result@.len() == 4096,
         forall|p: int| 0 <= p < 4096 ==> #[trigger] result@[p] == old(rows)@[p / 64]@[p % 64],
-        forall|p: int| 0 <= p < 4096 ==> #[trigger] final(rows)@[p / 64]@[p % 64] == final(result)@[p],
-))]
-pub const fn flatten64(rows: &mut [[u16; 64]; 64]) -> &mut [u16] {
+        forall|p: int|
+            0 <= p < 4096 ==> #[trigger] final(rows)@[p / 64]@[p % 64] == final(result)@[p],
+{
     rows.as_flattened_mut()
 }
 
@@ -52,11 +60,12 @@ pub const fn flatten64(rows: &mut [[u16; 64]; 64]) -> &mut [u16] {
 /// 当前 Verus 不支持任意可变捕获的逐次状态；只信任这一处 dispatch。
 /// 调用方须正常返回，panic／进程退出不在正常返回契约内。
 #[inline]
-#[cfg_attr(verus_only, verus_verify(external_body))]
+#[verifier::external_body]
 pub fn invoke<A, R, F: FnMut(A) -> R>(callback: &mut F, argument: A) -> R {
     callback(argument)
 }
 
+} // verus!
 #[cfg(test)]
 mod tests {
     #[test]

@@ -1,7 +1,5 @@
 //! 直接装配生产几何核；不加载 SIMD、匹配或分区实现。
-
 #![allow(dead_code)]
-#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 #[path = "../src/geometry.rs"]
 mod geometry;
@@ -21,14 +19,20 @@ fn boundary_cases() {
     let outside = validate_square(64, 0, 0);
     assert(outside == Err(ShapeError::OutOfBounds));
     let whole = cell_range_mask(0, 64);
-    assert(whole & (1u64 << 63) != 0) by(bit_vector)
-        requires (whole >> 63u8) & 1 == 1;
+    assert(whole & (1u64 << 63) != 0) by (bit_vector)
+        requires
+            (whole >> 63u8) & 1 == 1,
+    ;
     let empty = cell_range_mask(64, 0);
-    assert(empty & (1u64 << 63) == 0) by(bit_vector)
-        requires (empty >> 63u8) & 1 == 0;
+    assert(empty & (1u64 << 63) == 0) by (bit_vector)
+        requires
+            (empty >> 63u8) & 1 == 0,
+    ;
     let end = coord_between_mask(64, 64);
-    assert(end & (1u128 << 64) != 0) by(bit_vector)
-        requires (end >> 64u8) & 1 == 1;
+    assert(end & (1u128 << 64) != 0) by (bit_vector)
+        requires
+            (end >> 64u8) & 1 == 1,
+    ;
 }
 
 #[cfg(reject_shape_lod)]
@@ -61,6 +65,5 @@ fn reject_coord_end() {
     assert(mask & (1u128 << 64) == 0);
 }
 
-}
-
+} // verus!
 fn main() {}

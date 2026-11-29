@@ -1,11 +1,13 @@
 //! 矩形分解的公共类型。
-
+use crate::error::SparseQuadError;
+use vstd::prelude::*;
 #[cfg(verus_only)]
-use vstd::{prelude::*, std_specs::iter::IteratorSpec};
+use vstd::std_specs::iter::IteratorSpec;
+
+verus! {
 
 /// 左闭右开的 `u8` 范围，模仿 `core::ops::Range` 命名。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct RangeU8 {
     /// 起始坐标（含）。
     pub start: u8,
@@ -13,12 +15,14 @@ pub struct RangeU8 {
     pub end: u8,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl RangeU8 {
     /// 原样保存边界，不检查起止顺序；分解输出保证非空且终点不超过 64。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result.start == start, result.end == end))]
-    pub const fn new(start: u8, end: u8) -> Self {
+    pub const fn new(start: u8, end: u8) -> (result: Self)
+        ensures
+            result.start == start,
+            result.end == end,
+    {
         Self { start, end }
     }
 }
@@ -31,7 +35,6 @@ impl From<RangeU8> for core::ops::Range<u8> {
 
 /// 分解结果矩形。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct Rectangle {
     /// 矩形覆盖的像素值。
     pub value: u16,
@@ -41,22 +44,23 @@ pub struct Rectangle {
     pub y: RangeU8,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl Rectangle {
     /// 按低到高字节编码四个边界，不依赖宿主字节序。
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == proof::encoded(self)))]
-    pub(crate) const fn packed_bounds(self) -> u32 {
-        (self.x.start as u32)
-            | ((self.x.end as u32) << 8)
-            | ((self.y.start as u32) << 16)
-            | ((self.y.end as u32) << 24)
+    pub(crate) const fn packed_bounds(self) -> (result: u32)
+        ensures
+            result == proof::encoded(self),
+    {
+        (self.x.start as u32) | ((self.x.end as u32) << 8) | ((self.y.start as u32) << 16) | ((
+        self.y.end as u32) << 24)
     }
 
     /// 解码数值字的四个字节，完整保留标签；不检查矩形合法性。
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == proof::decoded(bounds, value)))]
-    pub(crate) const fn from_packed(bounds: u32, value: u16) -> Self {
+    pub(crate) const fn from_packed(bounds: u32, value: u16) -> (result: Self)
+        ensures
+            result == proof::decoded(bounds, value),
+    {
         Self {
             value,
             x: RangeU8::new(bounds as u8, (bounds >> 8) as u8),
@@ -80,88 +84,104 @@ impl Rectangle {
 /// 同源证明覆盖本类型的固有方法、Default 和实际借用迭代器；分解生产者仍须单独验证。
 /// 私有长度及类型不变量维持访问边界，安全公开调用无需额外校验。
 #[repr(C, align(64))]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct PackedRectangles64 {
     bounds: [u32; 4096],
     labels: [u16; 4096],
     len: usize,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl Default for PackedRectangles64 {
-    #[cfg_attr(verus_only, verus_spec(result => ensures result.valid(), result.initialized(), result@ == Seq::<Rectangle>::empty()))]
-    fn default() -> Self {
+    fn default() -> (result: Self)
+        ensures
+            result.valid(),
+            result.initialized(),
+            result@ == Seq::<Rectangle>::empty(),
+    {
         Self::EMPTY
     }
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl PackedRectangles64 {
-    #[cfg_attr(verus_only, verifier::exec)]
-    #[cfg_attr(verus_only, verus_spec(ensures Self::EMPTY.valid(), Self::EMPTY.initialized(), Self::EMPTY@ == Seq::<Rectangle>::empty()))]
-    const EMPTY: Self = {
-        let output = Self {
-            bounds: [0; 4096],
-            labels: [0; 4096],
-            len: 0,
-        };
-        #[cfg(verus_only)]
-        proof! { proof::zero_storage(&output); }
+    exec const EMPTY: Self
+        ensures
+            Self::EMPTY.valid(),
+            Self::EMPTY.initialized(),
+            Self::EMPTY@ == Seq::<Rectangle>::empty(),
+    {
+        let output = Self { bounds: [0;4096], labels: [0;4096], len: 0 };
+        proof {
+            proof::zero_storage(&output);
+        }
         output
-    };
+    }
 
     /// 创建空输出并初始化全部固定存储，不申请堆内存。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result.valid(), result.initialized(), result@ == Seq::<Rectangle>::empty()))]
-    pub const fn new() -> Self {
+    pub const fn new() -> (result: Self)
+        ensures
+            result.valid(),
+            result.initialized(),
+            result@ == Seq::<Rectangle>::empty(),
+    {
         Self::EMPTY
     }
 
     /// 清空有效长度，保留并复用已有字节。
-    #[cfg_attr(verus_only, verus_spec(
-        ensures final(self).valid(), final(self)@ == Seq::<Rectangle>::empty(),
+    pub const fn clear(&mut self)
+        ensures
+            final(self).valid(),
+            final(self)@ == Seq::<Rectangle>::empty(),
             final(self).storage() == old(self).storage(),
-    ))]
-    pub const fn clear(&mut self) {
+    {
         self.len = 0;
     }
 
     /// 有效矩形数，不超过 4096。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == self@.len(), result <= 4096))]
-    pub const fn len(&self) -> usize {
-        #[cfg(verus_only)]
-        proof! { use_type_invariant(self); }
+    pub const fn len(&self) -> (result: usize)
+        ensures
+            result == self@.len(),
+            result <= 4096,
+    {
+        proof {
+            use_type_invariant(self);
+        }
         self.len
     }
 
     /// 当前是否没有有效矩形。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == (self@.len() == 0)))]
-    pub const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> (result: bool)
+        ensures
+            result == (self@.len() == 0),
+    {
         self.len == 0
     }
 
     /// 有效矩形边界；四个低到高字节为 x 起止、y 起止，均为闭开范围。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures result@ == self.bounds_view(), result@.len() == self@.len(),
-    ))]
-    pub const fn bounds(&self) -> &[u32] {
-        #[cfg(verus_only)]
-        proof! { use_type_invariant(self); }
+    pub const fn bounds(&self) -> (result: &[u32])
+        ensures
+            result@ == self.bounds_view(),
+            result@.len() == self@.len(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
         self.bounds.split_at(self.len).0
     }
 
     /// 与 bounds 同索引的非零标签。
     #[must_use]
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures result@ == self.labels_view(), result@.len() == self@.len(),
+    pub const fn labels(&self) -> (result: &[u16])
+        ensures
+            result@ == self.labels_view(),
+            result@.len() == self@.len(),
             forall|i: int| #![auto] 0 <= i < self@.len() ==> result@[i] == self@[i].value,
-    ))]
-    pub const fn labels(&self) -> &[u16] {
-        #[cfg(verus_only)]
-        proof! { use_type_invariant(self); }
+    {
+        proof {
+            use_type_invariant(self);
+        }
         self.labels.split_at(self.len).0
     }
 
@@ -172,34 +192,37 @@ impl PackedRectangles64 {
 
     /// 按有效前缀逐项解码，不分配或修改存储；剩余数量与顺序精确对应当前视图。
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures result.obeys_prophetic_iter_laws(), result.remaining() == self@,
-    ))]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Rectangle> + '_ {
-        #[cfg(verus_only)]
-        proof! { use_type_invariant(self); }
-        PackedIter {
-            bounds: self.bounds(),
-            labels: self.labels(),
+    pub fn iter(&self) -> (result: impl ExactSizeIterator<Item = Rectangle> + '_)
+        ensures
+            result.obeys_prophetic_iter_laws(),
+            result.remaining() == self@,
+    {
+        proof {
+            use_type_invariant(self);
         }
+        PackedIter { bounds: self.bounds(), labels: self.labels() }
     }
 
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result =>
-        requires old(self).valid(),
-        ensures final(self).valid(), proof::pushed(old(self), final(self), rectangle, result),
+    pub(crate) fn push(&mut self, rectangle: Rectangle) -> (result: Result<(), SparseQuadError>)
+        requires
+            old(self).valid(),
+        ensures
+            final(self).valid(),
+            proof::pushed(old(self), final(self), rectangle, result),
             (result is Ok) == (old(self)@.len() < 4096),
-            final(self)@ == if result is Ok { old(self)@.push(rectangle) } else { old(self)@ },
-    ))]
-    pub(crate) fn push(
-        &mut self,
-        rectangle: Rectangle,
-    ) -> Result<(), crate::error::SparseQuadError> {
+            final(self)@ == if result is Ok {
+                old(self)@.push(rectangle)
+            } else {
+                old(self)@
+            },
+    {
         if self.len == self.bounds.len() {
-            return Err(crate::error::SparseQuadError::CapacityOverflow);
+            return Err(SparseQuadError::CapacityOverflow);
         }
-        #[cfg(verus_only)]
-        proof! { proof::encoding_roundtrip(rectangle, 0, 0); }
+        proof {
+            proof::decode_after_encode(rectangle);
+        }
         *crate::index::get_mut(&mut self.bounds, self.len) = rectangle.packed_bounds();
         *crate::index::get_mut(&mut self.labels, self.len) = rectangle.value;
         self.len += 1;
@@ -208,43 +231,39 @@ impl PackedRectangles64 {
 }
 
 /// 同一有效前缀的两个借用切片；推进时同步缩短，不保留旧输出或分配。
-#[cfg_attr(verus_only, verus_verify)]
 struct PackedIter<'a> {
     bounds: &'a [u32],
     labels: &'a [u16],
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl<'a> Iterator for PackedIter<'a> {
     type Item = Rectangle;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        #[cfg(verus_only)]
-        proof! { use_type_invariant(&*self); }
-        let (Some((&bounds, remaining_bounds)), Some((&value, remaining_labels))) =
-            (self.bounds.split_first(), self.labels.split_first())
-        else {
+        proof {
+            use_type_invariant(&*self);
+        }
+        let (Some((&bounds, remaining_bounds)), Some((&value, remaining_labels))) = (
+            self.bounds.split_first(),
+            self.labels.split_first(),
+        ) else {
             return None;
         };
-        *self = Self {
-            bounds: remaining_bounds,
-            labels: remaining_labels,
-        };
+        *self = Self { bounds: remaining_bounds, labels: remaining_labels };
         Some(Rectangle::from_packed(bounds, value))
     }
 
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result =>
-        ensures result == (self.remaining().len() as usize, Some(self.remaining().len() as usize)),
-    ))]
-    fn size_hint(&self) -> (usize, Option<usize>) {
+    fn size_hint(&self) -> (result: (usize, Option<usize>))
+        ensures
+            result == (self.remaining().len() as usize, Some(self.remaining().len() as usize)),
+    {
         let len = self.bounds.len();
         (len, Some(len))
     }
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl<'a> ExactSizeIterator for PackedIter<'a> {
     #[inline]
     fn len(&self) -> usize {
@@ -255,7 +274,6 @@ impl<'a> ExactSizeIterator for PackedIter<'a> {
 /// 方向枚举。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
-#[cfg_attr(verus_only, verus_verify)]
 pub enum Orientation {
     Horizontal,
     Vertical,
@@ -266,7 +284,6 @@ pub enum Orientation {
 /// 水平 chord 覆盖 `x1..x2`，垂直 chord 覆盖 `y1..y2`。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct EffectiveChord {
     pub(crate) orientation: Orientation,
     pub(crate) x1: u8,
@@ -278,26 +295,31 @@ pub struct EffectiveChord {
 /// 有效前缀中的带标签 chord；填充槽可以为零，读取由生产者证明标签非零。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
-#[cfg_attr(verus_only, verus_verify)]
 pub(crate) struct ValuedChord {
     pub(crate) value: u16,
     pub(crate) chord: EffectiveChord,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl ValuedChord {
     #[inline]
-    #[cfg_attr(verus_only, verus_spec(result => ensures result.value == value,
-        result.vertical() == !HORIZONTAL, result.line() == coordinate,
-        result.start() == start, result.end() == end,
-        if HORIZONTAL { result.chord.y1 == result.chord.y2 } else { result.chord.x1 == result.chord.x2 },
-    ))]
     pub(crate) const fn on_axis<const HORIZONTAL: bool>(
         coordinate: u8,
         start: u8,
         end: u8,
         value: u16,
-    ) -> Self {
+    ) -> (result: Self)
+        ensures
+            result.value == value,
+            result.vertical() == !HORIZONTAL,
+            result.line() == coordinate,
+            result.start() == start,
+            result.end() == end,
+            if HORIZONTAL {
+                result.chord.y1 == result.chord.y2
+            } else {
+                result.chord.x1 == result.chord.x2
+            },
+    {
         let chord = if HORIZONTAL {
             EffectiveChord {
                 orientation: Orientation::Horizontal,
@@ -318,8 +340,12 @@ impl ValuedChord {
         Self { value, chord }
     }
 
-    #[cfg_attr(verus_only, verus_spec(result => requires self.value != 0, ensures result == self.chord))]
-    pub(crate) fn chord(&self) -> EffectiveChord {
+    pub(crate) fn chord(&self) -> (result: EffectiveChord)
+        requires
+            self.value != 0,
+        ensures
+            result == self.chord,
+    {
         debug_assert!(self.value != 0);
         self.chord
     }
@@ -328,18 +354,18 @@ impl ValuedChord {
 /// 单行上的水平连续段，`x_start..x_end`。
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct Run {
     pub(crate) value: u16,
     pub(crate) x_start: u8,
     pub(crate) x_end: u8,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl Run {
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == (self.value as u32)
-        | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)))]
-    pub(crate) const fn match_key(self) -> u32 {
+    pub(crate) const fn match_key(self) -> (result: u32)
+        ensures
+            result == (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32)
+                << 24),
+    {
         (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)
     }
 }
@@ -347,7 +373,6 @@ impl Run {
 /// 向下延伸中的活跃矩形，`x_start..x_end`。
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
-#[cfg_attr(verus_only, verus_verify)]
 pub struct ActiveRect {
     pub(crate) value: u16,
     pub(crate) x_start: u8,
@@ -355,26 +380,27 @@ pub struct ActiveRect {
     pub(crate) y_start: u8,
 }
 
-#[cfg_attr(verus_only, verus_verify)]
 impl ActiveRect {
-    #[cfg_attr(verus_only, verus_spec(result => ensures result.value == value,
-        result.x_start == x_start, result.x_end == x_end, result.y_start == y_start))]
-    pub(crate) const fn new(value: u16, x_start: u8, x_end: u8, y_start: u8) -> Self {
-        Self {
-            value,
-            x_start,
-            x_end,
-            y_start,
-        }
+    pub(crate) const fn new(value: u16, x_start: u8, x_end: u8, y_start: u8) -> (result: Self)
+        ensures
+            result.value == value,
+            result.x_start == x_start,
+            result.x_end == x_end,
+            result.y_start == y_start,
+    {
+        Self { value, x_start, x_end, y_start }
     }
 
-    #[cfg_attr(verus_only, verus_spec(result => ensures result == (self.value as u32)
-        | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)))]
-    pub(crate) const fn match_key(self) -> u32 {
+    pub(crate) const fn match_key(self) -> (result: u32)
+        ensures
+            result == (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32)
+                << 24),
+    {
         (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)
     }
 }
 
+} // verus!
 #[cfg(verus_only)]
 mod chords {
     //! 私有 chord 的坐标投影与有效形状；不保存像素图。
@@ -383,24 +409,56 @@ mod chords {
 
     verus! {
 
-    impl ValuedChord {
-        pub(crate) open spec fn vertical(&self) -> bool { self.chord.orientation is Vertical }
-        pub(crate) open spec fn line(&self) -> int { if self.vertical() { self.chord.x1 as int } else { self.chord.y1 as int } }
-        pub(crate) open spec fn start(&self) -> int { if self.vertical() { self.chord.y1 as int } else { self.chord.x1 as int } }
-        pub(crate) open spec fn end(&self) -> int { if self.vertical() { self.chord.y2 as int } else { self.chord.x2 as int } }
-        pub(crate) open spec fn id(&self) -> int {
-            (if self.vertical() { 262144int } else { 0 }) + 4096 * self.line() + 64 * self.start() + self.end()
+impl ValuedChord {
+    pub(crate) open spec fn vertical(&self) -> bool {
+        self.chord.orientation is Vertical
+    }
+
+    pub(crate) open spec fn line(&self) -> int {
+        if self.vertical() {
+            self.chord.x1 as int
+        } else {
+            self.chord.y1 as int
         }
     }
 
-    impl ValuedChord {
-        pub(crate) open spec fn well_formed(&self, vertical: bool) -> bool {
-            self.vertical() == vertical && self.value != 0
-                && 1 <= self.line() <= 63 && 1 <= self.start() < self.end() <= 63
-                && if vertical { self.chord.x1 == self.chord.x2 } else { self.chord.y1 == self.chord.y2 }
+    pub(crate) open spec fn start(&self) -> int {
+        if self.vertical() {
+            self.chord.y1 as int
+        } else {
+            self.chord.x1 as int
         }
     }
+
+    pub(crate) open spec fn end(&self) -> int {
+        if self.vertical() {
+            self.chord.y2 as int
+        } else {
+            self.chord.x2 as int
+        }
     }
+
+    pub(crate) open spec fn id(&self) -> int {
+        (if self.vertical() {
+            262144int
+        } else {
+            0
+        }) + 4096 * self.line() + 64 * self.start() + self.end()
+    }
+}
+
+impl ValuedChord {
+    pub(crate) open spec fn well_formed(&self, vertical: bool) -> bool {
+        self.vertical() == vertical && self.value != 0 && 1 <= self.line() <= 63 && 1
+            <= self.start() < self.end() <= 63 && if vertical {
+            self.chord.x1 == self.chord.x2
+        } else {
+            self.chord.y1 == self.chord.y2
+        }
+    }
+}
+
+} // verus!
 }
 
 #[cfg(verus_only)]
@@ -412,117 +470,174 @@ mod proof {
 
     verus! {
 
+broadcast use vstd::seq_lib::group_seq_properties;
 
-    broadcast use vstd::seq_lib::group_seq_properties;
-
-    pub(crate) open spec fn encoded(rectangle: Rectangle) -> u32 {
-        (rectangle.x.start as u32) | ((rectangle.x.end as u32) << 8)
-            | ((rectangle.y.start as u32) << 16) | ((rectangle.y.end as u32) << 24)
+impl vstd::std_specs::convert::FromSpecImpl<RangeU8> for core::ops::Range<u8> {
+    open spec fn obeys_from_spec() -> bool {
+        true
     }
 
-    pub(crate) open spec fn decoded(bounds: u32, value: u16) -> Rectangle {
-        Rectangle {
-            value,
-            x: RangeU8 { start: bounds as u8, end: (bounds >> 8) as u8 },
-            y: RangeU8 { start: (bounds >> 16) as u8, end: (bounds >> 24) as u8 },
-        }
+    open spec fn from_spec(r: RangeU8) -> Self {
+        r.start..r.end
+    }
+}
+
+pub(crate) open spec fn encoded(rectangle: Rectangle) -> u32 {
+    (rectangle.x.start as u32) | ((rectangle.x.end as u32) << 8) | ((rectangle.y.start as u32)
+        << 16) | ((rectangle.y.end as u32) << 24)
+}
+
+pub(crate) open spec fn decoded(bounds: u32, value: u16) -> Rectangle {
+    Rectangle {
+        value,
+        x: RangeU8 { start: bounds as u8, end: (bounds >> 8) as u8 },
+        y: RangeU8 { start: (bounds >> 16) as u8, end: (bounds >> 24) as u8 },
+    }
+}
+
+impl View for PackedRectangles64 {
+    type V = Seq<Rectangle>;
+
+    open(super) spec fn view(&self) -> Seq<Rectangle> {
+        Seq::new(self.len as nat, |i: int| decoded(self.bounds@[i], self.labels@[i]))
+    }
+}
+
+impl PackedRectangles64 {
+    #[verifier::type_invariant]
+    pub(super) open spec fn type_invariant(&self) -> bool {
+        self.valid()
     }
 
-    impl View for PackedRectangles64 {
-        type V = Seq<Rectangle>;
-        open(super) spec fn view(&self) -> Seq<Rectangle> {
-            Seq::new(self.len as nat, |i: int| decoded(self.bounds@[i], self.labels@[i]))
-        }
+    pub open(super) spec fn initialized(&self) -> bool {
+        self.len == 0 && self.bounds@ == Seq::new(4096, |_: int| 0u32) && self.labels@ == Seq::new(
+            4096,
+            |_: int| 0u16,
+        )
     }
 
-    impl PackedRectangles64 {
-        #[verifier::type_invariant]
-        pub(super) open spec fn type_invariant(&self) -> bool { self.valid() }
-
-        pub open(super) spec fn initialized(&self) -> bool {
-            self.len == 0 && self.bounds@ == Seq::new(4096, |_: int| 0u32)
-                && self.labels@ == Seq::new(4096, |_: int| 0u16)
-        }
-        pub open(super) spec fn valid(&self) -> bool { self.len <= 4096 }
-        pub(crate) proof fn establish(tracked value: &Self)
-            ensures value.valid(),
-        { use_type_invariant(value); }
-        pub open(super) spec fn storage(&self) -> (Seq<u32>, Seq<u16>) { (self.bounds@, self.labels@) }
-        pub open(super) spec fn bounds_view(&self) -> Seq<u32> { self.bounds@.take(self.len as int) }
-        pub open(super) spec fn labels_view(&self) -> Seq<u16> { self.labels@.take(self.len as int) }
+    pub open(super) spec fn valid(&self) -> bool {
+        self.len <= 4096
     }
 
-    impl<'a> PackedIter<'a> {
-        #[verifier::type_invariant]
-        pub(super) open spec fn type_invariant(&self) -> bool {
-            self.bounds@.len() == self.labels@.len() && self.bounds@.len() <= 4096
-        }
+    pub(crate) proof fn establish(tracked value: &Self)
+        ensures
+            value.valid(),
+    {
+        use_type_invariant(value);
     }
 
-    impl<'a> vstd::std_specs::iter::IteratorSpecImpl for PackedIter<'a> {
-        open spec fn obeys_prophetic_iter_laws(&self) -> bool { true }
-
-        open(super) spec fn remaining(&self) -> Seq<Rectangle> {
-            Seq::new(self.bounds@.len(), |i: int| decoded(self.bounds@[i], self.labels@[i]))
-        }
-
-        open spec fn will_return_none(&self) -> bool { true }
-        open(super) spec fn decrease(&self) -> Option<nat> { Some(self.bounds@.len()) }
-
-        open(super) spec fn peek(&self, index: int) -> Option<Rectangle> {
-            if 0 <= index < self.bounds@.len() { Some(decoded(self.bounds@[index], self.labels@[index])) } else { None }
-        }
+    pub open(super) spec fn storage(&self) -> (Seq<u32>, Seq<u16>) {
+        (self.bounds@, self.labels@)
     }
 
-    impl<'a> vstd::std_specs::iter::ExactSizeIteratorSpecImpl for PackedIter<'a> {
-        open(super) spec fn exact_len(&self) -> usize { self.bounds@.len() as usize }
+    pub open(super) spec fn bounds_view(&self) -> Seq<u32> {
+        self.bounds@.take(self.len as int)
     }
 
-    pub(crate) open(super) spec fn pushed(
-        before: &PackedRectangles64, after: &PackedRectangles64,
-        rectangle: Rectangle, result: Result<(), SparseQuadError>,
-    ) -> bool {
-        if before.len == 4096 {
-            result is Err && result->Err_0 is CapacityOverflow
-                && after.len == before.len && after.storage() == before.storage()
+    pub open(super) spec fn labels_view(&self) -> Seq<u16> {
+        self.labels@.take(self.len as int)
+    }
+}
+
+impl<'a> PackedIter<'a> {
+    #[verifier::type_invariant]
+    pub(super) open spec fn type_invariant(&self) -> bool {
+        self.bounds@.len() == self.labels@.len() && self.bounds@.len() <= 4096
+    }
+}
+
+impl<'a> vstd::std_specs::iter::IteratorSpecImpl for PackedIter<'a> {
+    open spec fn obeys_prophetic_iter_laws(&self) -> bool {
+        true
+    }
+
+    open(super) spec fn remaining(&self) -> Seq<Rectangle> {
+        Seq::new(self.bounds@.len(), |i: int| decoded(self.bounds@[i], self.labels@[i]))
+    }
+
+    open spec fn will_return_none(&self) -> bool {
+        true
+    }
+
+    open(super) spec fn decrease(&self) -> Option<nat> {
+        Some(self.bounds@.len())
+    }
+
+    open(super) spec fn peek(&self, index: int) -> Option<Rectangle> {
+        if 0 <= index < self.bounds@.len() {
+            Some(decoded(self.bounds@[index], self.labels@[index]))
         } else {
-            result is Ok && after.len == before.len + 1
-                && after.bounds@ == before.bounds@.update(before.len as int, encoded(rectangle))
-                && after.labels@ == before.labels@.update(before.len as int, rectangle.value)
+            None
         }
     }
+}
 
-    fn default_matches_new() {
-        let default = PackedRectangles64::default();
-        let new = PackedRectangles64::new();
-        assert(default.storage() == new.storage());
-        assert(default@ == new@);
+impl<'a> vstd::std_specs::iter::ExactSizeIteratorSpecImpl for PackedIter<'a> {
+    open(super) spec fn exact_len(&self) -> usize {
+        self.bounds@.len() as usize
     }
+}
 
-    pub(super) proof fn zero_storage(output: &PackedRectangles64)
-        requires output.len == 0,
-            forall|i: int| #![auto] 0 <= i < 4096 ==> output.bounds@[i] == 0 && output.labels@[i] == 0,
-        ensures output.initialized(),
-    {
-        assert(output.bounds@ =~= Seq::new(4096, |_: int| 0u32));
-        assert(output.labels@ =~= Seq::new(4096, |_: int| 0u16));
+pub(crate) open(super) spec fn pushed(
+    before: &PackedRectangles64,
+    after: &PackedRectangles64,
+    rectangle: Rectangle,
+    result: Result<(), SparseQuadError>,
+) -> bool {
+    if before.len == 4096 {
+        result is Err && result->Err_0 is CapacityOverflow && after.len == before.len
+            && after.storage() == before.storage()
+    } else {
+        result is Ok && after.len == before.len + 1 && after.bounds@ == before.bounds@.update(
+            before.len as int,
+            encoded(rectangle),
+        ) && after.labels@ == before.labels@.update(before.len as int, rectangle.value)
     }
+}
 
-    pub(super) proof fn encoding_roundtrip(rectangle: Rectangle, bounds: u32, value: u16)
-        ensures decoded(encoded(rectangle), rectangle.value) == rectangle,
-            encoded(decoded(bounds, value)) == bounds,
-    {
-        let x0 = rectangle.x.start;
-        let x1 = rectangle.x.end;
-        let y0 = rectangle.y.start;
-        let y1 = rectangle.y.end;
-        let encoded = encoded(rectangle);
-        assert(encoded as u8 == x0 && (encoded >> 8) as u8 == x1
-            && (encoded >> 16) as u8 == y0 && (encoded >> 24) as u8 == y1) by(bit_vector)
-            requires encoded == (x0 as u32) | ((x1 as u32) << 8) | ((y0 as u32) << 16) | ((y1 as u32) << 24);
-        assert(((bounds as u8 as u32) | (((bounds >> 8) as u8 as u32) << 8)
-            | (((bounds >> 16) as u8 as u32) << 16) | (((bounds >> 24) as u8 as u32) << 24)) == bounds) by(bit_vector);
-    }
+fn default_matches_new() {
+    let default = PackedRectangles64::default();
+    let new = PackedRectangles64::new();
+    assert(default.storage() == new.storage());
+    assert(default@ == new@);
+}
 
-    }
+pub(super) proof fn zero_storage(output: &PackedRectangles64)
+    requires
+        output.len == 0,
+        forall|i: int| #![auto] 0 <= i < 4096 ==> output.bounds@[i] == 0 && output.labels@[i] == 0,
+    ensures
+        output.initialized(),
+{
+    assert(output.bounds@ =~= Seq::new(4096, |_: int| 0u32));
+    assert(output.labels@ =~= Seq::new(4096, |_: int| 0u16));
+}
+
+pub(super) proof fn decode_after_encode(rectangle: Rectangle)
+    ensures
+        decoded(encoded(rectangle), rectangle.value) == rectangle,
+{
+    let x0 = rectangle.x.start;
+    let x1 = rectangle.x.end;
+    let y0 = rectangle.y.start;
+    let y1 = rectangle.y.end;
+    let encoded = encoded(rectangle);
+    assert(encoded as u8 == x0 && (encoded >> 8) as u8 == x1 && (encoded >> 16) as u8 == y0 && (
+    encoded >> 24) as u8 == y1) by (bit_vector)
+        requires
+            encoded == (x0 as u32) | ((x1 as u32) << 8) | ((y0 as u32) << 16) | ((y1 as u32) << 24),
+    ;
+}
+
+pub(super) proof fn encode_after_decode(bounds: u32, value: u16)
+    ensures
+        encoded(decoded(bounds, value)) == bounds,
+{
+    assert(((bounds as u8 as u32) | (((bounds >> 8) as u8 as u32) << 8) | (((bounds
+        >> 16) as u8 as u32) << 16) | (((bounds >> 24) as u8 as u32) << 24)) == bounds)
+        by (bit_vector);
+}
+
+} // verus!
 }

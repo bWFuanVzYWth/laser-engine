@@ -7,7 +7,8 @@ license = "GPL-3.0-only"
 
 [dependencies]
 thiserror.workspace = true
-vstd = "=0.0.0-2026-10-25-0158"
+verus_std_ext.workspace = true
+vstd.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

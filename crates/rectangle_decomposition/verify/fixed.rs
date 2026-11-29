@@ -1,6 +1,4 @@
 //! 装配真实 FixedVec 与索引辅助，不导入几何或平台后端。
-#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
-
 #[path = "../src/index.rs"]
 mod index;
 mod optimal {
@@ -12,6 +10,7 @@ mod fixed;
 use vstd::prelude::*;
 
 verus! {
+
 fn main() {
     let mut values = fixed::FixedVec::<u16, 4>::new(0);
     values.push(3);
@@ -37,4 +36,5 @@ fn main() {
     #[cfg(reject_fixed_truncate_growth)]
     assert(values@.len() == 4);
 }
-}
+
+} // verus!

@@ -2,19 +2,17 @@
 //! [`optimal`] 提供稀疏正方形与连续 `u16` 标签输入、验证规范及当前证明范围。
 
 #![forbid(unsafe_code)]
-#![feature(portable_simd)]
 
 mod chord_graph;
 mod error;
 mod geometry;
-#[cfg(not(verus_only))]
-mod std_adapter;
-#[cfg(verus_only)]
-extern crate rectangle_std as std_adapter;
-mod index {
-    pub(crate) use crate::optimal::{copy, get_mut};
-}
+mod index;
 pub mod optimal;
+
+pub use optimal::{
+    DenseLabels64, PackedRectangles64, QuadLeaf64, RangeU8, Rectangle, SparseOptimalScratch64,
+    SparseQuadError,
+};
 
 /// 切面的固定边长。
 pub const SIDE: usize = 64;
@@ -22,4 +20,5 @@ pub const SIDE: usize = 64;
 pub const AREA: usize = SIDE * SIDE;
 
 #[cfg(verus_only)]
+#[path = "../verify/partition/mod.rs"]
 mod partition;

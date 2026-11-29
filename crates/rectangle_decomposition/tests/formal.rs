@@ -19,13 +19,18 @@ const TARGETS: &[(&str, &[&str])] = &[
     ),
     ("implementation", &[]),
     (
-        "axis",
+        "optimal::sparse::dense",
         &[
             "reject_axis_row_bit",
             "reject_axis_zero_boundary",
             "reject_axis_overlap_boundary",
             "reject_axis_row_label",
             "reject_axis_column_overlap",
+        ],
+    ),
+    (
+        "optimal::sparse",
+        &[
             "reject_input_valid_failure",
             "reject_input_overlap_success",
             "reject_input_raster_pixel",
@@ -38,27 +43,48 @@ const TARGETS: &[(&str, &[&str])] = &[
             "reject_selection_vertical_field",
             "reject_select_horizontal_order",
             "reject_select_vertical_projection",
+            "reject_scratch_event_phase",
+            "reject_scratch_initial_output",
+        ],
+    ),
+    (
+        "optimal::sparse::scan",
+        &[
             "reject_scan_early_none",
             "reject_scan_next_value",
             "reject_scan_lost_split",
             "reject_scan_endpoint_split",
             "reject_scan_missing_boundary",
-            "reject_output_aos_count",
-            "reject_output_packed_value",
-            "reject_scratch_event_phase",
-            "reject_scratch_initial_output",
+        ],
+    ),
+    (
+        "optimal::sparse::output",
+        &["reject_output_aos_count", "reject_output_packed_value"],
+    ),
+    (
+        "optimal::sparse::sink",
+        &[
             "reject_sink_count",
             "reject_sink_error",
             "reject_sink_argument",
         ],
     ),
     (
-        "matching",
+        "optimal::graph",
         &[
             "reject_csr_order_duplicate",
             "reject_csr_wrong_degree",
             "reject_csr_pair_loss",
             "reject_csr_source_frame",
+            "reject_sweep_closed_start",
+            "reject_sweep_closed_end",
+            "reject_sweep_lost_chain",
+            "reject_sweep_duplicate_edge",
+        ],
+    ),
+    (
+        "optimal::matching",
+        &[
             "reject_transpose_degree",
             "reject_transpose_row_start",
             "reject_transpose_edge",
@@ -70,6 +96,15 @@ const TARGETS: &[(&str, &[&str])] = &[
             "reject_path_link",
             "reject_path_count",
             "reject_path_frame",
+            "reject_maximum_empty",
+            "reject_maximum_conflict",
+            "reject_canonical_left_tie",
+            "reject_canonical_extra_right",
+        ],
+    ),
+    (
+        "optimal::hk",
+        &[
             "reject_bfs_seed",
             "reject_bfs_depth",
             "reject_bfs_missing_root",
@@ -77,14 +112,6 @@ const TARGETS: &[(&str, &[&str])] = &[
             "reject_dfs_root_seen",
             "reject_dw_lost_path",
             "reject_dw_lost_matching",
-            "reject_maximum_empty",
-            "reject_maximum_conflict",
-            "reject_canonical_left_tie",
-            "reject_canonical_extra_right",
-            "reject_sweep_closed_start",
-            "reject_sweep_closed_end",
-            "reject_sweep_lost_chain",
-            "reject_sweep_duplicate_edge",
         ],
     ),
     (
@@ -155,7 +182,7 @@ const TARGETS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "partition",
+        "partition_checks",
         &["reject_partition_overlap", "reject_partition_background"],
     ),
 ];
@@ -224,8 +251,8 @@ fn verifies_kernel_and_rejects_counterexamples() {
     );
     let dir = tempfile::tempdir().unwrap();
     let artifact = |file: &str| dir.path().join(file).to_str().unwrap().to_owned();
-    let vir = artifact("rectangle_std.vir");
-    let lib = artifact("librectangle_std.rlib");
+    let vir = artifact("verus_std_ext.vir");
+    let lib = artifact("libverus_std_ext.rlib");
     let common = [
         "--edition=2024",
         "--rlimit",
@@ -239,27 +266,29 @@ fn verifies_kernel_and_rejects_counterexamples() {
         "--crate-type",
         "lib",
         "--crate-name",
-        "rectangle_std",
+        "verus_std_ext",
         "--export",
         &vir,
         "-o",
         &lib,
-        "verify/std.rs",
+        "../verus_std_ext/src/lib.rs",
     ]);
     check(&adapter, false);
-    let import = format!("rectangle_std={vir}");
-    let external = format!("rectangle_std={lib}");
+    let import = format!("verus_std_ext={vir}");
+    let external = format!("verus_std_ext={lib}");
     let target_args = |target: &str, case: Option<&str>| {
         let mut args = common.to_vec();
         args.extend(["--no-cheating", "--import", &import, "--extern", &external]);
-        let source = format!("verify/{target}.rs");
-        if target == "implementation" {
-            args.extend([
-                "--crate-type",
-                "lib",
-                "-Zcrate-attr=feature(proc_macro_hygiene)",
-                "src/lib.rs",
-            ]);
+        let source = if target == "std_checks" {
+            "../verus_std_ext/verify/std_checks.rs".to_owned()
+        } else {
+            format!("verify/{target}.rs")
+        };
+        if target == "implementation" || target.starts_with("optimal::") {
+            args.extend(["--crate-type", "lib", "src/lib.rs"]);
+            if target.starts_with("optimal::") {
+                args.extend(["--verify-module", target]);
+            }
         } else {
             args.push(&source);
         }
@@ -271,7 +300,11 @@ fn verifies_kernel_and_rejects_counterexamples() {
     let jobs: Vec<_> = TARGETS
         .iter()
         .flat_map(|&(name, cases)| {
-            std::iter::once((name, None)).chain(cases.iter().map(move |&c| (name, Some(c))))
+            // 生产模块的正向证明由 implementation 统一执行。
+            let positive = (!name.starts_with("optimal::")).then_some((name, None));
+            positive
+                .into_iter()
+                .chain(cases.iter().map(move |&c| (name, Some(c))))
         })
         .collect();
     let workers = std::thread::available_parallelism()
