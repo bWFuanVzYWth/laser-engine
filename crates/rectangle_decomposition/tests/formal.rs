@@ -1,0 +1,291 @@
+//! 运行固定版本 Verus 的正式证明与上游反例。VERUS 可指定可执行文件，否则从 PATH 查找。
+use std::{
+    env,
+    process::{Command, Output},
+};
+
+const VERSION: &str = "0.2026.10.26.d17fbd0";
+const TARGETS: &[(&str, &[&str])] = &[
+    (
+        "std_checks",
+        &[
+            "reject_std_count_width",
+            "reject_std_empty_count",
+            "reject_std_fill_value",
+            "reject_std_flatten_value",
+            "reject_std_simd_lane",
+            "reject_std_simd_high",
+        ],
+    ),
+    ("implementation", &[]),
+    (
+        "axis",
+        &[
+            "reject_axis_row_bit",
+            "reject_axis_zero_boundary",
+            "reject_axis_overlap_boundary",
+            "reject_axis_row_label",
+            "reject_axis_column_overlap",
+            "reject_input_valid_failure",
+            "reject_input_overlap_success",
+            "reject_input_raster_pixel",
+            "reject_input_error_history",
+            "reject_events_expiry",
+            "reject_chord_missing_unit",
+            "reject_cut_wrong_selection",
+            "reject_cut_wrong_block",
+            "reject_selection_lost_chord",
+            "reject_selection_vertical_field",
+            "reject_select_horizontal_order",
+            "reject_select_vertical_projection",
+            "reject_scan_early_none",
+            "reject_scan_next_value",
+            "reject_scan_lost_split",
+            "reject_scan_endpoint_split",
+            "reject_scan_missing_boundary",
+            "reject_output_aos_count",
+            "reject_output_packed_value",
+            "reject_scratch_event_phase",
+            "reject_scratch_initial_output",
+            "reject_sink_count",
+            "reject_sink_error",
+            "reject_sink_argument",
+        ],
+    ),
+    (
+        "matching",
+        &[
+            "reject_csr_order_duplicate",
+            "reject_csr_wrong_degree",
+            "reject_csr_pair_loss",
+            "reject_csr_source_frame",
+            "reject_transpose_degree",
+            "reject_transpose_row_start",
+            "reject_transpose_edge",
+            "reject_match_nonedge",
+            "reject_match_occupied",
+            "reject_match_flip_loss",
+            "reject_match_frame",
+            "reject_right_order_duplicate",
+            "reject_path_link",
+            "reject_path_count",
+            "reject_path_frame",
+            "reject_bfs_seed",
+            "reject_bfs_depth",
+            "reject_bfs_missing_root",
+            "reject_dfs_path_depth",
+            "reject_dfs_root_seen",
+            "reject_dw_lost_path",
+            "reject_dw_lost_matching",
+            "reject_maximum_empty",
+            "reject_maximum_conflict",
+            "reject_canonical_left_tie",
+            "reject_canonical_extra_right",
+            "reject_sweep_closed_start",
+            "reject_sweep_closed_end",
+            "reject_sweep_lost_chain",
+            "reject_sweep_duplicate_edge",
+        ],
+    ),
+    (
+        "geometry_optimal",
+        &[
+            "reject_corner_diagonal_owner",
+            "reject_corner_cross_weight",
+            "reject_corner_label_touch",
+            "reject_corner_double_count",
+            "reject_good_closed_endpoint",
+            "reject_vertical_closed_count",
+            "reject_lower_witness",
+            "reject_scan_close_order",
+        ],
+    ),
+    (
+        "index",
+        &["reject_index_out_of_bounds", "reject_index_narrowing"],
+    ),
+    (
+        "geometry",
+        &[
+            "reject_shape_lod",
+            "reject_shape_alignment",
+            "reject_shape_bounds",
+            "reject_cell_end",
+            "reject_coord_end",
+        ],
+    ),
+    (
+        "fixed",
+        &[
+            "reject_fixed_full_push",
+            "reject_fixed_clear_contents",
+            "reject_fixed_truncate_growth",
+        ],
+    ),
+    (
+        "search",
+        &[
+            "reject_search_distance",
+            "reject_search_missing_free",
+            "reject_search_capacity",
+            "reject_search_invalid_id",
+            "reject_search_filtered_loss",
+            "reject_search_filter_order",
+        ],
+    ),
+    (
+        "chord_graph",
+        &[
+            "reject_chord_endpoint",
+            "reject_mark_matched_index",
+            "reject_uncovered_matching",
+            "reject_csr_degree_loss",
+            "reject_csr_unused_start",
+            "reject_scatter_capacity",
+            "reject_scatter_prefix",
+        ],
+    ),
+    (
+        "packed",
+        &[
+            "reject_packed_clear_contents",
+            "reject_packed_full_push",
+            "reject_packed_iter_order",
+            "reject_packed_iter_length",
+        ],
+    ),
+    (
+        "partition",
+        &["reject_partition_overlap", "reject_partition_background"],
+    ),
+];
+
+fn run(args: &[&str]) -> (Output, String) {
+    let output = Command::new(env::var_os("VERUS").unwrap_or_else(|| "verus".into()))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(args)
+        .output()
+        .expect("install Verus or set VERUS");
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output, diagnostic)
+}
+
+fn check(args: &[&str], negative: bool) {
+    let (output, text) = run(args);
+    let summary = text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("verification results:: ")
+                .and_then(|line| line.split_once(" verified, "))
+        })
+        .and_then(|(ok, rest)| {
+            Some((
+                ok.parse::<usize>().ok()?,
+                rest.split_whitespace().next()?.parse::<usize>().ok()?,
+            ))
+        });
+    let valid = if negative {
+        output.status.code() == Some(1)
+            && summary.is_some_and(|(_, errors)| errors > 0)
+            && ["assertion failed", "precondition not satisfied"]
+                .iter()
+                .any(|m| text.contains(m))
+            && ![
+                "resource limit",
+                "rlimit exceeded",
+                "timed out",
+                "error[E",
+                "internal compiler error",
+                "panicked",
+            ]
+            .iter()
+            .any(|m| text.contains(m))
+    } else {
+        output.status.success() && summary.is_some_and(|(ok, errors)| ok > 0 && errors == 0)
+    };
+    assert!(valid, "{args:?}\n{text}");
+}
+
+#[test]
+#[ignore = "requires pinned Verus and its Rust toolchain"]
+fn verifies_kernel_and_rejects_counterexamples() {
+    let (output, text) = run(&["--version"]);
+    assert!(
+        output.status.success()
+            && text.lines().any(|line| line
+                .trim()
+                .strip_prefix("Version:")
+                .is_some_and(|v| v.trim() == VERSION)),
+        "{text}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = |file: &str| dir.path().join(file).to_str().unwrap().to_owned();
+    let vir = artifact("rectangle_std.vir");
+    let lib = artifact("librectangle_std.rlib");
+    let common = [
+        "--edition=2024",
+        "--rlimit",
+        "10",
+        "--triggers-mode",
+        "silent",
+    ];
+    let mut adapter = common.to_vec();
+    adapter.extend([
+        "--compile",
+        "--crate-type",
+        "lib",
+        "--crate-name",
+        "rectangle_std",
+        "--export",
+        &vir,
+        "-o",
+        &lib,
+        "verify/std.rs",
+    ]);
+    check(&adapter, false);
+    let import = format!("rectangle_std={vir}");
+    let external = format!("rectangle_std={lib}");
+    let target_args = |target: &str, case: Option<&str>| {
+        let mut args = common.to_vec();
+        args.extend(["--no-cheating", "--import", &import, "--extern", &external]);
+        let source = format!("verify/{target}.rs");
+        if target == "implementation" {
+            args.extend([
+                "--crate-type",
+                "lib",
+                "-Zcrate-attr=feature(proc_macro_hygiene)",
+                "src/lib.rs",
+            ]);
+        } else {
+            args.push(&source);
+        }
+        if let Some(case) = case {
+            args.extend(["--cfg", case]);
+        }
+        check(&args, case.is_some());
+    };
+    let jobs: Vec<_> = TARGETS
+        .iter()
+        .flat_map(|&(name, cases)| {
+            std::iter::once((name, None)).chain(cases.iter().map(move |&c| (name, Some(c))))
+        })
+        .collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    std::thread::scope(|scope| {
+        for lane in 0..workers {
+            let jobs = &jobs;
+            let target_args = &target_args;
+            scope.spawn(move || {
+                for &(name, case) in jobs.iter().skip(lane).step_by(workers) {
+                    target_args(name, case);
+                }
+            });
+        }
+    });
+}

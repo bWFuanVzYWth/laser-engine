@@ -1,0 +1,22 @@
+[package]
+name = "rectangle_decomposition"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+thiserror.workspace = true
+vstd = "=0.0.0-2026-10-25-0158"
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile = "3"
+test-case = "3.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }
+
+[[bench]]
+name = "decomposition"
+harness = false
