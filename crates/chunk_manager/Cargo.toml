@@ -1,0 +1,9 @@
+[package]
+name = "chunk_manager"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+thiserror.workspace = true

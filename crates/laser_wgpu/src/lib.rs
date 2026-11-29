@@ -3,29 +3,36 @@
 
 mod error;
 pub use error::{Error, Result};
-use std::sync::Arc;
+
 use wgpu::ErrorFilter::{OutOfMemory, Validation};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use winit::{dpi::PhysicalSize, window::Window};
 
+type Surface<'a> = wgpu::Surface<'a>;
+self_cell::self_cell! {
+    struct WindowSurface {
+        owner: Window,
+        #[covariant]
+        dependent: Surface,
+    }
+}
 pub struct SurfaceContext {
     pub queue: wgpu::Queue,
     instance: wgpu::Instance,
     pub device: wgpu::Device,
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
+    surface: WindowSurface,
     config: wgpu::SurfaceConfiguration,
 }
 impl SurfaceContext {
     /// 为窗口选择适配器、请求设备并配置呈现表面。
-    pub async fn new(window: Arc<Window>) -> Result<Self> {
+    pub async fn new(window: Window) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = instance
-            .create_surface(window.clone())
+        let owned = WindowSurface::try_new(window, |w| instance.create_surface(w))
             .map_err(Error::CreateSurface)?;
+        let surface = owned.borrow_dependent();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
@@ -49,7 +56,7 @@ impl SurfaceContext {
             })
             .await?;
 
-        let size = window.inner_size();
+        let size = owned.borrow_owner().inner_size();
 
         let mut config = surface
             .get_default_config(&adapter, size.width, size.height)
@@ -70,8 +77,7 @@ impl SurfaceContext {
             queue,
             instance,
             device,
-            window,
-            surface,
+            surface: owned,
             config,
         })
     }
@@ -82,13 +88,13 @@ impl SurfaceContext {
     }
     /// 借用与呈现表面关联的窗口。
     pub fn window(&self) -> &Window {
-        &self.window
+        self.surface.borrow_owner()
     }
 
     /// 仅在窗口尺寸非零时请求下一次重绘。
     pub fn request_redraw(&self) {
         if self.config.width != 0 && self.config.height != 0 {
-            self.window.request_redraw();
+            self.window().request_redraw();
         }
     }
 
@@ -103,7 +109,7 @@ impl SurfaceContext {
             ..self.config.clone()
         };
         if size.width != 0 && size.height != 0 {
-            configure_surface(&self.surface, &self.device, &config).await?;
+            configure_surface(self.surface.borrow_dependent(), &self.device, &config).await?;
         }
         self.config = config;
         Ok(())
@@ -111,7 +117,7 @@ impl SurfaceContext {
 
     /// 将当前配置重新应用到呈现表面。
     pub async fn reconfigure(&self) -> Result<()> {
-        configure_surface(&self.surface, &self.device, &self.config).await
+        configure_surface(self.surface.borrow_dependent(), &self.device, &self.config).await
     }
 
     /// 返回值中的布尔标记表示当前帧仍可呈现，但呈现后需重新配置表面。
@@ -119,15 +125,18 @@ impl SurfaceContext {
         if self.config.width == 0 || self.config.height == 0 {
             return Ok(None);
         }
-        match acquire_surface_texture(&self.surface, &self.device).await? {
+        match acquire_surface_texture(self.surface.borrow_dependent(), &self.device).await? {
             wgpu::CurrentSurfaceTexture::Success(frame) => return Ok(Some((frame, false))),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => return Ok(Some((frame, true))),
             wgpu::CurrentSurfaceTexture::Outdated => {}
             wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface = self
-                    .instance
-                    .create_surface(self.window.clone())
-                    .map_err(Error::RecreateSurface)?;
+                self.surface.with_dependent_mut(|window, surface| {
+                    *surface = self
+                        .instance
+                        .create_surface(window)
+                        .map_err(Error::RecreateSurface)?;
+                    Ok::<_, Error>(())
+                })?;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(None);

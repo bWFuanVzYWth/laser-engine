@@ -1,5 +1,4 @@
 use laser_wgpu::{spirv_source, upload_buffer};
-use std::sync::Arc;
 
 use laser_window::winit::window::Window;
 use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
@@ -45,7 +44,7 @@ struct Geometry {
 
 impl TriangleRenderer {
     /// 上传三角形顶点和索引，并为窗口创建绘制管线。
-    pub async fn new(window: Arc<Window>, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
+    pub async fn new(window: Window, vertices: &[Vertex], indices: &[u32]) -> Result<Self> {
         let context = laser_wgpu::SurfaceContext::new(window).await?;
         let device = &context.device;
         let pipeline = create_render_pipeline(device, context.format()).await?;

@@ -6,10 +6,10 @@ use crate::{
     gpu::{Buffer, Gpu, align_up},
 };
 use ash::vk;
-use std::{io::Cursor, rc::Rc};
+use std::io::Cursor;
 
 pub struct AccelerationStructure {
-    gpu: Rc<Gpu>,
+    accel: ash::khr::acceleration_structure::Device,
     pub raw: vk::AccelerationStructureKHR,
     _storage: Buffer,
 }
@@ -18,7 +18,7 @@ impl AccelerationStructure {
     /// 取得加速结构的设备地址。
     pub fn address(&self) -> u64 {
         unsafe {
-            self.gpu.accel.get_acceleration_structure_device_address(
+            self.accel.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                     .acceleration_structure(self.raw),
             )
@@ -29,18 +29,17 @@ impl AccelerationStructure {
 impl Drop for AccelerationStructure {
     fn drop(&mut self) {
         unsafe {
-            self.gpu
-                .accel
-                .destroy_acceleration_structure(self.raw, None);
+            self.accel.destroy_acceleration_structure(self.raw, None);
         }
     }
 }
 
 fn build_acceleration_structure(
-    gpu: &Rc<Gpu>,
+    gpu: &Gpu,
     ty: vk::AccelerationStructureTypeKHR,
     geometry: vk::AccelerationStructureGeometryKHR<'_>,
     count: u32,
+    before: impl FnOnce(vk::CommandBuffer),
 ) -> Result<AccelerationStructure> {
     unsafe {
         let geometries = [geometry];
@@ -71,7 +70,7 @@ fn build_acceleration_structure(
             None,
         )?;
         let result = AccelerationStructure {
-            gpu: gpu.clone(),
+            accel: gpu.accel.clone(),
             raw,
             _storage: storage,
         };
@@ -87,6 +86,7 @@ fn build_acceleration_structure(
         };
         let ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
         gpu.immediate(|cmd| {
+            before(cmd);
             gpu.accel
                 .cmd_build_acceleration_structures(cmd, &[build], &[&ranges]);
             // BLAS 写入对下一次 TLAS build / TraceRays 可见。
@@ -107,18 +107,83 @@ fn build_acceleration_structure(
     }
 }
 
+/// 可跨顶层场景提交复用的三角形 BLAS。
+type TriangleBlas = AccelerationStructure;
+
+/// 由动态模板目录独占的局部几何。发布实例仅借用目录的设备地址表。
+pub(crate) struct QuadTemplate {
+    blas: AccelerationStructure,
+    attributes: Buffer,
+}
+pub(crate) struct TemplateCatalog {
+    geometries: Vec<QuadTemplate>,
+    pub(crate) _skins: Vec<Buffer>,
+    table: Buffer,
+}
+impl TemplateCatalog {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        geometries: Vec<QuadTemplate>,
+        skins: Vec<Buffer>,
+    ) -> Result<Self> {
+        if geometries.is_empty() {
+            return Err(Error::InvalidInput("invalid template catalog"));
+        }
+        let addresses = geometries
+            .iter()
+            .map(|g| [g.blas.address(), g.attributes.address()])
+            .collect::<Vec<_>>();
+        let table = address_table(gpu, &addresses)?;
+        Ok(Self {
+            geometries,
+            table,
+            _skins: skins,
+        })
+    }
+}
+fn address_table(gpu: &Gpu, addresses: &[[u64; 2]]) -> Result<Buffer> {
+    Buffer::upload(
+        gpu,
+        bytemuck::cast_slice(addresses),
+        vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
+    )
+}
+/// 设备内部唯一拥有的 BLAS 与着色属性。
+impl QuadTemplate {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        triangles: &[[[f32; 4]; 3]],
+        attributes: &[u8],
+        opaque: bool,
+    ) -> Result<Self> {
+        if attributes.is_empty() {
+            return Err(Error::InvalidInput("empty geometry attributes"));
+        }
+        Ok(Self {
+            blas: RtScene::upload_blas(gpu, triangles, opaque)?,
+            attributes: Buffer::upload(
+                gpu,
+                attributes,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )?,
+        })
+    }
+}
 pub struct RtScene {
     // TLAS 必须先于其引用的 BLAS 销毁。
     pub tlas: AccelerationStructure,
-    _blas: Vec<AccelerationStructure>,
+    _blas: Vec<TriangleBlas>,
+
     pub vertices: Buffer,
-    pub storage: Buffer,
+    _storage: Option<Buffer>,
+    pub storage: vk::Buffer,
+    pub(crate) geometry_ids: Vec<crate::RayGeometry>,
 }
 
 impl RtScene {
     /// 上传三角形场景并构建底层与顶层加速结构。
     pub fn new(
-        gpu: &Rc<Gpu>,
+        gpu: &Gpu,
         scene: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
         opaque: bool,
@@ -146,39 +211,295 @@ impl RtScene {
             return Err(Error::InvalidInput("invalid instance count"));
         }
         let mut bottom = Vec::with_capacity(instances.len());
-        let mut records = Vec::with_capacity(instances.len());
-        for (index, desc) in instances.iter().enumerate() {
+        for desc in instances {
             let range = &desc.triangles;
             if range.is_empty() || range.end > count {
                 return Err(Error::InvalidInput("invalid instance triangle range"));
             }
-            let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: vertices.address() + u64::from(range.start) * 48,
-                })
-                .vertex_stride(16) // AS builder 只读取 xyz，w 由应用定义。
-                .max_vertex(range.len() as u32 * 3 - 1)
-                .index_type(vk::IndexType::NONE_KHR);
-            let geometry = vk::AccelerationStructureGeometryKHR::default()
-                .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                .flags(if opaque {
-                    vk::GeometryFlagsKHR::OPAQUE
-                } else {
-                    vk::GeometryFlagsKHR::empty()
-                })
-                .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
-            let blas = build_acceleration_structure(
+            let blas = Self::build_blas(
                 gpu,
-                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
-                geometry,
+                vertices.address() + u64::from(range.start) * 48,
                 range.len() as u32,
+                opaque,
             )?;
+            bottom.push(blas);
+        }
+        let instances = bottom.iter().zip(instances.iter().map(|i| i.transform));
+        let mut scene = Self::assemble(gpu, vertices, storage, instances)?;
+        scene._blas = bottom;
+        Ok(scene)
+    }
 
-            let instance = vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR {
-                    matrix: desc.transform,
+    fn build_blas(gpu: &Gpu, address: u64, count: u32, opaque: bool) -> Result<TriangleBlas> {
+        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: address,
+            })
+            .vertex_stride(16) // AS builder 只读取 xyz，w 由应用定义。
+            .max_vertex(count * 3 - 1)
+            .index_type(vk::IndexType::NONE_KHR);
+        Self::build_triangles(gpu, triangles, count, opaque)
+    }
+
+    fn build_triangles(
+        gpu: &Gpu,
+        triangles: vk::AccelerationStructureGeometryTrianglesDataKHR<'_>,
+        count: u32,
+        opaque: bool,
+    ) -> Result<AccelerationStructure> {
+        let geometry = vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+            .flags(if opaque {
+                vk::GeometryFlagsKHR::OPAQUE
+            } else {
+                vk::GeometryFlagsKHR::empty()
+            })
+            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
+        let blas = build_acceleration_structure(
+            gpu,
+            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            geometry,
+            count,
+            |_| {},
+        )?;
+
+        Ok(blas)
+    }
+
+    pub(crate) fn indexed_quads(
+        gpu: &Gpu,
+        quads: &[[[f32; 3]; 4]],
+        indices: &mut Option<Buffer>,
+        opaque: bool,
+        attributes: &[u8],
+    ) -> Result<QuadTemplate> {
+        let count = u32::try_from(quads.len())
+            .ok()
+            .filter(|n| *n > 0 && *n <= u32::MAX / 4)
+            .ok_or(Error::InvalidInput("invalid quad count"))?;
+        let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        if indices
+            .as_ref()
+            .is_none_or(|buffer| buffer.size < u64::from(count) * 24)
+        {
+            let capacity = count.next_power_of_two().min(u32::MAX / 4);
+            let words: Vec<_> = (0..capacity)
+                .flat_map(|i| [0, 1, 2, 0, 2, 3].map(|v| 4 * i + v))
+                .collect();
+            *indices = Some(Buffer::upload(gpu, bytemuck::cast_slice(&words), usage)?);
+        }
+        let vertices = Buffer::upload(gpu, bytemuck::cast_slice(quads), usage)?;
+        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_stride(12)
+            .max_vertex(count * 4 - 1)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: vertices.address(),
+            })
+            .index_type(vk::IndexType::UINT32)
+            .index_data(vk::DeviceOrHostAddressConstKHR {
+                device_address: indices.as_ref().unwrap().address(),
+            });
+        if attributes.is_empty() {
+            return Err(Error::InvalidInput("empty geometry attributes"));
+        }
+        Ok(QuadTemplate {
+            blas: Self::build_triangles(gpu, triangles, count * 2, opaque)?,
+            attributes: Buffer::upload(
+                gpu,
+                attributes,
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?,
+        })
+    }
+
+    pub(crate) fn upload_blas(
+        gpu: &Gpu,
+        triangles: &[[[f32; 4]; 3]],
+        opaque: bool,
+    ) -> Result<TriangleBlas> {
+        let count = u32::try_from(triangles.len())
+            .ok()
+            .filter(|&n| n > 0 && n <= u32::MAX / 3)
+            .ok_or(Error::InvalidInput("invalid BLAS triangle count"))?;
+        let input = Buffer::upload(
+            gpu,
+            bytemuck::cast_slice(triangles),
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        )?;
+        Self::build_blas(gpu, input.address(), count, opaque)
+    }
+
+    pub(crate) fn from_geometry(
+        gpu: &Gpu,
+        instances: &[(&QuadTemplate, [f32; 12])],
+    ) -> Result<Self> {
+        if instances.len() > 1 << 24 {
+            return Err(Error::InvalidInput("invalid geometry instances"));
+        }
+        let mut addresses: Vec<u64> = instances
+            .iter()
+            .map(|(g, _)| g.attributes.address())
+            .collect();
+        if addresses.is_empty() {
+            addresses.push(0);
+        }
+        let vertices = Buffer::upload(gpu, &[0; 16], vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let storage = Buffer::upload(
+            gpu,
+            bytemuck::cast_slice(&addresses),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        Self::assemble(
+            gpu,
+            vertices,
+            storage,
+            instances.iter().map(|(g, t)| (&g.blas, *t)),
+        )
+    }
+
+    pub(crate) fn prepare_static(
+        gpu: &Gpu,
+        expand: &crate::instances::Expansion,
+        templates: &[&QuadTemplate],
+        placements: &[crate::Translation],
+    ) -> Result<Option<crate::instances::Prefix>> {
+        if placements.is_empty() {
+            return Ok(None);
+        }
+        if placements.len() > 1 << 24
+            || placements
+                .iter()
+                .any(|v| v.template as usize >= templates.len())
+        {
+            return Err(Error::InvalidInput("invalid static placement"));
+        }
+        let table = templates
+            .iter()
+            .map(|g| [g.blas.address(), g.attributes.address()])
+            .collect::<Vec<_>>();
+        let table = address_table(gpu, &table)?;
+        let buffers = expand.prepare(
+            gpu,
+            table.address(),
+            crate::InstanceTransforms {
+                translations: placements,
+                ..Default::default()
+            },
+            0,
+        )?;
+        gpu.immediate(|cmd| expand.record(cmd, &buffers, None))?;
+        Ok(Some(crate::instances::Prefix {
+            instances: buffers.instances,
+            hits: buffers.hits,
+            count: placements.len() as u32,
+        }))
+    }
+    pub(crate) fn translated(
+        gpu: &Gpu,
+        expand: &crate::instances::Expansion,
+        catalog: Option<&TemplateCatalog>,
+        transforms: crate::InstanceTransforms,
+        instance_data: &[u8],
+        prefix: Option<&crate::instances::Prefix>,
+    ) -> Result<Self> {
+        let base = prefix.as_ref().map_or(0, |p| p.count as usize);
+        let slots = catalog.map_or(0, |c| c.geometries.len());
+        if base.saturating_add(transforms.len()) > 1 << 24
+            || transforms
+                .translations
+                .iter()
+                .any(|p| p.template as usize >= slots)
+            || transforms
+                .similarities
+                .iter()
+                .any(|p| p.template as usize >= slots || !p.scale.is_finite() || p.scale <= 0.)
+            || transforms
+                .affines
+                .iter()
+                .any(|p| p.template as usize >= slots)
+        {
+            return Err(Error::InvalidInput("invalid template placement"));
+        }
+        if transforms.len() == 0 {
+            let Some(prefix) = prefix else {
+                return Self::from_geometry(gpu, &[]);
+            };
+            // 静态覆盖可直接作为 TLAS 的输入，命中表随前缀共享。
+            return Ok(Self {
+                tlas: Self::build_tlas(gpu, &prefix.instances, prefix.count, |_| {})?,
+                storage: prefix.hits.raw,
+                _storage: None,
+                geometry_ids: Vec::new(),
+
+                _blas: Vec::new(),
+
+                vertices: Buffer::upload(gpu, &[0; 16], vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            });
+        }
+        let table = &catalog
+            .ok_or(Error::InvalidInput("missing template catalog"))?
+            .table;
+        let buffers = expand.prepare(gpu, table.address(), transforms, base as u32)?;
+        Ok(Self {
+            tlas: Self::build_tlas(
+                gpu,
+                &buffers.instances,
+                (base + transforms.len()) as u32,
+                |cmd| expand.record(cmd, &buffers, prefix),
+            )?,
+
+            _blas: Vec::new(),
+
+            storage: buffers.hits.raw,
+            _storage: Some(buffers.hits),
+            geometry_ids: Vec::new(),
+            vertices: Buffer::upload(
+                gpu,
+                if instance_data.is_empty() {
+                    &[0; 16]
+                } else {
+                    instance_data
                 },
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?,
+        })
+    }
+    fn build_tlas(
+        gpu: &Gpu,
+        instance_buffer: &Buffer,
+        count: u32,
+        before: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<AccelerationStructure> {
+        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+            .array_of_pointers(false)
+            .data(vk::DeviceOrHostAddressConstKHR {
+                device_address: instance_buffer.address(),
+            });
+        let geometry = vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
+        build_acceleration_structure(
+            gpu,
+            vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+            geometry,
+            count,
+            before,
+        )
+    }
+    fn assemble<'a>(
+        gpu: &Gpu,
+        vertices: Buffer,
+        storage: Buffer,
+        instances: impl ExactSizeIterator<Item = (&'a TriangleBlas, [f32; 12])>,
+    ) -> Result<Self> {
+        let mut records = Vec::with_capacity(instances.len());
+        for (index, (blas, transform)) in instances.enumerate() {
+            let instance = vk::AccelerationStructureInstanceKHR {
+                transform: vk::TransformMatrixKHR { matrix: transform },
                 instance_custom_index_and_mask: vk::Packed24_8::new(index as u32, 0xFF),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
@@ -189,7 +510,6 @@ impl RtScene {
                 },
             };
             records.push(instance);
-            bottom.push(blas);
         }
         // Vulkan 定义该结构为紧密布局的 64 字节，所有字段已初始化。
         let instance_bytes = unsafe {
@@ -209,31 +529,21 @@ impl RtScene {
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
         )?;
-        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
-            .array_of_pointers(false)
-            .data(vk::DeviceOrHostAddressConstKHR {
-                device_address: instance_buffer.address(),
-            });
-        let geometry = vk::AccelerationStructureGeometryKHR::default()
-            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
-            .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
-        let tlas = build_acceleration_structure(
-            gpu,
-            vk::AccelerationStructureTypeKHR::TOP_LEVEL,
-            geometry,
-            records.len() as u32,
-        )?;
+        let tlas = Self::build_tlas(gpu, &instance_buffer, records.len() as u32, |_| {})?;
         Ok(Self {
             tlas,
-            _blas: bottom,
+            _blas: Vec::new(),
+
             vertices,
-            storage,
+            storage: storage.raw,
+            _storage: Some(storage),
+            geometry_ids: Vec::new(),
         })
     }
 }
 
 pub struct RtPipeline {
-    gpu: Rc<Gpu>,
+    device: ash::Device,
     pub raw: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
@@ -249,7 +559,7 @@ pub struct RtPipeline {
 impl RtPipeline {
     /// 为光线追踪入口创建管线和着色器绑定表，可按需启用显示转换。
     pub fn new(
-        gpu: &Rc<Gpu>,
+        gpu: &Gpu,
         program: &RayProgram<'_>,
         any_hit: Option<&[u8]>,
         display_program: Option<crate::DisplayProgram<'_>>,
@@ -263,6 +573,8 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::STORAGE_BUFFER,
                 vk::DescriptorType::UNIFORM_BUFFER,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                vk::DescriptorType::SAMPLED_IMAGE,
                 vk::DescriptorType::SAMPLED_IMAGE,
             ];
             let bindings: Vec<_> = types
@@ -278,7 +590,7 @@ impl RtPipeline {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                             }
-                            4 | 6 if any_hit.is_some() => {
+                            3 | 4 | 6 | 7 | 8 if any_hit.is_some() => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
                             2 => vk::ShaderStageFlags::COMPUTE,
@@ -308,7 +620,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
-                    descriptor_count: 1,
+                    descriptor_count: 3,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],
@@ -433,7 +745,7 @@ impl RtPipeline {
             let handle_size = p.shader_group_handle_size as u64;
             let stride = align_up(handle_size, p.shader_group_handle_alignment as u64);
             let spacing = align_up(stride, p.shader_group_base_alignment as u64);
-            let sbt = Buffer::new(
+            let mut sbt = Buffer::new(
                 gpu,
                 spacing * 4,
                 vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR
@@ -491,7 +803,7 @@ impl RtPipeline {
                 vk::Pipeline::null()
             };
             Ok(Self {
-                gpu: gpu.clone(),
+                device: gpu.device.clone(),
                 raw: scopeguard::ScopeGuard::into_inner(raw),
                 display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
@@ -508,7 +820,7 @@ impl RtPipeline {
 
     /// 更新场景、帧图像和应用缓冲区的描述符绑定。
     pub fn bind_resources(
-        &self,
+        &mut self,
         scene: &RtScene,
         params: &Buffer,
         hdr: vk::ImageView,
@@ -526,11 +838,11 @@ impl RtPipeline {
                     .image_view(display.unwrap_or_default())
                     .image_layout(vk::ImageLayout::GENERAL)],
             ];
-            let buffers = [&scene.vertices, &scene.storage, params].map(|b| {
+            let buffers = [scene.vertices.raw, scene.storage, params.raw].map(|buffer| {
                 [vk::DescriptorBufferInfo::default()
-                    .buffer(b.raw)
+                    .buffer(buffer)
                     .offset(0)
-                    .range(b.size)]
+                    .range(vk::WHOLE_SIZE)]
             });
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -560,9 +872,9 @@ impl RtPipeline {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&buffers[2]),
             ];
-            self.gpu.device.update_descriptor_sets(&writes, &[]);
+            self.device.update_descriptor_sets(&writes, &[]);
             if display.is_some() {
-                self.gpu.device.update_descriptor_sets(
+                self.device.update_descriptor_sets(
                     &[vk::WriteDescriptorSet::default()
                         .dst_set(self.set)
                         .dst_binding(2)
@@ -578,14 +890,12 @@ impl RtPipeline {
 impl Drop for RtPipeline {
     fn drop(&mut self) {
         unsafe {
-            self.gpu.device.destroy_pipeline(self.display, None);
-            self.gpu.device.destroy_pipeline(self.raw, None);
-            self.gpu.device.destroy_pipeline_layout(self.layout, None);
-            self.gpu
-                .device
+            self.device.destroy_pipeline(self.display, None);
+            self.device.destroy_pipeline(self.raw, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.gpu
-                .device
+            self.device
                 .destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }

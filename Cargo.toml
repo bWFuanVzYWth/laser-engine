@@ -23,6 +23,7 @@ pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [dependencies]
+chunk_manager = { path = "crates/chunk_manager" }
 color = { path = "crates/color" }
 drt = { path = "crates/drt" }
 brdf = { path = "crates/brdf" }

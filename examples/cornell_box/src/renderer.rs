@@ -2,10 +2,7 @@ use crate::{Options, Result, RgbParameters};
 use cornell_box_scene as scene;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
-use std::{
-    path::Path,
-    sync::{Arc, atomic::Ordering},
-};
+use std::path::Path;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -30,11 +27,7 @@ pub(super) struct Renderer {
 }
 impl Renderer {
     /// 按示例材质和着色器创建 Cornell 场景及渲染后端。
-    pub fn new(
-        options: &Options,
-        window: Option<Arc<Window>>,
-        size: PhysicalSize<u32>,
-    ) -> Result<Self> {
+    pub fn new(options: &Options, window: Option<Window>, size: PhysicalSize<u32>) -> Result<Self> {
         let capture_display = options
             .output
             .as_deref()
@@ -135,7 +128,7 @@ impl Renderer {
         }
     }
     /// 检查并报告线性 HDR 结果，可按路径扩展名保存截图。
-    pub fn finish(&self, path: Option<&Path>) -> Result<()> {
+    pub fn finish(&mut self, path: Option<&Path>) -> Result<()> {
         let (width, height) = self.backend.extent();
         let hdr = laser_capture::Image::from_rgba32f(width, height, &self.backend.read_hdr()?)?;
         let mut sum = 0.0;
@@ -152,9 +145,8 @@ impl Renderer {
             return Err("HDR image is black".into());
         }
         println!(
-            "{} spp, linear HDR mean={mean:.6}, max={peak:.4}, validation errors={}",
-            self.samples.get(),
-            laser_vulkan::VALIDATION_ERRORS.load(Ordering::Relaxed)
+            "{} spp, linear HDR mean={mean:.6}, max={peak:.4}",
+            self.samples.get()
         );
         if let Some(path) = path {
             if laser_capture::extension_is(path, "png") {

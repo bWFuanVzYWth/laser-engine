@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+self_cell = "1"
 wgpu = { workspace = true, features = ["spirv"] }
 winit.workspace = true
 thiserror.workspace = true

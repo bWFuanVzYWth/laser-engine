@@ -5,12 +5,13 @@ mod borrowed;
 mod dispatch;
 mod error;
 mod gpu;
+mod instances;
+pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 mod raytracing;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
 pub use dispatch::{FrameStatus, RayDispatch};
 pub use error::{Error, Result};
-pub use gpu::VALIDATION_ERRORS;
 
 /// 在 HDR 图像与 RGBA8 图像间执行的二维计算着色器（绑定 1 和 2）。
 #[derive(Clone, Copy)]
@@ -55,3 +56,5 @@ pub struct BorrowedDevice {
     pub queue: u64,
     pub family: u32,
 }
+
+pub use dispatch::{RayGeometry, TemplateBuilder};

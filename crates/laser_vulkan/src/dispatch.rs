@@ -8,13 +8,13 @@ use crate::{
     raytracing::{RtPipeline, RtScene},
 };
 use ash::{vk, vk::Handle};
-use std::{rc::Rc, sync::Arc};
+
 use winit::{dpi::PhysicalSize, window::Window};
 
 #[derive(Clone, Copy)]
 struct HostImages {
     color: vk::Image,
-    atlas: vk::ImageView,
+    atlases: [vk::ImageView; 3],
     depth_clear: Option<(vk::Image, f32)>,
 }
 
@@ -25,7 +25,7 @@ struct Film {
 }
 
 impl Film {
-    fn new(gpu: &Rc<Gpu>, extent: vk::Extent2D, use_display: bool) -> Result<Self> {
+    fn new(gpu: &Gpu, extent: vk::Extent2D, use_display: bool) -> Result<Self> {
         let hdr = Image::new(
             gpu,
             extent,
@@ -70,7 +70,8 @@ impl Film {
 }
 
 struct Swapchain {
-    gpu: Rc<Gpu>,
+    device: ash::Device,
+    swapchain_api: ash::khr::swapchain::Device,
     raw: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     // 每个 swapchain image 一个呈现信号量；重新 acquire 该 image 后才复用。
@@ -79,7 +80,7 @@ struct Swapchain {
 }
 
 impl Swapchain {
-    fn new(gpu: &Rc<Gpu>, size: PhysicalSize<u32>) -> Result<Self> {
+    fn new(gpu: &Gpu, size: PhysicalSize<u32>) -> Result<Self> {
         unsafe {
             let caps = gpu
                 .surface_api
@@ -154,7 +155,8 @@ impl Swapchain {
                 None,
             )?;
             let mut swapchain = Self {
-                gpu: gpu.clone(),
+                device: gpu.device.clone(),
+                swapchain_api: gpu.swapchain_api.clone(),
                 raw,
                 images: Vec::new(),
                 finished: Vec::new(),
@@ -176,15 +178,15 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         unsafe {
             for &semaphore in &self.finished {
-                self.gpu.device.destroy_semaphore(semaphore, None);
+                self.device.destroy_semaphore(semaphore, None);
             }
-            self.gpu.swapchain_api.destroy_swapchain(self.raw, None);
+            self.swapchain_api.destroy_swapchain(self.raw, None);
         }
     }
 }
 
 fn create_render_targets(
-    gpu: &Rc<Gpu>,
+    gpu: &Gpu,
     size: PhysicalSize<u32>,
     windowed: bool,
     use_display: bool,
@@ -208,11 +210,85 @@ pub enum FrameStatus {
     TargetsRecreated,
 }
 
+/// 当前会话内单调分配的几何编号。关闭会话时调用方须丢弃全部编号，重开后从头分配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RayGeometry(u64);
+
+impl RayGeometry {
+    fn issue(&mut self) -> Result<Self> {
+        self.0 = self
+            .0
+            .checked_add(1)
+            .ok_or(Error::InvalidInput("geometry identifiers exhausted"))?;
+        Ok(*self)
+    }
+}
+/// 独占候选模板和皮肤，成功安装前旧目录仍然有效。
+pub struct TemplateBuilder<'a> {
+    dispatch: &'a mut RayDispatch,
+    geometry: Vec<crate::raytracing::QuadTemplate>,
+    skins: Vec<Buffer>,
+}
+impl TemplateBuilder<'_> {
+    /// 下一个模板的槽号，与安装后的地址表顺序一致。
+    pub fn next_slot(&self) -> Result<u32> {
+        self.geometry
+            .len()
+            .try_into()
+            .map_err(|_| Error::InvalidInput("too many templates"))
+    }
+    /// 同步构建部件 BLAS，返回本代固定槽号。
+    pub fn build_template(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+    ) -> Result<u32> {
+        let slot = self
+            .geometry
+            .len()
+            .try_into()
+            .map_err(|_| Error::InvalidInput("too many templates"))?;
+        self.geometry.push(RtScene::indexed_quads(
+            &self.dispatch.gpu,
+            positions,
+            &mut self.dispatch.quad_indices,
+            self.dispatch.opaque,
+            attributes,
+        )?);
+        Ok(slot)
+    }
+    /// 上传代内只读数据；返回的设备地址有效至模板换代或会话关闭。
+    pub fn upload_shader_data(&mut self, bytes: &[u8]) -> Result<u64> {
+        if bytes.is_empty() {
+            return Err(Error::InvalidInput("empty shader data"));
+        }
+        let data = Buffer::upload(
+            &self.dispatch.gpu,
+            bytes,
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        let address = data.address();
+        self.skins.push(data);
+        Ok(address)
+    }
+    /// 在途工作结束且旧 TLAS 已撤下后替换目录。失败时保留旧代。
+    pub fn install(self) -> Result<()> {
+        let next =
+            crate::raytracing::TemplateCatalog::new(&self.dispatch.gpu, self.geometry, self.skins)?;
+        self.dispatch.replace_dynamic(Default::default(), &[])?;
+        self.dispatch.templates = Some(next);
+        Ok(())
+    }
+}
 /// 管理光追与可选的图像转换、呈现和回读所需的 Vulkan 资源。
+/// 应用一次只持有一个活动会话，须先释放旧会话及其几何编号再创建新会话。
 pub struct RayDispatch {
-    gpu: Rc<Gpu>,
-    window: Option<Arc<Window>>,
+    quad_indices: Option<Buffer>,
+    expansion: Option<crate::instances::Expansion>,
+
     scene: RtScene,
+    // 场景先析构，随后才释放被 TLAS 引用的模板。
+    templates: Option<crate::raytracing::TemplateCatalog>,
     pipeline: RtPipeline,
     params: Buffer,
     film: Film,
@@ -223,12 +299,33 @@ pub struct RayDispatch {
     display_group: Option<[std::num::NonZeroU32; 2]>,
     opaque: bool,
     minimized: bool,
+    prefix: Option<crate::instances::Prefix>,
+    prefix_ids: Vec<RayGeometry>,
+    last_geometry: RayGeometry,
+    geometries: std::collections::HashMap<RayGeometry, crate::raytracing::QuadTemplate>,
+    // 所有 Vulkan 子对象均先于唯一设备所有者析构。
+    gpu: Gpu,
 }
 
 impl RayDispatch {
+    /// 释放全部会话资源，再汇总验证回调收到的错误，包含设备销毁阶段。
+    pub fn close(mut self) -> Result<()> {
+        let errors = self.gpu.validation_events.take();
+        drop(self);
+        let count = errors.map_or(0, |events| events.into_iter().count());
+        if count != 0 {
+            return Err(Error::Validation(count));
+        }
+        Ok(())
+    }
+
+    /// 借用该呈现会话独占的窗口。
+    pub fn window(&self) -> Option<&Window> {
+        self.gpu.window.as_ref()
+    }
     /// 初始化渐进式光线追踪，传入窗口时启用交换链呈现。
     pub fn new(
-        window: Option<Arc<Window>>,
+        window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
         scene_data: TriangleScene<'_>,
@@ -257,7 +354,7 @@ impl RayDispatch {
 
     /// 按传入顺序建立实例，每个实例拥有独立 BLAS，可选 any-hit 处理覆盖率。
     pub fn new_instanced(
-        window: Option<Arc<Window>>,
+        window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
         scene_data: TriangleScene<'_>,
@@ -268,13 +365,12 @@ impl RayDispatch {
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
         let gpu = Gpu::new(
-            window.clone(),
+            window,
             validate,
             program.debug_info || display_program.is_some_and(|shader| shader.debug_info),
         )?;
         Self::with_gpu(
             gpu,
-            window,
             size,
             scene_data,
             instances,
@@ -301,7 +397,6 @@ impl RayDispatch {
         let gpu = unsafe { Gpu::borrow(host) }?;
         Self::with_gpu(
             gpu,
-            None,
             size,
             scene_data,
             instances,
@@ -313,8 +408,7 @@ impl RayDispatch {
     }
 
     fn with_gpu(
-        gpu: Rc<Gpu>,
-        window: Option<Arc<Window>>,
+        gpu: Gpu,
         size: PhysicalSize<u32>,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
@@ -330,14 +424,14 @@ impl RayDispatch {
             return Err(Error::InvalidInput("empty uniform block"));
         }
         let use_display = display_program.is_some();
-        if window.is_some() && !use_display {
+        if gpu.window.is_some() && !use_display {
             return Err(Error::InvalidInput(
                 "window presentation requires a display shader",
             ));
         }
         let mut display_features =
             vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
-        if window.is_some() {
+        if gpu.window.is_some() {
             display_features |= vk::FormatFeatureFlags::BLIT_SRC;
         }
         for (format, required) in [
@@ -366,8 +460,9 @@ impl RayDispatch {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             true,
         )?;
-        let (film, swapchain) = create_render_targets(&gpu, size, window.is_some(), use_display)?;
-        let pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
+        let (film, swapchain) =
+            create_render_targets(&gpu, size, gpu.window.is_some(), use_display)?;
+        let mut pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
         pipeline.bind_resources(
             &scene,
             &params,
@@ -375,8 +470,14 @@ impl RayDispatch {
             film.display.as_ref().map(|d| d.view),
         );
         let mut renderer = Self {
+            quad_indices: None,
+            expansion: None,
+            templates: None,
+            prefix: None,
+            prefix_ids: Vec::new(),
+            last_geometry: RayGeometry(0),
+            geometries: Default::default(),
             gpu,
-            window,
             scene,
             pipeline,
             params,
@@ -413,6 +514,159 @@ impl RayDispatch {
     ) -> Result<()> {
         self.wait_for_frame()?;
         let scene = RtScene::new(&self.gpu, data, instances, self.opaque)?;
+        self.bind_scene(scene);
+        self.prefix = None;
+        self.prefix_ids.clear();
+        Ok(())
+    }
+
+    /// 上传局部三角形构建 BLAS，并保存着色器通过设备地址读取的属性缓冲。
+    pub fn build_geometry(
+        &mut self,
+        triangles: &[[[f32; 4]; 3]],
+        attributes: &[u8],
+    ) -> Result<crate::RayGeometry> {
+        let geometry =
+            crate::raytracing::QuadTemplate::new(&self.gpu, triangles, attributes, self.opaque)?;
+        self.store_geometry(geometry)
+    }
+
+    /// 四个局部 xyz 顶点定义一个 quad，设备共用 012、023 索引前缀。
+    /// 图元号右移一位得到本批 quad 槽；同步构建完成后即可回收输入顶点。
+    pub fn build_quads(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+    ) -> Result<crate::RayGeometry> {
+        self.build_quads_with_opacity(positions, attributes, self.opaque)
+    }
+    /// 所有图元均无需 any-hit 时以 OPAQUE 构建一个 BLAS，让遍历直接接受交点。
+    pub fn build_quads_with_opacity(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        opaque: bool,
+    ) -> Result<crate::RayGeometry> {
+        let geom = RtScene::indexed_quads(
+            &self.gpu,
+            positions,
+            &mut self.quad_indices,
+            opaque,
+            attributes,
+        )?;
+        self.store_geometry(geom)
+    }
+
+    fn store_geometry(&mut self, geometry: crate::raytracing::QuadTemplate) -> Result<RayGeometry> {
+        let id = self.last_geometry.issue()?;
+        self.geometries.insert(id, geometry);
+        Ok(id)
+    }
+    /// 释放已撤下的几何。本会话中已释放或仍由当前场景引用的标识返回错误。
+    pub fn release_geometry(&mut self, id: RayGeometry) -> Result<()> {
+        if self.prefix_ids.contains(&id) || self.scene.geometry_ids.contains(&id) {
+            return Err(Error::InvalidInput("geometry still published"));
+        }
+        self.geometries
+            .remove(&id)
+            .ok_or(Error::InvalidInput("unknown geometry"))?;
+        Ok(())
+    }
+    /// 撤下静态覆盖并释放本会话持有的所有区块几何，用于世界或配置重置。
+    pub fn clear_geometry(&mut self) -> Result<()> {
+        self.replace_instances(&[])?;
+        self.geometries.clear();
+        Ok(())
+    }
+    /// 在设备端展开平移实例并发布 TLAS。每个模板只需保活一份 BLAS 与属性，无 GPU 回读。
+    pub fn replace_translations(
+        &mut self,
+        templates: &[&crate::RayGeometry],
+        placements: &[crate::Translation],
+    ) -> Result<()> {
+        self.wait_for_frame()?;
+        if self.expansion.is_none() {
+            self.expansion = Some(crate::instances::Expansion::new(&self.gpu)?);
+        }
+        let expand = self.expansion.as_ref().unwrap();
+        let geometries = templates
+            .iter()
+            .map(|id| {
+                self.geometries
+                    .get(id)
+                    .ok_or(Error::InvalidInput("unknown geometry"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let prefix = RtScene::prepare_static(&self.gpu, expand, &geometries, placements)?;
+        let scene = RtScene::translated(
+            &self.gpu,
+            expand,
+            None,
+            Default::default(),
+            &[],
+            prefix.as_ref(),
+        )?;
+        self.bind_scene(scene);
+        self.prefix = prefix;
+        self.prefix_ids = templates.iter().map(|id| **id).collect();
+        Ok(())
+    }
+
+    /// 显式构建新模板代。构建器借用会话，放弃构建会释放候选资源。
+    pub fn begin_templates(&mut self) -> TemplateBuilder<'_> {
+        TemplateBuilder {
+            dispatch: self,
+            geometry: Vec::new(),
+            skins: Vec::new(),
+        }
+    }
+    /// 静态平移流之后追加动态姿态，GPU 实例顺序与三段变换的顺序一致。
+    /// binding 3 为本次发布的应用数据。构建失败保留上一套 TLAS 和绑定。
+    pub fn replace_dynamic(
+        &mut self,
+        transforms: crate::InstanceTransforms,
+        instance_data: &[u8],
+    ) -> Result<()> {
+        self.wait_for_frame()?;
+        if self.expansion.is_none() {
+            self.expansion = Some(crate::instances::Expansion::new(&self.gpu)?);
+        }
+        let scene = RtScene::translated(
+            &self.gpu,
+            self.expansion.as_ref().unwrap(),
+            self.templates.as_ref(),
+            transforms,
+            instance_data,
+            self.prefix.as_ref(),
+        )?;
+        self.bind_scene(scene);
+        Ok(())
+    }
+
+    /// 从当前会话的几何重建 TLAS。绑定 4 为按实例顺序排列的 64 位属性地址表。
+    pub fn replace_instances(
+        &mut self,
+        instances: &[(&crate::RayGeometry, [f32; 12])],
+    ) -> Result<()> {
+        self.wait_for_frame()?;
+        let geometry = instances
+            .iter()
+            .map(|(id, t)| {
+                self.geometries
+                    .get(id)
+                    .map(|g| (g, *t))
+                    .ok_or(Error::InvalidInput("unknown geometry"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut scene = RtScene::from_geometry(&self.gpu, &geometry)?;
+        scene.geometry_ids = instances.iter().map(|(id, _)| **id).collect();
+        self.bind_scene(scene);
+        self.prefix = None;
+        self.prefix_ids.clear();
+        Ok(())
+    }
+
+    fn bind_scene(&mut self, scene: RtScene) {
         self.pipeline.bind_resources(
             &scene,
             &self.params,
@@ -420,7 +674,6 @@ impl RayDispatch {
             self.film.display.as_ref().map(|d| d.view),
         );
         self.scene = scene;
-        Ok(())
     }
 
     /// 返回渲染器是否因窗口尺寸为零而暂停绘制。
@@ -452,7 +705,7 @@ impl RayDispatch {
         (self.film, self.swapchain) = create_render_targets(
             &self.gpu,
             size,
-            self.window.is_some(),
+            self.gpu.window.is_some(),
             self.film.display.is_some(),
         )?;
         self.pipeline.bind_resources(
@@ -493,17 +746,30 @@ impl RayDispatch {
         atlas_view: u64,
         depth: Option<(u64, f32)>,
     ) -> Result<FrameStatus> {
+        unsafe { self.submit_to_atlases(uniforms, target, [atlas_view; 3], depth) }
+    }
+
+    /// 以 binding 6、7、8 借用三个宿主图集。
+    /// # Safety
+    /// 每个图集及附件须满足 [`Self::submit_to_image_with_depth`] 的布局和同步契约。
+    pub unsafe fn submit_to_atlases(
+        &mut self,
+        uniforms: &[u8],
+        target: u64,
+        atlases: [u64; 3],
+        depth: Option<(u64, f32)>,
+    ) -> Result<FrameStatus> {
         if depth.is_some_and(|(image, value)| image == 0 || !(0.0..=1.0).contains(&value)) {
             return Err(Error::InvalidInput("invalid host depth clear"));
         }
-        if target == 0 || atlas_view == 0 || self.display_group.is_none() {
+        if target == 0 || atlases.contains(&0) || self.display_group.is_none() {
             return Err(Error::InvalidInput("missing host images"));
         }
         self.submit_frame(
             uniforms,
             Some(HostImages {
                 color: vk::Image::from_raw(target),
-                atlas: vk::ImageView::from_raw(atlas_view),
+                atlases: atlases.map(vk::ImageView::from_raw),
                 depth_clear: depth.map(|(image, value)| (vk::Image::from_raw(image), value)),
             }),
         )
@@ -522,17 +788,19 @@ impl RayDispatch {
             }
             self.params.write(uniforms)?;
             if let Some(images) = host {
-                let images = [vk::DescriptorImageInfo::default()
-                    .image_view(images.atlas)
-                    .image_layout(vk::ImageLayout::GENERAL)];
-                self.gpu.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
+                let infos = images.atlases.map(|view| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                });
+                let writes: [_; 3] = std::array::from_fn(|i| {
+                    vk::WriteDescriptorSet::default()
                         .dst_set(self.pipeline.set)
-                        .dst_binding(6)
+                        .dst_binding(6 + i as u32)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&images)],
-                    &[],
-                );
+                        .image_info(std::slice::from_ref(&infos[i]))
+                });
+                self.gpu.device.update_descriptor_sets(&writes, &[]);
             }
             let mut recreate = false;
             let image_index = if let Some(swapchain) = &self.swapchain {
@@ -548,7 +816,8 @@ impl RayDispatch {
                     }
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                         self.resize(
-                            self.window
+                            self.gpu
+                                .window
                                 .as_ref()
                                 .ok_or(Error::MissingWindow)?
                                 .inner_size(),
@@ -845,7 +1114,8 @@ impl RayDispatch {
                 .queue_submit(gpu.queue, &[submission], self.fence)?;
 
             if let Some((swapchain, index)) = image_index {
-                self.window
+                self.gpu
+                    .window
                     .as_ref()
                     .ok_or(Error::MissingWindow)?
                     .pre_present_notify();
@@ -865,7 +1135,8 @@ impl RayDispatch {
             }
             if recreate {
                 self.resize(
-                    self.window
+                    self.gpu
+                        .window
                         .as_ref()
                         .ok_or(Error::MissingWindow)?
                         .inner_size(),
@@ -1009,12 +1280,12 @@ impl RayDispatch {
     }
 
     /// 按 RGBA32F 格式读回线性 HDR 图像。
-    pub fn read_hdr(&self) -> Result<Vec<u8>> {
+    pub fn read_hdr(&mut self) -> Result<Vec<u8>> {
         self.read_image(&self.film.hdr, 16)
     }
 
     /// 按 RGBA8 格式读回显示转换后的图像。
-    pub fn read_display(&self) -> Result<Vec<u8>> {
+    pub fn read_display(&mut self) -> Result<Vec<u8>> {
         let image = self
             .film
             .display
@@ -1038,6 +1309,20 @@ impl Drop for RayDispatch {
                 .device
                 .free_command_buffers(self.gpu.pool, &[self.command]);
         }
-        // 所有资源都持有 Rc<Gpu>，最后一个子资源释放后才 destroy device。
+    }
+}
+
+#[cfg(test)]
+mod geometry_id_tests {
+    use super::RayGeometry;
+
+    #[test]
+    fn geometry_ids_increase_and_never_wrap() {
+        let mut last = RayGeometry(0);
+        assert_eq!(last.issue().unwrap(), RayGeometry(1));
+        assert_eq!(last.issue().unwrap(), RayGeometry(2));
+        last = RayGeometry(u64::MAX);
+        assert!(last.issue().is_err());
+        assert_eq!(last, RayGeometry(u64::MAX));
     }
 }

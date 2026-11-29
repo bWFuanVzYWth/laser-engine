@@ -1,7 +1,6 @@
 mod renderer;
 
 use clap::Parser;
-use laser_vulkan::Error;
 use laser_window::winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
@@ -13,7 +12,6 @@ use laser_window::winit::{
 use renderer::Renderer;
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -58,11 +56,9 @@ enum State {
     WaitingForResume,
     Running {
         renderer: Box<Renderer>,
-        window: Arc<Window>,
         rendered_frames: u64,
         last_title: Instant,
     },
-    Exited,
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -72,7 +68,7 @@ struct App {
 }
 
 impl Options {
-    fn finish(&self, renderer: &Renderer) -> Result<()> {
+    fn finish(&self, renderer: &mut Renderer) -> Result<()> {
         if renderer.samples.get() == 0 {
             return Ok(());
         }
@@ -89,21 +85,20 @@ impl App {
                 .with_title("光谱 Cornell Box | R: reset")
                 .with_inner_size(PhysicalSize::new(self.options.width, self.options.height)),
         )?;
-        let renderer = Renderer::new(&self.options, Some(window.clone()), window.inner_size())?;
+        let size = window.inner_size();
         window.request_redraw();
+        let renderer = Renderer::new(&self.options, Some(window), size)?;
         Ok(State::Running {
             renderer: Box::new(renderer),
-            window,
             rendered_frames: 0,
             last_title: Instant::now(),
         })
     }
 
     fn exit(&mut self, event_loop: &ActiveEventLoop, result: Result<()>) {
-        self.state = match result {
-            Ok(()) => State::Exited,
-            Err(error) => State::Failed(error),
-        };
+        if let Err(error) = result {
+            self.state = State::Failed(error);
+        }
         event_loop.exit();
     }
 }
@@ -122,14 +117,13 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let State::Running {
             renderer,
-            window,
             rendered_frames,
             last_title,
         } = &mut self.state
         else {
             return;
         };
-        if window.id() != id {
+        if renderer.backend.window().unwrap().id() != id {
             return;
         }
         let result = match event {
@@ -156,7 +150,7 @@ impl ApplicationHandler for App {
                     *rendered_frames += 1;
                 }
                 if last_title.elapsed().as_millis() >= 250 {
-                    window.set_title(&format!(
+                    renderer.backend.window().unwrap().set_title(&format!(
                         "光谱 Cornell Box | {} spp | R: reset",
                         renderer.samples.get()
                     ));
@@ -175,7 +169,7 @@ impl ApplicationHandler for App {
             return;
         }
         if !renderer.backend.is_minimized() {
-            window.request_redraw();
+            renderer.backend.window().unwrap().request_redraw();
         }
     }
 }
@@ -230,20 +224,19 @@ fn main() -> Result<()> {
                 renderer.render()?;
             }
         }
-        options.finish(&renderer)?;
+        options.finish(&mut renderer)?;
+        renderer.backend.close()?;
     } else {
         let mut app = App {
             options,
             state: State::WaitingForResume,
         };
         laser_window::run(&mut app)?;
-        if let State::Failed(error) = app.state {
-            return Err(error);
+        match app.state {
+            State::Running { renderer, .. } => renderer.backend.close()?,
+            State::Failed(error) => return Err(error),
+            State::WaitingForResume => {}
         }
-    }
-    let errors = laser_vulkan::VALIDATION_ERRORS.load(Ordering::Relaxed);
-    if errors != 0 {
-        return Err(Error::Validation(errors).into());
     }
     Ok(())
 }

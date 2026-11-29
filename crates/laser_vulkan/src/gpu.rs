@@ -5,26 +5,19 @@
 use crate::Result;
 use crate::error::Error;
 use ash::{khr, vk, vk::Handle};
-use std::{
-    ffi::CStr,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{ffi::CStr, sync::mpsc};
 use winit::window::Window;
-
-pub static VALIDATION_ERRORS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
-    _user: *mut std::ffi::c_void,
+    user: *mut std::ffi::c_void,
 ) -> vk::Bool32 {
     if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
-        VALIDATION_ERRORS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: messenger 独占持有发送端的固定堆地址，注销回调后才释放。
+        let events = unsafe { &*user.cast::<mpsc::Sender<()>>() };
+        let _ = events.send(());
     }
     if !data.is_null() && !(*data).p_message.is_null() {
         eprintln!(
@@ -35,9 +28,16 @@ unsafe extern "system" fn debug_callback(
     vk::FALSE
 }
 
+struct DebugMessenger {
+    api: ash::ext::debug_utils::Instance,
+    handle: vk::DebugUtilsMessengerEXT,
+    _events: Box<mpsc::Sender<()>>,
+}
+
 pub struct Gpu {
     // 这些 owner 最后自动析构。绝不手动 destroy wgpu 借出的 instance/surface。
     _surface_owner: Option<wgpu::Surface<'static>>,
+    pub(crate) window: Option<Window>,
     _instance_owner: Option<wgpu::Instance>,
     _loader: Option<ash::Entry>,
     pub instance: ash::Instance,
@@ -54,16 +54,13 @@ pub struct Gpu {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub scratch_alignment: u64,
-    debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    debug: Option<DebugMessenger>,
+    pub(crate) validation_events: Option<mpsc::Receiver<()>>,
 }
 
 impl Gpu {
     /// 选择支持光线追踪的设备，可按窗口启用呈现并按需启用验证层。
-    pub fn new(
-        window: Option<Arc<Window>>,
-        validate: bool,
-        shader_debug_info: bool,
-    ) -> Result<Rc<Self>> {
+    pub fn new(window: Option<Window>, validate: bool, shader_debug_info: bool) -> Result<Self> {
         // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
         unsafe {
             let owner = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -92,7 +89,15 @@ impl Gpu {
             }
             let instance = shared.raw_instance().clone();
             let surface_api = khr::surface::Instance::new(shared.entry(), &instance);
-            let surface_owner = window.map(|w| owner.create_surface(w)).transpose()?;
+            // SAFETY: Gpu 独占窗口；surface 先于 window 析构，且不向外转移。
+            let surface_owner = window
+                .as_ref()
+                .map(|w| -> crate::Result<_> {
+                    let target = wgpu::SurfaceTargetUnsafe::from_display_and_window(w, w)
+                        .map_err(|_| Error::InvalidInput("missing window handle"))?;
+                    Ok(owner.create_surface_unsafe(target)?)
+                })
+                .transpose()?;
             let surface = if let Some(s) = &surface_owner {
                 s.as_hal::<wgpu::hal::api::Vulkan>()
                     .and_then(|s| s.raw_native_handle())
@@ -229,6 +234,7 @@ impl Gpu {
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
                 _surface_owner: surface_owner,
+                window,
                 _instance_owner: Some(owner),
                 _loader: None,
                 instance,
@@ -244,6 +250,7 @@ impl Gpu {
                 scratch_alignment: as_properties.min_acceleration_structure_scratch_offset_alignment
                     as u64,
                 debug: None,
+                validation_events: None,
             };
             // 先让设备归 Gpu 所有，后续创建失败时由同一条析构路径回收。
             gpu.pool = gpu.device.create_command_pool(
@@ -253,6 +260,8 @@ impl Gpu {
                 None,
             )?;
             if let Some(api) = debug_api {
+                let (events, receiver) = mpsc::channel::<()>();
+                let events = Box::new(events);
                 let messenger = api.create_debug_utils_messenger(
                     &vk::DebugUtilsMessengerCreateInfoEXT::default()
                         .message_severity(
@@ -264,16 +273,22 @@ impl Gpu {
                                 | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
                                 | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
                         )
+                        .user_data(std::ptr::from_ref(&*events).cast_mut().cast())
                         .pfn_user_callback(Some(debug_callback)),
                     None,
                 )?;
-                gpu.debug = Some((api, messenger));
+                gpu.debug = Some(DebugMessenger {
+                    api,
+                    handle: messenger,
+                    _events: events,
+                });
+                gpu.validation_events = Some(receiver);
             }
-            Ok(Rc::new(gpu))
+            Ok(gpu)
         }
     }
 
-    pub(crate) unsafe fn borrow(host: crate::BorrowedDevice) -> Result<Rc<Self>> {
+    pub(crate) unsafe fn borrow(host: crate::BorrowedDevice) -> Result<Self> {
         let entry = ash::Entry::load().map_err(|_| Error::InvalidInput("missing Vulkan loader"))?;
         let instance =
             ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(host.instance));
@@ -294,7 +309,7 @@ impl Gpu {
                 .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
             None,
         )?;
-        Ok(Rc::new(Self {
+        Ok(Self {
             rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
             accel: khr::acceleration_structure::Device::new(&instance, &device),
             swapchain_api: khr::swapchain::Device::new(&instance, &device),
@@ -306,13 +321,15 @@ impl Gpu {
             _loader: Some(entry),
             _instance_owner: None,
             _surface_owner: None,
+            window: None,
             queue: vk::Queue::from_raw(host.queue),
             pool,
             surface: vk::SurfaceKHR::null(),
             debug: None,
+            validation_events: None,
             rt_properties,
             scratch_alignment: accel.min_acceleration_structure_scratch_offset_alignment as u64,
-        }))
+        })
     }
 
     /// 从允许的内存类型中选择满足全部属性要求的一项。
@@ -381,15 +398,15 @@ impl Drop for Gpu {
             if self._instance_owner.is_some() {
                 self.device.destroy_device(None);
             }
-            if let Some((api, messenger)) = &self.debug {
-                api.destroy_debug_utils_messenger(*messenger, None);
+            if let Some(debug) = &self.debug {
+                debug.api.destroy_debug_utils_messenger(debug.handle, None);
             }
         }
     }
 }
 
 pub struct Buffer {
-    gpu: Rc<Gpu>,
+    device: ash::Device,
     pub raw: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
@@ -397,7 +414,7 @@ pub struct Buffer {
 
 impl Buffer {
     /// 创建并绑定缓冲区内存，host 指定是否需要主机可见内存。
-    pub fn new(gpu: &Rc<Gpu>, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
+    pub fn new(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
         unsafe {
             let raw = gpu.device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -407,7 +424,7 @@ impl Buffer {
                 None,
             )?;
             let mut buffer = Self {
-                gpu: gpu.clone(),
+                device: gpu.device.clone(),
                 raw,
                 memory: vk::DeviceMemory::null(),
                 size,
@@ -433,14 +450,14 @@ impl Buffer {
     }
 
     /// 用给定字节初始化主机可见缓冲区。
-    pub fn upload(gpu: &Rc<Gpu>, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
-        let buffer = Self::new(gpu, data.len() as u64, usage, true)?;
+    pub fn upload(gpu: &Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
+        let mut buffer = Self::new(gpu, data.len() as u64, usage, true)?;
         buffer.write(data)?;
         Ok(buffer)
     }
 
     /// 从偏移零写入主机可见缓冲区，数据须能放入已分配空间。
-    pub fn write(&self, data: &[u8]) -> Result<()> {
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
         if data.len() as u64 > self.size {
             return Err(Error::BufferWrite {
                 bytes: data.len(),
@@ -448,14 +465,11 @@ impl Buffer {
             });
         }
         unsafe {
-            let dst = self.gpu.device.map_memory(
-                self.memory,
-                0,
-                self.size,
-                vk::MemoryMapFlags::empty(),
-            )?;
+            let dst =
+                self.device
+                    .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())?;
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
-            self.gpu.device.unmap_memory(self.memory);
+            self.device.unmap_memory(self.memory);
         }
         Ok(())
     }
@@ -463,14 +477,11 @@ impl Buffer {
     /// 将整个主机可见缓冲区复制到 CPU 内存。
     pub fn read(&self) -> Result<Vec<u8>> {
         unsafe {
-            let src = self.gpu.device.map_memory(
-                self.memory,
-                0,
-                self.size,
-                vk::MemoryMapFlags::empty(),
-            )?;
+            let src =
+                self.device
+                    .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())?;
             let bytes = std::slice::from_raw_parts(src.cast::<u8>(), self.size as usize).to_vec();
-            self.gpu.device.unmap_memory(self.memory);
+            self.device.unmap_memory(self.memory);
             Ok(bytes)
         }
     }
@@ -478,8 +489,7 @@ impl Buffer {
     /// 取得供着色器或加速结构使用的设备地址。
     pub fn address(&self) -> u64 {
         unsafe {
-            self.gpu
-                .device
+            self.device
                 .get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(self.raw))
         }
     }
@@ -488,14 +498,14 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
-            self.gpu.device.destroy_buffer(self.raw, None);
-            self.gpu.device.free_memory(self.memory, None);
+            self.device.destroy_buffer(self.raw, None);
+            self.device.free_memory(self.memory, None);
         }
     }
 }
 
 pub struct Image {
-    gpu: Rc<Gpu>,
+    device: ash::Device,
     pub raw: vk::Image,
     pub view: vk::ImageView,
     memory: vk::DeviceMemory,
@@ -512,7 +522,7 @@ pub fn color_range() -> vk::ImageSubresourceRange {
 impl Image {
     /// 按尺寸、格式和用途分配二维图像及其视图。
     pub fn new(
-        gpu: &Rc<Gpu>,
+        gpu: &Gpu,
         extent: vk::Extent2D,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
@@ -536,7 +546,7 @@ impl Image {
                 None,
             )?;
             let mut image = Self {
-                gpu: gpu.clone(),
+                device: gpu.device.clone(),
                 raw,
                 view: vk::ImageView::null(),
                 memory: vk::DeviceMemory::null(),
@@ -568,9 +578,9 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
-            self.gpu.device.destroy_image_view(self.view, None);
-            self.gpu.device.destroy_image(self.raw, None);
-            self.gpu.device.free_memory(self.memory, None);
+            self.device.destroy_image_view(self.view, None);
+            self.device.destroy_image(self.raw, None);
+            self.device.free_memory(self.memory, None);
         }
     }
 }

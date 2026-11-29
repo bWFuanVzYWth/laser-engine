@@ -1,7 +1,6 @@
 //! 引擎应用共用的窗口创建和原生事件循环。
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
 pub use winit;
 use winit::{
     application::ApplicationHandler,
@@ -14,8 +13,8 @@ use winit::{
 pub fn create(
     event_loop: &ActiveEventLoop,
     attributes: WindowAttributes,
-) -> Result<Arc<Window>, OsError> {
-    event_loop.create_window(attributes).map(Arc::new)
+) -> Result<Window, OsError> {
+    event_loop.create_window(attributes)
 }
 
 /// 驱动应用的原生事件循环直到退出。
