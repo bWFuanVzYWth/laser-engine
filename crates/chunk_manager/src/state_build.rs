@@ -33,7 +33,9 @@ impl<R> State<R> {
         self.node_mut(handle)?.phase = ResourcePhase::Requested(ticket);
         self.node_mut(handle)?.invalidated = false;
         self.pending_requests += 1;
-        self.wake_requested(handle, wake_self);
+        if wake_self {
+            self.wake(handle);
+        }
         Ok(Build { ticket, chunk })
     }
 
@@ -78,17 +80,10 @@ impl<R> State<R> {
         node.phase = ResourcePhase::Refreshing { current, ticket };
         node.invalidated = false;
         self.pending_requests += 1;
-        self.wake_requested(handle, wake_self);
-        Ok(Build { ticket, chunk })
-    }
-
-    fn wake_requested(&mut self, handle: Handle, wake_self: bool) {
         if wake_self {
             self.wake(handle);
-        } else if let Some(parent) = self.node(handle).and_then(|node| node.parent) {
-            // 规划器已协调本节点；请求完成/失败或新目标会重新唤醒它，只需继续补齐兄弟。
-            self.wake_one(parent);
         }
+        Ok(Build { ticket, chunk })
     }
 
     /// 接受匹配请求的完成结果；过期结果连同错误原样返还。
@@ -119,12 +114,25 @@ impl<R> State<R> {
             _ => unreachable!("已验证请求"),
         };
         self.pending_requests -= 1;
-        self.wake(ticket.handle);
+        if matches!(node.phase, ResourcePhase::Replacement { .. }) {
+            // 替换发布后才可合并家族，届时解锁会唤醒父节点。
+            self.wake_one(ticket.handle);
+        } else {
+            self.wake(ticket.handle);
+        }
         Ok(())
     }
 
     /// 失败后保留旧可见资源；没有旧资源时恢复为空，后续规划可重试。
     pub fn fail(&mut self, ticket: Ticket) -> Result<(), StateError> {
+        self.fail_request(ticket, false)
+    }
+
+    pub(crate) fn cancel_outside(&mut self, ticket: Ticket) -> Result<(), StateError> {
+        self.fail_request(ticket, true)
+    }
+
+    fn fail_request(&mut self, ticket: Ticket, outside: bool) -> Result<(), StateError> {
         let node = self
             .node_mut(ticket.handle)
             .map_err(|_| StateError::StaleTicket)?;
@@ -141,7 +149,7 @@ impl<R> State<R> {
             _ => unreachable!("已验证请求"),
         };
         self.pending_requests -= 1;
-        self.wake(ticket.handle);
+        self.wake_cleanup(ticket.handle, outside);
         Ok(())
     }
 

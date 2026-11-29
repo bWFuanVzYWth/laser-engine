@@ -21,7 +21,7 @@ pub enum ConfigError {
     /// 每层半径小于四个本级区块。
     #[error("LOD radius must be at least four chunks")]
     Radius,
-    /// 状态容量为零，或无法表示最多 `2 * capacity - 1` 个索引节点。
+    /// 根据配置推导的状态容量无法表示。
     #[error("capacity out of range")]
     Capacity,
     /// 目标坐标超出 [`Target::LIMIT`]。
@@ -30,8 +30,8 @@ pub enum ConfigError {
     /// 半开边界必须在每轴满足最小值小于最大值。
     #[error("empty chunk bounds")]
     Bounds,
-    /// 动态配置不能改变已分配的层数或容量。
-    #[error("reconfiguration cannot change LOD count or capacity")]
+    /// 动态配置不能改变已分配的层数。
+    #[error("reconfiguration cannot change LOD count")]
     Storage,
 }
 
@@ -118,31 +118,26 @@ impl Bounds {
 /// 与物理单位无关的三维层级配置。
 ///
 /// `radius` 以各自层级的区块边长为单位，外层根球额外保留两个区块。
-/// `capacity` 只声明状态容量，不参与几何裁剪；构造本身不分配内存。
+/// 构造本身不分配内存；状态可按各层几何范围推导预留容量。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     lod_count: u8,
     radius: u32,
-    capacity: usize,
     bounds: Option<Bounds>,
 }
 
 impl Config {
-    /// 校验层数、半径与 `1..=usize::MAX / 2` 的容量；不预先保证内存分配成功。
-    pub const fn new(lod_count: u8, radius: u32, capacity: usize) -> Result<Self, ConfigError> {
+    /// 校验层数和半径；构造不分配内存。
+    pub const fn new(lod_count: u8, radius: u32) -> Result<Self, ConfigError> {
         if lod_count == 0 || lod_count > 31 {
             return Err(ConfigError::LodCount);
         }
         if radius < 4 {
             return Err(ConfigError::Radius);
         }
-        if capacity == 0 || capacity > usize::MAX / 2 {
-            return Err(ConfigError::Capacity);
-        }
         Ok(Self {
             lod_count,
             radius,
-            capacity,
             bounds: None,
         })
     }
@@ -162,21 +157,45 @@ impl Config {
         self.radius
     }
 
-    /// 调用方为状态指定的槽位容量。
-    pub const fn capacity(self) -> usize {
-        self.capacity
-    }
-
-    /// 返回替换后的槽位容量；不分配内存，已存在状态使用 [`crate::State::grow_capacity`]。
-    pub const fn with_capacity(mut self, capacity: usize) -> Result<Self, ConfigError> {
-        if capacity == 0 || capacity > usize::MAX / 2 {
-            return Err(ConfigError::Capacity);
+    /// 按层返回两份目标区域所需的槽位保守上界。未配置的层为零。
+    ///
+    /// 根按本层根球计数，子节点按上一层细分球计数。有限边界裁剪对应的根或父区块，
+    /// 一个被细分的父区块仍预留完整八子家族。球半径不超过 32 时使用精确计数，
+    /// 更大半径使用解析上界。计算只访问各层的投影边界，不枚举区块。
+    /// 延迟确认与多次目标变化可以使更多区域同时存活，此时按容量等待。
+    ///
+    /// # Errors
+    ///
+    /// 任一层或合计的槽位上界超出 `usize` 时返回 [`ConfigError::Capacity`]。
+    pub fn pool_limits(self) -> Result<[usize; 31], ConfigError> {
+        let mut limits = [0; 31];
+        let top = usize::from(self.max_lod());
+        let radius = u128::from(self.radius);
+        let root_limit = sphere_box_count(radius + 2).min(self.projected_volume(top));
+        let split_limit = sphere_box_count(radius);
+        limits[top] = usize::try_from(2 * root_limit).map_err(|_| ConfigError::Capacity)?;
+        let mut total = limits[top];
+        for (lod, limit) in limits[..top].iter_mut().enumerate() {
+            let parents = split_limit.min(self.projected_volume(lod + 1));
+            *limit = usize::try_from(16 * parents).map_err(|_| ConfigError::Capacity)?;
+            total = total.checked_add(*limit).ok_or(ConfigError::Capacity)?;
         }
-        self.capacity = capacity;
-        Ok(self)
+        Ok(limits)
     }
 
-    /// 返回替换后的有效半径，不改变层数、容量或边界。
+    fn projected_volume(self, lod: usize) -> u128 {
+        let Some(bounds) = self.bounds else {
+            return u128::MAX;
+        };
+        let scale = 1_i64 << lod;
+        (0..3).fold(1_u128, |volume, axis| {
+            let minimum = bounds.minimum[axis].div_euclid(scale);
+            let maximum = (bounds.maximum[axis] - 1).div_euclid(scale);
+            volume.saturating_mul(u128::from(maximum.abs_diff(minimum)) + 1)
+        })
+    }
+
+    /// 返回替换后的有效半径，不改变层数或边界。
     pub const fn with_radius(mut self, radius: u32) -> Result<Self, ConfigError> {
         if radius < 4 {
             return Err(ConfigError::Radius);
@@ -269,6 +288,38 @@ impl Config {
         }
         result
     }
+}
+
+const EXACT_SPHERE_BOX_COUNTS: [u32; 33] = {
+    let mut counts = [0; 33];
+    let mut radius = 0_u32;
+    while (radius as usize) < counts.len() {
+        let limit = radius * radius;
+        let mut y = 0;
+        while y <= radius {
+            let mut z = 0;
+            while y * y + z * z <= limit {
+                // 每个非负距离沿每轴对应两个区块，距离为零的也包括锚点两侧。
+                let x_count = (limit - y * y - z * z).isqrt() + 1;
+                counts[radius as usize] += 8 * x_count;
+                z += 1;
+            }
+            y += 1;
+        }
+        radius += 1;
+    }
+    counts
+};
+
+fn sphere_box_count(radius: u128) -> u128 {
+    if radius < EXACT_SPHERE_BOX_COUNTS.len() as u128 {
+        return u128::from(EXACT_SPHERE_BOX_COUNTS[radius as usize]);
+    }
+
+    // 与球相交的单位立方体并集落入半径 r + √3 的球。用 7/4 和 22/7
+    // 分别上界 √3 和 π，再与轴对齐包围盒的体积取较小值。
+    let sphere = 88 * (4 * radius + 7).pow(3) / (21 * 64);
+    sphere.min((2 * radius + 2).pow(3))
 }
 
 /// 稳定区块身份；坐标以本级区块为单位，与资源版本无关。

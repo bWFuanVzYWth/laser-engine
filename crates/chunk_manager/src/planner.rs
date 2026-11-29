@@ -4,7 +4,7 @@ mod discovery;
 mod node;
 use crate::{
     Build, Chunk, Config, CursorStep, Handle, LevelDiffCursor, Patch, RootChange, RootCursor,
-    RootDiffCursor, State, StateError, Target,
+    State, StateError, Target,
     bounds_diff::BoundsDiff,
     queue::{DistanceQueue, distance_bucket},
     state::{ResourcePhase, Topology},
@@ -13,7 +13,13 @@ use discovery::{advance_diff, advance_roots, advance_scan, update_target};
 use node::advance_node;
 use std::collections::VecDeque;
 
-const WINDOW_DIFFS: usize = 8;
+const GEOMETRY_HISTORY: usize = 8;
+
+#[derive(Clone, Copy)]
+struct GeometryChange {
+    previous: (Config, Target),
+    current: (Config, Target),
+}
 
 /// 一次规划的独立上限；零额度不会被提升为默认值。
 ///
@@ -43,7 +49,7 @@ pub struct Stats {
     pub blocked: usize,
     /// 是否存在节点或退役容量阻塞；不包含单纯请求/发布输出额度不足。
     ///
-    /// 宿主可据此在帧外按实际占用扩容；本方法不推算整个视距体积。
+    /// 对应层释放节点槽或宿主取回退役资源后，等待项可继续运行。
     pub capacity_pressure: bool,
     /// 是否还有游标、协调工作、在途请求或待确认替换。
     ///
@@ -132,49 +138,82 @@ pub(crate) struct Schedule {
     root_pending: Option<Chunk>,
     capacity_checked: bool,
     config_before: Option<Config>,
-    bounds_diffs: VecDeque<BoundsDiff>,
-    root_diff: Option<RootDiffCursor>,
+    geometry_history: VecDeque<GeometryChange>,
+    bounds_diff: Option<BoundsDiff>,
+    root_diff: Option<LevelDiffCursor>,
     diffs: [Option<LevelDiffCursor>; 31],
     diff_mask: u32,
     diff_turn: u8,
     diff_root_turn: bool,
+    root_scan: std::ops::Range<usize>,
     scan_index: usize,
     scan_remaining: usize,
     turn: u8,
+    // 两个等待桶轮流生效，让退场资源先给接替构建留出一轮调度。
+    refresh_turn: bool,
     distances_current: bool,
 }
 
 impl Schedule {
-    pub(crate) fn new(config: Config) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            queue: DistanceQueue::new(config.capacity()),
-            retry: DistanceQueue::new(config.capacity()),
+            queue: DistanceQueue::new(capacity),
+            retry: DistanceQueue::new(capacity),
             roots: None,
             roots_again: false,
             root_pending: None,
             capacity_checked: false,
             config_before: None,
-            bounds_diffs: VecDeque::with_capacity(WINDOW_DIFFS),
+            geometry_history: VecDeque::with_capacity(GEOMETRY_HISTORY),
+            bounds_diff: None,
             root_diff: None,
             diffs: std::array::from_fn(|_| None),
             diff_mask: 0,
             diff_turn: 0,
             diff_root_turn: true,
+            root_scan: 0..0,
             scan_index: 0,
             scan_remaining: 0,
             turn: 0,
+            refresh_turn: false,
             distances_current: true,
         }
     }
 
     pub(crate) fn wake(&mut self, handle: Handle, bucket: u8) {
+        if self
+            .retry
+            .contains(handle, 1 << Wait::deferred_refresh(self.refresh_turn) as u8)
+        {
+            return;
+        }
         self.retry.discard(handle);
         self.queue.insert(handle, bucket);
+    }
+
+    pub(crate) fn defer_stable_refresh(&mut self, handle: Handle, distance: u8) -> bool {
+        if self.queue.contains(handle, u128::MAX)
+            || self.retry.contains(handle, !Wait::STABLE_REFRESH_MASK)
+        {
+            return false;
+        }
+        self.retry
+            .insert(handle, Wait::stable_refresh_bucket(distance));
+        true
     }
 
     pub(crate) fn discard(&mut self, handle: Handle) {
         self.queue.discard(handle);
         self.retry.discard(handle);
+    }
+
+    pub(crate) fn scan_would_skip_swap(&self, position: usize, old_len: usize) -> bool {
+        if self.scan_remaining == 0 || position >= self.scan_index {
+            return false;
+        }
+        // 换位使扫描早一步绕回开头，只有绕回后仍够不到的新位置需要唤醒。
+        let to_end = old_len - self.scan_index;
+        self.scan_remaining >= to_end && position > self.scan_remaining - to_end
     }
 
     pub(crate) fn removed_occupied(&mut self, len: usize) {
@@ -195,24 +234,23 @@ impl Schedule {
     pub(crate) fn grow_capacity(&mut self, capacity: usize) {
         self.queue.grow_capacity(capacity);
         self.retry.grow_capacity(capacity);
-        if let Some(config) = self.config_before.as_mut() {
-            *config = config.with_capacity(capacity).expect("已验证容量");
-        }
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
         self.queue.reserved_bytes()
             + self.retry.reserved_bytes()
-            + self.bounds_diffs.capacity() * std::mem::size_of::<BoundsDiff>()
+            + self.geometry_history.capacity() * std::mem::size_of::<GeometryChange>()
     }
 
     pub(crate) fn fallback(&mut self, occupied: usize) {
         self.roots = None;
         self.root_pending = None;
         self.root_diff = None;
-        self.bounds_diffs.clear();
+        self.bounds_diff = None;
+        self.geometry_history.clear();
         self.diffs.fill(None);
         self.diff_mask = 0;
+        self.root_scan = 0..0;
         self.scan_remaining = occupied;
         self.roots_again = true;
     }
@@ -232,9 +270,11 @@ impl Schedule {
             || self.roots_again
             || self.root_pending.is_some()
             || self.config_before.is_some()
-            || !self.bounds_diffs.is_empty()
+            || self.bounds_diff.is_some()
+            || !self.geometry_history.is_empty()
             || self.root_diff.is_some()
             || self.diff_mask != 0
+            || !self.root_scan.is_empty()
             || self.scan_remaining != 0
     }
 }
@@ -242,22 +282,32 @@ impl Schedule {
 /// 将唯一状态推进一段，输出预算内的异步请求与完整覆盖替换。
 ///
 /// 算法没有第二份资源或覆盖所有者；目标、游标和距离队列也归 `state`。
-/// 常规单格移动只启动发生锚点变化的层的扫描线差分；连续移动使某层游标积压，
-/// 或发生大跳时，保留节点工作，取消过期几何游标并启用占用节点核对与最新根枚举。
-/// 保底核对不因移动重置位置；目标稳定且容量充足、宿主完成请求与确认后会收敛。
+/// 同配置的单格移动在 O(1) 时间识别变化层，至多启动三个粗层差分。
+/// 多格移动或配置变更在 O(L) 时间逐层比较锚点和裁剪范围。两条路径共用扫描线差分游标。
+/// 暂停的差分保留进度，后续最多暂存八次端点变化。大跳使根球包围盒分离、配置变更使
+/// 根区显著缩小，或历史填满时，启用占用节点核对与最新根枚举。保底核对沿原有扫描位置继续。
+/// 根池容量不足时单独核对顶层索引，域外根进入节点队列后沿层级关系清理后代。
 /// LOD0球完整包含有限边界时直接枚举窗口对称差；真实窗口不变时不启动几何工作。
 ///
 /// 先推进空间差分、清理域外节点，并把可见旧叶的移除写入覆盖输出。
 /// 仍有域外移除等待切换额度或退役容量时，本轮暂停新增构建与覆盖切换。
+/// 子节点槽位随可用构建额度逐步预留，父节点在额度或容量恢复后继续补齐。
 /// 宿主须提交或拒绝已输出的变化，并在最后使用完成后取回退役资源。
 /// 其余节点按到区块 AABB 的平方距离分桶，同桶 FIFO。
 /// 出队时重评距离，每八次非空出队轮询下一桶；允许尚未发现候选和移动后的顺序延迟，不保证全局精确最近。
 /// 游标、保底扫描与节点协调轮流推进，防止某类工作永久饿死。
 ///
 /// 状态索引采用固定容量的压缩 radix tree，一次查询最多走固定 256 位键的路径，
-/// 本轮推进所有可运行的工作，访问数只作统计；
+/// 本轮推进所有可运行的工作，访问数只作统计。
+/// 有待接替覆盖的退场叶允许先用一轮预算构建接替资源，等待期间仍可刷新旧覆盖。
 /// 桶队列、单步几何与固定八子检查也为有界操作，不排序、不克隆状态或扩容。
 /// `State`／`Plan` 的初始化分配及宿主资源工作不在此调用内。
+///
+/// # 复杂度
+///
+/// 静止且无可运行工作时 O(1)。固定宽度坐标下每个访问步骤为有界工作；
+/// 开启多格或变配置的差分另需 O(L) 来选择层级。详见[各场景的复杂度](index.html#复杂度与帧预算)。
+/// 请求和发布额度不能用作 CPU 访问次数上限。
 ///
 /// # 错误
 ///
@@ -272,7 +322,14 @@ pub fn plan<R>(
     if !output.is_empty() {
         return Err(PlanError::NotEmpty);
     }
+    if state.target == Some(target) && !state.schedule.pending() {
+        return Ok(Stats {
+            pending: state.pending_requests() != 0 || state.pending_patches() != 0,
+            ..Stats::default()
+        });
+    }
     update_target(state, target);
+    state.schedule.refresh_turn = !state.schedule.refresh_turn;
     let mut stats = Stats::default();
     let mut additions = Budget::default();
     loop {
@@ -332,11 +389,21 @@ pub fn plan<R>(
                 )
             }
             Work::Retry => {
-                let (handle, _) = state
+                let (handle, bucket) = state
                     .schedule
                     .retry
                     .pop_mask(retry_mask)
                     .expect("可运行等待项非空");
+                if bucket >= Wait::StableRefresh as u8
+                    && let Some(chunk) = state.chunk(handle)
+                {
+                    let distance = distance_bucket(state.config().distance2(chunk, target));
+                    let current = Wait::stable_refresh_bucket(distance);
+                    if current != bucket {
+                        state.schedule.retry.insert(handle, current);
+                        continue;
+                    }
+                }
                 advance_node(
                     state,
                     handle,
@@ -363,7 +430,7 @@ pub fn plan<R>(
         state.schedule.pending() || state.pending_requests() != 0 || state.pending_patches() != 0;
     stats.capacity_pressure = state.schedule.root_pending.is_some()
         || state.schedule.retry.has_mask(
-            (1 << Wait::Node as u8)
+            Wait::NODE_MASK
                 | (1 << Wait::RetireOne as u8)
                 | (1 << Wait::RetireFamily as u8)
                 | (1 << Wait::OutsideRetire as u8),
@@ -384,7 +451,7 @@ fn has_work<R>(state: &State<R>, work: Work, retry_mask: u128) -> bool {
     match work {
         Work::Root => {
             if let Some(chunk) = state.schedule.root_pending {
-                state.available_nodes() != 0
+                state.free_lods & (1 << chunk.lod) != 0
                     || !state
                         .config()
                         .contains_root(chunk, state.target.expect("已有目标"))
@@ -394,10 +461,12 @@ fn has_work<R>(state: &State<R>, work: Work, retry_mask: u128) -> bool {
         }
         Work::Diff => {
             (state.schedule.root_pending.is_none()
-                && (state.schedule.root_diff.is_some() || !state.schedule.bounds_diffs.is_empty()))
+                && (state.schedule.root_diff.is_some()
+                    || state.schedule.bounds_diff.is_some()
+                    || !state.schedule.geometry_history.is_empty()))
                 || state.schedule.diff_mask != 0
         }
-        Work::Scan => state.schedule.scan_remaining != 0,
+        Work::Scan => state.schedule.scan_remaining != 0 || !state.schedule.root_scan.is_empty(),
         Work::Node => !state.schedule.queue.is_empty(),
         Work::Retry => state.schedule.retry.has_mask(retry_mask),
     }
@@ -408,40 +477,73 @@ enum Wait {
     Request,
     Switch,
     Cancel,
-    Node,
     RetireOne,
     RetireFamily,
     Remove,
     OutsideRetire,
     OutsideCancel,
+    RefreshEven,
+    RefreshOdd,
+    // 后续 31 个等待桶各对应一个需要空槽的子层。
+    NodeSlots,
+    // 剩余等待桶按距离排列，最远距离共享最后一桶。
+    StableRefresh = Self::NodeSlots as isize + 31,
 }
 
 impl Wait {
+    fn deferred_refresh(turn: bool) -> Self {
+        if turn {
+            Self::RefreshOdd
+        } else {
+            Self::RefreshEven
+        }
+    }
+
+    fn stable_refresh_bucket(distance: u8) -> u8 {
+        Self::StableRefresh as u8 + distance.min(127 - Self::StableRefresh as u8)
+    }
+
+    const STABLE_REFRESH_MASK: u128 = u128::MAX << Self::StableRefresh as u8;
+
+    const NODE_MASK: u128 = ((1u128 << 31) - 1) << Self::NodeSlots as u8;
+
     const OUTSIDE: u128 = (1 << Self::Remove as u8)
         | (1 << Self::OutsideRetire as u8)
         | (1 << Self::OutsideCancel as u8);
 }
 
 fn retry_mask<R>(state: &State<R>, budget: Budget, removal_limit: usize, output: &Plan) -> u128 {
+    let request = request_available(budget, output);
     let conditions = [
-        output.requests.len() < budget.requests
-            && output.requests.len() < output.requests.capacity(),
+        request,
         output.switches.len() < budget.switches
             && output.switches.len() < output.switches.capacity(),
         output.cancellations.len() < output.cancellations.capacity(),
-        state.available_nodes() != 0,
         state.available_retirements() != 0,
         state.available_retirements() >= 8,
         output.switches.len() < removal_limit.min(output.switches.capacity()),
         state.available_retirements() != 0,
         output.cancellations.len() < output.cancellations.capacity(),
     ];
-    conditions
-        .into_iter()
-        .enumerate()
-        .fold(0, |mask, (bit, available)| {
-            mask | ((available as u128) << bit)
-        })
+    let refresh = 1 << Wait::deferred_refresh(!state.schedule.refresh_turn) as u8;
+    let slots = if request {
+        u128::from(state.free_lods) << Wait::NodeSlots as u8
+    } else {
+        0
+    };
+    let stable_refresh = if request {
+        Wait::STABLE_REFRESH_MASK
+    } else {
+        0
+    };
+    conditions.into_iter().enumerate().fold(
+        refresh | slots | stable_refresh,
+        |mask, (bit, available)| mask | ((available as u128) << bit),
+    )
+}
+
+fn request_available(budget: Budget, output: &Plan) -> bool {
+    output.requests.len() < budget.requests && output.requests.len() < output.requests.capacity()
 }
 
 fn queue_handle<R>(state: &mut State<R>, handle: Handle) {
@@ -454,6 +556,35 @@ fn queue_handle<R>(state: &mut State<R>, handle: Handle) {
 }
 
 fn retry_handle<R>(state: &mut State<R>, handle: Handle, reason: Wait) {
-    state.schedule.queue.discard(handle);
+    debug_assert!(!state.schedule.queue.contains(handle, u128::MAX));
     state.schedule.retry.insert(handle, reason as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_wakes_only_the_moved_slot_missed_by_an_active_scan() {
+        let mut schedule = Schedule::new(8);
+        for old_len in 2..=8 {
+            for start in 0..old_len {
+                for remaining in 0..=old_len {
+                    schedule.scan_index = start;
+                    schedule.scan_remaining = remaining;
+                    let new_len = old_len - 1;
+                    let tail_pending =
+                        (0..remaining).any(|offset| (start + offset) % old_len == new_len);
+                    for position in 0..new_len {
+                        let visited_after_swap = (0..remaining.min(new_len))
+                            .any(|offset| (start + offset) % new_len == position);
+                        assert_eq!(
+                            schedule.scan_would_skip_swap(position, old_len),
+                            tail_pending && !visited_after_swap,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

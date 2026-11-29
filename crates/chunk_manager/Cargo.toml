@@ -7,3 +7,10 @@ license = "GPL-3.0-only"
 
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "lifecycle"
+harness = false

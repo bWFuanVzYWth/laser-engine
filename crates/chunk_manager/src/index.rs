@@ -4,6 +4,7 @@ use crate::{Chunk, Handle};
 
 #[derive(Clone, Copy)]
 enum Node {
+    Free { next: Option<usize> },
     Branch { bit: u16, zero: usize, one: usize },
     Leaf { chunk: Chunk, handle: Handle },
 }
@@ -13,8 +14,8 @@ enum Node {
 /// key 使用四个 `u64`：层级和翻转符号位的 xyz。路径最多 256 位；
 /// 查询、删除走一遍，新增最多走两遍。删除只释放叶及其父分支。
 pub(crate) struct Index {
-    nodes: Vec<Option<Node>>,
-    free: Vec<usize>,
+    nodes: Vec<Node>,
+    free: Option<usize>,
     root: Option<usize>,
     len: usize,
     capacity: usize,
@@ -31,13 +32,9 @@ impl Index {
                 .and_then(|count| count.checked_sub(1))
                 .expect("索引容量超出范围")
         };
-        let mut nodes = Vec::with_capacity(count);
-        nodes.resize_with(count, || None);
-        let mut free = Vec::with_capacity(count);
-        free.extend((0..count).rev());
         Self {
-            nodes,
-            free,
+            nodes: Vec::with_capacity(count),
+            free: None,
             root: None,
             len: 0,
             capacity,
@@ -49,14 +46,19 @@ impl Index {
         self.len
     }
 
-    /// 是否没有区块键。
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.len == 0
+    pub(crate) fn arena_len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn leaf_handle(&self, slot: usize) -> Option<Handle> {
+        match self.nodes.get(slot)? {
+            Node::Leaf { handle, .. } => Some(*handle),
+            Node::Free { .. } | Node::Branch { .. } => None,
+        }
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.nodes.capacity() * std::mem::size_of::<Option<Node>>()
-            + self.free.capacity() * std::mem::size_of::<usize>()
+        self.nodes.capacity() * std::mem::size_of::<Node>()
     }
 
     pub(crate) fn reserve_capacity(
@@ -64,15 +66,10 @@ impl Index {
         capacity: usize,
     ) -> Result<(), std::collections::TryReserveError> {
         let count = capacity * 2 - 1;
-        self.nodes.try_reserve_exact(count - self.nodes.len())?;
-        self.free.try_reserve_exact(count - self.free.len())
+        self.nodes.try_reserve_exact(count - self.nodes.len())
     }
 
     pub(crate) fn grow_capacity(&mut self, capacity: usize) {
-        let old = self.nodes.len();
-        let count = capacity * 2 - 1;
-        self.nodes.resize(count, None);
-        self.free.extend((old..count).rev());
         self.capacity = capacity;
     }
 
@@ -81,7 +78,8 @@ impl Index {
         let words = words(*chunk);
         let mut current = self.root?;
         loop {
-            match self.node(current) {
+            match &self.nodes[current] {
+                Node::Free { .. } => unreachable!("index points to free slot"),
                 Node::Branch { bit, zero, one } => {
                     current = if bit_set(words, *bit) { *one } else { *zero };
                 }
@@ -100,7 +98,8 @@ impl Index {
         };
         let key = words(chunk);
         let old_chunk = loop {
-            match *self.node(current) {
+            match self.nodes[current] {
+                Node::Free { .. } => unreachable!("index points to free slot"),
                 Node::Branch { bit, zero, one } => {
                     current = if bit_set(key, bit) { one } else { zero };
                 }
@@ -109,7 +108,7 @@ impl Index {
                     handle: old_handle,
                 } => {
                     if old_chunk == chunk {
-                        self.nodes[current] = Some(Node::Leaf { chunk, handle });
+                        self.nodes[current] = Node::Leaf { chunk, handle };
                         return Some(old_handle);
                     }
                     break old_chunk;
@@ -121,7 +120,8 @@ impl Index {
         current = self.root.expect("非空索引拥有根");
         let mut parent = None;
         loop {
-            match *self.node(current) {
+            match self.nodes[current] {
+                Node::Free { .. } => unreachable!("index points to free slot"),
                 Node::Branch {
                     bit: branch_bit,
                     zero,
@@ -157,7 +157,8 @@ impl Index {
         let mut parent = None;
         let mut grandparent = None;
         let handle = loop {
-            match *self.node(current) {
+            match self.nodes[current] {
+                Node::Free { .. } => unreachable!("index points to free slot"),
                 Node::Branch { bit, zero, one } => {
                     let direction = bit_set(key, bit);
                     grandparent = parent;
@@ -173,7 +174,7 @@ impl Index {
             }
         };
         if let Some((parent, direction)) = parent {
-            let Node::Branch { zero, one, .. } = *self.node(parent) else {
+            let Node::Branch { zero, one, .. } = self.nodes[parent] else {
                 unreachable!("叶的父节点必须是分支")
             };
             let sibling = if direction { zero } else { one };
@@ -191,24 +192,28 @@ impl Index {
         Some(handle)
     }
 
-    fn node(&self, index: usize) -> &Node {
-        self.nodes[index].as_ref().expect("索引链接指向有效节点")
-    }
-
     fn allocate(&mut self, node: Node) -> usize {
-        let index = self.free.pop().expect("叶容量保证分支槽充足");
-        debug_assert!(self.nodes[index].is_none());
-        self.nodes[index] = Some(node);
-        index
+        if let Some(index) = self.free {
+            let Node::Free { next } = self.nodes[index] else {
+                unreachable!("free list points to an occupied slot");
+            };
+            self.free = next;
+            self.nodes[index] = node;
+            index
+        } else {
+            let index = self.nodes.len();
+            self.nodes.push(node);
+            index
+        }
     }
 
     fn release(&mut self, index: usize) {
-        self.nodes[index] = None;
-        self.free.push(index);
+        self.nodes[index] = Node::Free { next: self.free };
+        self.free = Some(index);
     }
 
     fn set_child(&mut self, index: usize, direction: bool, child: usize) {
-        let Some(Node::Branch { zero, one, .. }) = self.nodes[index].as_mut() else {
+        let Node::Branch { zero, one, .. } = &mut self.nodes[index] else {
             unreachable!("只有分支可以替换子节点")
         };
         if direction {
@@ -248,7 +253,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn handle(index: usize, generation: u64) -> Handle {
-        Handle { index, generation }
+        Handle {
+            index,
+            generation: generation.try_into().unwrap(),
+        }
     }
 
     #[test]
@@ -302,8 +310,8 @@ mod tests {
     #[test]
     fn churn_matches_ordered_map_without_growing_arenas() {
         let mut index = Index::with_capacity(64);
-        let arena_len = index.nodes.len();
-        let free_capacity = index.free.capacity();
+        let capacity = index.nodes.capacity();
+        assert!(index.nodes.is_empty());
         let mut expected = BTreeMap::new();
         let mut random = 0x9e37_79b9_7f4a_7c15_u64;
         for generation in 1..=10_000 {
@@ -324,10 +332,16 @@ mod tests {
         for (chunk, value) in expected {
             assert_eq!(index.remove(&chunk), Some(value));
         }
-        assert!(index.is_empty());
+        assert_eq!(index.len(), 0);
         assert_eq!(index.root, None);
-        assert_eq!(index.nodes.len(), arena_len);
-        assert_eq!(index.free.len(), arena_len);
-        assert_eq!(index.free.capacity(), free_capacity);
+        assert_eq!(index.nodes.capacity(), capacity);
+        let mut free = index.free;
+        for _ in 0..index.nodes.len() {
+            let Node::Free { next } = index.nodes[free.unwrap()] else {
+                panic!("expected free slot")
+            };
+            free = next;
+        }
+        assert!(free.is_none());
     }
 }

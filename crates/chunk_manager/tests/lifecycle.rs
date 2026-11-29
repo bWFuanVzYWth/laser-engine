@@ -151,15 +151,120 @@ fn desired(config: Config, target: Target) -> HashSet<Chunk> {
 }
 
 #[test]
+fn dirty_parent_gives_planned_children_the_build_budget() {
+    for (requests, complete_immediately) in [(8, true), (3, true), (8, false)] {
+        let bounds = Bounds::new([10, 0, 0], [12, 2, 2]).unwrap();
+        let mut host = Host::new(Config::new(2, 4).unwrap().with_bounds(Some(bounds)));
+        let coarse = Target::new([0; 3]).unwrap();
+        let fine = Target::new([1, 0, 0]).unwrap();
+        host.settle(coarse);
+        let parent = host.state.visible().next().unwrap().0;
+        host.state.invalidate(parent).unwrap();
+        host.budget.requests = 0;
+        assert!(host.tick(fine).pending);
+        assert_eq!(host.state.len(), 1);
+        host.budget.requests = requests;
+
+        let mut children = 0;
+        for _ in 0..16 {
+            host.plan(fine);
+            for build in host.output.requests() {
+                if build.chunk.lod != 0 {
+                    assert!(!complete_immediately, "接替子节点已按时完成");
+                    assert_eq!(host.state.find(build.chunk), Some(parent));
+                    assert!(host.state.is_visible(parent));
+                    break;
+                }
+                children += 1;
+                if complete_immediately {
+                    host.state
+                        .complete(build.ticket, Resource(build.chunk))
+                        .unwrap();
+                }
+            }
+            if !complete_immediately
+                && host
+                    .output
+                    .requests()
+                    .iter()
+                    .any(|build| build.chunk.lod == 1)
+            {
+                break;
+            }
+            if complete_immediately && children == 8 {
+                host.output.clear();
+                host.budget.requests = 0;
+                assert_eq!(host.plan(fine).switches, 1);
+                assert!(matches!(
+                    host.output.switches()[0].change,
+                    Change::Split { .. }
+                ));
+                break;
+            }
+            assert!(host.output.switches().is_empty());
+            host.output.clear();
+        }
+        if complete_immediately {
+            assert_eq!(children, 8);
+        } else {
+            assert!(
+                host.output
+                    .requests()
+                    .iter()
+                    .any(|build| build.chunk.lod == 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn scattered_leaf_refreshes_stay_within_each_plan_budget() {
+    let target = Target::new([0; 3]).unwrap();
+    let mut host = Host::new(Config::new(2, 4).unwrap());
+    host.settle(target);
+    let mut leaves: Vec<_> = host
+        .state
+        .visible()
+        .filter(|(_, chunk, _)| chunk.lod == 0)
+        .map(|(handle, chunk, _)| (chunk.coord, handle))
+        .collect();
+    leaves.sort_unstable_by_key(|&(coord, _)| coord);
+    for index in 0..256 {
+        host.state
+            .invalidate(leaves[index * leaves.len() / 256].1)
+            .unwrap();
+    }
+    let requests = host.budget.requests;
+    host.budget.requests = 0;
+    let blocked = host.tick(target);
+    assert!(blocked.pending);
+    assert_eq!(blocked.visits, 0);
+    host.budget.requests = requests;
+    let mut builds = 0;
+    let mut patches = 0;
+    for _ in 0..100 {
+        let stats = host.tick(target);
+        assert!(stats.visits <= 32, "访问峰值 {}", stats.visits);
+        builds += stats.requests;
+        patches += stats.switches;
+        if !stats.pending {
+            assert_eq!((builds, patches), (256, 256));
+            return;
+        }
+    }
+    panic!("散点刷新未收敛");
+}
+
+#[test]
 fn fixed_budget_reaches_a_complete_nonoverlapping_cut() {
-    let mut host = Host::new(Config::new(2, 4, 12_000).unwrap());
+    let mut host = Host::new(Config::new(2, 4).unwrap());
     host.completed_per_frame = 3;
     host.settle(Target::new([-3, 2, 5]).unwrap());
 }
 
 #[test]
 fn interrupted_movement_eventually_matches_the_latest_target() {
-    let mut host = Host::new(Config::new(3, 4, 20_000).unwrap());
+    let mut host = Host::new(Config::new(3, 4).unwrap());
     host.completed_per_frame = 2;
     for step in 0..120_i64 {
         host.tick(Target::new([step, step / 3, -step / 5]).unwrap());
@@ -170,7 +275,7 @@ fn interrupted_movement_eventually_matches_the_latest_target() {
 
 #[test]
 fn teleport_reclaims_old_visible_resources_without_rebuilding_them() {
-    let mut host = Host::new(Config::new(2, 4, 16_000).unwrap());
+    let mut host = Host::new(Config::new(2, 4).unwrap());
     host.settle(Target::new([0; 3]).unwrap());
     let old = visible(&host.state);
     host.retired.clear();
@@ -182,7 +287,7 @@ fn teleport_reclaims_old_visible_resources_without_rebuilding_them() {
 
 #[test]
 fn rejecting_a_patch_keeps_its_resources_for_retry() {
-    let mut host = Host::new(Config::new(1, 4, 4_000).unwrap());
+    let mut host = Host::new(Config::new(1, 4).unwrap());
     host.budget.switches = 1;
     let target = Target::new([0; 3]).unwrap();
     let patch = (0..1_000)
@@ -211,58 +316,8 @@ fn rejecting_a_patch_keeps_its_resources_for_retry() {
 }
 
 #[test]
-fn retirement_capacity_blocks_removal_until_the_last_use_finishes() {
-    let mut state = State::new(Config::new(1, 4, 1).unwrap());
-    let mut output = Plan::with_capacity(1, 1);
-    let budget = Budget {
-        requests: 1,
-        switches: 1,
-    };
-    let mut target = Target::new([0; 3]).unwrap();
-    let mut activations = 0;
-    for _ in 0..30_000 {
-        plan(&mut state, target, budget, &mut output).unwrap();
-        for build in output.requests() {
-            state.complete(build.ticket, Resource(build.chunk)).unwrap();
-        }
-        for patch in output.switches() {
-            state.publish(patch.token, 100).unwrap();
-            if matches!(patch.change, Change::Activate(_)) {
-                activations += 1;
-            }
-        }
-        output.clear();
-        if activations == 1 {
-            target = Target::new([1_000; 3]).unwrap();
-        }
-        if activations == 2 {
-            break;
-        }
-    }
-    assert_eq!(activations, 2);
-    plan(
-        &mut state,
-        Target::new([2_000; 3]).unwrap(),
-        Budget::default(),
-        &mut output,
-    )
-    .unwrap();
-    let (handle, _, _) = state.visible().next().unwrap();
-    assert_eq!(
-        state.prepare_remove(handle),
-        Err(StateError::RetirementFull)
-    );
-    assert!(state.is_visible(handle));
-    assert!(state.take_retired(99).is_none());
-    assert!(state.take_retired(100).is_some());
-    let patch = state.prepare_remove(handle).unwrap();
-    state.publish(patch.token, 100).unwrap();
-    assert!(!state.is_visible(handle));
-}
-
-#[test]
 fn returning_target_rejects_stale_removal() {
-    let mut host = Host::new(Config::new(1, 4, 4_000).unwrap());
+    let mut host = Host::new(Config::new(1, 4).unwrap());
     let original = Target::new([0; 3]).unwrap();
     host.settle(original);
     let previous = visible(&host.state);
@@ -302,7 +357,7 @@ fn returning_target_rejects_stale_removal() {
 
 #[test]
 fn radius_and_bounds_reconfigure_without_replacing_the_state() {
-    let config = Config::new(2, 4, 30_000).unwrap();
+    let config = Config::new(2, 4).unwrap();
     let mut host = Host::new(config);
     let target = Target::new([0; 3]).unwrap();
     host.settle(target);
@@ -311,41 +366,20 @@ fn radius_and_bounds_reconfigure_without_replacing_the_state() {
     host.state.set_radius(5).unwrap();
     host.settle(target);
     assert_ne!(visible(&host.state), old);
+    let grown_bytes = host.state.reserved_bytes();
+    assert!(grown_bytes >= bytes);
     let config = host
         .state
         .config()
         .with_bounds(Some(Bounds::new([0; 3], [2; 3]).unwrap()));
     host.state.reconfigure(config).unwrap();
     host.settle(target);
-    assert_eq!(host.state.reserved_bytes(), bytes);
-}
-
-#[test]
-fn adding_finite_bounds_replaces_an_unfinished_unbounded_scan() {
-    let config = Config::new(1, u32::MAX, 8).unwrap();
-    let mut host = Host::new(config);
-    let target = Target::new([0; 3]).unwrap();
-    assert!(host.tick(target).pending);
-    host.state
-        .reconfigure(config.with_bounds(Some(Bounds::new([-1; 3], [0; 3]).unwrap())))
-        .unwrap();
-    let mut converged = false;
-    for _ in 0..10 {
-        if !host.tick(target).pending {
-            converged = true;
-            break;
-        }
-    }
-    assert!(converged, "有限边界不应等待旧的巨大球扫描结束");
-    assert_eq!(
-        visible(&host.state),
-        HashSet::from([Chunk::new([-1; 3], 0)])
-    );
+    assert_eq!(host.state.reserved_bytes(), grown_bytes);
 }
 
 #[test]
 fn repeated_edit_cancels_the_old_refresh_within_the_output_budget() {
-    let config = Config::new(1, 4, 8)
+    let config = Config::new(1, 4)
         .unwrap()
         .with_bounds(Some(Bounds::new([0; 3], [1; 3]).unwrap()));
     let mut state = State::new(config);
@@ -394,7 +428,7 @@ fn repeated_edit_cancels_the_old_refresh_within_the_output_budget() {
 
 #[test]
 fn zero_output_budget_discovers_regions_then_sleeps_until_output_is_available() {
-    let config = Config::new(1, 4, 64)
+    let config = Config::new(1, 4)
         .unwrap()
         .with_bounds(Some(Bounds::new([-1; 3], [2; 3]).unwrap()));
     let target = Target::new([0; 3]).unwrap();
@@ -419,8 +453,34 @@ fn zero_output_budget_discovers_regions_then_sleeps_until_output_is_available() 
 }
 
 #[test]
+fn zero_request_budget_defers_child_slots_until_builds_resume() {
+    let config = Config::new(2, 4)
+        .unwrap()
+        .with_bounds(Some(Bounds::new([0; 3], [2; 3]).unwrap()));
+    let target = Target::new([0; 3]).unwrap();
+    let mut host = Host::new(config);
+    host.complete_requests(target);
+    assert_eq!(host.output.requests().len(), 1);
+    host.output.clear();
+
+    host.budget = Budget {
+        requests: 0,
+        switches: 1,
+    };
+    host.tick(target);
+    assert_eq!(host.state.visible().count(), 1);
+    assert!(host.tick(target).pending);
+    assert_eq!(host.state.len(), 1);
+    assert_eq!(host.tick(target).visits, 0);
+
+    host.budget.requests = 1;
+    host.settle(target);
+    assert_eq!(host.state.visible().count(), 8);
+}
+
+#[test]
 fn repeated_teleports_drain_old_regions_before_loading_destinations() {
-    let config = Config::new(1, 4, 512)
+    let config = Config::new(1, 4)
         .unwrap()
         .with_bounds(Some(Bounds::new([-10000, 0, 0], [10000, 1, 1]).unwrap()));
     let mut host = Host::new(config);

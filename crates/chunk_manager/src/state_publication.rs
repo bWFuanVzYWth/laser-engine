@@ -44,8 +44,9 @@ impl<R> PatchPublication<'_, '_, R> {
 impl<R> State<R> {
     /// 在任何外部发布前校验整批patch和代号余量，成功后保持本状态独占到提交或取消。
     ///
+    /// 规划器生成的事务还须符合当前需求根域与细分方向。
     /// 新资源/接缝须已准备；last_use语义同[`Self::publish`]。空批合法。
-    /// 逐项校验加O(B²)重复token比较，不分配；应用应按自身帧预算限制本批B。
+    /// 在已校验节点上标记重复 token，整批 B 项的校验和标记清理均为 O(B)，无需分配。
     /// 有效不同token的家族由既有锁保证互不重叠，不能借伪造子节点token重复发布家族。
     /// # Errors
     /// 任一patch过期/失效、输入重复或代号不足时整批不修改覆盖、退役队列或代号。
@@ -54,15 +55,26 @@ impl<R> State<R> {
         patches: &'p [Patch],
         last_use: u64,
     ) -> Result<PatchPublication<'a, 'p, R>, StateError> {
-        for (index, patch) in patches.iter().enumerate() {
+        let mut marked = 0;
+        let validation = patches.iter().try_for_each(|patch| {
             self.validated_pending(patch.token)?;
-            if patches[..index]
-                .iter()
-                .any(|previous| previous.token == patch.token)
-            {
+            let node = self.node_mut(patch.token.handle)?;
+            if node.publication_checked {
                 return Err(StateError::Transition);
             }
+            node.publication_checked = true;
+            marked += 1;
+            Ok(())
+        });
+        // 独占借用期间槽不会复用；任何校验结果都先恢复已访问的前缀。
+        for patch in &patches[..marked] {
+            self.slots[patch.token.handle.index]
+                .node
+                .as_mut()
+                .expect("validated patch")
+                .publication_checked = false;
         }
+        validation?;
         let count = u64::try_from(patches.len()).map_err(|_| StateError::GenerationExhausted)?;
         self.generation
             .checked_add(count)
@@ -78,33 +90,49 @@ impl<R> State<R> {
 
     /// 准备启用根节点，或补齐现有分支中已完成的一个缺口。
     pub fn prepare_activate(&mut self, handle: Handle) -> Result<Patch, StateError> {
-        self.prepare(handle, Kind::Activate)
+        self.prepare(handle, Kind::Activate, false)
+    }
+
+    pub(crate) fn prepare_activate_planned(&mut self, handle: Handle) -> Result<Patch, StateError> {
+        self.prepare(handle, Kind::Activate, true)
     }
 
     /// 为已完成的编辑结果预留退役容量，发布前保持旧可见资源。
     pub fn prepare_replace(&mut self, handle: Handle) -> Result<Patch, StateError> {
-        self.prepare(handle, Kind::Replace)
+        self.prepare(handle, Kind::Replace, false)
+    }
+
+    pub(crate) fn prepare_replace_planned(&mut self, handle: Handle) -> Result<Patch, StateError> {
+        self.prepare(handle, Kind::Replace, true)
     }
 
     /// 准备移除一个可见叶；设置目标后只能移除需求根域之外的叶。
     ///
     /// 退出需求域允许逐叶回收，不必为释放远处资源重新构建父网格。
     pub fn prepare_remove(&mut self, handle: Handle) -> Result<Patch, StateError> {
-        self.prepare(handle, Kind::Remove)
+        self.prepare(handle, Kind::Remove, false)
     }
 
     /// 八子节点都完成且整个家族未编辑失效时，准备替换父叶；发布前仍显示父叶。
     pub fn prepare_split(&mut self, handle: Handle) -> Result<Patch, StateError> {
-        self.prepare(handle, Kind::Split)
+        self.prepare(handle, Kind::Split, false)
+    }
+
+    pub(crate) fn prepare_split_planned(&mut self, handle: Handle) -> Result<Patch, StateError> {
+        self.prepare(handle, Kind::Split, true)
     }
 
     /// 父资源完成且八子节点均为未刷新的可见叶、整个家族未失效时，准备反向替换。
     /// 发布前八子节点继续组成当前覆盖。
     pub fn prepare_merge(&mut self, handle: Handle) -> Result<Patch, StateError> {
-        self.prepare(handle, Kind::Merge)
+        self.prepare(handle, Kind::Merge, false)
     }
 
-    fn prepare(&mut self, handle: Handle, kind: Kind) -> Result<Patch, StateError> {
+    pub(crate) fn prepare_merge_planned(&mut self, handle: Handle) -> Result<Patch, StateError> {
+        self.prepare(handle, Kind::Merge, true)
+    }
+
+    fn prepare(&mut self, handle: Handle, kind: Kind, planned: bool) -> Result<Patch, StateError> {
         let node = self.node(handle).ok_or(StateError::StaleHandle)?;
         if node.pending.is_some() {
             return Err(StateError::PendingPatch);
@@ -132,7 +160,7 @@ impl<R> State<R> {
             Kind::Split => {
                 node.topology == Topology::Leaf
                     && matches!(node.phase, ResourcePhase::Visible(_))
-                    && !node.invalidated
+                    && (planned || !node.invalidated)
             }
             Kind::Merge => {
                 node.topology == Topology::Branch
@@ -166,13 +194,13 @@ impl<R> State<R> {
                 if !valid || node.parent != Some(handle) {
                     return Err(StateError::Transition);
                 }
-                if node.invalidated {
+                if node.invalidated && !(planned && matches!(kind, Kind::Merge)) {
                     return Err(StateError::Transition);
                 }
                 child_chunks[index] = node.chunk;
             }
         }
-        if self.retired_len + self.retired_reserved + retired > self.retired.len() {
+        if retired > self.available_retirements() {
             return Err(StateError::RetirementFull);
         }
         let token = PatchToken {
@@ -187,6 +215,7 @@ impl<R> State<R> {
         let node = self.node_mut(handle)?;
         node.pending = Some(token);
         node.patch = Some(kind);
+        node.patch_planned = planned;
         for child in children.into_iter().flatten() {
             self.node_mut(child)?.pending = Some(token);
         }
@@ -281,16 +310,23 @@ impl<R> State<R> {
             .expect("已锁定节点");
         root.pending = None;
         root.patch = None;
+        root.patch_planned = false;
+        root.patch_invalidated = false;
+        let chunk = root.chunk;
         self.retired_reserved -= pending.kind.retired();
         self.pending_patches -= 1;
-        self.wake(pending.token.handle);
+        if matches!(pending.kind, Kind::Remove) && self.outside_target_root(chunk) {
+            self.wake_one(pending.token.handle);
+        } else {
+            self.wake(pending.token.handle);
+        }
         for child in pending.children.into_iter().flatten() {
             self.slots[child.index]
                 .node
                 .as_mut()
                 .expect("已锁定子节点")
                 .pending = None;
-            self.wake(child);
+            self.wake_one(child);
         }
     }
 
@@ -395,26 +431,22 @@ impl<R> State<R> {
 
     fn validated_pending(&self, token: PatchToken) -> Result<Pending, StateError> {
         let pending = self.pending(token)?;
-        let fresh = match pending.kind {
-            Kind::Activate | Kind::Replace => {
-                !self.node(token.handle).expect("已锁定节点").invalidated
-            }
-            Kind::Split | Kind::Merge => {
-                !self.node(token.handle).expect("已锁定节点").invalidated
-                    && pending
-                        .children
-                        .into_iter()
-                        .flatten()
-                        .all(|child| !self.node(child).expect("已锁定节点").invalidated)
-            }
-            Kind::Remove => true,
-        };
-        if !fresh {
+        let node = self.node(token.handle).expect("已锁定节点");
+        if node.patch_invalidated && !matches!(pending.kind, Kind::Remove) {
             return Err(StateError::Transition);
         }
         if matches!(pending.kind, Kind::Remove) {
-            let node = self.node(token.handle).ok_or(StateError::StalePatch)?;
             if self.target.is_some() && !self.outside_target_root(node.chunk) {
+                return Err(StateError::Transition);
+            }
+        } else if node.patch_planned {
+            let target = self.target.expect("规划已有目标");
+            let wanted = match pending.kind {
+                Kind::Split => self.config.should_split(node.chunk, target),
+                Kind::Merge => !self.config.should_split(node.chunk, target),
+                _ => true,
+            };
+            if !wanted || self.outside_target_root(node.chunk) {
                 return Err(StateError::Transition);
             }
         }
@@ -435,6 +467,7 @@ impl<R> State<R> {
                     unreachable!("已验证替换资源")
                 };
                 node.phase = ResourcePhase::Visible(next);
+                node.refresh_deferred = false;
                 self.push_retired(current, last_use);
             }
             Kind::Activate => {
@@ -494,6 +527,8 @@ impl<R> State<R> {
         else {
             unreachable!("发布前已验证资源状态")
         };
+        node.invalidated = false;
+        node.refresh_deferred = false;
         self.push_retired(resource, after);
     }
 }
@@ -503,7 +538,7 @@ mod publication_tests {
     //! 整批覆盖发布的取消、输入失败和代号耗尽边界。
     use super::*;
     fn pending_roots() -> (State<u32>, [Patch; 2]) {
-        let mut state = State::new(crate::Config::new(1, 4, 8).unwrap());
+        let mut state = State::new(crate::Config::new(1, 4).unwrap());
         let patches = [0, 1].map(|x| {
             let handle = state.reserve_root(Chunk::new([x, 0, 0], 0)).unwrap();
             let build = state.request(handle).unwrap();
@@ -564,7 +599,7 @@ mod publication_tests {
     }
     #[test]
     fn forged_child_token_cannot_publish_the_same_family_twice() {
-        let mut state = State::new(crate::Config::new(2, 4, 16).unwrap());
+        let mut state = State::new(crate::Config::new(2, 4).unwrap());
         let parent = state.reserve_root(Chunk::new([0; 3], 1)).unwrap();
         let build = state.request(parent).unwrap();
         state.complete(build.ticket, 1).unwrap();
@@ -599,7 +634,7 @@ mod transfer_tests {
     use super::*;
 
     fn replacing() -> (State<Vec<u32>>, Handle, Patch) {
-        let mut state = State::new(crate::Config::new(1, 4, 8).unwrap());
+        let mut state = State::new(crate::Config::new(1, 4).unwrap());
         let handle = state.reserve_root(Chunk::new([0; 3], 0)).unwrap();
         let build = state.request(handle).unwrap();
         state.complete(build.ticket, vec![7, 8]).unwrap();

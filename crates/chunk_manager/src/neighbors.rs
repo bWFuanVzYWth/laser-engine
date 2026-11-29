@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn face_traversal_handles_a_two_level_difference() {
-        let mut state = State::new(Config::new(3, 4, 200).unwrap());
+        let mut state = State::new(Config::new(3, 4).unwrap());
         let left = activate(&mut state, Chunk::new([0; 3], 2));
         let right = Chunk::new([1, 0, 0], 2);
         activate(&mut state, right);
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn missing_root_is_an_air_cover() {
-        let mut state = State::new(Config::new(3, 4, 10).unwrap());
+        let mut state = State::new(Config::new(3, 4).unwrap());
         let chunk = Chunk::new([0; 3], 2);
         activate(&mut state, chunk);
         for face in Face::ALL {
@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn prepared_neighbors_project_the_locked_family() {
-        let mut state = State::new(Config::new(3, 4, 40).unwrap());
+        let mut state = State::new(Config::new(3, 4).unwrap());
         let left = activate(&mut state, Chunk::new([0; 3], 2));
         let right = Chunk::new([1, 0, 0], 2);
         activate(&mut state, right);

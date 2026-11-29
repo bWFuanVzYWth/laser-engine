@@ -6,13 +6,14 @@ mod build;
 mod publication;
 pub use publication::PatchPublication;
 
-use crate::{Chunk, Config, Target, index::Index, planner::Schedule};
+use crate::{Bounds, Chunk, Config, Target, index::Index, planner::Schedule};
+use std::num::NonZeroU64;
 
 /// 带槽代号的区块句柄；槽复用不会使旧句柄重新有效。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Handle {
     pub(crate) index: usize,
-    pub(crate) generation: u64,
+    pub(crate) generation: NonZeroU64,
 }
 
 impl Handle {
@@ -150,12 +151,28 @@ pub(crate) struct Node<R> {
     pub(crate) pending: Option<PatchToken>,
     pub(crate) invalidated: bool,
     patch: Option<Kind>,
+    patch_planned: bool,
+    patch_invalidated: bool,
+    pub(crate) refresh_deferred: bool,
+    publication_checked: bool,
 }
 
 struct Slot<R> {
     generation: u64,
     occupied_index: usize,
     node: Option<Node<R>>,
+}
+
+// 每级独立保留槽位与坐标索引。全局槽号不随扩容移动，队列与宿主句柄可直接寻址。
+struct LevelPool {
+    free: Vec<usize>,
+    index: Index,
+}
+
+impl LevelPool {
+    fn capacity(&self) -> usize {
+        self.free.len() + self.index.len()
+    }
 }
 
 /// 帧外扩容失败；失败保留资源、身份、队列和逻辑容量，已成功预留的内存可保留。
@@ -200,7 +217,7 @@ struct Retired<R> {
     after: u64,
 }
 
-/// 区块状态与资源唯一所有者；帧内按当前容量工作，帧外可显式扩容。
+/// 按 LOD 独立预留的区块状态与资源唯一所有者，调整几何配置时可在帧外增长。
 ///
 /// 构造时预留全部槽和队列。资源不要求 `Clone`；取消过期请求、发布覆盖和
 /// 延迟释放都通过显式转换完成。节点释放只处理一个无子节点的离散节点。
@@ -209,8 +226,8 @@ pub struct State<R> {
     config: Config,
     slots: Vec<Slot<R>>,
     occupied: Vec<Handle>,
-    index: Index,
-    free: Vec<usize>,
+    pools: Vec<LevelPool>,
+    pub(crate) free_lods: u32,
     generation: u64,
     retired: Vec<Option<Retired<R>>>,
     retired_head: usize,
@@ -225,23 +242,35 @@ pub struct State<R> {
 }
 
 impl<R> State<R> {
-    /// 预分配节点、调度与延迟释放容量，不创建区块或资源。
+    /// 按几何配置预分配各级节点、调度和退役缓冲。容量无法分配时 panic。
+    /// 可用 [`Self::try_new`] 处理超大配置及分配失败。
     pub fn new(config: Config) -> Self {
-        let capacity = config.capacity();
-        Self {
+        Self::try_new(config).expect("chunk state allocation failed")
+    }
+
+    /// 计算每层容量并预分配全部槽，时间和空间均为 O(C)，C 是合计槽数。
+    /// 构造成功后 [`crate::plan`] 不分配内存。池满时等待旧任务释放对应层的槽。
+    pub fn try_new(config: Config) -> Result<Self, GrowthError> {
+        let limits = config.pool_limits()?;
+        Self::with_pool_limits(config, &limits[..usize::from(config.lod_count())])
+    }
+
+    fn with_pool_limits(config: Config, limits: &[usize]) -> Result<Self, GrowthError> {
+        let pools = limits
+            .iter()
+            .map(|_| LevelPool {
+                free: Vec::new(),
+                index: Index::with_capacity(0),
+            })
+            .collect();
+        let mut state = Self {
             config,
-            slots: (0..capacity)
-                .map(|_| Slot {
-                    generation: 0,
-                    occupied_index: 0,
-                    node: None,
-                })
-                .collect(),
-            occupied: Vec::with_capacity(capacity),
-            index: Index::with_capacity(capacity),
-            free: (0..capacity).rev().collect(),
+            slots: Vec::new(),
+            occupied: Vec::new(),
+            pools,
+            free_lods: 0,
             generation: 0,
-            retired: (0..capacity).map(|_| None).collect(),
+            retired: Vec::new(),
             retired_head: 0,
             retired_len: 0,
             retired_reserved: 0,
@@ -250,69 +279,88 @@ impl<R> State<R> {
             coverage_version: 0,
             prepared_version: 0,
             target: None,
-            schedule: Schedule::new(config),
-        }
+            schedule: Schedule::new(0),
+        };
+        state.grow_pools(limits)?;
+        Ok(state)
     }
 
-    /// 返回当前配置；层数固定，容量仅由显式扩容改变。
+    /// 当前几何配置，O(1)。
     pub const fn config(&self) -> &Config {
         &self.config
     }
 
-    /// 帧外增加节点、索引、调度和退役容量，不缩容；较小或相同容量为无操作。
-    ///
-    /// 保留所有句柄、ticket、待发布家族、资源及退役完成值，不重建拓扑。
-    /// 全部可失败分配先于逻辑变更；失败时原状态仍可规划，已预留内存允许保留。
-    /// 扩容后无需重新枚举目标，先前等待容量的工作可继续。
-    pub fn grow_capacity(&mut self, capacity: usize) -> Result<(), GrowthError> {
-        let config = self.config.with_capacity(capacity)?;
-        let old = self.config.capacity();
-        if capacity <= old {
+    /// 当前各级合计的槽数，O(1)。宿主可用它预留按 [`Handle::slot`] 索引的缓冲。
+    pub const fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn grow_pools(&mut self, limits: &[usize]) -> Result<(), GrowthError> {
+        debug_assert_eq!(limits.len(), self.pools.len());
+        let capacity = self
+            .pools
+            .iter()
+            .zip(limits)
+            .try_fold(0usize, |total, (pool, limit)| {
+                total
+                    .checked_add(pool.capacity().max(*limit))
+                    .ok_or(crate::ConfigError::Capacity)
+            })?;
+        if capacity == self.capacity() {
             return Ok(());
         }
+        // 所有预留先于逻辑变更，失败时既有句柄、退役顺序和队列可继续使用。
         self.slots.try_reserve_exact(capacity - self.slots.len())?;
         self.occupied
             .try_reserve_exact(capacity - self.occupied.len())?;
-        self.free.try_reserve_exact(capacity - self.free.len())?;
         self.retired
             .try_reserve_exact(capacity - self.retired.len())?;
-        self.index.reserve_capacity(capacity)?;
         self.schedule.reserve_capacity(capacity)?;
+        for (pool, &limit) in self.pools.iter_mut().zip(limits) {
+            if limit > pool.capacity() {
+                pool.free.try_reserve_exact(limit - pool.free.len())?;
+                pool.index.reserve_capacity(limit)?;
+            }
+        }
+        for (lod, (pool, &limit)) in self.pools.iter_mut().zip(limits).enumerate() {
+            if limit > pool.capacity() {
+                let start = self.slots.len();
+                let end = start + (limit - pool.capacity());
+                self.slots.resize_with(end, || Slot {
+                    generation: 0,
+                    occupied_index: 0,
+                    node: None,
+                });
+                pool.free.extend((start..end).rev());
+                pool.index.grow_capacity(limit);
+                self.free_lods |= 1 << lod;
+            }
+        }
         self.retired.rotate_left(self.retired_head);
         self.retired_head = 0;
         self.retired.resize_with(capacity, || None);
-        self.slots.resize_with(capacity, || Slot {
-            generation: 0,
-            occupied_index: 0,
-            node: None,
-        });
-        self.free.extend((old..capacity).rev());
-        self.index.grow_capacity(capacity);
         self.schedule.grow_capacity(capacity);
-        self.config = config;
         Ok(())
     }
 
-    /// 更改半径或有限边界，保留资源与请求，后续规划按预算重新协调。
-    ///
-    /// 与下一次规划的最终目标合并后决定差分；重复配置不启动工作。
-    /// 不能直接差分时丢弃旧几何游标，保留占用节点核对位置；配置稳定后完成全部协调。
-    /// 层数或容量变化返回 [`crate::ConfigError::Storage`]，且状态保持原状。
-    pub fn reconfigure(&mut self, config: Config) -> Result<(), crate::ConfigError> {
-        if config.lod_count() != self.config.lod_count()
-            || config.capacity() != self.config.capacity()
-        {
-            return Err(crate::ConfigError::Storage);
+    /// 帧外调整半径或有限边界。层数固定，既有资源、句柄和在途任务保留。
+    /// 配置相同耗时 O(1)，几何改变且容量足够时 O(L)。需要更多空间时一次性补足对应层，
+    /// 最坏 O(C)，C 为增长后的总槽数；失败时仍可用旧配置继续规划。
+    pub fn reconfigure(&mut self, config: Config) -> Result<(), GrowthError> {
+        if config.lod_count() != self.config.lod_count() {
+            return Err(crate::ConfigError::Storage.into());
         }
         if config != self.config {
+            let limits = config.pool_limits()?;
+            self.grow_pools(&limits[..self.pools.len()])?;
             self.schedule.reconfigure(self.config);
             self.config = config;
         }
         Ok(())
     }
 
-    /// 更新有效半径；已有资源不被立即释放。
-    pub fn set_radius(&mut self, radius: u32) -> Result<(), crate::ConfigError> {
+    /// 在帧外更新有效半径，代价和错误同 [`Self::reconfigure`]。
+    pub fn set_radius(&mut self, radius: u32) -> Result<(), GrowthError> {
         self.reconfigure(self.config.with_radius(radius)?)
     }
 
@@ -321,52 +369,145 @@ impl<R> State<R> {
         self.visit_handle(index)
     }
 
-    /// 标记编辑失效；刷新请求与替换由后续规划预算控制。
+    /// O(1) 标记指定句柄的编辑失效；刷新请求与替换由后续规划预算控制。
     ///
     /// 在途旧结果不会覆盖较新的编辑；已准备家族的任一父/子节点失效，整项变化都须
-    /// 撤销后重新准备，旧可见覆盖不变。宿主须对编辑影响的各LOD节点分别标记；
+    /// 撤销后重新准备，旧可见覆盖不变。同一事务的后续编辑合并到首次失效。
+    /// 宿主须对编辑影响的各LOD节点分别标记。
     /// 本方法不推断资源内部的源版本或传播到尚未被标记的其他节点。
     pub fn invalidate(&mut self, handle: Handle) -> Result<(), StateError> {
-        let pending = self
-            .node(handle)
-            .ok_or(StateError::StaleHandle)?
-            .pending
-            .is_some();
-        if pending {
-            self.prepared_version = self.next_generation()?;
+        let node = self.node(handle).ok_or(StateError::StaleHandle)?;
+        if let Some(token) = node.pending {
+            let was_dirty = node.invalidated;
+            if !self
+                .node(token.handle)
+                .expect("已锁定节点")
+                .patch_invalidated
+            {
+                self.prepared_version = self.next_generation()?;
+                self.node_mut(token.handle)?.patch_invalidated = true;
+            }
+            if !was_dirty {
+                self.node_mut(handle)?.invalidated = true;
+            }
+            // 锁定期间无法推进节点；发布或撤销将唤醒家族。
+            return Ok(());
         }
+        if node.invalidated {
+            return Ok(());
+        }
+        let stable_refresh = self
+            .target
+            .filter(|&target| {
+                matches!(node.phase, ResourcePhase::Visible(_))
+                    && node.children.iter().all(Option::is_none)
+                    && !self.outside_target_root(node.chunk)
+                    && !self.config.should_split(node.chunk, target)
+                    && node.parent.is_none_or(|parent| {
+                        self.node(parent).is_some_and(|parent| {
+                            parent.topology == Topology::Branch
+                                && parent.pending.is_none()
+                                && self.config.should_split(parent.chunk, target)
+                        })
+                    })
+            })
+            .map(|target| crate::queue::distance_bucket(self.config.distance2(node.chunk, target)));
         self.node_mut(handle)?.invalidated = true;
-        self.wake(handle);
+        if !stable_refresh
+            .is_some_and(|distance| self.schedule.defer_stable_refresh(handle, distance))
+        {
+            self.wake(handle);
+        }
         Ok(())
     }
 
-    /// 状态本身及全部预留缓冲的字节数，包含节点、索引、调度和退役容量。
+    /// 标记与 LOD0 半开影响盒相交的所有已占用区块，包括在途和未发布资源。
+    ///
+    /// 宿主应先按采样依赖扩张此盒。返回命中的区块数，已失效的命中项也计入。
+    /// 重复标记同一批节点会合并尚未处理的失效，并使已准备家族遵循
+    /// [`Self::invalidate`] 的事务规则。
+    /// 小盒按层查索引，大盒扫描一次已占用节点。在固定键宽下耗时 O(L + min(G, N))，
+    /// L 是层数，G 是各层候选数之和，N 是占用节点数。两条路径均不分配。
+    ///
+    /// # 错误
+    ///
+    /// 若标记待确认家族时耗尽代号，返回 [`StateError::GenerationExhausted`]。
+    /// 已标记的节点保留失效状态；遇到错误的节点及后续节点未执行本次标记。
+    pub fn invalidate_region(&mut self, bounds: Bounds) -> Result<usize, StateError> {
+        let lods = 0..self.config.lod_count();
+        let occupied = self.occupied.len();
+        let mut candidates = 0_u128;
+        let mut matched = 0;
+
+        for lod in lods.clone() {
+            let (low, high) = region_chunks(bounds, lod);
+            let count = (0..3).fold(1_u128, |count, axis| {
+                count.saturating_mul(u128::from(high[axis].abs_diff(low[axis])) + 1)
+            });
+            candidates = candidates.saturating_add(count);
+            if candidates >= occupied as u128 {
+                for index in 0..occupied {
+                    let handle = self.occupied[index];
+                    if bounds.intersects(self.chunk(handle).expect("占用表中的句柄有效")) {
+                        self.invalidate(handle)?;
+                        matched += 1;
+                    }
+                }
+                return Ok(matched);
+            }
+        }
+
+        for lod in lods {
+            let (low, high) = region_chunks(bounds, lod);
+            for z in low[2]..=high[2] {
+                for y in low[1]..=high[1] {
+                    for x in low[0]..=high[0] {
+                        if let Some(handle) = self.find(Chunk::new([x, y, z], lod)) {
+                            self.invalidate(handle)?;
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    /// O(L) 汇总状态本身及全部预留缓冲的字节数，包含节点、索引、调度和退役容量。
     ///
     /// 按实际保留容量和 `R` 的内联大小计算；不包含分配器开销、`R` 自己的间接分配、
     /// 宿主在途构建或 [`crate::Plan`] 缓冲。空状态也保留这些容量，规划内不会增长。
     pub fn reserved_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.slots.capacity() * std::mem::size_of::<Slot<R>>()
-            + self.free.capacity() * std::mem::size_of::<usize>()
+            + self.pools.capacity() * std::mem::size_of::<LevelPool>()
             + self.occupied.capacity() * std::mem::size_of::<Handle>()
             + self.retired.capacity() * std::mem::size_of::<Option<Retired<R>>>()
-            + self.index.reserved_bytes()
+            + self
+                .pools
+                .iter()
+                .map(|pool| pool.index.reserved_bytes() + pool.free.capacity() * size_of::<usize>())
+                .sum::<usize>()
             + self.schedule.reserved_bytes()
     }
 
     /// 返回已占用的节点槽数，包含预取与等待释放的节点。
     pub const fn len(&self) -> usize {
-        self.index.len()
+        self.occupied.len()
     }
 
     /// 是否没有占用的节点槽。
     pub const fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.occupied.is_empty()
     }
 
-    /// 按区块键查找当前句柄。
+    /// 在指定层的 Patricia 索引中查找句柄，时间为 O(h)，h 是该键的路径深度，上限 256；不分配。
     pub fn find(&self, chunk: Chunk) -> Option<Handle> {
-        self.index.get(&chunk).copied()
+        self.pools
+            .get(usize::from(chunk.lod))?
+            .index
+            .get(&chunk)
+            .copied()
     }
 
     /// 借用全部已占用节点的身份，成本为 `O(len)`，不扫描空槽、不持有资源镜像。
@@ -380,9 +521,21 @@ impl<R> State<R> {
         self.occupied.get(index).copied()
     }
 
-    /// 当前可直接保留的新节点槽数；不包含等待退役或移除的节点。
+    pub(crate) fn root_arena_len(&self) -> usize {
+        self.pools[usize::from(self.config.max_lod())]
+            .index
+            .arena_len()
+    }
+
+    pub(crate) fn root_arena_handle(&self, slot: usize) -> Option<Handle> {
+        self.pools[usize::from(self.config.max_lod())]
+            .index
+            .leaf_handle(slot)
+    }
+
+    /// O(1) 返回各级空闲槽数之和。每个槽只可分配给所属 LOD。
     pub const fn available_nodes(&self) -> usize {
-        self.free.len()
+        self.slots.len() - self.occupied.len()
     }
 
     pub(crate) fn available_retirements(&self) -> usize {
@@ -559,7 +712,7 @@ impl<R> State<R> {
 
     pub(crate) fn node(&self, handle: Handle) -> Option<&Node<R>> {
         let slot = self.slots.get(handle.index)?;
-        (slot.generation == handle.generation)
+        (slot.generation == handle.generation.get())
             .then_some(slot.node.as_ref())
             .flatten()
     }
@@ -569,16 +722,16 @@ impl<R> State<R> {
         slot.node.as_ref()?;
         Some(Handle {
             index,
-            generation: slot.generation,
+            generation: NonZeroU64::new(slot.generation).expect("occupied slot has a generation"),
         })
     }
 
-    fn node_mut(&mut self, handle: Handle) -> Result<&mut Node<R>, StateError> {
+    pub(crate) fn node_mut(&mut self, handle: Handle) -> Result<&mut Node<R>, StateError> {
         let slot = self
             .slots
             .get_mut(handle.index)
             .ok_or(StateError::StaleHandle)?;
-        if slot.generation != handle.generation {
+        if slot.generation != handle.generation.get() {
             return Err(StateError::StaleHandle);
         }
         slot.node.as_mut().ok_or(StateError::StaleHandle)
@@ -616,10 +769,18 @@ impl<R> State<R> {
                 Err(StateError::Hierarchy)
             };
         }
-        let index = *self.free.last().ok_or(StateError::Capacity)?;
+        let lod = usize::from(chunk.lod);
+        let index = *self.pools[lod].free.last().ok_or(StateError::Capacity)?;
         let generation = self.next_generation()?;
-        self.free.pop();
-        let handle = Handle { index, generation };
+        let pool = &mut self.pools[lod];
+        pool.free.pop();
+        if pool.free.is_empty() {
+            self.free_lods &= !(1 << lod);
+        }
+        let handle = Handle {
+            index,
+            generation: NonZeroU64::new(generation).expect("new generation is positive"),
+        };
         self.slots[index] = Slot {
             generation,
             occupied_index: self.occupied.len(),
@@ -632,11 +793,15 @@ impl<R> State<R> {
                 pending: None,
                 invalidated: false,
                 patch: None,
+                patch_planned: false,
+                patch_invalidated: false,
+                refresh_deferred: false,
+                publication_checked: false,
             }),
         };
         self.occupied.push(handle);
-        self.index.insert(chunk, handle);
-        self.wake(handle);
+        pool.index.insert(chunk, handle);
+        self.wake_one(handle);
         Ok(handle)
     }
 
@@ -675,7 +840,7 @@ impl<R> State<R> {
         };
         let handle = self.reserve(chunk, Some(parent))?;
         self.node_mut(parent)?.children[octant] = Some(handle);
-        self.wake(parent);
+        self.wake_one(parent);
         Ok(handle)
     }
 
@@ -686,7 +851,7 @@ impl<R> State<R> {
         self.retired_len += 1;
     }
 
-    pub(crate) fn retire_ready(&mut self, handle: Handle) -> Result<(), StateError> {
+    pub(crate) fn retire_ready(&mut self, handle: Handle, outside: bool) -> Result<(), StateError> {
         let node = self.node(handle).ok_or(StateError::StaleHandle)?;
         if node.pending.is_some() {
             return Err(StateError::PendingPatch);
@@ -704,11 +869,15 @@ impl<R> State<R> {
             unreachable!("已验证资源状态")
         };
         self.push_retired(resource, 0);
-        self.wake(handle);
+        self.wake_cleanup(handle, outside);
         Ok(())
     }
 
-    pub(crate) fn discard_replacement(&mut self, handle: Handle) -> Result<(), StateError> {
+    pub(crate) fn discard_replacement(
+        &mut self,
+        handle: Handle,
+        outside: bool,
+    ) -> Result<(), StateError> {
         let node = self.node(handle).ok_or(StateError::StaleHandle)?;
         if node.pending.is_some() {
             return Err(StateError::PendingPatch);
@@ -727,16 +896,37 @@ impl<R> State<R> {
         };
         node.phase = ResourcePhase::Visible(current);
         self.push_retired(next, 0);
-        self.wake(handle);
+        self.wake_cleanup(handle, outside);
         Ok(())
     }
 
+    fn wake_cleanup(&mut self, handle: Handle, outside: bool) {
+        if outside {
+            self.wake_one(handle);
+        } else {
+            self.wake(handle);
+        }
+    }
+
     pub(crate) fn remove_empty(&mut self, handle: Handle) -> Result<(), StateError> {
+        self.remove_empty_impl(handle, false)
+    }
+
+    pub(crate) fn remove_outside_empty(&mut self, handle: Handle) -> Result<(), StateError> {
+        self.remove_empty_impl(handle, true)
+    }
+
+    fn remove_empty_impl(&mut self, handle: Handle, outside: bool) -> Result<(), StateError> {
         let node = self.node(handle).ok_or(StateError::StaleHandle)?;
         if node.pending.is_some() {
             return Err(StateError::PendingPatch);
         }
-        if node.topology != Topology::Detached
+        let can_remove = if outside {
+            self.outside_target_root(node.chunk) && node.topology != Topology::Leaf
+        } else {
+            node.topology == Topology::Detached
+        };
+        if !can_remove
             || !matches!(node.phase, ResourcePhase::Empty)
             || node.children.iter().any(Option::is_some)
         {
@@ -756,37 +946,31 @@ impl<R> State<R> {
                 .ok_or(StateError::Hierarchy)?;
             *child = None;
         }
-        self.index.remove(&chunk);
+        self.pools[usize::from(chunk.lod)].index.remove(&chunk);
         let position = self.slots[handle.index].occupied_index;
+        let wake_moved = self
+            .schedule
+            .scan_would_skip_swap(position, self.occupied.len());
         self.occupied.swap_remove(position);
         if let Some(&moved) = self.occupied.get(position) {
             self.slots[moved.index].occupied_index = position;
-            self.wake(moved);
+            if wake_moved {
+                self.wake_one(moved);
+            }
         }
         self.schedule.removed_occupied(self.occupied.len());
         self.schedule.discard(handle);
         self.slots[handle.index].node = None;
-        self.free.push(handle.index);
-        if let Some(parent) = parent {
-            self.wake(parent);
+        self.pools[usize::from(chunk.lod)].free.push(handle.index);
+        self.free_lods |= 1 << chunk.lod;
+        if let Some(parent) = parent.filter(|&parent| {
+            !outside
+                || self
+                    .node(parent)
+                    .is_some_and(|node| node.children.iter().all(Option::is_none))
+        }) {
+            self.wake_one(parent);
         }
-        Ok(())
-    }
-
-    pub(crate) fn detach_empty(&mut self, handle: Handle) -> Result<(), StateError> {
-        let node = self.node(handle).ok_or(StateError::StaleHandle)?;
-        if node.pending.is_some() {
-            return Err(StateError::PendingPatch);
-        }
-        if node.topology == Topology::Leaf
-            || !matches!(node.phase, ResourcePhase::Empty)
-            || node.children.iter().any(Option::is_some)
-            || !self.outside_target_root(node.chunk)
-        {
-            return Err(StateError::Transition);
-        }
-        self.node_mut(handle)?.topology = Topology::Detached;
-        self.wake(handle);
         Ok(())
     }
 
@@ -806,6 +990,14 @@ impl<R> State<R> {
     }
 }
 
+fn region_chunks(bounds: Bounds, lod: u8) -> ([i64; 3], [i64; 3]) {
+    // 整数右移向负无穷取整，最大端点先减一得到最后包含的 LOD0 单元。
+    (
+        bounds.minimum().map(|edge| edge >> lod),
+        bounds.maximum().map(|edge| (edge - 1) >> lod),
+    )
+}
+
 #[cfg(test)]
 mod coverage_tests {
     //! 真实State的覆盖交换与完成值退役；不复制其转换算法。
@@ -817,10 +1009,10 @@ mod coverage_tests {
         state.complete(build.ticket, id).unwrap();
     }
     fn family(capacity: usize) -> (State<u32>, Handle, [Handle; 8]) {
-        let config = Config::new(2, 4, capacity)
+        let config = Config::new(2, 4)
             .unwrap()
             .with_bounds(Some(Bounds::new([0; 3], [2; 3]).unwrap()));
-        let mut state = State::new(config);
+        let mut state = State::with_pool_limits(config, &[capacity - 1, 1]).unwrap();
         let parent = state.reserve_root(Chunk::new([0; 3], 1)).unwrap();
         ready(&mut state, parent, 100);
         let patch = state.prepare_activate(parent).unwrap();
@@ -897,7 +1089,7 @@ mod coverage_tests {
             assert_eq!(state.take_retired(27), Some(value));
         }
         let pending = state.prepare_merge(parent).unwrap();
-        state.grow_capacity(32).unwrap();
+        state.grow_pools(&[31, 1]).unwrap();
         assert_eq!(state.patch_resources(pending.token).unwrap().len(), 9);
         let mut expected = (201..208).collect::<Vec<_>>();
         expected.push(403);
@@ -912,6 +1104,98 @@ mod coverage_tests {
         }
         assert_eq!(state.take_retired(100), None);
         assert_eq!(ids(&state, false), [300]);
+    }
+
+    #[test]
+    fn retirement_capacity_blocks_removal_until_the_last_use_finishes() {
+        let mut state = State::with_pool_limits(Config::new(1, 4).unwrap(), &[1]).unwrap();
+        let mut output = Plan::with_capacity(1, 1);
+        let budget = Budget {
+            requests: 1,
+            switches: 1,
+        };
+        let mut target = Target::new([0; 3]).unwrap();
+        let mut activations = 0;
+        for _ in 0..30_000 {
+            plan(&mut state, target, budget, &mut output).unwrap();
+            for build in output.requests() {
+                state.complete(build.ticket, build.chunk).unwrap();
+            }
+            for patch in output.switches() {
+                state.publish(patch.token, 100).unwrap();
+                if matches!(patch.change, Change::Activate(_)) {
+                    activations += 1;
+                }
+            }
+            output.clear();
+            if activations == 1 {
+                target = Target::new([1_000; 3]).unwrap();
+            }
+            if activations == 2 {
+                break;
+            }
+        }
+        assert_eq!(activations, 2);
+        plan(
+            &mut state,
+            Target::new([2_000; 3]).unwrap(),
+            Budget::default(),
+            &mut output,
+        )
+        .unwrap();
+        let (handle, _, _) = state.visible().next().unwrap();
+        assert_eq!(
+            state.prepare_remove(handle),
+            Err(StateError::RetirementFull)
+        );
+        assert!(state.is_visible(handle));
+        assert!(state.take_retired(99).is_none());
+        assert!(state.take_retired(100).is_some());
+        let patch = state.prepare_remove(handle).unwrap();
+        state.publish(patch.token, 100).unwrap();
+        assert!(!state.is_visible(handle));
+    }
+
+    #[test]
+    fn adding_finite_bounds_replaces_an_unfinished_unbounded_scan() {
+        let config = Config::new(1, u32::MAX).unwrap();
+        let mut state = State::with_pool_limits(config, &[8]).unwrap();
+        let mut output = Plan::with_capacity(8, 8);
+        let budget = Budget {
+            requests: 8,
+            switches: 8,
+        };
+        let target = Target::new([0; 3]).unwrap();
+        assert!(
+            plan(&mut state, target, Budget::default(), &mut output)
+                .unwrap()
+                .pending
+        );
+        state
+            .reconfigure(config.with_bounds(Some(Bounds::new([-1; 3], [0; 3]).unwrap())))
+            .unwrap();
+
+        for _ in 0..10 {
+            let stats = plan(&mut state, target, budget, &mut output).unwrap();
+            for build in output.requests() {
+                state.complete(build.ticket, build.chunk).unwrap();
+            }
+            for patch in output.switches() {
+                state.publish(patch.token, 0).unwrap();
+            }
+            output.clear();
+            if !stats.pending {
+                assert_eq!(
+                    state
+                        .visible()
+                        .map(|(_, chunk, _)| chunk)
+                        .collect::<Vec<_>>(),
+                    [Chunk::new([-1; 3], 0)]
+                );
+                return;
+            }
+        }
+        panic!("finite bounds did not replace the active unbounded search");
     }
 
     #[test]
@@ -942,7 +1226,7 @@ mod coverage_tests {
 
     #[test]
     fn taking_a_ready_resource_keeps_its_slot_for_a_new_request() {
-        let mut state = State::new(Config::new(1, 4, 4).unwrap());
+        let mut state = State::new(Config::new(1, 4).unwrap());
         let handle = state.reserve_root(Chunk::new([0; 3], 0)).unwrap();
         let resource = vec![1, 2, 3];
         let allocation = resource.as_ptr();
@@ -995,6 +1279,135 @@ mod coverage_tests {
         assert_eq!(state.retired_len(), 0);
         state.reject_patch(patch.token).unwrap();
         assert_eq!(ids(&state, true), (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dirty_children_wait_one_round_for_the_incoming_parent() {
+        for completes_immediately in [true, false] {
+            let (mut state, parent, children) = family(16);
+            finish_children(&mut state, children);
+            split(&mut state, parent);
+            assert_eq!(state.take_retired(7), Some(100));
+            for child in children {
+                state.invalidate(child).unwrap();
+            }
+            let target = Target::new([12, 0, 0]).unwrap();
+            let budget = Budget {
+                requests: 64,
+                switches: 64,
+            };
+            let mut output = Plan::with_capacity(64, 64);
+            plan(&mut state, target, budget, &mut output).unwrap();
+            let incoming = output
+                .requests()
+                .iter()
+                .find(|build| build.ticket.handle == parent)
+                .unwrap()
+                .ticket;
+            assert!(
+                !output
+                    .requests()
+                    .iter()
+                    .any(|build| children.contains(&build.ticket.handle))
+            );
+            if completes_immediately {
+                state.complete(incoming, 200).unwrap();
+            }
+            output.clear();
+            plan(&mut state, target, budget, &mut output).unwrap();
+            if completes_immediately {
+                let merge = output
+                    .switches()
+                    .iter()
+                    .find(|patch| patch.token.handle == parent)
+                    .unwrap();
+                assert!(matches!(merge.change, Change::Merge { .. }));
+                assert!(
+                    !output
+                        .requests()
+                        .iter()
+                        .any(|build| children.contains(&build.ticket.handle))
+                );
+                let version = state.prepared_version();
+                state.invalidate(children[0]).unwrap();
+                let invalidated = state.prepared_version();
+                assert_ne!(version, invalidated);
+                state.invalidate(children[0]).unwrap();
+                state.invalidate(children[1]).unwrap();
+                assert_eq!(state.prepared_version(), invalidated);
+                assert_eq!(
+                    state.validate_patch(merge.token),
+                    Err(StateError::Transition)
+                );
+                state.reject_patch(merge.token).unwrap();
+            } else {
+                assert!(
+                    output
+                        .requests()
+                        .iter()
+                        .any(|build| children.contains(&build.ticket.handle))
+                );
+                assert_eq!(ids(&state, false), (0..8).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn dirty_parent_waits_for_ready_children_then_rechecks_the_target() {
+        let (mut state, parent, children) = family(16);
+        state.invalidate(parent).unwrap();
+        let near = Target::new([0; 3]).unwrap();
+        let far = Target::new([12, 0, 0]).unwrap();
+        let budget = Budget {
+            requests: 64,
+            switches: 64,
+        };
+        let mut output = Plan::with_capacity(64, 64);
+        plan(&mut state, near, budget, &mut output).unwrap();
+        assert!(
+            !output
+                .requests()
+                .iter()
+                .any(|build| build.ticket.handle == parent)
+        );
+        let mut completed = 0;
+        for build in output.requests() {
+            if children.contains(&build.ticket.handle) {
+                state.complete(build.ticket, 200).unwrap();
+                completed += 1;
+            }
+        }
+        assert_eq!(completed, 8);
+        output.clear();
+        plan(&mut state, near, budget, &mut output).unwrap();
+        let patch = *output
+            .switches()
+            .iter()
+            .find(|patch| patch.token.handle == parent)
+            .unwrap();
+        assert!(matches!(patch.change, Change::Split { .. }));
+        assert!(
+            !output
+                .requests()
+                .iter()
+                .any(|build| build.ticket.handle == parent)
+        );
+        output.clear();
+        plan(&mut state, far, budget, &mut output).unwrap();
+        assert_eq!(
+            state.validate_patch(patch.token),
+            Err(StateError::Transition)
+        );
+        state.reject_patch(patch.token).unwrap();
+        output.clear();
+        plan(&mut state, far, budget, &mut output).unwrap();
+        assert!(
+            output
+                .requests()
+                .iter()
+                .any(|build| build.ticket.handle == parent)
+        );
+        assert!(state.is_visible(parent));
     }
 
     #[test]
@@ -1179,7 +1592,7 @@ mod coverage_tests {
         assert_eq!(state.prepare_replace(parent), Err(StateError::Transition));
         assert_eq!(ids(&state, false), [100]);
         complete_cover(&state);
-        state.discard_replacement(parent).unwrap();
+        state.discard_replacement(parent, false).unwrap();
         assert_eq!(state.take_retired(0), Some(200));
         assert_eq!(ids(&state, false), [100]);
         let current = state.request_refresh(parent).unwrap();
@@ -1206,7 +1619,7 @@ mod coverage_tests {
         }
         let mut old_drops = 0;
         let mut new_drops = 0;
-        let mut state = State::new(Config::new(1, 4, 2).unwrap());
+        let mut state = State::new(Config::new(1, 4).unwrap());
         let handle = state.reserve_root(Chunk::new([0; 3], 0)).unwrap();
         let build = state.request(handle).unwrap();
         state
@@ -1246,10 +1659,10 @@ mod coverage_tests {
 
     #[test]
     fn planning_capacity_pressure_cannot_remove_a_parent_needed_by_the_target() {
-        let config = Config::new(2, 4, 8)
+        let config = Config::new(2, 4)
             .unwrap()
             .with_bounds(Some(Bounds::new([0; 3], [2; 3]).unwrap()));
-        let mut state = State::new(config);
+        let mut state = State::with_pool_limits(config, &[7, 1]).unwrap();
         let parent = state.reserve_root(Chunk::new([0; 3], 1)).unwrap();
         ready(&mut state, parent, 100);
         let patch = state.prepare_activate(parent).unwrap();
@@ -1287,8 +1700,8 @@ mod coverage_tests {
 mod tests {
     use super::*;
 
-    fn state(capacity: usize) -> State<u32> {
-        State::new(Config::new(2, 4, capacity).unwrap())
+    fn state(limits: &[usize; 2]) -> State<u32> {
+        State::with_pool_limits(Config::new(2, 4).unwrap(), limits).unwrap()
     }
 
     fn ready(state: &mut State<u32>, handle: Handle, resource: u32) {
@@ -1297,8 +1710,62 @@ mod tests {
     }
 
     #[test]
+    fn region_invalidation_finds_only_intersecting_levels_and_unpublished_nodes() {
+        let mut state = state(&[8, 8]);
+        let root = state.reserve_root(Chunk::new([-1; 3], 1)).unwrap();
+        let child = state.reserve_child(root, 7).unwrap();
+        let neighbor = state.reserve_child(root, 6).unwrap();
+        let edge = state.reserve_root(Chunk::new([0, -1, -1], 1)).unwrap();
+        let old = state.request(child).unwrap();
+        ready(&mut state, root, 1);
+        let patch = state.prepare_activate(root).unwrap();
+        let version = state.prepared_version();
+
+        // 两个候选少于占用数，覆盖负坐标索引路径。
+        let bounds = Bounds::new([-1; 3], [0; 3]).unwrap();
+        assert_eq!(state.invalidate_region(bounds), Ok(2));
+        assert_ne!(state.prepared_version(), version);
+        let version = state.prepared_version();
+        assert_eq!(state.invalidate_region(bounds), Ok(2));
+        assert_eq!(state.prepared_version(), version);
+        assert!(state.node(child).unwrap().invalidated);
+        assert!(!state.node(neighbor).unwrap().invalidated);
+        assert!(!state.node(edge).unwrap().invalidated);
+        state.complete(old.ticket, 2).unwrap();
+        assert_eq!(state.publish(patch.token, 0), Err(StateError::Transition));
+
+        let everything = Bounds::new([i64::MIN; 3], [i64::MAX; 3]).unwrap();
+        assert_eq!(state.invalidate_region(everything), Ok(4));
+        assert!(
+            state
+                .occupied()
+                .all(|(handle, _)| state.node(handle).unwrap().invalidated)
+        );
+    }
+
+    #[test]
+    fn region_invalidation_preserves_completed_marks_on_generation_exhaustion() {
+        let mut state = state(&[0, 3]);
+        let first = state.reserve_root(Chunk::new([0, 0, 0], 1)).unwrap();
+        let locked = state.reserve_root(Chunk::new([1, 0, 0], 1)).unwrap();
+        let later = state.reserve_root(Chunk::new([2, 0, 0], 1)).unwrap();
+        ready(&mut state, locked, 1);
+        state.prepare_activate(locked).unwrap();
+        state.generation = u64::MAX;
+
+        let bounds = Bounds::new([0; 3], [6, 2, 2]).unwrap();
+        assert_eq!(
+            state.invalidate_region(bounds),
+            Err(StateError::GenerationExhausted)
+        );
+        assert!(state.node(first).unwrap().invalidated);
+        assert!(!state.node(locked).unwrap().invalidated);
+        assert!(!state.node(later).unwrap().invalidated);
+    }
+
+    #[test]
     fn stale_completion_returns_ownership() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let handle = state
             .reserve_root(Chunk {
                 coord: [0; 3],
@@ -1316,7 +1783,7 @@ mod tests {
 
     #[test]
     fn split_publishes_the_whole_cover() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let parent = state
             .reserve_root(Chunk {
                 coord: [0; 3],
@@ -1344,7 +1811,7 @@ mod tests {
 
     #[test]
     fn rejected_patch_keeps_resources_and_unlocks_nodes() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let handle = state
             .reserve_root(Chunk {
                 coord: [0; 3],
@@ -1362,7 +1829,7 @@ mod tests {
 
     #[test]
     fn reused_slot_does_not_accept_an_old_handle() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let chunk = Chunk {
             coord: [0; 3],
             lod: 1,
@@ -1377,7 +1844,7 @@ mod tests {
 
     #[test]
     fn retirement_backpressure_keeps_the_visible_cover() {
-        let mut state = state(1);
+        let mut state = state(&[0, 1]);
         let root = state
             .reserve_root(Chunk {
                 coord: [0; 3],
@@ -1398,7 +1865,7 @@ mod tests {
 
     #[test]
     fn obsolete_branch_is_reclaimed_without_rebuilding_parent() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let root = state
             .reserve_root(Chunk {
                 coord: [0; 3],
@@ -1419,16 +1886,15 @@ mod tests {
         for child in children {
             let patch = state.prepare_remove(child).unwrap();
             state.publish(patch.token, 0).unwrap();
-            state.remove_empty(child).unwrap();
+            state.remove_outside_empty(child).unwrap();
         }
-        state.detach_empty(root).unwrap();
-        state.remove_empty(root).unwrap();
+        state.remove_outside_empty(root).unwrap();
         assert!(state.is_empty());
     }
 
     #[test]
     fn replacement_keeps_the_old_resource_until_publish_and_fence() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let handle = state.reserve_root(Chunk::new([0; 3], 1)).unwrap();
         ready(&mut state, handle, 1);
         let patch = state.prepare_activate(handle).unwrap();
@@ -1447,7 +1913,7 @@ mod tests {
 
     #[test]
     fn invalidation_rejects_an_already_prepared_replacement() {
-        let mut state = state(16);
+        let mut state = state(&[8, 8]);
         let handle = state.reserve_root(Chunk::new([0; 3], 1)).unwrap();
         ready(&mut state, handle, 1);
         let patch = state.prepare_activate(handle).unwrap();
@@ -1463,7 +1929,7 @@ mod tests {
         assert_eq!(state.publish(patch.token, 0), Err(StateError::Transition));
         assert_eq!(state.resource(handle), Some(&1));
         state.reject_patch(patch.token).unwrap();
-        state.discard_replacement(handle).unwrap();
+        state.discard_replacement(handle, false).unwrap();
         assert_eq!(state.take_retired(0), Some(2));
     }
 }

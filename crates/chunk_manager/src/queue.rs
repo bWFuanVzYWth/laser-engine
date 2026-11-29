@@ -106,6 +106,11 @@ impl DistanceQueue {
         Some((handle, bucket as u8))
     }
 
+    pub(crate) fn contains(&self, handle: Handle, mask: u128) -> bool {
+        let link = &self.links[handle.index];
+        link.handle == Some(handle) && mask & (1_u128 << link.bucket) != 0
+    }
+
     pub(crate) fn discard(&mut self, handle: Handle) {
         if self.links[handle.index].handle == Some(handle) {
             self.remove(handle.index);
@@ -130,7 +135,7 @@ impl DistanceQueue {
         if self.heads[link.bucket as usize].is_none() {
             self.occupied &= !(1_u128 << link.bucket);
         }
-        self.links[index] = Link::default();
+        self.links[index].handle = None;
         self.len -= 1;
     }
 }
@@ -148,7 +153,10 @@ mod tests {
     use super::*;
 
     fn handle(index: usize, generation: u64) -> Handle {
-        Handle { index, generation }
+        Handle {
+            index,
+            generation: generation.try_into().unwrap(),
+        }
     }
 
     #[test]
