@@ -1,0 +1,16 @@
+[package]
+name = "svdag_view"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+verus_std_ext.workspace = true
+bytemuck.workspace = true
+vstd.workspace = true
+
+[dev-dependencies]
+proptest = "1.12"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)'] }

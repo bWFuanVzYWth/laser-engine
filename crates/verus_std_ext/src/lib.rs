@@ -111,3 +111,38 @@ pub proof fn bounds(mask64: u64, mask128: u128)
 
 } // verus!
 }
+
+pub mod diff_ops;
+#[cfg(verus_only)]
+mod simd_model;
+pub mod simd_ops;
+pub mod vec_ops;
+#[cfg(verus_only)]
+pub use simd_model::view32;
+pub mod sort_model;
+pub mod vec_model;
+verus! {
+
+pub assume_specification[ usize::div_ceil ](value: usize, divisor: usize) -> (result: usize)
+    requires
+        divisor > 0,
+    ensures
+        result == value / divisor + if value % divisor == 0 {
+            0usize
+        } else {
+            1usize
+        },
+    no_unwind
+;
+
+pub assume_specification[ usize::checked_shl ](value: usize, shift: u32) -> (result: Option<usize>)
+    ensures
+        result == if shift < usize::BITS {
+            Some(value << shift)
+        } else {
+            None
+        },
+    no_unwind
+;
+
+} // verus!
