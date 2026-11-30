@@ -8,9 +8,6 @@ pub(super) fn update_target<R>(state: &mut State<R>, target: Target) {
         .take()
         .unwrap_or(*state.config());
     let previous = state.target.replace(target);
-    if previous != Some(target) {
-        state.schedule.distances_current = state.schedule.queue.is_empty();
-    }
     let Some(previous) = previous else {
         state.schedule.reset_geometry(state.len());
         state.schedule.roots_again = true;
@@ -141,19 +138,16 @@ fn rectangle(config: Config, target: Target) -> Option<crate::Bounds> {
         return None;
     }
     let bounds = config.bounds()?;
-    for octant in 0..8 {
-        let coord = std::array::from_fn(|axis| {
-            if octant & (1 << axis) == 0 {
-                bounds.minimum()[axis]
-            } else {
-                bounds.maximum()[axis] - 1
-            }
-        });
-        if !config.contains_root(Chunk::new(coord, 0), target) {
-            return None;
-        }
-    }
-    Some(bounds)
+    let farthest = std::array::from_fn(|axis| {
+        crate::priority::farthest_cell(
+            bounds.minimum()[axis],
+            bounds.maximum()[axis] - 1,
+            target.coords()[axis],
+        )
+    });
+    config
+        .contains_root(Chunk::new(farthest, 0), target)
+        .then_some(bounds)
 }
 
 pub(super) fn advance_roots<R>(state: &mut State<R>) -> Result<(), StateError> {
@@ -212,6 +206,17 @@ fn start_root_scan<R>(state: &mut State<R>) {
 }
 
 pub(super) fn advance_diff<R>(state: &mut State<R>) -> Result<(), StateError> {
+    if let Some(current) = state.schedule.wake_stack.pop() {
+        if let Some(n) = state.node(current) {
+            let children = n.children;
+            state
+                .schedule
+                .wake_stack
+                .extend(children.into_iter().flatten());
+            state.wake_one(current);
+        }
+        return Ok(());
+    }
     let target = state.target.expect("规划已有目标");
     let schedule = &mut state.schedule;
     if schedule.bounds_diff.is_none() && schedule.root_diff.is_none() && schedule.diff_mask == 0 {
@@ -267,18 +272,31 @@ pub(super) fn advance_diff<R>(state: &mut State<R>) -> Result<(), StateError> {
         }
         CursorStep::Item(RootChange::Enter(chunk) | RootChange::Exit(chunk)) => {
             if let Some(handle) = state.find(chunk) {
-                queue_handle(state, handle);
+                wake_family(state, handle);
             }
         }
     }
     Ok(())
 }
 
+fn wake_family<R>(state: &mut State<R>, h: Handle) {
+    if let Some(n) = state.node(h) {
+        for child in n.children.into_iter().flatten() {
+            state.wake_one(child);
+        }
+        state.wake_one(h);
+    }
+}
+
 fn reconcile_root<R>(state: &mut State<R>, chunk: Chunk, target: Target) -> Result<(), StateError> {
     if state.config().contains_root(chunk, target) {
-        reserve_root(state, chunk)?;
+        if let Some(h) = state.find(chunk) {
+            state.schedule.wake_stack.push(h);
+        } else {
+            reserve_root(state, chunk)?;
+        }
     } else if let Some(handle) = state.find(chunk) {
-        queue_handle(state, handle);
+        state.schedule.wake_stack.push(handle);
     }
     Ok(())
 }

@@ -1,42 +1,13 @@
 //! 按节点的资源和覆盖状态生成构建、替换或回收操作。
 use super::*;
 
-#[derive(Clone, Copy)]
-enum Phase {
-    Empty,
-    Requested(crate::Ticket),
-    Ready,
-    Visible,
-    Refreshing(crate::Ticket),
-    Replacement,
-}
-
-fn phase<R>(value: &ResourcePhase<R>) -> Phase {
-    match value {
-        ResourcePhase::Empty => Phase::Empty,
-        ResourcePhase::Requested(ticket) => Phase::Requested(*ticket),
-        ResourcePhase::Ready(_) => Phase::Ready,
-        ResourcePhase::Visible(_) => Phase::Visible,
-        ResourcePhase::Refreshing { ticket, .. } => Phase::Refreshing(*ticket),
-        ResourcePhase::Replacement { .. } => Phase::Replacement,
-    }
-}
-
-fn root_of(chunk: Chunk, max_lod: u8) -> Chunk {
-    let scale = 1_i64 << (max_lod - chunk.lod);
-    Chunk::new(
-        chunk.coord.map(|coordinate| coordinate.div_euclid(scale)),
-        max_lod,
-    )
-}
+use crate::planner_policy::{Demand, Drain, Phase, child_demand, drain};
 
 pub(super) fn advance_node<R>(
     state: &mut State<R>,
     handle: Handle,
-    bucket: Option<u8>,
     budget: Budget,
-    removal_limit: usize,
-    output: &mut Plan,
+    output: &Plan,
     stats: &mut Stats,
 ) -> Result<(), StateError> {
     let Some(node) = state.node(handle) else {
@@ -44,140 +15,96 @@ pub(super) fn advance_node<R>(
     };
     let target = state.target.expect("规划已有目标");
     let config = *state.config();
-    if let Some(bucket) = bucket {
-        let distance = distance_bucket(config.distance2(node.chunk, target));
-        if bucket != distance {
-            state.schedule.queue.insert(handle, distance);
-            return Ok(());
-        }
-    }
     if node.pending.is_some() {
+        state.schedule.frontier.clear(handle);
         return Ok(());
     }
     let chunk = node.chunk;
     let topology = node.topology;
-    let resource = phase(&node.phase);
+    let resource = node.phase.phase();
     let children = node.children;
     let parent = node.parent;
     let invalidated = node.invalidated;
-    let deferred = node.refresh_deferred;
-    let outside = !config.contains_root(root_of(chunk, config.max_lod()), target);
-    let result = if matches!(resource, Phase::Refreshing(_)) {
-        if outside || invalidated {
-            cleanup_resource(state, handle, resource, outside, output, stats)
-        } else if config.should_split(chunk, target)
-            && let Some(octant) = children.iter().position(Option::is_none)
-        {
-            reserve_child(state, handle, octant, budget, output, stats)
-        } else {
-            Ok(())
-        }
-    } else if matches!(resource, Phase::Replacement) {
-        if outside || invalidated {
-            state.discard_replacement(handle, outside)
-        } else {
-            emit_patch(
-                state,
-                handle,
-                budget,
-                output,
-                stats,
-                State::prepare_replace_planned,
-            )
-        }
-    } else if !outside && invalidated && !matches!(resource, Phase::Empty) {
-        match resource {
-            Phase::Visible => {
-                refresh_dirty_leaf(state, handle, parent, deferred, budget, output, stats)
-            }
-            _ => cleanup_resource(state, handle, resource, outside, output, stats),
-        }
-    } else if outside {
-        if topology == Topology::Leaf {
-            if output.switches.len() < removal_limit.min(output.switches.capacity()) {
-                state
-                    .prepare_remove(handle)
-                    .map(|patch| output.switches.push(patch))
-            } else {
-                retry_handle(state, handle, Wait::Remove);
-                stats.blocked += 1;
-                Ok(())
-            }
-        } else if children.iter().any(Option::is_some) {
-            for child in children.into_iter().flatten() {
-                if !state.schedule.queue.contains(child, u128::MAX)
-                    && !state.schedule.retry.contains(child, Wait::OUTSIDE)
-                {
-                    queue_handle(state, child);
-                }
-            }
-            cleanup_resource(state, handle, resource, outside, output, stats)
-        } else {
-            match resource {
-                Phase::Empty => state.remove_outside_empty(handle),
-                _ => cleanup_resource(state, handle, resource, outside, output, stats),
-            }
-        }
-    } else if topology == Topology::Detached {
-        let wanted = parent.is_none_or(|parent| {
-            state.node(parent).is_some_and(|node| {
-                node.topology == Topology::Branch || config.should_split(node.chunk, target)
+    let presented = node.presentation_index.is_none();
+    let outside = state.outside_target_root(chunk);
+    let split = !outside && config.should_split(chunk, target);
+    let merging = || {
+        parent.is_some_and(|p| {
+            state.node(p).is_some_and(|n| {
+                n.topology == Topology::Branch && !config.should_split(n.chunk, target)
             })
-        });
-        if !wanted {
-            if children.iter().any(Option::is_some) {
-                for child in children.into_iter().flatten() {
+        })
+    };
+    let result = if outside {
+        let leaf = topology == Topology::Leaf;
+        let has_children = children.iter().any(Option::is_some);
+        if !leaf && has_children {
+            for child in children.into_iter().flatten() {
+                if !state.schedule.queue.contains(child, u128::MAX) {
                     queue_handle(state, child);
                 }
-                cleanup_resource(state, handle, resource, outside, output, stats)
-            } else if matches!(resource, Phase::Empty) {
-                state.remove_empty(handle)
-            } else {
-                cleanup_resource(state, handle, resource, outside, output, stats)
-            }
-        } else {
-            match resource {
-                Phase::Empty => emit_request(state, handle, budget, output, stats),
-                Phase::Ready => {
-                    let can_activate = parent.is_none_or(|parent| {
-                        state
-                            .node(parent)
-                            .is_some_and(|node| node.topology == Topology::Branch)
-                    });
-                    if can_activate {
-                        emit_patch(
-                            state,
-                            handle,
-                            budget,
-                            output,
-                            stats,
-                            State::prepare_activate_planned,
-                        )
-                    } else {
-                        Ok(())
-                    }
-                }
-                _ => Ok(()),
             }
         }
-    } else if config.should_split(chunk, target) {
+        match drain(resource, leaf, has_children) {
+            Drain::Remove => Ok(Some(Job::Remove)),
+            Drain::Cancel => Ok(Some(Job::Cancel)),
+            Drain::Retire => state.retire_ready(handle, true).map(|()| None),
+            Drain::DiscardReplacement => state.discard_replacement(handle, true).map(|()| None),
+            Drain::Free => state.remove_outside_empty(handle).map(|()| None),
+            Drain::Wait => Ok(None),
+        }
+    } else if matches!(resource, Phase::Refreshing | Phase::Replacement)
+        && (invalidated || split || merging())
+    {
+        cleanup_resource(state, handle, resource)
+    } else if matches!(resource, Phase::Refreshing) {
+        Ok(None)
+    } else if matches!(resource, Phase::Replacement) {
+        Ok(Some(Job::Replace))
+    } else if invalidated && matches!(resource, Phase::Requested | Phase::Ready) {
+        cleanup_resource(state, handle, resource)
+    } else if topology == Topology::Detached {
+        let demand = if let Some(p) = parent {
+            let n = state.node(p).ok_or(StateError::Hierarchy)?;
+            child_demand(
+                n.topology,
+                n.presentation_index.is_none(),
+                n.topology != Topology::Branch && config.should_split(n.chunk, target),
+            )
+        } else {
+            Demand::Activate
+        };
+        match demand {
+            Demand::WaitForParent => Ok(None),
+            Demand::Release => {
+                if children.iter().all(Option::is_none) && matches!(resource, Phase::Empty) {
+                    state.remove_empty(handle).map(|()| None)
+                } else {
+                    for child in children.into_iter().flatten() {
+                        queue_handle(state, child);
+                    }
+                    cleanup_resource(state, handle, resource)
+                }
+            }
+            Demand::Activate | Demand::SplitChild => match resource {
+                Phase::Empty => Ok(Some(Job::Build)),
+                Phase::Ready if matches!(demand, Demand::Activate) => Ok(Some(Job::Activate)),
+                _ => Ok(None),
+            },
+        }
+    } else if split && topology == Topology::Leaf && !presented {
+        Ok(None)
+    } else if split {
         if let Some(octant) = children.iter().position(Option::is_none) {
             reserve_child(state, handle, octant, budget, output, stats)
         } else if topology == Topology::Leaf {
             if children_ready(state, children, true) {
-                emit_patch(
-                    state,
-                    handle,
-                    budget,
-                    output,
-                    stats,
-                    State::prepare_split_planned,
-                )
+                Ok(Some(Job::Split))
             } else {
-                Ok(())
+                Ok(None)
             }
         } else {
-            cleanup_resource(state, handle, resource, outside, output, stats)
+            cleanup_resource(state, handle, resource)
         }
     } else if topology == Topology::Branch {
         if let Some(octant) = children.iter().position(Option::is_none) {
@@ -187,30 +114,30 @@ pub(super) fn advance_node<R>(
                 queue_handle(state, child);
             }
             match resource {
-                Phase::Empty => emit_request(state, handle, budget, output, stats),
+                Phase::Empty => Ok(Some(Job::Build)),
                 Phase::Ready => {
                     if children_ready(state, children, false) {
-                        emit_patch(
-                            state,
-                            handle,
-                            budget,
-                            output,
-                            stats,
-                            State::prepare_merge_planned,
-                        )
+                        Ok(Some(Job::Merge))
                     } else {
-                        Ok(())
+                        Ok(None)
                     }
                 }
-                _ => Ok(()),
+                _ => Ok(None),
             }
         }
+    } else if invalidated && !merging() {
+        Ok(Some(Job::Refresh))
     } else {
         for child in children.into_iter().flatten() {
             queue_handle(state, child);
         }
-        Ok(())
+        Ok(None)
     };
+    if let Ok(Some(job)) = result {
+        state.schedule.frontier.insert(handle, chunk, job);
+        return Ok(());
+    }
+    state.schedule.frontier.clear(handle);
     if matches!(result, Err(StateError::Capacity)) {
         state.schedule.queue.discard(handle);
         state
@@ -218,23 +145,19 @@ pub(super) fn advance_node<R>(
             .retry
             .insert(handle, Wait::NodeSlots as u8 + chunk.lod - 1);
     } else if matches!(result, Err(StateError::RetirementFull)) {
-        let family = !outside
-            && !config.should_split(chunk, target)
-            && topology == Topology::Branch
-            && matches!(resource, Phase::Ready);
+        let family =
+            !outside && !split && topology == Topology::Branch && matches!(resource, Phase::Ready);
         retry_handle(
             state,
             handle,
-            if outside {
-                Wait::OutsideRetire
-            } else if family {
+            if family {
                 Wait::RetireFamily
             } else {
                 Wait::RetireOne
             },
         );
     }
-    result
+    result.map(|_| ())
 }
 
 fn reserve_child<R>(
@@ -244,227 +167,32 @@ fn reserve_child<R>(
     budget: Budget,
     output: &Plan,
     stats: &mut Stats,
-) -> Result<(), StateError> {
+) -> Result<Option<Job>, StateError> {
     if !request_available(budget, output) {
         retry_handle(state, parent, Wait::Request);
         stats.blocked += 1;
-        return Ok(());
+        return Ok(None);
     }
-    state.reserve_child(parent, octant).map(|_| ())
+    state.reserve_child(parent, octant).map(|_| None)
 }
 
 fn children_ready<R>(state: &State<R>, children: [Option<Handle>; 8], split: bool) -> bool {
     children.into_iter().all(|child| {
         child
             .and_then(|child| state.node(child))
-            .is_some_and(|node| {
-                node.pending.is_none()
-                    && if split {
-                        node.topology == Topology::Detached
-                            && !node.invalidated
-                            && matches!(node.phase, ResourcePhase::Ready(_))
-                    } else {
-                        node.topology == Topology::Leaf
-                            && matches!(node.phase, ResourcePhase::Visible(_))
-                    }
-            })
+            .is_some_and(|node| node.pending.is_none() && node.ready_for_exchange(split, true))
     })
-}
-
-fn refresh_dirty_leaf<R>(
-    state: &mut State<R>,
-    handle: Handle,
-    parent: Option<Handle>,
-    deferred: bool,
-    budget: Budget,
-    output: &mut Plan,
-    stats: &mut Stats,
-) -> Result<(), StateError> {
-    let target = state.target.expect("规划已有目标");
-    let config = *state.config();
-    let node = state.node(handle).expect("已验证节点");
-    let merge = parent.filter(|parent| {
-        state.node(*parent).is_some_and(|node| {
-            node.topology == Topology::Branch
-                && node.pending.is_none()
-                && !config.should_split(node.chunk, target)
-                && node.children.iter().all(|child| {
-                    child.is_some_and(|child| {
-                        state
-                            .node(child)
-                            .is_some_and(|node| node.topology == Topology::Leaf)
-                    })
-                })
-        })
-    });
-    let split = merge.is_none() && config.should_split(node.chunk, target);
-    if let Some(parent) = merge {
-        let node = state.node(parent).expect("已验证父节点");
-        if state.available_retirements() >= 8
-            && !node.invalidated
-            && matches!(node.phase, ResourcePhase::Ready(_))
-            && children_ready(state, node.children, false)
-        {
-            if output.switches.len() < budget.switches.min(output.switches.capacity()) {
-                output.switches.push(state.prepare_merge_planned(parent)?);
-            } else {
-                retry_handle(state, handle, Wait::Switch);
-                stats.blocked += 1;
-            }
-            return Ok(());
-        }
-    } else if split
-        && state.available_retirements() != 0
-        && children_ready(state, node.children, true)
-    {
-        return emit_patch(
-            state,
-            handle,
-            budget,
-            output,
-            stats,
-            State::prepare_split_planned,
-        );
-    }
-    if (split || merge.is_some()) && !request_available(budget, output) {
-        retry_handle(state, handle, Wait::Request);
-        stats.blocked += 1;
-        return Ok(());
-    }
-    let continue_reserving = split
-        && state.free_lods & (1 << (node.chunk.lod - 1)) != 0
-        && node.children.iter().any(Option::is_none)
-        && node.children.into_iter().flatten().all(|child| {
-            state.node(child).is_some_and(|child| {
-                !child.invalidated && matches!(child.phase, ResourcePhase::Ready(_))
-            })
-        });
-    if (!deferred || continue_reserving) && (split || merge.is_some()) {
-        if let Some(parent) = merge {
-            queue_handle(state, parent);
-        } else {
-            // 父叶退场前先给子资源构建一轮调度机会。
-            let mut slots = budget
-                .requests
-                .min(output.requests.capacity())
-                .saturating_sub(output.requests.len());
-            let child_lod = node.chunk.lod - 1;
-            for (octant, child) in node.children.into_iter().enumerate() {
-                if let Some(child) = child {
-                    queue_handle(state, child);
-                } else if slots != 0 && state.free_lods & (1 << child_lod) != 0 {
-                    state.reserve_child(handle, octant)?;
-                    slots -= 1;
-                }
-            }
-        }
-        state.node_mut(handle)?.refresh_deferred = true;
-        // 预留子槽会唤醒父节点，本轮只保留接替资源的构建工作。
-        state.schedule.queue.discard(handle);
-        retry_handle(
-            state,
-            handle,
-            Wait::deferred_refresh(state.schedule.refresh_turn),
-        );
-        return Ok(());
-    }
-    let continue_split = split && node.children.iter().any(Option::is_none);
-    let count = output.requests.len();
-    emit_refresh(state, handle, budget, output, stats)?;
-    if continue_split && output.requests.len() != count {
-        queue_handle(state, handle);
-    }
-    Ok(())
 }
 
 fn cleanup_resource<R>(
     state: &mut State<R>,
     handle: Handle,
     phase: Phase,
-    outside: bool,
-    output: &mut Plan,
-    stats: &mut Stats,
-) -> Result<(), StateError> {
+) -> Result<Option<Job>, StateError> {
     match phase {
-        Phase::Ready => state.retire_ready(handle, outside),
-        Phase::Requested(ticket) | Phase::Refreshing(ticket) => {
-            if output.cancellations.len() == output.cancellations.capacity() {
-                stats.blocked += 1;
-                retry_handle(
-                    state,
-                    handle,
-                    if outside {
-                        Wait::OutsideCancel
-                    } else {
-                        Wait::Cancel
-                    },
-                );
-                return Ok(());
-            }
-            if outside {
-                state.cancel_outside(ticket)?;
-            } else {
-                state.cancel(ticket)?;
-            }
-            output.cancellations.push(ticket);
-            Ok(())
-        }
-        Phase::Empty | Phase::Visible => Ok(()),
-        Phase::Replacement => state.discard_replacement(handle, outside),
+        Phase::Ready => state.retire_ready(handle, false).map(|()| None),
+        Phase::Requested | Phase::Refreshing => Ok(Some(Job::Cancel)),
+        Phase::Replacement => state.discard_replacement(handle, false).map(|()| None),
+        _ => Ok(None),
     }
-}
-
-fn emit_request<R>(
-    state: &mut State<R>,
-    handle: Handle,
-    budget: Budget,
-    output: &mut Plan,
-    stats: &mut Stats,
-) -> Result<(), StateError> {
-    if output.requests.len() >= budget.requests
-        || output.requests.len() == output.requests.capacity()
-    {
-        stats.blocked += 1;
-        retry_handle(state, handle, Wait::Request);
-        return Ok(());
-    }
-    output.requests.push(state.request_planned(handle)?);
-    Ok(())
-}
-
-fn emit_refresh<R>(
-    state: &mut State<R>,
-    handle: Handle,
-    budget: Budget,
-    output: &mut Plan,
-    stats: &mut Stats,
-) -> Result<(), StateError> {
-    if output.requests.len() >= budget.requests
-        || output.requests.len() == output.requests.capacity()
-    {
-        stats.blocked += 1;
-        retry_handle(state, handle, Wait::Request);
-        return Ok(());
-    }
-    output.requests.push(state.request_refresh_planned(handle)?);
-    Ok(())
-}
-
-fn emit_patch<R>(
-    state: &mut State<R>,
-    handle: Handle,
-    budget: Budget,
-    output: &mut Plan,
-    stats: &mut Stats,
-    prepare: fn(&mut State<R>, Handle) -> Result<Patch, StateError>,
-) -> Result<(), StateError> {
-    if output.switches.len() >= budget.switches
-        || output.switches.len() == output.switches.capacity()
-    {
-        stats.blocked += 1;
-        retry_handle(state, handle, Wait::Switch);
-        return Ok(());
-    }
-    output.switches.push(prepare(state, handle)?);
-    Ok(())
 }

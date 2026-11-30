@@ -6,12 +6,13 @@ use crate::{
     Build, Chunk, Config, CursorStep, Handle, LevelDiffCursor, Patch, RootChange, RootCursor,
     State, StateError, Target,
     bounds_diff::BoundsDiff,
-    queue::{DistanceQueue, distance_bucket},
+    frontier::{Frontier, Job, Location},
+    queue::WorkQueue,
     state::{ResourcePhase, Topology},
 };
 use discovery::{advance_diff, advance_roots, advance_scan, update_target};
 use node::advance_node;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, task::Poll, time::Instant};
 
 const GEOMETRY_HISTORY: usize = 8;
 
@@ -21,17 +22,11 @@ struct GeometryChange {
     current: (Config, Target),
 }
 
-/// 一次规划的独立上限；零额度不会被提升为默认值。
-///
-/// 候选发现、空间差分与节点协调不消耗输出额度。
-/// 构建及覆盖发布另设额度；完成消息和 [`State::take_retired`] 每次只处理一个结果，
-/// 宿主也须限制每帧调用次数。资源本身的构建、上传和销毁成本不由本额度估计。
+/// 本次规划可新发的异步构建数。取零时仍可取消旧请求并准备全部就绪的覆盖变化。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Budget {
-    /// 最多新发起的异步构建请求。
+    /// 最多新发起的构建或刷新请求。
     pub requests: usize,
-    /// 最多准备的完整覆盖替换；父子替换整体计一次。
-    pub switches: usize,
 }
 
 /// 单次规划实际消耗，不扫描状态计算剩余差分数量。
@@ -47,10 +42,12 @@ pub struct Stats {
     pub switches: usize,
     /// 遇到容量或本批输出额度限制的步骤数；已经暂停的等待项不重复计步。
     pub blocked: usize,
-    /// 是否存在节点或退役容量阻塞；不包含单纯请求/发布输出额度不足。
+    /// 是否存在节点或退役容量阻塞；不包含构建额度不足。
     ///
     /// 对应层释放节点槽或宿主取回退役资源后，等待项可继续运行。
     pub capacity_pressure: bool,
+    /// 本次因达到宿主给出的截止时间而暂停。已发行操作仍须处理。
+    pub deadline_reached: bool,
     /// 是否还有游标、协调工作、在途请求或待确认替换。
     ///
     /// 不包含等待 GPU 完成的退役资源；使用 [`State::retired_len`] 单独查询。
@@ -66,73 +63,94 @@ pub enum PlanError {
     /// 状态无法继续转换；已经生成的本批请求仍须消费。
     #[error("chunk state transition failed: {0}")]
     State(#[from] StateError),
+    /// 就绪位置写入 SVDAG 失败，原页与待写入事件可重试。
+    #[error("spatial planning index: {0}")]
+    Spatial(#[from] svdag::Error),
 }
 
-/// 可复用的有限输出缓冲，只持有请求与句柄，不持有资源或覆盖镜像。
-///
-/// 请求产生时状态已经记录在途 ticket；替换产生时状态已经锁定局部家族，
-/// 但仍显示原覆盖。宿主必须逐项完成、失败或取消请求，并发布或拒绝替换。
-/// [`Self::clear`] 只回收元数据容量，不代替这些状态转换。
-pub struct Plan {
+/// 按距离优先级交给宿主的异步构建和刷新请求。
+#[derive(Default)]
+pub struct BuildPlan {
     requests: Vec<Build>,
-    cancellations: Vec<crate::Ticket>,
-    switches: Vec<Patch>,
 }
 
-impl Plan {
-    /// 帧外为新请求和取消 ticket 各预留 `requests` 项，为替换预留 `switches` 项。
-    ///
-    /// 后续规划不扩容；输出满时暂停相关转换。
-    pub fn with_capacity(requests: usize, switches: usize) -> Self {
-        Self {
-            requests: Vec::with_capacity(requests),
-            cancellations: Vec::with_capacity(requests),
-            switches: Vec::with_capacity(switches),
-        }
-    }
-
-    /// 按发现时的距离桶顺序借用本批请求。
+impl BuildPlan {
+    /// 每个请求持有独立 ticket，待宿主完成、失败或取消。
     pub fn requests(&self) -> &[Build] {
         &self.requests
     }
+}
 
-    /// 已在状态中取消的 ticket；宿主可取消尚未结束的外部任务。
-    ///
-    /// 若外部任务无法取消，完成结果会由 [`State::complete`] 原样返还。
-    pub fn cancellations(&self) -> &[crate::Ticket] {
+/// 同一状态快照中可以立即处理的撤销、卸载和覆盖交换。
+#[derive(Default)]
+pub struct CoveragePlan {
+    cancellations: Vec<Build>,
+    patches: Vec<Patch>,
+}
+
+impl CoveragePlan {
+    /// 已取消的请求。区块和 ticket 可用于移除宿主队列中的同一次构建。
+    pub fn cancellations(&self) -> &[Build] {
         &self.cancellations
     }
 
-    /// 借用本批完整替换；应用接缝后调用 [`State::publish`]，推迟则保留 token。
-    pub fn switches(&self) -> &[Patch] {
-        &self.switches
+    /// 本轮已准备的覆盖事务，可用一次 [`State::prepare_publication`] 整批发布。
+    pub fn patches(&self) -> &[Patch] {
+        &self.patches
+    }
+}
+
+/// 一次几何发现同时生成两份计划。缓冲按需增长，规划前须先消费并清空上一批。
+#[derive(Default)]
+pub struct Plan {
+    /// 受 [`Budget::requests`] 限制的构建计划。
+    pub builds: BuildPlan,
+    /// 就绪覆盖及清退计划，受家族锁、呈现与退役槽约束。
+    pub coverage: CoveragePlan,
+}
+
+impl Plan {
+    /// 为构建与覆盖补丁预留初始空间。实际输出可以超过预留量。
+    pub fn with_capacity(requests: usize, patches: usize) -> Self {
+        Self {
+            builds: BuildPlan {
+                requests: Vec::with_capacity(requests),
+            },
+            coverage: CoveragePlan {
+                cancellations: Vec::new(),
+                patches: Vec::with_capacity(patches),
+            },
+        }
     }
 
-    /// 清空已消费的 POD 元数据，保留全部缓冲容量。
+    /// 回收两份计划的缓冲。宿主仍须交回 ticket 并发布或拒绝每个补丁。
     pub fn clear(&mut self) {
-        self.requests.clear();
-        self.cancellations.clear();
-        self.switches.clear();
+        self.builds.requests.clear();
+        self.coverage.cancellations.clear();
+        self.coverage.patches.clear();
     }
 
-    /// 是否没有尚待消费的输出。
+    /// 两份计划是否都已清空。
     pub fn is_empty(&self) -> bool {
-        self.requests.is_empty() && self.cancellations.is_empty() && self.switches.is_empty()
+        self.builds.requests.is_empty()
+            && self.coverage.cancellations.is_empty()
+            && self.coverage.patches.is_empty()
     }
 
-    /// 输出对象和保留缓冲的字节数，不包含状态或宿主资源。
+    /// 两份计划与保留缓冲的总字节数。
     pub fn reserved_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.requests.capacity() * std::mem::size_of::<Build>()
-            + self.cancellations.capacity() * std::mem::size_of::<crate::Ticket>()
-            + self.switches.capacity() * std::mem::size_of::<Patch>()
+        size_of::<Self>()
+            + (self.builds.requests.capacity() + self.coverage.cancellations.capacity())
+                * size_of::<Build>()
+            + self.coverage.patches.capacity() * size_of::<Patch>()
     }
 }
 
 // 只记录未完成的协调工作；资源、可见性与请求代号始终由 State 的节点维护。
 pub(crate) struct Schedule {
-    queue: DistanceQueue,
-    retry: DistanceQueue,
+    pub(crate) frontier: Frontier,
+    queue: WorkQueue,
+    retry: WorkQueue,
     roots: Option<RootCursor>,
     roots_again: bool,
     root_pending: Option<Chunk>,
@@ -145,20 +163,18 @@ pub(crate) struct Schedule {
     diff_mask: u32,
     diff_turn: u8,
     diff_root_turn: bool,
+    wake_stack: Vec<Handle>,
     root_scan: std::ops::Range<usize>,
     scan_index: usize,
     scan_remaining: usize,
-    turn: u8,
-    // 两个等待桶轮流生效，让退场资源先给接替构建留出一轮调度。
-    refresh_turn: bool,
-    distances_current: bool,
 }
 
 impl Schedule {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            queue: DistanceQueue::new(capacity),
-            retry: DistanceQueue::new(capacity),
+            frontier: Frontier::default(),
+            queue: WorkQueue::new(capacity),
+            retry: WorkQueue::new(capacity),
             roots: None,
             roots_again: false,
             root_pending: None,
@@ -171,38 +187,20 @@ impl Schedule {
             diff_mask: 0,
             diff_turn: 0,
             diff_root_turn: true,
+            wake_stack: Vec::with_capacity(1 + 7 * 30),
             root_scan: 0..0,
             scan_index: 0,
             scan_remaining: 0,
-            turn: 0,
-            refresh_turn: false,
-            distances_current: true,
         }
     }
 
     pub(crate) fn wake(&mut self, handle: Handle, bucket: u8) {
-        if self
-            .retry
-            .contains(handle, 1 << Wait::deferred_refresh(self.refresh_turn) as u8)
-        {
-            return;
-        }
         self.retry.discard(handle);
         self.queue.insert(handle, bucket);
     }
 
-    pub(crate) fn defer_stable_refresh(&mut self, handle: Handle, distance: u8) -> bool {
-        if self.queue.contains(handle, u128::MAX)
-            || self.retry.contains(handle, !Wait::STABLE_REFRESH_MASK)
-        {
-            return false;
-        }
-        self.retry
-            .insert(handle, Wait::stable_refresh_bucket(distance));
-        true
-    }
-
     pub(crate) fn discard(&mut self, handle: Handle) {
+        self.frontier.clear(handle);
         self.queue.discard(handle);
         self.retry.discard(handle);
     }
@@ -227,18 +225,22 @@ impl Schedule {
         &mut self,
         capacity: usize,
     ) -> Result<(), std::collections::TryReserveError> {
+        self.frontier.reserve(capacity)?;
         self.queue.reserve_capacity(capacity)?;
         self.retry.reserve_capacity(capacity)
     }
 
     pub(crate) fn grow_capacity(&mut self, capacity: usize) {
+        self.frontier.grow(capacity);
         self.queue.grow_capacity(capacity);
         self.retry.grow_capacity(capacity);
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
-        self.queue.reserved_bytes()
+        self.frontier.bytes()
+            + self.queue.reserved_bytes()
             + self.retry.reserved_bytes()
+            + self.wake_stack.capacity() * size_of::<Handle>()
             + self.geometry_history.capacity() * std::mem::size_of::<GeometryChange>()
     }
 
@@ -250,6 +252,7 @@ impl Schedule {
         self.geometry_history.clear();
         self.diffs.fill(None);
         self.diff_mask = 0;
+        self.wake_stack.clear();
         self.root_scan = 0..0;
         self.scan_remaining = occupied;
         self.roots_again = true;
@@ -264,7 +267,8 @@ impl Schedule {
     }
 
     fn pending(&self) -> bool {
-        !self.queue.is_empty()
+        self.frontier.pending()
+            || !self.queue.is_empty()
             || !self.retry.is_empty()
             || self.roots.is_some()
             || self.roots_again
@@ -274,12 +278,13 @@ impl Schedule {
             || !self.geometry_history.is_empty()
             || self.root_diff.is_some()
             || self.diff_mask != 0
+            || !self.wake_stack.is_empty()
             || !self.root_scan.is_empty()
             || self.scan_remaining != 0
     }
 }
 
-/// 将唯一状态推进一段，输出预算内的异步请求与完整覆盖替换。
+/// 将唯一状态推进一段，输出预算内的构建计划和当前可执行的整批覆盖变化。
 ///
 /// 算法没有第二份资源或覆盖所有者；目标、游标和距离队列也归 `state`。
 /// 同配置的单格移动在 O(1) 时间识别变化层，至多启动三个粗层差分。
@@ -289,25 +294,9 @@ impl Schedule {
 /// 根池容量不足时单独核对顶层索引，域外根进入节点队列后沿层级关系清理后代。
 /// LOD0球完整包含有限边界时直接枚举窗口对称差；真实窗口不变时不启动几何工作。
 ///
-/// 先推进空间差分、清理域外节点，并把可见旧叶的移除写入覆盖输出。
-/// 仍有域外移除等待切换额度或退役容量时，本轮暂停新增构建与覆盖切换。
-/// 子节点槽位随可用构建额度逐步预留，父节点在额度或容量恢复后继续补齐。
-/// 宿主须提交或拒绝已输出的变化，并在最后使用完成后取回退役资源。
-/// 其余节点按到区块 AABB 的平方距离分桶，同桶 FIFO。
-/// 出队时重评距离，每八次非空出队轮询下一桶；允许尚未发现候选和移动后的顺序延迟，不保证全局精确最近。
-/// 游标、保底扫描与节点协调轮流推进，防止某类工作永久饿死。
-///
-/// 状态索引采用固定容量的压缩 radix tree，一次查询最多走固定 256 位键的路径，
-/// 本轮推进所有可运行的工作，访问数只作统计。
-/// 有待接替覆盖的退场叶允许先用一轮预算构建接替资源，等待期间仍可刷新旧覆盖。
-/// 桶队列、单步几何与固定八子检查也为有界操作，不排序、不克隆状态或扩容。
-/// `State`／`Plan` 的初始化分配及宿主资源工作不在此调用内。
-///
-/// # 复杂度
-///
-/// 静止且无可运行工作时 O(1)。固定宽度坐标下每个访问步骤为有界工作；
-/// 开启多格或变配置的差分另需 O(L) 来选择层级。详见[各场景的复杂度](index.html#复杂度与帧预算)。
-/// 请求和发布额度不能用作 CPU 访问次数上限。
+/// 几何和受影响家族同步后，按当前观察点到 AABB 的精确平方距离发出最接近的可执行操作。
+/// 同距按 (LOD, x, y, z, 操作类别) 排序。新发布的家族需经 [`State::presented`] 开放下一级。
+/// 静止且无工作时 O(1)。稀疏搜索按实际访问的 SVDAG 空间前缀付费，一次调用会处理全部就绪的撤销和覆盖变化。瞬移清退 K 个可见叶至少需要 O(K) 时间与补丁空间。
 ///
 /// # 错误
 ///
@@ -319,121 +308,128 @@ pub fn plan<R>(
     budget: Budget,
     output: &mut Plan,
 ) -> Result<Stats, PlanError> {
+    plan_while(state, target, budget, output, || true)
+}
+
+/// 在截止时间前按同一套优先级规划。到期时保留发现与搜索进度，返回本次已有的输出。
+/// 到期时 [`Stats::deadline_reached`] 为真。若尚在确认全局最近项，本次输出可以为空。
+/// 下次调用可使用新的目标与截止时间。单个管理步骤、索引写入及内存分配可能越过截止时间。
+/// `deadline` 是宿主用单调时钟指定的绝对时刻，适合与同一帧的其它任务共用。
+pub fn plan_until<R>(
+    state: &mut State<R>,
+    target: Target,
+    budget: Budget,
+    deadline: Instant,
+    output: &mut Plan,
+) -> Result<Stats, PlanError> {
+    plan_while(state, target, budget, output, || Instant::now() < deadline)
+}
+
+fn plan_while<R>(
+    state: &mut State<R>,
+    target: Target,
+    budget: Budget,
+    output: &mut Plan,
+    mut has_time: impl FnMut() -> bool,
+) -> Result<Stats, PlanError> {
     if !output.is_empty() {
         return Err(PlanError::NotEmpty);
     }
     if state.target == Some(target) && !state.schedule.pending() {
         return Ok(Stats {
-            pending: state.pending_requests() != 0 || state.pending_patches() != 0,
+            pending: !state.presented_leaves.is_empty()
+                || state.pending_requests() != 0
+                || state.pending_patches() != 0,
             ..Stats::default()
         });
     }
+    state.schedule.frontier.move_to(target);
     update_target(state, target);
-    state.schedule.refresh_turn = !state.schedule.refresh_turn;
     let mut stats = Stats::default();
-    let mut additions = Budget::default();
     loop {
-        let turn = state.schedule.turn;
-        state.schedule.turn = (turn + 1) % 8;
-        let preferred = match turn {
-            0 => Work::Root,
-            1 => Work::Diff,
-            2 => Work::Scan,
-            3 => Work::Retry,
-            _ => Work::Node,
-        };
-        let retry_mask = if state.schedule.retry.is_empty() {
-            0
-        } else {
-            retry_mask(state, additions, budget.switches, output)
-        };
-        let work = [
-            preferred,
-            Work::Node,
-            Work::Diff,
-            Work::Root,
-            Work::Scan,
-            Work::Retry,
-        ]
-        .into_iter()
-        .find(|work| has_work(state, *work, retry_mask));
-        let Some(work) = work else {
-            if additions == budget || state.schedule.retry.has_mask(Wait::OUTSIDE) {
-                break;
-            }
-            additions = budget;
-            continue;
-        };
-        stats.visits += 1;
+        if !has_time() {
+            stats.deadline_reached = true;
+            break;
+        }
+        let retry = retry_mask(state, budget, output);
+        let work = [Work::Diff, Work::Root, Work::Scan, Work::Retry, Work::Node]
+            .into_iter()
+            .find(|work| has_work(state, *work, retry));
         let result = match work {
-            Work::Root => advance_roots(state),
-            Work::Diff => advance_diff(state),
-            Work::Scan => {
+            Some(Work::Root) => advance_roots(state),
+            Some(Work::Diff) => advance_diff(state),
+            Some(Work::Scan) => {
                 advance_scan(state);
                 Ok(())
             }
-            Work::Node => {
-                let (handle, bucket) = state.schedule.queue.pop().expect("队列非空");
-                let check_distance = !state.schedule.distances_current;
-                if state.schedule.queue.is_empty() {
-                    state.schedule.distances_current = true;
-                }
-                advance_node(
-                    state,
-                    handle,
-                    check_distance.then_some(bucket),
-                    additions,
-                    budget.switches,
-                    output,
-                    &mut stats,
-                )
+            Some(Work::Node | Work::Retry) => {
+                let (h, _) = if matches!(work, Some(Work::Node)) {
+                    state.schedule.queue.pop().unwrap()
+                } else {
+                    state.schedule.retry.pop_mask(retry).unwrap()
+                };
+                advance_node(state, h, budget, output, &mut stats)
             }
-            Work::Retry => {
-                let (handle, bucket) = state
-                    .schedule
-                    .retry
-                    .pop_mask(retry_mask)
-                    .expect("可运行等待项非空");
-                if bucket >= Wait::StableRefresh as u8
-                    && let Some(chunk) = state.chunk(handle)
-                {
-                    let distance = distance_bucket(state.config().distance2(chunk, target));
-                    let current = Wait::stable_refresh_bucket(distance);
-                    if current != bucket {
-                        state.schedule.retry.insert(handle, current);
-                        continue;
+            None => {
+                let allowed = available_jobs(state, budget, output);
+                let (location, job) =
+                    match state
+                        .schedule
+                        .frontier
+                        .nearest(target, allowed, &mut has_time)?
+                    {
+                        Poll::Ready(Some(candidate)) => candidate,
+                        Poll::Ready(None) => break,
+                        Poll::Pending => {
+                            stats.deadline_reached = true;
+                            break;
+                        }
+                    };
+                let handle = match location {
+                    Location::Slot(slot) => state.handle_at(slot),
+                    Location::Spatial(chunk) => state.find(chunk),
+                };
+                let Some(handle) = handle else {
+                    continue;
+                };
+                if state.schedule.frontier.job(handle) != Some(job) {
+                    continue;
+                }
+                state.schedule.frontier.clear(handle);
+                match issue(state, handle, job, output) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        state.wake_one(handle);
+                        Err(error)
                     }
                 }
-                advance_node(
-                    state,
-                    handle,
-                    None,
-                    additions,
-                    budget.switches,
-                    output,
-                    &mut stats,
-                )
             }
         };
+        stats.visits += 1;
         match result {
             Ok(()) => {}
             Err(StateError::Capacity | StateError::RetirementFull | StateError::PendingPatch) => {
                 stats.blocked += 1
             }
-            Err(error) => return Err(error.into()),
+            Err(e) => return Err(e.into()),
         }
     }
-    stats.requests = output.requests.len();
-    stats.cancellations = output.cancellations.len();
-    stats.switches = output.switches.len();
-    stats.pending =
-        state.schedule.pending() || state.pending_requests() != 0 || state.pending_patches() != 0;
-    stats.capacity_pressure = state.schedule.root_pending.is_some()
+    stats.requests = output.builds.requests.len();
+    stats.cancellations = output.coverage.cancellations.len();
+    stats.switches = output.coverage.patches.len();
+    stats.pending = !state.presented_leaves.is_empty()
+        || state.schedule.pending()
+        || state.pending_requests() != 0
+        || state.pending_patches() != 0;
+    stats.capacity_pressure = (state.available_retirements() < 8
+        && state.schedule.frontier.has(Job::Merge))
+        || (state.available_retirements() == 0
+            && [Job::Split, Job::Replace, Job::Remove]
+                .into_iter()
+                .any(|j| state.schedule.frontier.has(j)))
+        || state.schedule.root_pending.is_some()
         || state.schedule.retry.has_mask(
-            Wait::NODE_MASK
-                | (1 << Wait::RetireOne as u8)
-                | (1 << Wait::RetireFamily as u8)
-                | (1 << Wait::OutsideRetire as u8),
+            Wait::NODE_MASK | (1 << Wait::RetireOne as u8) | (1 << Wait::RetireFamily as u8),
         );
     Ok(stats)
 }
@@ -460,10 +456,11 @@ fn has_work<R>(state: &State<R>, work: Work, retry_mask: u128) -> bool {
             }
         }
         Work::Diff => {
-            (state.schedule.root_pending.is_none()
-                && (state.schedule.root_diff.is_some()
-                    || state.schedule.bounds_diff.is_some()
-                    || !state.schedule.geometry_history.is_empty()))
+            !state.schedule.wake_stack.is_empty()
+                || (state.schedule.root_pending.is_none()
+                    && (state.schedule.root_diff.is_some()
+                        || state.schedule.bounds_diff.is_some()
+                        || !state.schedule.geometry_history.is_empty()))
                 || state.schedule.diff_mask != 0
         }
         Work::Scan => state.schedule.scan_remaining != 0 || !state.schedule.root_scan.is_empty(),
@@ -475,84 +472,78 @@ fn has_work<R>(state: &State<R>, work: Work, retry_mask: u128) -> bool {
 #[derive(Clone, Copy)]
 enum Wait {
     Request,
-    Switch,
-    Cancel,
     RetireOne,
     RetireFamily,
-    Remove,
-    OutsideRetire,
-    OutsideCancel,
-    RefreshEven,
-    RefreshOdd,
-    // 后续 31 个等待桶各对应一个需要空槽的子层。
     NodeSlots,
-    // 剩余等待桶按距离排列，最远距离共享最后一桶。
-    StableRefresh = Self::NodeSlots as isize + 31,
+}
+impl Wait {
+    const NODE_MASK: u128 = ((1u128 << 31) - 1) << Self::NodeSlots as u8;
 }
 
-impl Wait {
-    fn deferred_refresh(turn: bool) -> Self {
-        if turn {
-            Self::RefreshOdd
+fn retry_mask<R>(state: &State<R>, budget: Budget, output: &Plan) -> u128 {
+    let request = request_available(budget, output);
+    ((request as u128) << Wait::Request as u8)
+        | ((u128::from(state.available_retirements() != 0)) << Wait::RetireOne as u8)
+        | ((u128::from(state.available_retirements() >= 8)) << Wait::RetireFamily as u8)
+        | (if request {
+            u128::from(state.free_lods) << Wait::NodeSlots as u8
         } else {
-            Self::RefreshEven
+            0
+        })
+}
+fn available_jobs<R>(state: &State<R>, budget: Budget, output: &Plan) -> u8 {
+    let build = request_available(budget, output);
+    let retire = state.available_retirements();
+    let mut mask = 0;
+    for job in Job::ALL {
+        let ok = match job {
+            Job::Build | Job::Refresh => build,
+            Job::Activate | Job::Cancel => true,
+            Job::Replace | Job::Split | Job::Remove => retire != 0,
+            Job::Merge => retire >= 8,
+        };
+        mask |= u8::from(ok) << (job as u8);
+    }
+    mask
+}
+
+fn issue<R>(state: &mut State<R>, h: Handle, j: Job, out: &mut Plan) -> Result<(), StateError> {
+    match j {
+        Job::Build => out.builds.requests.push(state.request_planned(h)?),
+        Job::Refresh => out.builds.requests.push(state.request_refresh_planned(h)?),
+        Job::Activate => out
+            .coverage
+            .patches
+            .push(state.prepare_activate_planned(h)?),
+        Job::Replace => out.coverage.patches.push(state.prepare_replace_planned(h)?),
+        Job::Split => out.coverage.patches.push(state.prepare_split_planned(h)?),
+        Job::Merge => out.coverage.patches.push(state.prepare_merge_planned(h)?),
+        Job::Remove => out.coverage.patches.push(state.prepare_remove(h)?),
+        Job::Cancel => {
+            let ticket = match &state.node(h).ok_or(StateError::StaleHandle)?.phase {
+                ResourcePhase::Refreshing { ticket, .. } | ResourcePhase::Requested(ticket) => {
+                    *ticket
+                }
+                _ => return Err(StateError::Transition),
+            };
+            let chunk = state.chunk(h).ok_or(StateError::StaleHandle)?;
+            if state.outside_target_root(chunk) {
+                state.cancel_outside(ticket)?;
+            } else {
+                state.cancel(ticket)?;
+            }
+            out.coverage.cancellations.push(Build { chunk, ticket });
         }
     }
-
-    fn stable_refresh_bucket(distance: u8) -> u8 {
-        Self::StableRefresh as u8 + distance.min(127 - Self::StableRefresh as u8)
-    }
-
-    const STABLE_REFRESH_MASK: u128 = u128::MAX << Self::StableRefresh as u8;
-
-    const NODE_MASK: u128 = ((1u128 << 31) - 1) << Self::NodeSlots as u8;
-
-    const OUTSIDE: u128 = (1 << Self::Remove as u8)
-        | (1 << Self::OutsideRetire as u8)
-        | (1 << Self::OutsideCancel as u8);
-}
-
-fn retry_mask<R>(state: &State<R>, budget: Budget, removal_limit: usize, output: &Plan) -> u128 {
-    let request = request_available(budget, output);
-    let conditions = [
-        request,
-        output.switches.len() < budget.switches
-            && output.switches.len() < output.switches.capacity(),
-        output.cancellations.len() < output.cancellations.capacity(),
-        state.available_retirements() != 0,
-        state.available_retirements() >= 8,
-        output.switches.len() < removal_limit.min(output.switches.capacity()),
-        state.available_retirements() != 0,
-        output.cancellations.len() < output.cancellations.capacity(),
-    ];
-    let refresh = 1 << Wait::deferred_refresh(!state.schedule.refresh_turn) as u8;
-    let slots = if request {
-        u128::from(state.free_lods) << Wait::NodeSlots as u8
-    } else {
-        0
-    };
-    let stable_refresh = if request {
-        Wait::STABLE_REFRESH_MASK
-    } else {
-        0
-    };
-    conditions.into_iter().enumerate().fold(
-        refresh | slots | stable_refresh,
-        |mask, (bit, available)| mask | ((available as u128) << bit),
-    )
+    Ok(())
 }
 
 fn request_available(budget: Budget, output: &Plan) -> bool {
-    output.requests.len() < budget.requests && output.requests.len() < output.requests.capacity()
+    output.builds.requests.len() < budget.requests
 }
 
 fn queue_handle<R>(state: &mut State<R>, handle: Handle) {
-    if let Some(chunk) = state.chunk(handle) {
-        let distance = state
-            .config()
-            .distance2(chunk, state.target.expect("规划已有目标"));
-        state.schedule.wake(handle, distance_bucket(distance));
-    }
+    state.wake_one(handle);
 }
 
 fn retry_handle<R>(state: &mut State<R>, handle: Handle, reason: Wait) {
@@ -563,6 +554,55 @@ fn retry_handle<R>(state: &mut State<R>, handle: Handle, reason: Wait) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teleport_during_paused_discovery_emits_the_same_order_as_a_fresh_plan() {
+        let config = Config::new(1, 4).unwrap();
+        let budget = Budget { requests: 1024 };
+        let mut output = Plan::with_capacity(1024, 0);
+        let old = Target::new([0; 3]).unwrap();
+        let target = Target::new([1280, 0, 0]).unwrap();
+        let mut state = State::<()>::new(config);
+        let expired = plan_until(&mut state, old, budget, Instant::now(), &mut output).unwrap();
+        assert!(expired.deadline_reached && expired.pending && output.is_empty());
+        let mut ticks = 0..20;
+        let partial = plan_while(&mut state, old, budget, &mut output, || {
+            ticks.next().is_some()
+        })
+        .unwrap();
+        assert!(partial.deadline_reached && partial.visits == 20 && output.is_empty());
+
+        let mut reference = State::<()>::new(config);
+        let mut expected = Vec::new();
+        loop {
+            plan(&mut reference, target, budget, &mut output).unwrap();
+            if output.is_empty() {
+                break;
+            }
+            expected.extend(output.builds.requests().iter().map(|b| b.chunk));
+            output.clear();
+        }
+        assert!(expected.len() > 7);
+
+        let mut issued = Vec::new();
+        for _ in 0..10000 {
+            let mut ticks = 0..7;
+            let stats = plan_while(&mut state, target, budget, &mut output, || {
+                ticks.next().is_some()
+            })
+            .unwrap();
+            issued.extend(output.builds.requests().iter().map(|b| b.chunk));
+            output.clear();
+            if !stats.deadline_reached {
+                assert_eq!(issued.len(), expected.len());
+                for (actual, wanted) in issued.iter().zip(expected) {
+                    assert_eq!(*actual, wanted);
+                }
+                return;
+            }
+        }
+        panic!("sliced planner did not finish discovery");
+    }
 
     #[test]
     fn swap_wakes_only_the_moved_slot_missed_by_an_active_scan() {

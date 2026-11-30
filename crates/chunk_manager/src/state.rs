@@ -126,12 +126,8 @@ pub struct Rejected<R> {
     pub resource: R,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Topology {
-    Detached,
-    Leaf,
-    Branch,
-}
+pub(crate) use crate::planner_policy::Topology;
+use crate::planner_policy::{Phase, child_ready};
 
 pub(crate) enum ResourcePhase<R> {
     Empty,
@@ -140,6 +136,19 @@ pub(crate) enum ResourcePhase<R> {
     Visible(R),
     Refreshing { current: R, ticket: Ticket },
     Replacement { current: R, next: R },
+}
+
+impl<R> ResourcePhase<R> {
+    pub(crate) fn phase(&self) -> Phase {
+        match self {
+            ResourcePhase::Empty => Phase::Empty,
+            ResourcePhase::Requested(_) => Phase::Requested,
+            ResourcePhase::Ready(_) => Phase::Ready,
+            ResourcePhase::Visible(_) => Phase::Visible,
+            ResourcePhase::Refreshing { .. } => Phase::Refreshing,
+            ResourcePhase::Replacement { .. } => Phase::Replacement,
+        }
+    }
 }
 
 pub(crate) struct Node<R> {
@@ -153,8 +162,21 @@ pub(crate) struct Node<R> {
     patch: Option<Kind>,
     patch_planned: bool,
     patch_invalidated: bool,
-    pub(crate) refresh_deferred: bool,
+    pub(crate) presentation_index: Option<usize>,
     publication_checked: bool,
+}
+
+impl<R> Node<R> {
+    pub(crate) fn ready_for_exchange(&self, split: bool, allow_dirty_outgoing: bool) -> bool {
+        child_ready(
+            self.topology,
+            self.phase.phase(),
+            self.invalidated,
+            self.presentation_index.is_none(),
+            split,
+            allow_dirty_outgoing,
+        )
+    }
 }
 
 struct Slot<R> {
@@ -233,6 +255,7 @@ pub struct State<R> {
     retired_head: usize,
     retired_len: usize,
     retired_reserved: usize,
+    pub(crate) presented_leaves: Vec<Handle>,
     pending_requests: usize,
     pending_patches: usize,
     pub(crate) coverage_version: u64,
@@ -249,7 +272,7 @@ impl<R> State<R> {
     }
 
     /// 计算每层容量并预分配全部槽，时间和空间均为 O(C)，C 是合计槽数。
-    /// 构造成功后 [`crate::plan`] 不分配内存。池满时等待旧任务释放对应层的槽。
+    /// 空间调度索引随就绪页按需分配。池满时等待旧任务释放对应层的槽。
     pub fn try_new(config: Config) -> Result<Self, GrowthError> {
         let limits = config.pool_limits()?;
         Self::with_pool_limits(config, &limits[..usize::from(config.lod_count())])
@@ -274,6 +297,7 @@ impl<R> State<R> {
             retired_head: 0,
             retired_len: 0,
             retired_reserved: 0,
+            presented_leaves: Vec::new(),
             pending_requests: 0,
             pending_patches: 0,
             coverage_version: 0,
@@ -315,6 +339,8 @@ impl<R> State<R> {
             .try_reserve_exact(capacity - self.occupied.len())?;
         self.retired
             .try_reserve_exact(capacity - self.retired.len())?;
+        self.presented_leaves
+            .try_reserve_exact(capacity - self.presented_leaves.len())?;
         self.schedule.reserve_capacity(capacity)?;
         for (pool, &limit) in self.pools.iter_mut().zip(limits) {
             if limit > pool.capacity() {
@@ -369,7 +395,7 @@ impl<R> State<R> {
         self.visit_handle(index)
     }
 
-    /// O(1) 标记指定句柄的编辑失效；刷新请求与替换由后续规划预算控制。
+    /// 标记指定句柄的编辑失效，直接登记刷新时花 O(log(2+M)) 页查询（M 为就绪页数）；刷新请求与替换由后续规划预算控制。
     ///
     /// 在途旧结果不会覆盖较新的编辑；已准备家族的任一父/子节点失效，整项变化都须
     /// 撤销后重新准备，旧可见覆盖不变。同一事务的后续编辑合并到首次失效。
@@ -396,26 +422,26 @@ impl<R> State<R> {
         if node.invalidated {
             return Ok(());
         }
-        let stable_refresh = self
-            .target
-            .filter(|&target| {
-                matches!(node.phase, ResourcePhase::Visible(_))
-                    && node.children.iter().all(Option::is_none)
-                    && !self.outside_target_root(node.chunk)
-                    && !self.config.should_split(node.chunk, target)
-                    && node.parent.is_none_or(|parent| {
-                        self.node(parent).is_some_and(|parent| {
-                            parent.topology == Topology::Branch
-                                && parent.pending.is_none()
-                                && self.config.should_split(parent.chunk, target)
-                        })
+        let stable = self.target.is_some_and(|target| {
+            matches!(node.phase, ResourcePhase::Visible(_))
+                && node.children.iter().all(Option::is_none)
+                && !self.outside_target_root(node.chunk)
+                && !self.config.should_split(node.chunk, target)
+                && node.parent.is_none_or(|p| {
+                    self.node(p).is_some_and(|n| {
+                        n.topology == Topology::Branch
+                            && n.pending.is_none()
+                            && self.config.should_split(n.chunk, target)
                     })
-            })
-            .map(|target| crate::queue::distance_bucket(self.config.distance2(node.chunk, target)));
+                })
+        });
+        let chunk = node.chunk;
         self.node_mut(handle)?.invalidated = true;
-        if !stable_refresh
-            .is_some_and(|distance| self.schedule.defer_stable_refresh(handle, distance))
-        {
+        if stable {
+            self.schedule
+                .frontier
+                .insert(handle, chunk, crate::frontier::Job::Refresh);
+        } else {
             self.wake(handle);
         }
         Ok(())
@@ -427,7 +453,7 @@ impl<R> State<R> {
     /// 重复标记同一批节点会合并尚未处理的失效，并使已准备家族遵循
     /// [`Self::invalidate`] 的事务规则。
     /// 小盒按层查索引，大盒扫描一次已占用节点。在固定键宽下耗时 O(L + min(G, N))，
-    /// L 是层数，G 是各层候选数之和，N 是占用节点数。两条路径均不分配。
+    /// L 是层数，G 是各层候选数之和，N 是占用节点数。另计各命中节点的标记成本。
     ///
     /// # 错误
     ///
@@ -476,12 +502,13 @@ impl<R> State<R> {
     /// O(L) 汇总状态本身及全部预留缓冲的字节数，包含节点、索引、调度和退役容量。
     ///
     /// 按实际保留容量和 `R` 的内联大小计算；不包含分配器开销、`R` 自己的间接分配、
-    /// 宿主在途构建或 [`crate::Plan`] 缓冲。空状态也保留这些容量，规划内不会增长。
+    /// 宿主在途构建或 [`crate::Plan`] 缓冲。计入当前空间索引的有效页与缓存，目录分配器开销除外。
     pub fn reserved_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.slots.capacity() * std::mem::size_of::<Slot<R>>()
             + self.pools.capacity() * std::mem::size_of::<LevelPool>()
             + self.occupied.capacity() * std::mem::size_of::<Handle>()
+            + self.presented_leaves.capacity() * size_of::<Handle>()
             + self.retired.capacity() * std::mem::size_of::<Option<Retired<R>>>()
             + self
                 .pools
@@ -745,6 +772,21 @@ impl<R> State<R> {
         Ok(self.generation)
     }
 
+    /// 宿主呈现当前覆盖后调用，开放这些新叶的后继 LOD 交换。
+    /// 同一呈现边界间可以重复规划和提交互不重叠的家族。代价与新呈现叶数成正比。
+    pub fn presented(&mut self) {
+        while let Some(h) = self.presented_leaves.pop() {
+            if let Ok(n) = self.node_mut(h) {
+                n.presentation_index = None;
+                let children = n.children;
+                self.wake(h);
+                for child in children.into_iter().flatten() {
+                    self.wake_one(child);
+                }
+            }
+        }
+    }
+
     fn wake(&mut self, handle: Handle) {
         let parent = self.node(handle).and_then(|node| node.parent);
         for current in [Some(handle), parent].into_iter().flatten() {
@@ -752,12 +794,9 @@ impl<R> State<R> {
         }
     }
 
-    fn wake_one(&mut self, handle: Handle) {
-        if let Some(node) = self.node(handle) {
-            let bucket = self.target.map_or(0, |target| {
-                crate::queue::distance_bucket(self.config.distance2(node.chunk, target))
-            });
-            self.schedule.wake(handle, bucket);
+    pub(crate) fn wake_one(&mut self, handle: Handle) {
+        if self.node(handle).is_some() {
+            self.schedule.wake(handle, 0);
         }
     }
 
@@ -795,7 +834,7 @@ impl<R> State<R> {
                 patch: None,
                 patch_planned: false,
                 patch_invalidated: false,
-                refresh_deferred: false,
+                presentation_index: None,
                 publication_checked: false,
             }),
         };
@@ -845,7 +884,8 @@ impl<R> State<R> {
     }
 
     fn push_retired(&mut self, resource: R, after: u64) {
-        let tail = (self.retired_head + self.retired_len) % self.retired.len();
+        let tail =
+            crate::retirement::ring_index(self.retired_head, self.retired_len, self.retired.len());
         debug_assert!(self.retired[tail].is_none());
         self.retired[tail] = Some(Retired { resource, after });
         self.retired_len += 1;
@@ -960,6 +1000,12 @@ impl<R> State<R> {
         }
         self.schedule.removed_occupied(self.occupied.len());
         self.schedule.discard(handle);
+        if let Some(index) = self.node(handle).unwrap().presentation_index {
+            self.presented_leaves.swap_remove(index);
+            if let Some(&moved) = self.presented_leaves.get(index) {
+                self.node_mut(moved)?.presentation_index = Some(index);
+            }
+        }
         self.slots[handle.index].node = None;
         self.pools[usize::from(chunk.lod)].free.push(handle.index);
         self.free_lods |= 1 << chunk.lod;
@@ -984,7 +1030,7 @@ impl<R> State<R> {
             return None;
         }
         let retired = self.retired[self.retired_head].take().expect("已检查队首");
-        self.retired_head = (self.retired_head + 1) % self.retired.len();
+        self.retired_head = crate::retirement::ring_index(self.retired_head, 1, self.retired.len());
         self.retired_len -= 1;
         Some(retired.resource)
     }
@@ -1017,9 +1063,61 @@ mod coverage_tests {
         ready(&mut state, parent, 100);
         let patch = state.prepare_activate(parent).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let children = std::array::from_fn(|octant| state.reserve_child(parent, octant).unwrap());
         (state, parent, children)
     }
+    #[test]
+    fn all_async_child_snapshots_reach_split_with_only_missing_requests() {
+        let target = Target::new([0; 3]).unwrap();
+        let budget = Budget { requests: 8 };
+        // 每个子资源独立取未请求、在途、就绪，共 3^8 个真实状态。
+        for snapshot in 0u32..3u32.pow(8) {
+            let (mut state, parent, children) = family(16);
+            let mut digits = snapshot;
+            let mut tickets = Vec::new();
+            let mut missing = 0;
+            for child in children {
+                match digits % 3 {
+                    0 => missing += 1,
+                    1 => tickets.push(state.request(child).unwrap().ticket),
+                    _ => ready(&mut state, child, 3),
+                }
+                digits /= 3;
+            }
+            state.invalidate(parent).unwrap();
+            let mut batch = Plan::with_capacity(8, 1);
+            plan(&mut state, target, budget, &mut batch).unwrap();
+            assert_eq!(batch.builds.requests().len(), missing);
+            assert!(
+                batch
+                    .builds
+                    .requests()
+                    .iter()
+                    .all(|b| children.contains(&b.ticket.handle))
+            );
+            assert!(batch.coverage.cancellations().is_empty());
+            tickets.extend(batch.builds.requests().iter().map(|b| b.ticket));
+            if !tickets.is_empty() {
+                assert!(batch.coverage.patches().is_empty());
+                batch.clear();
+                plan(&mut state, target, budget, &mut batch).unwrap();
+                assert!(batch.is_empty());
+                for t in tickets {
+                    state.complete(t, 3).unwrap();
+                }
+                plan(&mut state, target, budget, &mut batch).unwrap();
+            }
+            let [patch] = batch.coverage.patches() else {
+                panic!("split missing")
+            };
+            assert!(matches!(patch.change, Change::Split { .. }));
+            state.publish(patch.token, 0).unwrap();
+            state.presented();
+            complete_cover(&state);
+        }
+    }
+
     fn finish_children(state: &mut State<u32>, children: [Handle; 8]) {
         for (id, child) in children.into_iter().enumerate() {
             ready(state, child, id as u32);
@@ -1028,6 +1126,7 @@ mod coverage_tests {
     fn split(state: &mut State<u32>, parent: Handle) {
         let patch = state.prepare_split(parent).unwrap();
         state.publish(patch.token, 7).unwrap();
+        state.presented();
     }
     fn ids(state: &State<u32>, prepared: bool) -> Vec<u32> {
         let mut result = if prepared {
@@ -1075,12 +1174,14 @@ mod coverage_tests {
             state.complete(ticket, 200 + index as u32).unwrap();
             let patch = state.prepare_replace(child).unwrap();
             state.publish(patch.token, 20 + index as u64).unwrap();
+            state.presented();
         }
         for value in 400..404 {
             let ticket = state.request_refresh(children[0]).unwrap().ticket;
             state.complete(ticket, value).unwrap();
             let patch = state.prepare_replace(children[0]).unwrap();
             state.publish(patch.token, 40 + value as u64 - 400).unwrap();
+            state.presented();
         }
         ready(&mut state, parent, 300);
         let patch = state.prepare_merge(parent).unwrap_err();
@@ -1095,6 +1196,7 @@ mod coverage_tests {
         expected.push(403);
         assert_eq!(ids(&state, false), expected);
         state.publish(pending.token, 100).unwrap();
+        state.presented();
         for value in [200, 400, 401, 402] {
             assert_eq!(state.take_retired(43), Some(value));
         }
@@ -1110,19 +1212,17 @@ mod coverage_tests {
     fn retirement_capacity_blocks_removal_until_the_last_use_finishes() {
         let mut state = State::with_pool_limits(Config::new(1, 4).unwrap(), &[1]).unwrap();
         let mut output = Plan::with_capacity(1, 1);
-        let budget = Budget {
-            requests: 1,
-            switches: 1,
-        };
+        let budget = Budget { requests: 1 };
         let mut target = Target::new([0; 3]).unwrap();
         let mut activations = 0;
         for _ in 0..30_000 {
             plan(&mut state, target, budget, &mut output).unwrap();
-            for build in output.requests() {
+            for build in output.builds.requests() {
                 state.complete(build.ticket, build.chunk).unwrap();
             }
-            for patch in output.switches() {
+            for patch in output.coverage.patches() {
                 state.publish(patch.token, 100).unwrap();
+                state.presented();
                 if matches!(patch.change, Change::Activate(_)) {
                     activations += 1;
                 }
@@ -1153,6 +1253,7 @@ mod coverage_tests {
         assert!(state.take_retired(100).is_some());
         let patch = state.prepare_remove(handle).unwrap();
         state.publish(patch.token, 100).unwrap();
+        state.presented();
         assert!(!state.is_visible(handle));
     }
 
@@ -1161,10 +1262,7 @@ mod coverage_tests {
         let config = Config::new(1, u32::MAX).unwrap();
         let mut state = State::with_pool_limits(config, &[8]).unwrap();
         let mut output = Plan::with_capacity(8, 8);
-        let budget = Budget {
-            requests: 8,
-            switches: 8,
-        };
+        let budget = Budget { requests: 8 };
         let target = Target::new([0; 3]).unwrap();
         assert!(
             plan(&mut state, target, Budget::default(), &mut output)
@@ -1176,12 +1274,14 @@ mod coverage_tests {
             .unwrap();
 
         for _ in 0..10 {
+            state.presented();
             let stats = plan(&mut state, target, budget, &mut output).unwrap();
-            for build in output.requests() {
+            for build in output.builds.requests() {
                 state.complete(build.ticket, build.chunk).unwrap();
             }
-            for patch in output.switches() {
+            for patch in output.coverage.patches() {
                 state.publish(patch.token, 0).unwrap();
+                state.presented();
             }
             output.clear();
             if !stats.pending {
@@ -1219,6 +1319,7 @@ mod coverage_tests {
         );
         assert_eq!(state.replacement(parent), Some(&901));
         state.publish(patch.token, 15).unwrap();
+        state.presented();
         assert_eq!(state.resource(parent), Some(&901));
         assert_eq!(state.take_retired(14), None);
         assert_eq!(state.take_retired(15), Some(100));
@@ -1282,7 +1383,7 @@ mod coverage_tests {
     }
 
     #[test]
-    fn dirty_children_wait_one_round_for_the_incoming_parent() {
+    fn dirty_children_keep_their_cover_until_the_incoming_parent_is_ready() {
         for completes_immediately in [true, false] {
             let (mut state, parent, children) = family(16);
             finish_children(&mut state, children);
@@ -1292,13 +1393,11 @@ mod coverage_tests {
                 state.invalidate(child).unwrap();
             }
             let target = Target::new([12, 0, 0]).unwrap();
-            let budget = Budget {
-                requests: 64,
-                switches: 64,
-            };
+            let budget = Budget { requests: 64 };
             let mut output = Plan::with_capacity(64, 64);
             plan(&mut state, target, budget, &mut output).unwrap();
             let incoming = output
+                .builds
                 .requests()
                 .iter()
                 .find(|build| build.ticket.handle == parent)
@@ -1306,6 +1405,7 @@ mod coverage_tests {
                 .ticket;
             assert!(
                 !output
+                    .builds
                     .requests()
                     .iter()
                     .any(|build| children.contains(&build.ticket.handle))
@@ -1317,13 +1417,15 @@ mod coverage_tests {
             plan(&mut state, target, budget, &mut output).unwrap();
             if completes_immediately {
                 let merge = output
-                    .switches()
+                    .coverage
+                    .patches()
                     .iter()
                     .find(|patch| patch.token.handle == parent)
                     .unwrap();
                 assert!(matches!(merge.change, Change::Merge { .. }));
                 assert!(
                     !output
+                        .builds
                         .requests()
                         .iter()
                         .any(|build| children.contains(&build.ticket.handle))
@@ -1342,7 +1444,8 @@ mod coverage_tests {
                 state.reject_patch(merge.token).unwrap();
             } else {
                 assert!(
-                    output
+                    !output
+                        .builds
                         .requests()
                         .iter()
                         .any(|build| children.contains(&build.ticket.handle))
@@ -1358,20 +1461,18 @@ mod coverage_tests {
         state.invalidate(parent).unwrap();
         let near = Target::new([0; 3]).unwrap();
         let far = Target::new([12, 0, 0]).unwrap();
-        let budget = Budget {
-            requests: 64,
-            switches: 64,
-        };
+        let budget = Budget { requests: 64 };
         let mut output = Plan::with_capacity(64, 64);
         plan(&mut state, near, budget, &mut output).unwrap();
         assert!(
             !output
+                .builds
                 .requests()
                 .iter()
                 .any(|build| build.ticket.handle == parent)
         );
         let mut completed = 0;
-        for build in output.requests() {
+        for build in output.builds.requests() {
             if children.contains(&build.ticket.handle) {
                 state.complete(build.ticket, 200).unwrap();
                 completed += 1;
@@ -1381,13 +1482,15 @@ mod coverage_tests {
         output.clear();
         plan(&mut state, near, budget, &mut output).unwrap();
         let patch = *output
-            .switches()
+            .coverage
+            .patches()
             .iter()
             .find(|patch| patch.token.handle == parent)
             .unwrap();
         assert!(matches!(patch.change, Change::Split { .. }));
         assert!(
             !output
+                .builds
                 .requests()
                 .iter()
                 .any(|build| build.ticket.handle == parent)
@@ -1403,6 +1506,7 @@ mod coverage_tests {
         plan(&mut state, far, budget, &mut output).unwrap();
         assert!(
             output
+                .builds
                 .requests()
                 .iter()
                 .any(|build| build.ticket.handle == parent)
@@ -1411,7 +1515,7 @@ mod coverage_tests {
     }
 
     #[test]
-    fn planner_waits_for_a_refreshing_child_before_merging() {
+    fn planner_cancels_an_outgoing_refresh_and_merges_with_zero_build_budget() {
         let (mut state, parent, children) = family(16);
         finish_children(&mut state, children);
         split(&mut state, parent);
@@ -1429,28 +1533,26 @@ mod coverage_tests {
                 .config()
                 .should_split(state.chunk(parent).unwrap(), target)
         );
-        let budget = Budget {
-            requests: 0,
-            switches: 8,
-        };
+        let budget = Budget { requests: 0 };
         let mut output = Plan::with_capacity(0, 8);
-        plan(&mut state, target, budget, &mut output)
-            .expect("子刷新在途应保旧覆盖等待，而不是报告非法合并");
-        assert!(output.switches().is_empty());
+        plan(&mut state, target, budget, &mut output).unwrap();
+        assert!(output.builds.requests().is_empty());
+        assert_eq!(output.coverage.cancellations(), &[refresh]);
+        assert_eq!(
+            state.complete(refresh.ticket, 300).unwrap_err().error,
+            StateError::StaleTicket
+        );
         assert_eq!(ids(&state, false), (0..8).collect::<Vec<_>>());
+        assert_eq!(output.coverage.patches().len(), 1);
+        assert!(matches!(
+            output.coverage.patches()[0].change,
+            Change::Merge { .. }
+        ));
         complete_cover(&state);
-        state.complete(refresh.ticket, 300).unwrap();
-        output.clear();
-        plan(&mut state, target, budget, &mut output).unwrap();
-        assert_eq!(output.switches().len(), 1);
-        assert!(matches!(output.switches()[0].change, Change::Replace(_)));
-        state.publish(output.switches()[0].token, 19).unwrap();
-        output.clear();
-        plan(&mut state, target, budget, &mut output).unwrap();
-        assert_eq!(output.switches().len(), 1);
-        assert!(matches!(output.switches()[0].change, Change::Merge { .. }));
-        complete_cover(&state);
-        state.publish(output.switches()[0].token, 30).unwrap();
+        state
+            .publish(output.coverage.patches()[0].token, 30)
+            .unwrap();
+        state.presented();
         assert_eq!(ids(&state, false), [200]);
         complete_cover(&state);
     }
@@ -1483,6 +1585,7 @@ mod coverage_tests {
             assert_eq!(ids(&state, true), [100]);
             let retry = state.prepare_replace(parent).unwrap();
             state.publish(retry.token, 41).unwrap();
+            state.presented();
             assert_eq!(ids(&state, false), [200]);
             assert_eq!(state.take_retired(40), None);
             assert_eq!(state.take_retired(41), Some(100));
@@ -1513,6 +1616,7 @@ mod coverage_tests {
         complete_cover(&state);
         let patch = state.prepare_split(parent).unwrap();
         state.publish(patch.token, 51).unwrap();
+        state.presented();
         complete_cover(&state);
         assert_eq!(ids(&state, false), (0..8).collect::<Vec<_>>());
         assert_eq!(state.take_retired(50), None);
@@ -1542,6 +1646,7 @@ mod coverage_tests {
         assert_eq!(ids(&state, true), (0..8).collect::<Vec<_>>());
         let patch = state.prepare_merge(parent).unwrap();
         state.publish(patch.token, 61).unwrap();
+        state.presented();
         assert_eq!(ids(&state, false), [200]);
         complete_cover(&state);
         assert_eq!(state.retired_len(), 8);
@@ -1563,6 +1668,7 @@ mod coverage_tests {
         state.complete(refresh.ticket, 300).unwrap();
         let patch = state.prepare_replace(children[0]).unwrap();
         state.publish(patch.token, 8).unwrap();
+        state.presented();
         ready(&mut state, parent, 200);
         assert_eq!(state.prepare_merge(parent), Err(StateError::RetirementFull));
         complete_cover(&state);
@@ -1572,6 +1678,7 @@ mod coverage_tests {
         let patch = state.prepare_merge(parent).unwrap();
         complete_cover(&state);
         state.publish(patch.token, 9).unwrap();
+        state.presented();
         assert_eq!(ids(&state, false), [200]);
         assert_eq!(state.take_retired(7), None);
         assert_eq!(state.take_retired(8), Some(0));
@@ -1600,6 +1707,7 @@ mod coverage_tests {
         state.complete(current.ticket, 300).unwrap();
         let patch = state.prepare_replace(parent).unwrap();
         state.publish(patch.token, 67).unwrap();
+        state.presented();
         assert_eq!(ids(&state, false), [300]);
         assert_eq!(state.take_retired(66), None);
         assert_eq!(state.take_retired(67), Some(100));
@@ -1633,6 +1741,7 @@ mod coverage_tests {
             .unwrap();
         let patch = state.prepare_activate(handle).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let build = state.request_refresh(handle).unwrap();
         state
             .complete(
@@ -1645,6 +1754,7 @@ mod coverage_tests {
             .unwrap();
         let patch = state.prepare_replace(handle).unwrap();
         state.publish(patch.token, 73).unwrap();
+        state.presented();
         assert!(state.take_retired(72).is_none());
         let old = state.take_retired(73).unwrap();
         assert_eq!(old.id, 0);
@@ -1667,24 +1777,22 @@ mod coverage_tests {
         ready(&mut state, parent, 100);
         let patch = state.prepare_activate(parent).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let mut output = Plan::with_capacity(16, 16);
         let mut blocked = false;
         for _ in 0..16 {
             let stats = plan(
                 &mut state,
                 Target::new([0; 3]).unwrap(),
-                Budget {
-                    requests: 16,
-                    switches: 16,
-                },
+                Budget { requests: 16 },
                 &mut output,
             )
             .unwrap();
             blocked |= stats.blocked != 0;
-            for build in output.requests() {
+            for build in output.builds.requests() {
                 state.complete(build.ticket, 200).unwrap();
             }
-            assert!(output.switches().is_empty());
+            assert!(output.coverage.patches().is_empty());
             assert_eq!(ids(&state, false), [100]);
             complete_cover(&state);
             assert_eq!(state.retired_len(), 0);
@@ -1793,6 +1901,7 @@ mod tests {
         ready(&mut state, parent, 10);
         let patch = state.prepare_activate(parent).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let children = std::array::from_fn::<_, 8, _>(|octant| {
             let child = state.reserve_child(parent, octant).unwrap();
             ready(&mut state, child, octant as u32);
@@ -1803,6 +1912,7 @@ mod tests {
         assert!(children.iter().all(|child| !state.is_visible(*child)));
         assert_eq!(state.prepare_split(parent), Err(StateError::PendingPatch));
         state.publish(patch.token, 3).unwrap();
+        state.presented();
         assert!(!state.is_visible(parent));
         assert!(children.iter().all(|child| state.is_visible(*child)));
         assert_eq!(state.take_retired(2), None);
@@ -1854,11 +1964,14 @@ mod tests {
         ready(&mut state, root, 1);
         let patch = state.prepare_activate(root).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let patch = state.prepare_remove(root).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         ready(&mut state, root, 2);
         let patch = state.prepare_activate(root).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         assert_eq!(state.prepare_remove(root), Err(StateError::RetirementFull));
         assert!(state.is_visible(root));
     }
@@ -1875,6 +1988,7 @@ mod tests {
         ready(&mut state, root, 1);
         let patch = state.prepare_activate(root).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let children = std::array::from_fn::<_, 8, _>(|octant| {
             let child = state.reserve_child(root, octant).unwrap();
             ready(&mut state, child, octant as u32);
@@ -1882,10 +1996,12 @@ mod tests {
         });
         let patch = state.prepare_split(root).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         state.target = Some(Target::new([1000; 3]).unwrap());
         for child in children {
             let patch = state.prepare_remove(child).unwrap();
             state.publish(patch.token, 0).unwrap();
+            state.presented();
             state.remove_outside_empty(child).unwrap();
         }
         state.remove_outside_empty(root).unwrap();
@@ -1899,6 +2015,7 @@ mod tests {
         ready(&mut state, handle, 1);
         let patch = state.prepare_activate(handle).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let build = state.request_refresh(handle).unwrap();
         assert_eq!(state.resource(handle), Some(&1));
         state.complete(build.ticket, 2).unwrap();
@@ -1906,6 +2023,7 @@ mod tests {
         assert_eq!(state.resource(handle), Some(&1));
         assert_eq!(state.prepared_resource(handle), Some(&2));
         state.publish(patch.token, 10).unwrap();
+        state.presented();
         assert_eq!(state.resource(handle), Some(&2));
         assert_eq!(state.take_retired(9), None);
         assert_eq!(state.take_retired(10), Some(1));
@@ -1918,6 +2036,7 @@ mod tests {
         ready(&mut state, handle, 1);
         let patch = state.prepare_activate(handle).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let build = state.request_refresh(handle).unwrap();
         state.complete(build.ticket, 2).unwrap();
         let patch = state.prepare_replace(handle).unwrap();

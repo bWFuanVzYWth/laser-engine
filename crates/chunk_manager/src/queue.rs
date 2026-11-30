@@ -1,35 +1,47 @@
 use crate::Handle;
 
-#[derive(Clone, Copy, Default)]
+use std::num::NonZeroU64;
+
+// 槽索引小于 Vec 的长度，usize::MAX 可作链表终点。
+const END: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
 struct Link {
-    handle: Option<Handle>,
-    previous: Option<usize>,
-    next: Option<usize>,
+    generation: Option<NonZeroU64>,
+    previous: usize,
+    next: usize,
     bucket: u8,
 }
 
-// 每槽至多一个队列项；覆盖旧代号时直接摘链，不累积过期项。
-// 常规出队取最近桶，每八次轮询下一非空桶；稳定目标下持续近处事件不能永久饿死远处。
-pub(crate) struct DistanceQueue {
-    links: Vec<Link>,
-    heads: [Option<usize>; 128],
-    tails: [Option<usize>; 128],
-    occupied: u128,
-    len: usize,
-    fairness_turn: u8,
-    fairness_bucket: u8,
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            generation: None,
+            previous: END,
+            next: END,
+            bucket: 0,
+        }
+    }
 }
 
-impl DistanceQueue {
+// 每槽至多一个队列项；覆盖旧代号时直接摘链，不累积过期项。
+// 桶区分内部等待条件，就绪操作由空间索引排序。
+pub(crate) struct WorkQueue {
+    links: Vec<Link>,
+    heads: [usize; 128],
+    tails: [usize; 128],
+    occupied: u128,
+    len: usize,
+}
+
+impl WorkQueue {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             links: vec![Link::default(); capacity],
-            heads: [None; 128],
-            tails: [None; 128],
+            heads: [END; 128],
+            tails: [END; 128],
             occupied: 0,
             len: 0,
-            fairness_turn: 0,
-            fairness_bucket: 0,
         }
     }
 
@@ -43,23 +55,25 @@ impl DistanceQueue {
 
     pub(crate) fn insert(&mut self, handle: Handle, bucket: u8) {
         let index = handle.index;
-        if self.links[index].handle == Some(handle) && self.links[index].bucket == bucket {
+        if self.links[index].generation == Some(handle.generation)
+            && self.links[index].bucket == bucket
+        {
             return;
         }
         self.remove(index);
         let previous = self.tails[bucket as usize];
         self.links[index] = Link {
-            handle: Some(handle),
+            generation: Some(handle.generation),
             previous,
-            next: None,
+            next: END,
             bucket,
         };
-        if let Some(previous) = previous {
-            self.links[previous].next = Some(index);
+        if previous != END {
+            self.links[previous].next = index;
         } else {
-            self.heads[bucket as usize] = Some(index);
+            self.heads[bucket as usize] = index;
         }
-        self.tails[bucket as usize] = Some(index);
+        self.tails[bucket as usize] = index;
         self.occupied |= 1_u128 << bucket;
         self.len += 1;
     }
@@ -89,62 +103,47 @@ impl DistanceQueue {
         if occupied == 0 {
             return None;
         }
-        self.fairness_turn = (self.fairness_turn + 1) % 8;
-        let following = occupied & (u128::MAX << self.fairness_bucket);
-        let candidates = if self.fairness_turn == 0 && following != 0 {
-            following
-        } else {
-            occupied
+        let bucket = occupied.trailing_zeros() as usize;
+        let index = self.heads[bucket];
+        let handle = Handle {
+            index,
+            generation: self.links[index].generation.expect("队列项拥有代号"),
         };
-        let bucket = candidates.trailing_zeros() as usize;
-        if self.fairness_turn == 0 {
-            self.fairness_bucket = ((bucket + 1) % 128) as u8;
-        }
-        let index = self.heads[bucket].expect("非空距离桶拥有首项");
-        let handle = self.links[index].handle.expect("队列项拥有句柄");
         self.remove(index);
         Some((handle, bucket as u8))
     }
 
     pub(crate) fn contains(&self, handle: Handle, mask: u128) -> bool {
         let link = &self.links[handle.index];
-        link.handle == Some(handle) && mask & (1_u128 << link.bucket) != 0
+        link.generation == Some(handle.generation) && mask & (1_u128 << link.bucket) != 0
     }
 
     pub(crate) fn discard(&mut self, handle: Handle) {
-        if self.links[handle.index].handle == Some(handle) {
+        if self.links[handle.index].generation == Some(handle.generation) {
             self.remove(handle.index);
         }
     }
 
     fn remove(&mut self, index: usize) {
         let link = self.links[index];
-        if link.handle.is_none() {
+        if link.generation.is_none() {
             return;
         }
-        if let Some(previous) = link.previous {
-            self.links[previous].next = link.next;
+        if link.previous != END {
+            self.links[link.previous].next = link.next;
         } else {
             self.heads[link.bucket as usize] = link.next;
         }
-        if let Some(next) = link.next {
-            self.links[next].previous = link.previous;
+        if link.next != END {
+            self.links[link.next].previous = link.previous;
         } else {
             self.tails[link.bucket as usize] = link.previous;
         }
-        if self.heads[link.bucket as usize].is_none() {
+        if self.heads[link.bucket as usize] == END {
             self.occupied &= !(1_u128 << link.bucket);
         }
-        self.links[index].handle = None;
+        self.links[index].generation = None;
         self.len -= 1;
-    }
-}
-
-pub(crate) const fn distance_bucket(distance2: u128) -> u8 {
-    if distance2 == 0 {
-        0
-    } else {
-        (127 - distance2.leading_zeros()) as u8
     }
 }
 
@@ -161,7 +160,7 @@ mod tests {
 
     #[test]
     fn nearer_buckets_precede_farther_buckets() {
-        let mut queue = DistanceQueue::new(4);
+        let mut queue = WorkQueue::new(4);
         queue.insert(handle(0, 1), 5);
         queue.insert(handle(1, 2), 1);
         queue.insert(handle(2, 3), 1);
@@ -173,24 +172,10 @@ mod tests {
 
     #[test]
     fn slot_reuse_replaces_its_old_queue_entry() {
-        let mut queue = DistanceQueue::new(1);
+        let mut queue = WorkQueue::new(1);
         queue.insert(handle(0, 1), 3);
         queue.insert(handle(0, 2), 7);
         assert_eq!(queue.pop(), Some((handle(0, 2), 7)));
         assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn continuous_near_work_cannot_starve_a_far_bucket() {
-        let mut queue = DistanceQueue::new(2);
-        let near = handle(0, 1);
-        let far = handle(1, 1);
-        queue.insert(far, 127);
-        let mut served = false;
-        for _ in 0..16 {
-            queue.insert(near, 0);
-            served |= queue.pop().unwrap().0 == far;
-        }
-        assert!(served, "持续近处工作不能永久阻塞已发现的远处任务");
     }
 }

@@ -6,6 +6,8 @@ authors = ["linlin"]
 license = "GPL-3.0-only"
 
 [dependencies]
+vstd.workspace = true
+svdag = { path = "../svdag" }
 thiserror.workspace = true
 
 [dev-dependencies]
@@ -14,3 +16,6 @@ criterion.workspace = true
 [[bench]]
 name = "lifecycle"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = {level="warn", check-cfg=['cfg(verus_only)','cfg(verus_keep_ghost)']}

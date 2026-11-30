@@ -396,12 +396,11 @@ const fn anchor(target: Target, lod: u8) -> [i64; 3] {
     if lod == 0 {
         return target.coord;
     }
-    let scale = 1_i64 << lod;
-    let half = scale / 2;
+    let half = 1_i64 << (lod - 1);
     let mut result = [0; 3];
     let mut axis = 0;
     while axis < 3 {
-        result[axis] = (target.coord[axis] + half).div_euclid(scale);
+        result[axis] = (target.coord[axis] + half) >> lod;
         axis += 1;
     }
     result

@@ -1,13 +1,11 @@
 //! 构建请求立即交回单位资源；计时覆盖管理器的规划、完成、发布与退役。
 use std::hint::black_box;
+mod scenarios;
 
 use chunk_manager::{Bounds, Budget, Chunk, Config, Plan, State, Target, plan};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 
-const BUDGET: Budget = Budget {
-    requests: 8,
-    switches: 4,
-};
+const BUDGET: Budget = Budget { requests: 8 };
 
 struct World {
     state: State<()>,
@@ -18,23 +16,28 @@ impl World {
     fn new(config: Config) -> Self {
         Self {
             state: State::new(config),
-            batch: Plan::with_capacity(BUDGET.requests, BUDGET.switches),
+            batch: Plan::with_capacity(BUDGET.requests, 0),
         }
+    }
+
+    fn consume(&mut self) {
+        for build in self.batch.builds.requests() {
+            self.state.complete(build.ticket, ()).unwrap();
+        }
+        for patch in self.batch.coverage.patches() {
+            self.state.publish(patch.token, 0).unwrap();
+        }
+        self.batch.clear();
+        while self.state.take_retired(0).is_some() {}
     }
 
     fn settle(&mut self, target: Target) -> usize {
         let mut requests = 0;
         for _ in 0..10_000 {
+            self.state.presented();
             let stats = plan(&mut self.state, target, BUDGET, &mut self.batch).unwrap();
             requests += stats.requests;
-            for build in self.batch.requests() {
-                self.state.complete(build.ticket, ()).unwrap();
-            }
-            for patch in self.batch.switches() {
-                self.state.publish(patch.token, 0).unwrap();
-            }
-            self.batch.clear();
-            while self.state.take_retired(0).is_some() {}
+            self.consume();
             if !stats.pending {
                 return requests;
             }
@@ -117,12 +120,12 @@ fn lifecycle(c: &mut Criterion) {
             let handle = edits[0];
             world.state.invalidate(handle).unwrap();
             plan(&mut world.state, origin, BUDGET, &mut world.batch).unwrap();
-            let old = world.batch.requests()[0].ticket;
+            let old = world.batch.builds.requests()[0];
             world.batch.clear();
             world.state.invalidate(handle).unwrap();
             plan(&mut world.state, origin, BUDGET, &mut world.batch).unwrap();
-            assert_eq!(world.batch.cancellations(), &[old]);
-            for build in world.batch.requests() {
+            assert_eq!(world.batch.coverage.cancellations(), &[old]);
+            for build in world.batch.builds.requests() {
                 world.state.complete(build.ticket, ()).unwrap();
             }
             world.batch.clear();
@@ -179,8 +182,50 @@ fn lifecycle(c: &mut Criterion) {
             window.settle(origin)
         });
     });
+    // 固定目标域，使这批测量只包含相机移动时的积压重排和一次预算内的选择。
+    let fixed = Config::new(1, 16)
+        .unwrap()
+        .with_bounds(Some(Bounds::new([-8; 3], [8; 3]).unwrap()));
+    let mut moving = World::new(fixed);
+    moving.settle(origin);
+    let mut leaves: Vec<_> = moving.state.visible().map(|(h, c, _)| (c, h)).collect();
+    leaves.sort_unstable_by_key(|&(c, _)| c);
+    for backlog in [32, 512] {
+        for limit in [1, 8] {
+            let budget = Budget { requests: limit };
+            group.bench_function(format!("moving_sparse_{backlog}_take_{limit}"), |b| {
+                let mut flip = false;
+                b.iter_custom(|iterations| {
+                    let mut elapsed = std::time::Duration::ZERO;
+                    for _ in 0..iterations {
+                        for i in 0..backlog {
+                            moving
+                                .state
+                                .invalidate(leaves[i * leaves.len() / backlog].1)
+                                .unwrap();
+                        }
+                        let target = if flip { origin } else { adjacent };
+                        flip = !flip;
+                        let start = std::time::Instant::now();
+                        let stats =
+                            plan(&mut moving.state, target, budget, &mut moving.batch).unwrap();
+                        elapsed += start.elapsed();
+                        assert_eq!(stats.requests, limit);
+                        moving.consume();
+                        moving.settle(target);
+                    }
+                    elapsed
+                });
+            });
+        }
+    }
     group.finish();
 }
 
-criterion_group!(benches, lifecycle);
+criterion_group!(
+    benches,
+    lifecycle,
+    scenarios::moving_sparse,
+    scenarios::sliced_teleport
+);
 criterion_main!(benches);

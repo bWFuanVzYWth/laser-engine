@@ -64,7 +64,7 @@ mod table_ops;
 mod write;
 
 pub use diff::{NodeAddress, NodeDiff};
-pub use domain::{Dag, DagOwners, NodeIdentity, Root};
+pub use domain::{Dag, DagOwners, DagPage, NodeIdentity, Root};
 pub use hashdag::Error;
 pub(crate) use hashdag::{HashDag, RootId};
 pub use read::SubtreeState;

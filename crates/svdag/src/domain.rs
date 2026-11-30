@@ -380,3 +380,34 @@ impl NodeDiff {
         self.between_raw(&dag.core, before.0, after.0)
     }
 }
+
+/// 单一默认根的独占体素页。根和槽身份始终由页自身持有，可直接嵌入其它所有者。
+pub struct DagPage {
+    core: HashDag,
+}
+
+impl DagPage {
+    /// 创建全零页。
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            core: HashDag::new(&mut Counter::new())?,
+        })
+    }
+
+    /// 借用页内的物理布局，写入前必须结束借用。
+    pub fn view(&self) -> DagView<'_> {
+        self.core
+            .view(self.core.root())
+            .expect("default root is live")
+    }
+
+    /// 按非降序 Morton 路径写入，失败时保留原值。
+    pub fn set_cells(&mut self, cells: &[SetCell]) -> Result<(), Error> {
+        self.core.set_cells(self.core.root(), cells)
+    }
+
+    /// 节点池、去重表和写入缓存保留的堆空间。
+    pub fn retained_bytes(&self) -> usize {
+        self.core.retained_bytes()
+    }
+}

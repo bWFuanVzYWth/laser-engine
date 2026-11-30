@@ -396,7 +396,9 @@ name = "chunk_manager"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "svdag",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]

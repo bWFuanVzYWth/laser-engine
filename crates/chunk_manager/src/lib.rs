@@ -2,20 +2,20 @@
 //!
 //! [`State<R>`] 是资源、当前覆盖 cut、异步请求和暂停位置的唯一所有者；
 //! [`plan`] 推进所有可运行的协调，输出不持资源的 [`Build`] 与 [`Patch`]。
-//! 没有第二份已加载或可见集合，也不要求 `R: Clone`。本 crate 无递归、引用计数或 `unsafe`。
+//! 资源不需要 `R: Clone`。位置索引复用 `svdag` 的独占节点池。
 //!
 //! # 空间与优先级
 //!
 //! LOD0 边长由宿主决定；若为 64m，LOD1 为 128m，之后逐层翻倍。
 //! [`Target`] 使用 LOD0 整数坐标，各层球心独立吸附到最近本级网格。
 //! 目标以球和 AABB 相交决定完整父块细化，根球额外保留外围覆盖。
-//! 原始观察位置到 AABB 的平方距离决定常规优先级，采用有界数量级桶，允许近似顺序。
-//! 每八次出队轮询下一非空桶，避免持续近处工作永久饿死已发现的远处工作。
+//! 可执行操作按原始观察位置到区块 AABB 的平方距离严格排序，同距按 LOD、xyz 和操作种类排序。
+//! 持续产生近处工作时允许远处操作等待。从 [`BuildPlan`] 获取构建，从 [`CoveragePlan`] 获取撤销和待发布的覆盖。
 //!
 //! # 异步与覆盖
 //!
 //! 宿主将请求交给自己的调度器，构建完成后把 owned 资源交回 [`State::complete`]。
-//! 父叶始终保留，直到八个子资源完成并准备好最终渲染覆盖、GPU资源和接缝；
+//! 每次实际呈现后调用 [`State::presented`] 开放同一位置的下一级切换。父叶始终保留，直到八个子资源完成并准备好最终渲染覆盖、GPU资源和接缝；
 //! [`State::publish`] 才整体切换。合并按相反方向进行；编辑刷新也直到新资源发布才替换。
 //! 未完成、失败、取消、GPU准备失败或容量压力都不提前撤掉旧覆盖。未知/未加载源不能
 //! 伪装成真实空几何提交，只有确知真实为空的输入才允许空资源；源语义由宿主负责。
@@ -41,7 +41,7 @@
 //! 在最后一次使用的完成值到达后才可由 [`State::take_retired`] 取回。
 //! 相机移动不会全局作废仍可使用的 ticket。未被接受的完成值通过 [`Rejected<R>`]
 //! 原样返还，宿主负责其最终处理。状态和退役队列均有容量上限，需保留转换余量。
-//! 不再需要的在途请求通过 [`Plan::cancellations`] 通知宿主；取消不了的外部任务
+//! 不再需要的在途请求通过 [`CoveragePlan::cancellations`] 通知宿主；取消不了的外部任务
 //! 仍可交回结果，状态会拒绝旧 ticket 并返还资源。
 //!
 //! # 复杂度与帧预算
@@ -56,16 +56,36 @@
 //! | 一次几何端点差分 | 单格移动 O(1) 选层，多格移动或配置变化用 O(L) 选层。每个变化球的扫描为 O(YZ + K)，YZ 为两端裁后的候选扫描行数，K 为对称差区块数。无裁剪时 YZ 为 O((r+2)²) |
 //! | 单层完整矩形窗口平移 | O(1 + K)，只枚举两个窗口的对称差 |
 //! | 冷启动或全局回退的候选发现 | 枚举裁后的最高层根包围盒，未裁剪时为 O((r+2)³)。回退另加 O(N) 检查现存节点 |
-//! | [`State::invalidate`]、按句柄完成或取消一个请求 | O(1)，固定数量的节点和队列操作 |
-//! | [`State::invalidate_region`] 标记采样影响盒 | O(L + min(G, N))。G 为影响盒投影到各层后的候选区块数之和 |
-//! | 准备、校验、发布一个覆盖变化 | O(1)，每个家族最多九个节点。批量 [`State::prepare_publication`] 处理 B 项耗时 O(B) |
+//! | [`State::invalidate`]、按句柄完成或取消一个请求 | 固定数量的槽操作。直接登记就绪项时另计页目录、页内编辑与优先堆的对数操作 |
+//! | [`State::invalidate_region`] 标记采样影响盒 | O(L + min(G, N)) 次位置检查，另计命中项的登记。G 为影响盒投影到各层后的候选区块数之和 |
+//! | 准备、校验、发布一个覆盖变化 | 每个家族最多九个节点，准备时须从就绪索引摘除对应项。批量 [`State::prepare_publication`] 处理 B 项耗时 O(B) |
 //! | 完整遍历 [`State::visible`] 或 [`State::prepared_visible`] | O(N)。按单个事务读取 [`State::patch_resources`] 最多九项 |
 //!
 //! 差分成本只包含候选发现。实际协调还取决于受影响家族、在途请求、等待发布的变化和退役进度。
-//! [`Budget`] 限制输出，[`Stats::visits`] 记录本轮实际管理步骤；一个额度很小的调用仍可能推进完整个差分。
+//! [`Budget`] 限制新发构建数，[`Stats::visits`] 记录本轮实际管理步骤；单次 [`plan`] 会推进当前可运行的几何同步。帧内可用 [`plan_until`] 在截止时间到达后续帧接着推进。
 //! [`Stats::capacity_pressure`] 表示分层槽位或退役空间产生背压。宿主推进请求、发布与退役后，等待项可继续运行。
-//! 规划阶段不会扩容；上表不计宿主建网、GPU 访问以及宿主传入的回调。
+//! 资源槽按配置预留。分页 SVDAG 按需写入和分配。设当前有 M 个非空页，搜索 P 个前缀，堆峰值 F，
+//! 一次空间搜索的目录与堆成本为 O((L + 64 P) (log(2+M) + log(2+F)))，另计触及页的 Morton 批写、内容去重及回收。
+//! 相机与可执行类别不变时，从保留的空间前缀堆继续查找下一项。相关类别新增候选时重新搜索。
 //!
+//!
+//! 规划以新发 [`Build`] 数衡量构建代价。分裂需要八个直接子资源，已就绪或有有效 ticket 的子块各抵扣一次。
+//! 合并只需父资源。构建受 [`Budget`] 限制。同一轮 [`plan`] 将所有可发布变化归入一个覆盖计划，可整批提交。
+//!
+//! # 验证覆盖
+//!
+//! 在目标和输入版本固定、域内沿目标方向逐层交换的模型中，Verus 证明最少发布数等于
+//! 分支位置的对称差大小，加上初始缺口数和最终仍需保留的脏叶数。证明构造达到下界的路径。
+//! 域外只逐叶清退。新发 Remove 数等于可见叶数减去有效在途 Remove 数，再加上宿主拒绝数。
+//! 对冷缓存且只需改变拓扑的完整覆盖交换，最少构建数等于必需细化数的八倍加必需合并数。
+//! 对单个必需家族，新发构建数等于初始缺少有效 Ready 和 ticket 的资源数加构建失败次数。
+//! 宿主拒绝补丁只增加重新准备补丁的次数。
+//! 与生产共用的验证代码覆盖子资源准入、清退决策、家族交换的子节点条件和距离内核。
+//! 运行 `cargo test -p chunk_manager --test formal -- --ignored`，可用 `VERUS` 指定验证器。
+//! Release 测试逐项对照全排序，枚举两层完整 cut 的最短路径和一个家族的全部异步资源组合。
+//! 从实际槽池、锁和空间就绪索引到上述模型的端到端精化仍待证明。
+//!
+//! # 使用示例
 //!
 //! ```
 //! use chunk_manager::{Budget, Config, Plan, State, Target, plan};
@@ -74,15 +94,16 @@
 //! let mut batch = Plan::with_capacity(8, 4);
 //! let target = Target::new([0, 0, 0])?;
 //! let stats = plan(&mut state, target,
-//!     Budget { requests: 8, switches: 4 }, &mut batch)?;
-//! for build in batch.requests() {
+//!     Budget { requests: 8 }, &mut batch)?;
+//! for build in batch.builds.requests() {
 //!     // 示例同步完成；实际应用可将 ticket 和坐标交给外部异步调度器。
 //!     state.complete(build.ticket, format!("{:?}", build.chunk)).unwrap();
 //! }
-//! for patch in batch.switches() {
+//! for patch in batch.coverage.patches() {
 //!     // 先准备接缝与绘制集合；publish 成功后一起启用。此处没有 GPU，完成值为 0。
 //!     state.publish(patch.token, 0)?;
 //! }
+//! state.presented();
 //! batch.clear();
 //! assert!(stats.requests <= 8);
 //! // 每次最多取回一个资源，宿主也应限制回收次数。
@@ -94,11 +115,15 @@
 
 mod bounds_diff;
 mod changes;
+mod frontier;
 mod geometry;
 mod index;
 mod neighbors;
 mod planner;
+mod planner_policy;
+mod priority;
 mod queue;
+mod retirement;
 mod state;
 
 pub use changes::{PatchResources, VisibleChange};
@@ -107,7 +132,7 @@ pub use geometry::{
     RootDiffCursor, Target,
 };
 pub use neighbors::{Face, FaceNeighbor, FaceNeighbors, NeighborStep};
-pub use planner::{Budget, Plan, PlanError, Stats, plan};
+pub use planner::{Budget, BuildPlan, CoveragePlan, Plan, PlanError, Stats, plan, plan_until};
 pub use state::{
     Build, Change, GrowthError, Handle, Patch, PatchPublication, PatchToken, Rejected, State,
     StateError, Ticket,

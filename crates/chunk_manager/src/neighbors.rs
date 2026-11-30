@@ -200,6 +200,7 @@ mod tests {
         state.complete(build.ticket, 1).unwrap();
         let patch = state.prepare_activate(handle).unwrap();
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         handle
     }
 
@@ -232,10 +233,12 @@ mod tests {
         activate(&mut state, right);
         let patch = split(&mut state, left);
         state.publish(patch.token, 0).unwrap();
+        state.presented();
         let children = state.node(left).unwrap().children;
         for octant in [1, 3, 5, 7] {
             let patch = split(&mut state, children[octant].unwrap());
             state.publish(patch.token, 0).unwrap();
+            state.presented();
         }
         let neighbors = collect(
             &state,

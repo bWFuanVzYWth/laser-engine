@@ -160,6 +160,7 @@ impl<R> State<R> {
             Kind::Split => {
                 node.topology == Topology::Leaf
                     && matches!(node.phase, ResourcePhase::Visible(_))
+                    && node.presentation_index.is_none()
                     && (planned || !node.invalidated)
             }
             Kind::Merge => {
@@ -180,21 +181,9 @@ impl<R> State<R> {
                 if node.pending.is_some() {
                     return Err(StateError::PendingPatch);
                 }
-                let valid = match kind {
-                    Kind::Split => {
-                        node.topology == Topology::Detached
-                            && matches!(node.phase, ResourcePhase::Ready(_))
-                    }
-                    Kind::Merge => {
-                        node.topology == Topology::Leaf
-                            && matches!(node.phase, ResourcePhase::Visible(_))
-                    }
-                    _ => false,
-                };
-                if !valid || node.parent != Some(handle) {
-                    return Err(StateError::Transition);
-                }
-                if node.invalidated && !(planned && matches!(kind, Kind::Merge)) {
+                if node.parent != Some(handle)
+                    || !node.ready_for_exchange(matches!(kind, Kind::Split), planned)
+                {
                     return Err(StateError::Transition);
                 }
                 child_chunks[index] = node.chunk;
@@ -218,6 +207,9 @@ impl<R> State<R> {
         node.patch_planned = planned;
         for child in children.into_iter().flatten() {
             self.node_mut(child)?.pending = Some(token);
+        }
+        for h in std::iter::once(handle).chain(children.into_iter().flatten()) {
+            self.schedule.discard(h);
         }
         self.retired_reserved += retired;
         self.pending_patches += 1;
@@ -252,14 +244,13 @@ impl<R> State<R> {
         }
     }
 
-    pub(super) fn outside_target_root(&self, chunk: Chunk) -> bool {
+    pub(crate) fn outside_target_root(&self, chunk: Chunk) -> bool {
         let Some(target) = self.target else {
             return false;
         };
         let shift = self.config.max_lod() - chunk.lod;
-        let divisor = 1_i64 << shift;
         let root = Chunk {
-            coord: chunk.coord.map(|value| value.div_euclid(divisor)),
+            coord: chunk.coord.map(|value| value >> shift),
             lod: self.config.max_lod(),
         };
         !self.config.contains_root(root, target)
@@ -444,6 +435,14 @@ impl<R> State<R> {
             let wanted = match pending.kind {
                 Kind::Split => self.config.should_split(node.chunk, target),
                 Kind::Merge => !self.config.should_split(node.chunk, target),
+                Kind::Replace => {
+                    !self.config.should_split(node.chunk, target)
+                        && node.parent.is_none_or(|p| {
+                            self.node(p).is_some_and(|parent| {
+                                self.config.should_split(parent.chunk, target)
+                            })
+                        })
+                }
                 _ => true,
             };
             if !wanted || self.outside_target_root(node.chunk) {
@@ -467,7 +466,7 @@ impl<R> State<R> {
                     unreachable!("已验证替换资源")
                 };
                 node.phase = ResourcePhase::Visible(next);
-                node.refresh_deferred = false;
+
                 self.push_retired(current, last_use);
             }
             Kind::Activate => {
@@ -504,9 +503,29 @@ impl<R> State<R> {
                 self.make_visible(token.handle);
             }
         }
+        {
+            match pending.kind {
+                Kind::Split => {
+                    for h in pending.children.into_iter().flatten() {
+                        self.wait_for_present(h);
+                    }
+                }
+                Kind::Merge | Kind::Activate => self.wait_for_present(token.handle),
+                _ => {}
+            }
+        }
         self.coverage_version = version;
         self.prepared_version = version;
         self.unlock(pending);
+    }
+
+    fn wait_for_present(&mut self, h: Handle) {
+        let index = self.presented_leaves.len();
+        let n = self.node_mut(h).expect("published leaf");
+        if n.presentation_index.is_none() && (n.chunk.lod != 0 || n.parent.is_some()) {
+            n.presentation_index = Some(index);
+            self.presented_leaves.push(h);
+        }
     }
 
     fn make_visible(&mut self, handle: Handle) {
@@ -528,7 +547,7 @@ impl<R> State<R> {
             unreachable!("发布前已验证资源状态")
         };
         node.invalidated = false;
-        node.refresh_deferred = false;
+
         self.push_retired(resource, after);
     }
 }
@@ -605,6 +624,7 @@ mod publication_tests {
         state.complete(build.ticket, 1).unwrap();
         let active = state.prepare_activate(parent).unwrap();
         state.publish(active.token, 0).unwrap();
+        state.presented();
         let children: [_; 8] = std::array::from_fn(|octant| {
             let child = state.reserve_child(parent, octant).unwrap();
             let build = state.request(child).unwrap();

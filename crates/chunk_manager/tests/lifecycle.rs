@@ -27,10 +27,7 @@ impl Host {
             output: Plan::with_capacity(8, 4),
             builds: VecDeque::new(),
             retired: Vec::new(),
-            budget: Budget {
-                requests: 8,
-                switches: 4,
-            },
+            budget: Budget { requests: 8 },
             completed_per_frame: 8,
             frame: 0,
         }
@@ -42,7 +39,7 @@ impl Host {
 
     fn complete_requests(&mut self, target: Target) {
         self.plan(target);
-        for build in self.output.requests() {
+        for build in self.output.builds.requests() {
             self.state
                 .complete(build.ticket, Resource(build.chunk))
                 .unwrap();
@@ -50,11 +47,13 @@ impl Host {
     }
 
     fn tick(&mut self, target: Target) -> Stats {
+        self.state.presented();
         self.frame += 1;
         let stats = self.plan(target);
         assert!(stats.requests <= self.budget.requests);
-        assert!(stats.switches <= self.budget.switches);
-        self.builds.extend(self.output.requests().iter().copied());
+        assert_eq!(stats.switches, self.output.coverage.patches().len());
+        self.builds
+            .extend(self.output.builds.requests().iter().copied());
         for _ in 0..self.completed_per_frame {
             let Some(build) = self.builds.pop_front() else {
                 break;
@@ -63,7 +62,7 @@ impl Host {
                 assert_eq!(rejected.error, StateError::StaleTicket);
             }
         }
-        for patch in self.output.switches() {
+        for patch in self.output.coverage.patches() {
             self.state.publish(patch.token, self.frame).unwrap();
         }
         self.output.clear();
@@ -168,13 +167,8 @@ fn dirty_parent_gives_planned_children_the_build_budget() {
         let mut children = 0;
         for _ in 0..16 {
             host.plan(fine);
-            for build in host.output.requests() {
-                if build.chunk.lod != 0 {
-                    assert!(!complete_immediately, "接替子节点已按时完成");
-                    assert_eq!(host.state.find(build.chunk), Some(parent));
-                    assert!(host.state.is_visible(parent));
-                    break;
-                }
+            for build in host.output.builds.requests() {
+                assert_eq!(build.chunk.lod, 0, "退场父叶不应刷新");
                 children += 1;
                 if complete_immediately {
                     host.state
@@ -182,38 +176,20 @@ fn dirty_parent_gives_planned_children_the_build_budget() {
                         .unwrap();
                 }
             }
-            if !complete_immediately
-                && host
-                    .output
-                    .requests()
-                    .iter()
-                    .any(|build| build.chunk.lod == 1)
-            {
-                break;
-            }
             if complete_immediately && children == 8 {
                 host.output.clear();
                 host.budget.requests = 0;
                 assert_eq!(host.plan(fine).switches, 1);
                 assert!(matches!(
-                    host.output.switches()[0].change,
+                    host.output.coverage.patches()[0].change,
                     Change::Split { .. }
                 ));
                 break;
             }
-            assert!(host.output.switches().is_empty());
+            assert!(host.output.coverage.patches().is_empty());
             host.output.clear();
         }
-        if complete_immediately {
-            assert_eq!(children, 8);
-        } else {
-            assert!(
-                host.output
-                    .requests()
-                    .iter()
-                    .any(|build| build.chunk.lod == 1)
-            );
-        }
+        assert_eq!(children, 8);
     }
 }
 
@@ -242,9 +218,16 @@ fn scattered_leaf_refreshes_stay_within_each_plan_budget() {
     host.budget.requests = requests;
     let mut builds = 0;
     let mut patches = 0;
+    let mut previous_switches = 0;
     for _ in 0..100 {
         let stats = host.tick(target);
-        assert!(stats.visits <= 32, "访问峰值 {}", stats.visits);
+        // 完成的刷新唤醒本叶，上一批发布还会唤醒父节点。
+        let wakeups = host.completed_per_frame + 2 * previous_switches;
+        assert!(
+            stats.visits <= wakeups + stats.requests + stats.switches,
+            "{stats:?}"
+        );
+        previous_switches = stats.switches;
         builds += stats.requests;
         patches += stats.switches;
         if !stats.pending {
@@ -288,12 +271,11 @@ fn teleport_reclaims_old_visible_resources_without_rebuilding_them() {
 #[test]
 fn rejecting_a_patch_keeps_its_resources_for_retry() {
     let mut host = Host::new(Config::new(1, 4).unwrap());
-    host.budget.switches = 1;
     let target = Target::new([0; 3]).unwrap();
     let patch = (0..1_000)
         .find_map(|_| {
             host.complete_requests(target);
-            let patch = host.output.switches().first().copied();
+            let patch = host.output.coverage.patches().first().copied();
             if patch.is_none() {
                 host.output.clear();
             }
@@ -304,7 +286,9 @@ fn rejecting_a_patch_keeps_its_resources_for_retry() {
         panic!("初始化应先启用根")
     };
     let before = visible(&host.state);
-    host.state.reject_patch(patch.token).unwrap();
+    for pending in host.output.coverage.patches() {
+        host.state.reject_patch(pending.token).unwrap();
+    }
     host.output.clear();
     assert_eq!(visible(&host.state), before);
     assert!(
@@ -321,19 +305,22 @@ fn returning_target_rejects_stale_removal() {
     let original = Target::new([0; 3]).unwrap();
     host.settle(original);
     let previous = visible(&host.state);
-    host.budget.switches = 1;
     let away = Target::new([1_000; 3]).unwrap();
     let patch = (0..2_000)
         .find_map(|_| {
             host.complete_requests(away);
-            let removal = match host.output.switches().first().copied() {
-                Some(patch) if matches!(patch.change, Change::Remove(_)) => Some(patch),
-                Some(patch) => {
+            let mut removal = None;
+            for patch in host.output.coverage.patches() {
+                if matches!(patch.change, Change::Remove(_)) {
+                    if removal.is_none() {
+                        removal = Some(*patch);
+                    } else {
+                        host.state.reject_patch(patch.token).unwrap();
+                    }
+                } else {
                     host.state.publish(patch.token, host.frame).unwrap();
-                    None
                 }
-                None => None,
-            };
+            }
             host.output.clear();
             removal
         })
@@ -366,6 +353,7 @@ fn radius_and_bounds_reconfigure_without_replacing_the_state() {
     host.state.set_radius(5).unwrap();
     host.settle(target);
     assert_ne!(visible(&host.state), old);
+    let grown_capacity = host.state.capacity();
     let grown_bytes = host.state.reserved_bytes();
     assert!(grown_bytes >= bytes);
     let config = host
@@ -374,7 +362,7 @@ fn radius_and_bounds_reconfigure_without_replacing_the_state() {
         .with_bounds(Some(Bounds::new([0; 3], [2; 3]).unwrap()));
     host.state.reconfigure(config).unwrap();
     host.settle(target);
-    assert_eq!(host.state.reserved_bytes(), grown_bytes);
+    assert_eq!(host.state.capacity(), grown_capacity);
 }
 
 #[test]
@@ -385,16 +373,13 @@ fn repeated_edit_cancels_the_old_refresh_within_the_output_budget() {
     let mut state = State::new(config);
     let mut output = Plan::with_capacity(1, 1);
     let target = Target::new([0; 3]).unwrap();
-    let budget = Budget {
-        requests: 1,
-        switches: 1,
-    };
+    let budget = Budget { requests: 1 };
     for _ in 0..1_000 {
         let stats = plan(&mut state, target, budget, &mut output).unwrap();
-        for build in output.requests() {
+        for build in output.builds.requests() {
             state.complete(build.ticket, 1).unwrap();
         }
-        for patch in output.switches() {
+        for patch in output.coverage.patches() {
             state.publish(patch.token, 0).unwrap();
         }
         output.clear();
@@ -405,20 +390,20 @@ fn repeated_edit_cancels_the_old_refresh_within_the_output_budget() {
     let handle = state.find(Chunk::new([0; 3], 0)).unwrap();
     state.invalidate(handle).unwrap();
     plan(&mut state, target, budget, &mut output).unwrap();
-    let old = output.requests()[0];
+    let old = output.builds.requests()[0];
     output.clear();
     state.invalidate(handle).unwrap();
     let stats = plan(&mut state, target, budget, &mut output).unwrap();
     assert_eq!(stats.cancellations, 1);
-    assert_eq!(output.cancellations(), &[old.ticket]);
-    let next = output.requests()[0];
+    assert_eq!(output.coverage.cancellations(), &[old]);
+    let next = output.builds.requests()[0];
     output.clear();
     assert_ne!(old.ticket, next.ticket);
     assert_eq!(state.complete(old.ticket, 9).unwrap_err().resource, 9);
     assert_eq!(state.resource(handle), Some(&1));
     state.complete(next.ticket, 10).unwrap();
     plan(&mut state, target, budget, &mut output).unwrap();
-    let patch = output.switches()[0];
+    let patch = output.coverage.patches()[0];
     assert_eq!(patch.change, Change::Replace(Chunk::new([0; 3], 0)));
     state.publish(patch.token, 5).unwrap();
     assert_eq!(state.resource(handle), Some(&10));
@@ -444,10 +429,7 @@ fn zero_output_budget_discovers_regions_then_sleeps_until_output_is_available() 
             .visits,
         0
     );
-    let budget = Budget {
-        requests: 1,
-        switches: 1,
-    };
+    let budget = Budget { requests: 1 };
     let resumed = plan(&mut state, target, budget, &mut output).unwrap();
     assert_eq!(resumed.requests, 1);
 }
@@ -460,13 +442,10 @@ fn zero_request_budget_defers_child_slots_until_builds_resume() {
     let target = Target::new([0; 3]).unwrap();
     let mut host = Host::new(config);
     host.complete_requests(target);
-    assert_eq!(host.output.requests().len(), 1);
+    assert_eq!(host.output.builds.requests().len(), 1);
     host.output.clear();
 
-    host.budget = Budget {
-        requests: 0,
-        switches: 1,
-    };
+    host.budget = Budget { requests: 0 };
     host.tick(target);
     assert_eq!(host.state.visible().count(), 1);
     assert!(host.tick(target).pending);
@@ -479,30 +458,39 @@ fn zero_request_budget_defers_child_slots_until_builds_resume() {
 }
 
 #[test]
-fn repeated_teleports_drain_old_regions_before_loading_destinations() {
+fn teleport_drains_every_ready_leaf_in_one_publication_without_build_budget() {
     let config = Config::new(1, 4)
         .unwrap()
         .with_bounds(Some(Bounds::new([-10000, 0, 0], [10000, 1, 1]).unwrap()));
     let mut host = Host::new(config);
     host.settle(Target::new([0; 3]).unwrap());
-    let initial = host.state.visible().count();
-    assert!(initial > 2);
-    host.budget = Budget {
-        requests: 8,
-        switches: 1,
-    };
-    for frame in 1..initial {
-        let target = Target::new([(frame * 64) as i64, 0, 0]).unwrap();
-        host.plan(target);
-        assert!(host.output.requests().is_empty());
-        let [patch] = host.output.switches() else {
-            panic!("expected a single removal")
-        };
-        assert!(matches!(patch.change, Change::Remove(_)));
-        host.state.publish(patch.token, frame as u64).unwrap();
-        assert!(host.state.take_retired(frame as u64).is_some());
-        host.output.clear();
-        assert_eq!(host.state.visible().count(), initial - frame);
-    }
-    host.settle(Target::new([2000, 0, 0]).unwrap());
+    let initial = visible(&host.state);
+    assert!(initial.len() > 8);
+    let away = Target::new([1000, 0, 0]).unwrap();
+    let mut output = Plan::default();
+    let stats = plan(&mut host.state, away, Budget::default(), &mut output).unwrap();
+    assert_eq!(stats.requests, 0);
+    let removed: HashSet<_> = output
+        .coverage
+        .patches()
+        .iter()
+        .map(|patch| {
+            let Change::Remove(chunk) = patch.change else {
+                panic!("expected removal")
+            };
+            chunk
+        })
+        .collect();
+    assert_eq!(removed, initial);
+    assert_eq!(stats.switches, initial.len());
+    host.state
+        .prepare_publication(output.coverage.patches(), 17)
+        .unwrap()
+        .commit();
+    assert_eq!(host.state.visible().count(), 0);
+    assert!(host.state.take_retired(16).is_none());
+    assert_eq!(
+        std::iter::from_fn(|| host.state.take_retired(17)).count(),
+        initial.len()
+    );
 }
