@@ -24,12 +24,16 @@ fn mixed_sided_instances_match_software_alpha_and_hit_kind()
         .status()?;
     assert!(compiled.success());
     let code = fs::read(target)?;
-    let program = || RayProgram {
-        raygen: &code,
-        closest_hit: &code,
-        miss: &code,
-        specialization: &[],
-        debug_info: false,
+    let keys = [[71, 149], [213, 38]];
+    let program = || {
+        RayProgram {
+            raygen: &code,
+            closest_hit: &code,
+            miss: &code,
+            specialization: &[],
+            debug_info: false,
+        }
+        .with_hit_constants(&keys)
     };
     let quad = [[[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]];
     let mut reference = None;
@@ -74,6 +78,8 @@ fn mixed_sided_instances_match_software_alpha_and_hit_kind()
                 gpu.build_quads_with_opacity(&quad, &[0; 8], false)?,
             ]
         };
+        gpu.set_geometry_hit_record(ids[1], 1)?;
+        assert!(gpu.set_geometry_hit_record(ids[1], 2).is_err());
         gpu.replace_translations(
             &[&ids[0], &ids[1]],
             &[
@@ -99,6 +105,13 @@ fn mixed_sided_instances_match_software_alpha_and_hit_kind()
         gpu.submit(&[0; 4])?;
         let mirrored = gpu.read_display()?;
         gpu.close()?;
+        for pixels in [&image, &mirrored] {
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                if pixel[0] != 0 {
+                    assert_eq!(&pixel[1..3], &keys[(index % 32) / 16].map(|n| n as u8));
+                }
+            }
+        }
         if let Some((expected, reflected)) = &reference {
             assert_eq!(&image, expected);
             assert_eq!(&mirrored, reflected);

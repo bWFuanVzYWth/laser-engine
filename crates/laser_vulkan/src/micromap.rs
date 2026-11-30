@@ -212,7 +212,7 @@ impl Binding {
         } else {
             maps.unwrap().raw
         };
-        let indices = Buffer::upload(
+        let indices = Buffer::host_input(
             gpu,
             bytemuck::cast_slice(indices),
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS

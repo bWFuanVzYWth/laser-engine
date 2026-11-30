@@ -56,6 +56,33 @@ pub struct RayProgram<'a> {
     pub debug_info: bool,
 }
 
+/// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
+pub struct RayProgramVariants<'a> {
+    pub(crate) program: RayProgram<'a>,
+    pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
+}
+
+impl<'a> RayProgram<'a> {
+    /// 每行创建一个 closest-hit 变体。行号为 SBT 记录号，列号为模块内的 u32 SpecId。
+    /// 调用方负责按需收集和去重。空切片使用模块的默认常量，只创建记录 0。
+    pub fn with_hit_constants<const N: usize>(
+        self,
+        rows: &'a [[u32; N]],
+    ) -> RayProgramVariants<'a> {
+        const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
+        RayProgramVariants {
+            program: self,
+            hit_constants: rows.as_flattened().chunks_exact(N),
+        }
+    }
+}
+
+impl<'a> From<RayProgram<'a>> for RayProgramVariants<'a> {
+    fn from(program: RayProgram<'a>) -> Self {
+        program.with_hit_constants::<1>(&[])
+    }
+}
+
 pub struct TriangleScene<'a> {
     pub triangles: &'a [[[f32; 4]; 3]],
     pub storage: &'a [u8],

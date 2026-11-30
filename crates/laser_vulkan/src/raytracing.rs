@@ -1,8 +1,8 @@
-//! 场景上传 → BLAS/TLAS → 三个 shader group → SBT。
+//! 场景上传、BLAS/TLAS 构建与 RT 管线的着色器绑定表。
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    Error, RayProgram, Result, TriangleScene,
+    Error, RayProgramVariants, Result, TriangleScene,
     gpu::{Buffer, Gpu, align_up},
 };
 use ash::vk;
@@ -117,6 +117,7 @@ pub(crate) struct QuadTemplate {
     blas: AccelerationStructure,
     attributes: Buffer,
     pub(crate) micromap: vk::MicromapEXT,
+    pub(crate) hit_record: u32,
 }
 pub(crate) struct TemplateCatalog {
     pub(crate) geometries: Vec<QuadTemplate>,
@@ -157,7 +158,7 @@ impl QuadTemplate {
         [
             self.blas.address(),
             self.attributes.address(),
-            u64::from(self.blas.instance_flags.as_raw()) << 24,
+            (u64::from(self.blas.instance_flags.as_raw()) << 24) | u64::from(self.hit_record),
         ]
     }
     pub(crate) fn new(
@@ -171,6 +172,7 @@ impl QuadTemplate {
         }
         Ok(Self {
             micromap: vk::MicromapEXT::null(),
+            hit_record: 0,
             blas: RtScene::upload_blas(gpu, triangles, opaque)?,
             attributes: Buffer::upload(
                 gpu,
@@ -235,7 +237,10 @@ impl RtScene {
             )?;
             bottom.push(blas);
         }
-        let instances = bottom.iter().zip(instances.iter().map(|i| i.transform));
+        let instances = bottom
+            .iter()
+            .zip(instances)
+            .map(|(blas, i)| (blas, i.transform, 0));
         let mut scene = Self::assemble(gpu, vertices, storage, instances)?;
         scene._blas = bottom;
         Ok(scene)
@@ -303,7 +308,7 @@ impl RtScene {
                 .collect();
             *indices = Some(Buffer::upload(gpu, bytemuck::cast_slice(&words), usage)?);
         }
-        let vertices = Buffer::upload(gpu, bytemuck::cast_slice(quads), usage)?;
+        let vertices = Buffer::host_input(gpu, bytemuck::cast_slice(quads), usage)?;
         let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
             .vertex_format(vk::Format::R32G32B32_SFLOAT)
             .vertex_stride(12)
@@ -329,6 +334,7 @@ impl RtScene {
         }
         Ok(QuadTemplate {
             micromap: binding.map_or(vk::MicromapEXT::null(), |b| b.map),
+            hit_record: 0,
             blas,
             attributes: Buffer::upload(
                 gpu,
@@ -347,7 +353,7 @@ impl RtScene {
             .ok()
             .filter(|&n| n > 0 && n <= u32::MAX / 3)
             .ok_or(Error::InvalidInput("invalid BLAS triangle count"))?;
-        let input = Buffer::upload(
+        let input = Buffer::host_input(
             gpu,
             bytemuck::cast_slice(triangles),
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
@@ -380,7 +386,7 @@ impl RtScene {
             gpu,
             vertices,
             storage,
-            instances.iter().map(|(g, t)| (&g.blas, *t)),
+            instances.iter().map(|(g, t)| (&g.blas, *t, g.hit_record)),
         )
     }
 
@@ -517,15 +523,15 @@ impl RtScene {
         gpu: &Gpu,
         vertices: Buffer,
         storage: Buffer,
-        instances: impl ExactSizeIterator<Item = (&'a TriangleBlas, [f32; 12])>,
+        instances: impl ExactSizeIterator<Item = (&'a TriangleBlas, [f32; 12], u32)>,
     ) -> Result<Self> {
         let mut records = Vec::with_capacity(instances.len());
-        for (index, (blas, transform)) in instances.enumerate() {
+        for (index, (blas, transform, record)) in instances.enumerate() {
             let instance = vk::AccelerationStructureInstanceKHR {
                 transform: vk::TransformMatrixKHR { matrix: transform },
                 instance_custom_index_and_mask: vk::Packed24_8::new(index as u32, 0xFF),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                    0,
+                    record,
                     blas.instance_flags.as_raw() as u8,
                 ),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
@@ -541,7 +547,7 @@ impl RtScene {
                 std::mem::size_of_val(records.as_slice()),
             )
         };
-        let instance_buffer = Buffer::upload(
+        let instance_buffer = Buffer::host_input(
             gpu,
             // 空 TLAS 的 primitiveCount 为零，输入地址仍取自有效缓冲区。
             if records.is_empty() {
@@ -577,16 +583,32 @@ pub struct RtPipeline {
     pub raygen: vk::StridedDeviceAddressRegionKHR,
     pub miss: vk::StridedDeviceAddressRegionKHR,
     pub hit: vk::StridedDeviceAddressRegionKHR,
+    hit_count: u32,
 }
 
 impl RtPipeline {
+    pub(crate) fn check_hit_record(&self, record: u32) -> Result<()> {
+        if record >= self.hit_count {
+            return Err(Error::InvalidInput("hit record outside pipeline SBT"));
+        }
+        Ok(())
+    }
     /// 为光线追踪入口创建管线和着色器绑定表，可按需启用显示转换。
     pub fn new(
         gpu: &Gpu,
-        program: &RayProgram<'_>,
+        variants: &RayProgramVariants<'_>,
         any_hit: Option<&[u8]>,
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
+        let program = &variants.program;
+        let hit_constants = variants.hit_constants.clone();
+        let hit_count = hit_constants.len().max(1);
+        if hit_count > 1 << 24 {
+            return Err(Error::InvalidInput(
+                "hit record exceeds 24-bit instance offset",
+            ));
+        }
+        let hit_count = hit_count as u32;
         unsafe {
             let use_display = display_program.is_some();
             let types = [
@@ -613,13 +635,14 @@ impl RtPipeline {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                             }
-                            4 => {
+                            3 | 4 | 6 | 7 | 8 => {
                                 vk::ShaderStageFlags::RAYGEN_KHR
                                     | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                                     | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
-                            3 | 6 | 7 | 8 if any_hit.is_some() => {
-                                vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::ANY_HIT_KHR
+                            5 => {
+                                vk::ShaderStageFlags::RAYGEN_KHR
+                                    | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                             }
                             2 => vk::ShaderStageFlags::COMPUTE,
                             _ => vk::ShaderStageFlags::RAYGEN_KHR,
@@ -683,15 +706,15 @@ impl RtPipeline {
                     vk::ShaderStageFlags::RAYGEN_KHR,
                 ),
                 (program.miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
-                (
-                    program.closest_hit,
-                    c"closest_hit_main",
-                    vk::ShaderStageFlags::CLOSEST_HIT_KHR,
-                ),
             ];
             if let Some(bytes) = any_hit {
                 shaders.push((bytes, c"any_hit_main", vk::ShaderStageFlags::ANY_HIT_KHR));
             }
+            shaders.push((
+                program.closest_hit,
+                c"closest_hit_main",
+                vk::ShaderStageFlags::CLOSEST_HIT_KHR,
+            ));
             let mut modules = scopeguard::guard(Vec::new(), |modules| {
                 for module in modules {
                     gpu.device.destroy_shader_module(module, None);
@@ -715,39 +738,64 @@ impl RtPipeline {
                 })
                 .collect();
             let settings = program.specialization;
-            let entries: Vec<_> = (0..settings.len() as u32)
-                .map(|id| vk::SpecializationMapEntry {
-                    constant_id: id,
-                    offset: id * 4,
-                    size: 4,
-                })
-                .collect();
+            let constant_entries = |count| {
+                (0..count)
+                    .map(|id| vk::SpecializationMapEntry {
+                        constant_id: id,
+                        offset: id * 4,
+                        size: 4,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let entries = constant_entries(settings.len() as u32);
             let spec = vk::SpecializationInfo::default()
                 .map_entries(&entries)
                 .data(bytemuck::cast_slice(settings));
             stages[0] = stages[0].specialization_info(&spec);
             let unused = vk::SHADER_UNUSED_KHR;
-            // group 0: raygen，1: miss，2: triangle hit group（可选 any-hit）。
-            let groups = [
-                vk::RayTracingShaderGroupCreateInfoKHR::default()
-                    .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                    .general_shader(0)
-                    .closest_hit_shader(unused)
-                    .any_hit_shader(unused)
-                    .intersection_shader(unused),
-                vk::RayTracingShaderGroupCreateInfoKHR::default()
-                    .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
-                    .general_shader(1)
-                    .closest_hit_shader(unused)
-                    .any_hit_shader(unused)
-                    .intersection_shader(unused),
+            let closest = stages.pop().unwrap();
+            let first_hit_stage = stages.len() as u32;
+            let hit_entries = constant_entries(
+                hit_constants
+                    .clone()
+                    .next()
+                    .map_or(0, |row| row.len() as u32),
+            );
+            let hit_specs: Vec<_> = hit_constants
+                .map(|row| {
+                    vk::SpecializationInfo::default()
+                        .map_entries(&hit_entries)
+                        .data(bytemuck::cast_slice(row))
+                })
+                .collect();
+            if hit_specs.is_empty() {
+                stages.push(closest);
+            } else {
+                stages.extend(
+                    hit_specs
+                        .iter()
+                        .map(|spec| closest.specialization_info(spec)),
+                );
+            }
+            // 前两组为 raygen 和 miss，其余组与 hit SBT 记录一一对应，共享 any-hit。
+            let mut groups: Vec<_> = (0..2)
+                .map(|stage| {
+                    vk::RayTracingShaderGroupCreateInfoKHR::default()
+                        .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+                        .general_shader(stage)
+                        .closest_hit_shader(unused)
+                        .any_hit_shader(unused)
+                        .intersection_shader(unused)
+                })
+                .collect();
+            groups.extend((0..hit_count).map(|record| {
                 vk::RayTracingShaderGroupCreateInfoKHR::default()
                     .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
                     .general_shader(unused)
-                    .closest_hit_shader(2)
-                    .any_hit_shader(if any_hit.is_some() { 3 } else { unused })
-                    .intersection_shader(unused),
-            ];
+                    .closest_hit_shader(first_hit_stage + record)
+                    .any_hit_shader(if any_hit.is_some() { 2 } else { unused })
+                    .intersection_shader(unused)
+            }));
             let pipeline_result = gpu.rt.create_ray_tracing_pipelines(
                 vk::DeferredOperationKHR::null(),
                 vk::PipelineCache::null(),
@@ -777,34 +825,36 @@ impl RtPipeline {
             let p = gpu.rt_properties;
             let handle_size = p.shader_group_handle_size as u64;
             let stride = align_up(handle_size, p.shader_group_handle_alignment as u64);
-            let spacing = align_up(stride, p.shader_group_base_alignment as u64);
-            let mut sbt = Buffer::new(
+            let base_alignment = u64::from(p.shader_group_base_alignment);
+            let spacing = align_up(stride, base_alignment);
+            let hit_bytes = stride * u64::from(hit_count);
+            let mut sbt = Buffer::resident(
                 gpu,
-                spacing * 4,
+                base_alignment - 1 + 2 * spacing + hit_bytes,
                 vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-                true,
             )?;
-            let start = align_up(sbt.address(), p.shader_group_base_alignment as u64);
+            let start = align_up(sbt.address(), base_alignment);
             let offset = start - sbt.address();
             let handles = gpu.rt.get_ray_tracing_shader_group_handles(
                 *raw,
                 0,
-                3,
-                (handle_size * 3) as usize,
+                groups.len() as u32,
+                handle_size as usize * groups.len(),
             )?;
             let mut bytes = vec![0u8; sbt.size as usize];
-            for i in 0..3usize {
-                let dst = (offset + i as u64 * spacing) as usize;
-                let src = i * handle_size as usize;
-                bytes[dst..dst + handle_size as usize]
-                    .copy_from_slice(&handles[src..src + handle_size as usize]);
+            let record_offsets = [0, spacing]
+                .into_iter()
+                .chain((0..hit_count).map(|i| 2 * spacing + u64::from(i) * stride));
+            for (record, handle) in record_offsets.zip(handles.chunks_exact(handle_size as usize)) {
+                let dst = (offset + record) as usize;
+                bytes[dst..dst + handle.len()].copy_from_slice(handle);
             }
-            sbt.write(&bytes)?;
-            let region = |index| vk::StridedDeviceAddressRegionKHR {
+            sbt.initialize(gpu, &bytes)?;
+            let region = |index, size| vk::StridedDeviceAddressRegionKHR {
                 device_address: start + index * spacing,
                 stride,
-                size: stride,
+                size,
             };
             let display = if let Some(shader) = display_program {
                 let code = ash::util::read_spv(&mut Cursor::new(shader.spirv))?;
@@ -844,9 +894,10 @@ impl RtPipeline {
                 descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
                 descriptor_pool: scopeguard::ScopeGuard::into_inner(descriptor_pool),
                 _sbt: sbt,
-                raygen: region(0),
-                miss: region(1),
-                hit: region(2),
+                raygen: region(0, stride),
+                miss: region(1, stride),
+                hit: region(2, hit_bytes),
+                hit_count,
             })
         }
     }

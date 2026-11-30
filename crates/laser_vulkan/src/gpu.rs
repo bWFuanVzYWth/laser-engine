@@ -462,11 +462,42 @@ pub struct Buffer {
     pub raw: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
+    pub(crate) mapped_write: bool,
 }
 
 impl Buffer {
-    /// 创建并绑定缓冲区内存，host 指定是否需要主机可见内存。
+    /// 创建设备本地缓冲区，或 CPU 直接访问的临时缓冲区。
     pub fn new(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
+        let required = if host {
+            Self::mapped_flags()
+        } else {
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+        };
+        Self::allocate(gpu, size, usage, required, false)
+    }
+
+    fn mapped_flags() -> vk::MemoryPropertyFlags {
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+    }
+
+    /// Shader 持续读取的资源必须驻留在设备本地堆。完整 BAR 或 UMA 可直接写入同一堆。
+    pub(crate) fn resident(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
+        Self::allocate(
+            gpu,
+            size,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        )
+    }
+
+    fn allocate(
+        gpu: &Gpu,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+        prefer_mapped: bool,
+    ) -> Result<Self> {
         unsafe {
             let raw = gpu.device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -480,18 +511,31 @@ impl Buffer {
                 raw,
                 memory: vk::DeviceMemory::null(),
                 size,
+                mapped_write: false,
             };
             let req = gpu.device.get_buffer_memory_requirements(raw);
-            let flags = if host {
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-            } else {
-                vk::MemoryPropertyFlags::DEVICE_LOCAL
-            };
+            let default_type = gpu.memory_type(req.memory_type_bits, required)?;
+            let mut memory_type = default_type;
+            if prefer_mapped {
+                let heap = gpu.memory.memory_types[default_type as usize].heap_index;
+                // 小 BAR 可能单列为受限堆，避免把全部场景挤入那个窗口。
+                memory_type = (0..gpu.memory.memory_type_count)
+                    .find(|&index| {
+                        let ty = gpu.memory.memory_types[index as usize];
+                        req.memory_type_bits & (1 << index) != 0
+                            && ty.heap_index == heap
+                            && ty.property_flags.contains(required | Self::mapped_flags())
+                    })
+                    .unwrap_or(default_type);
+            }
+            buffer.mapped_write = gpu.memory.memory_types[memory_type as usize]
+                .property_flags
+                .contains(Self::mapped_flags());
             let mut allocation_flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
-                .memory_type_index(gpu.memory_type(req.memory_type_bits, flags)?);
+                .memory_type_index(memory_type);
             if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
                 info = info.push_next(&mut allocation_flags);
             }
@@ -501,8 +545,55 @@ impl Buffer {
         }
     }
 
-    /// 用给定字节初始化主机可见缓冲区。
+    /// 上传一次后由 GPU 反复读取。不可映射的设备本地堆通过暂存缓冲复制。
     pub fn upload(gpu: &Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
+        let mut buffer = Self::resident(gpu, data.len() as u64, usage)?;
+        buffer.initialize(gpu, data)?;
+        Ok(buffer)
+    }
+
+    /// 初始化设备本地缓冲区，包括需要先取得目标地址才能填充内容的 SBT。
+    pub(crate) fn initialize(&mut self, gpu: &Gpu, data: &[u8]) -> Result<()> {
+        if self.mapped_write {
+            return self.write(data);
+        }
+        if data.len() as u64 != self.size {
+            return Err(Error::InvalidInput("device upload size mismatch"));
+        }
+        let staging = Self::host_input(gpu, data, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        gpu.immediate(|cmd| self.copy_from_host(gpu, cmd, &staging))
+    }
+
+    /// 在同一队列的后续读取前完成复制。调用者保持两个等长缓冲区存活至提交结束。
+    pub(crate) fn copy_from_host(&self, gpu: &Gpu, cmd: vk::CommandBuffer, src: &Self) {
+        unsafe {
+            gpu.device.cmd_copy_buffer(
+                cmd,
+                src.raw,
+                self.raw,
+                &[vk::BufferCopy::default().size(self.size)],
+            );
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.raw)
+                .size(self.size);
+            gpu.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[barrier],
+                &[],
+            );
+        }
+    }
+
+    /// 仅用于 GPU 消费一次的构建输入或暂存数据。
+    pub fn host_input(gpu: &Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
         let mut buffer = Self::new(gpu, data.len() as u64, usage, true)?;
         buffer.write(data)?;
         Ok(buffer)
@@ -683,4 +774,56 @@ pub unsafe fn image_barrier(
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .subresource_range(color_range())],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires discrete Vulkan RT and validation layers"]
+    fn upload_reaches_vram_without_a_mappable_device_heap() -> Result<()> {
+        let mut gpu = Gpu::new(None, true, false, false)?;
+        // 在有完整 BAR 的独显上也覆盖暂存路径。改变的只是分配器可选的属性。
+        let types = &mut gpu.memory.memory_types[..gpu.memory.memory_type_count as usize];
+        for ty in types {
+            if ty
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            {
+                ty.property_flags &= !Buffer::mapped_flags();
+            }
+        }
+        let bytes = b"device local upload";
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC;
+        let dest = Buffer::upload(&gpu, bytes, usage)?;
+        assert!(!dest.mapped_write);
+        let readback = Buffer::new(&gpu, dest.size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        gpu.immediate(|cmd| unsafe {
+            gpu.device.cmd_copy_buffer(
+                cmd,
+                dest.raw,
+                readback.raw,
+                &[vk::BufferCopy::default().size(dest.size)],
+            );
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ);
+            gpu.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+        })?;
+        assert_eq!(readback.read()?, bytes);
+        drop((dest, readback));
+        let errors = gpu.validation_events.take().unwrap();
+        drop(gpu);
+        assert_eq!(errors.into_iter().count(), 0);
+        Ok(())
+    }
 }

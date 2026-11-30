@@ -3,7 +3,7 @@
 
 use crate::error::Error;
 use crate::{
-    RayProgram, Result, TriangleScene,
+    RayProgramVariants, Result, TriangleScene,
     gpu::{Buffer, Gpu, Image, image_barrier},
     raytracing::{RtPipeline, RtScene},
 };
@@ -233,6 +233,16 @@ pub struct TemplateBuilder<'a> {
     skins: Vec<Buffer>,
 }
 impl TemplateBuilder<'_> {
+    /// 指定模板实例的 SBT 命中记录，须在 install 之前完成。新模板默认使用记录 0。
+    pub fn set_hit_record(&mut self, slot: u32, record: u32) -> Result<()> {
+        self.dispatch.pipeline.check_hit_record(record)?;
+        self.geometry
+            .get_mut(slot as usize)
+            .ok_or(Error::InvalidInput("unknown template"))?
+            .hit_record = record;
+        Ok(())
+    }
+
     /// 下一个模板的槽号，与安装后的地址表顺序一致。
     pub fn next_slot(&self) -> Result<u32> {
         self.geometry
@@ -328,6 +338,7 @@ pub struct RayDispatch {
     templates: Option<crate::raytracing::TemplateCatalog>,
     pipeline: RtPipeline,
     params: Buffer,
+    params_staging: Option<Buffer>,
     film: Film,
     atlas: Option<Image>,
     swapchain: Option<Swapchain>,
@@ -364,12 +375,12 @@ impl RayDispatch {
         self.gpu.window.as_ref()
     }
     /// 初始化渐进式光线追踪，传入窗口时启用交换链呈现。
-    pub fn new(
+    pub fn new<'shader>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
         scene_data: TriangleScene<'_>,
-        program: RayProgram<'_>,
+        program: impl Into<RayProgramVariants<'shader>>,
         uniform_bytes: usize,
         display_program: Option<crate::DisplayProgram<'_>>,
     ) -> Result<Self> {
@@ -393,13 +404,13 @@ impl RayDispatch {
     }
 
     /// 按传入顺序建立实例，每个实例拥有独立 BLAS，可选 any-hit 处理覆盖率。
-    pub fn new_instanced<'a>(
+    pub fn new_instanced<'a, 'shader>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
-        program: RayProgram<'_>,
+        program: impl Into<RayProgramVariants<'shader>>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
         output: impl Into<crate::RayOutput<'a>>,
@@ -419,24 +430,26 @@ impl RayDispatch {
     }
 
     /// 选择设备后，若设备可用则仅创建 OMM 变体；否则使用普通程序。
-    pub fn new_instanced_with_micromap<'a>(
+    pub fn new_instanced_with_micromap<'a, 'shader, P: Into<RayProgramVariants<'shader>>>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
-        program: RayProgram<'_>,
+        program: P,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
         output: impl Into<crate::RayOutput<'a>>,
-        omm: Option<(RayProgram<'_>, &[u8])>,
+        omm: Option<(P, &[u8])>,
     ) -> Result<Self> {
         let output = output.into();
+        let program = program.into();
+        let omm = omm.map(|(program, hit)| (program.into(), hit));
         let gpu = Gpu::new(
             window,
             validate,
-            program.debug_info
-                || omm.as_ref().is_some_and(|(p, _)| p.debug_info)
+            program.program.debug_info
+                || omm.as_ref().is_some_and(|(p, _)| p.program.debug_info)
                 || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info),
             omm.is_some(),
         )?;
@@ -459,12 +472,12 @@ impl RayDispatch {
     /// 在宿主设备上创建离屏光追管线与私有命令池。
     /// # Safety
     /// 句柄必须来自启用 BDA、AS 和 RT pipeline 的同一设备，宿主须保持其存活并串行提交同一队列。
-    pub unsafe fn new_borrowed<'a>(
+    pub unsafe fn new_borrowed<'a, 'shader>(
         host: crate::BorrowedDevice,
         size: PhysicalSize<u32>,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
-        program: RayProgram<'_>,
+        program: impl Into<RayProgramVariants<'shader>>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
         output: impl Into<crate::RayOutput<'a>>,
@@ -475,7 +488,7 @@ impl RayDispatch {
             size,
             scene_data,
             instances,
-            program,
+            program.into(),
             any_hit,
             uniform_bytes,
             output.into(),
@@ -487,7 +500,7 @@ impl RayDispatch {
         size: PhysicalSize<u32>,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
-        program: RayProgram<'_>,
+        program: RayProgramVariants<'_>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
         output: crate::RayOutput<'_>,
@@ -526,12 +539,14 @@ impl RayDispatch {
         }
         let scene = RtScene::new(&gpu, scene_data, instances, any_hit.is_none())?;
 
-        let params = Buffer::new(
+        let params = Buffer::resident(
             &gpu,
             uniform_bytes as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
-            true,
         )?;
+        let params_staging = (!params.mapped_write)
+            .then(|| Buffer::new(&gpu, params.size, vk::BufferUsageFlags::TRANSFER_SRC, true))
+            .transpose()?;
         let (film, swapchain) =
             create_render_targets(&gpu, size, gpu.window.is_some(), format, use_display)?;
         let mut pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
@@ -555,6 +570,7 @@ impl RayDispatch {
             scene,
             pipeline,
             params,
+            params_staging,
             film,
             atlas: None,
             swapchain,
@@ -702,6 +718,15 @@ impl RayDispatch {
         let id = self.last_geometry.issue()?;
         self.geometries.insert(id, geometry);
         Ok(id)
+    }
+    /// 选择此几何在下次实例发布时使用的命中记录。已发布的 TLAS 及静态前缀保留原记录。
+    pub fn set_geometry_hit_record(&mut self, id: RayGeometry, record: u32) -> Result<()> {
+        self.pipeline.check_hit_record(record)?;
+        self.geometries
+            .get_mut(&id)
+            .ok_or(Error::InvalidInput("unknown geometry"))?
+            .hit_record = record;
+        Ok(())
     }
     /// 释放已撤下的几何。本会话中已释放或仍由当前场景引用的标识返回错误。
     pub fn release_geometry(&mut self, id: RayGeometry) -> Result<()> {
@@ -960,7 +985,7 @@ impl RayDispatch {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
-        let staging = Buffer::upload(gpu, pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let staging = Buffer::host_input(gpu, pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
         gpu.immediate(|cmd| unsafe {
             let transfer = (
                 vk::PipelineStageFlags::TRANSFER,
@@ -1025,7 +1050,10 @@ impl RayDispatch {
             if uniforms.len() as u64 != self.params.size {
                 return Err(Error::InvalidInput("uniform block size changed"));
             }
-            self.params.write(uniforms)?;
+            self.params_staging
+                .as_mut()
+                .unwrap_or(&mut self.params)
+                .write(uniforms)?;
             if let Some(images) = host {
                 self.bind_atlases(images.atlases);
             }
@@ -1066,6 +1094,10 @@ impl RayDispatch {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+
+            if let Some(staging) = &self.params_staging {
+                self.params.copy_from_host(gpu, cmd, staging);
+            }
 
             if host.is_some() {
                 // 宿主可能刚上传动态图集，先让同队列的写入对光追采样可见。

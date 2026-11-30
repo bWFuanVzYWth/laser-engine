@@ -123,7 +123,7 @@ impl Expansion {
         let usage =
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER;
         let stream = |bytes: &[u8]| {
-            Buffer::upload(gpu, if bytes.is_empty() { &[0; 4] } else { bytes }, usage)
+            Buffer::host_input(gpu, if bytes.is_empty() { &[0; 4] } else { bytes }, usage)
         };
         let ranges: [&[u8]; 3] = [
             bytemuck::cast_slice(transforms.translations),
