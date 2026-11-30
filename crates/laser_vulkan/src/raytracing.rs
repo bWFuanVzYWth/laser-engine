@@ -11,6 +11,7 @@ use std::io::Cursor;
 pub struct AccelerationStructure {
     accel: ash::khr::acceleration_structure::Device,
     pub raw: vk::AccelerationStructureKHR,
+    instance_flags: vk::GeometryInstanceFlagsKHR,
     _storage: Buffer,
 }
 
@@ -73,6 +74,7 @@ fn build_acceleration_structure(
             accel: gpu.accel.clone(),
             raw,
             _storage: storage,
+            instance_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
         };
         let scratch = Buffer::new(
             gpu,
@@ -114,9 +116,10 @@ type TriangleBlas = AccelerationStructure;
 pub(crate) struct QuadTemplate {
     blas: AccelerationStructure,
     attributes: Buffer,
+    pub(crate) micromap: vk::MicromapEXT,
 }
 pub(crate) struct TemplateCatalog {
-    geometries: Vec<QuadTemplate>,
+    pub(crate) geometries: Vec<QuadTemplate>,
     pub(crate) _skins: Vec<Buffer>,
     table: Buffer,
 }
@@ -131,7 +134,7 @@ impl TemplateCatalog {
         }
         let addresses = geometries
             .iter()
-            .map(|g| [g.blas.address(), g.attributes.address()])
+            .map(|g| g.table_entry())
             .collect::<Vec<_>>();
         let table = address_table(gpu, &addresses)?;
         Ok(Self {
@@ -141,7 +144,7 @@ impl TemplateCatalog {
         })
     }
 }
-fn address_table(gpu: &Gpu, addresses: &[[u64; 2]]) -> Result<Buffer> {
+fn address_table(gpu: &Gpu, addresses: &[[u64; 3]]) -> Result<Buffer> {
     Buffer::upload(
         gpu,
         bytemuck::cast_slice(addresses),
@@ -150,6 +153,13 @@ fn address_table(gpu: &Gpu, addresses: &[[u64; 2]]) -> Result<Buffer> {
 }
 /// 设备内部唯一拥有的 BLAS 与着色属性。
 impl QuadTemplate {
+    fn table_entry(&self) -> [u64; 3] {
+        [
+            self.blas.address(),
+            self.attributes.address(),
+            u64::from(self.blas.instance_flags.as_raw()) << 24,
+        ]
+    }
     pub(crate) fn new(
         gpu: &Gpu,
         triangles: &[[[f32; 4]; 3]],
@@ -160,6 +170,7 @@ impl QuadTemplate {
             return Err(Error::InvalidInput("empty geometry attributes"));
         }
         Ok(Self {
+            micromap: vk::MicromapEXT::null(),
             blas: RtScene::upload_blas(gpu, triangles, opaque)?,
             attributes: Buffer::upload(
                 gpu,
@@ -273,6 +284,8 @@ impl RtScene {
         indices: &mut Option<Buffer>,
         opaque: bool,
         attributes: &[u8],
+        binding: Option<&crate::micromap::Binding>,
+        cull_back_faces: bool,
     ) -> Result<QuadTemplate> {
         let count = u32::try_from(quads.len())
             .ok()
@@ -305,8 +318,18 @@ impl RtScene {
         if attributes.is_empty() {
             return Err(Error::InvalidInput("empty geometry attributes"));
         }
+        let mut micromap = binding.map(|v| v.geometry());
+        let triangles = match &mut micromap {
+            Some(info) => triangles.push_next(info),
+            None => triangles,
+        };
+        let mut blas = Self::build_triangles(gpu, triangles, count * 2, opaque)?;
+        if cull_back_faces {
+            blas.instance_flags = vk::GeometryInstanceFlagsKHR::empty();
+        }
         Ok(QuadTemplate {
-            blas: Self::build_triangles(gpu, triangles, count * 2, opaque)?,
+            micromap: binding.map_or(vk::MicromapEXT::null(), |b| b.map),
+            blas,
             attributes: Buffer::upload(
                 gpu,
                 attributes,
@@ -379,7 +402,7 @@ impl RtScene {
         }
         let table = templates
             .iter()
-            .map(|g| [g.blas.address(), g.attributes.address()])
+            .map(|g| g.table_entry())
             .collect::<Vec<_>>();
         let table = address_table(gpu, &table)?;
         let buffers = expand.prepare(
@@ -503,7 +526,7 @@ impl RtScene {
                 instance_custom_index_and_mask: vk::Packed24_8::new(index as u32, 0xFF),
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
                     0,
-                    vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+                    blas.instance_flags.as_raw() as u8,
                 ),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
                     device_handle: blas.address(),
@@ -590,7 +613,12 @@ impl RtPipeline {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                             }
-                            3 | 4 | 6 | 7 | 8 if any_hit.is_some() => {
+                            4 => {
+                                vk::ShaderStageFlags::RAYGEN_KHR
+                                    | vk::ShaderStageFlags::CLOSEST_HIT_KHR
+                                    | vk::ShaderStageFlags::ANY_HIT_KHR
+                            }
+                            3 | 6 | 7 | 8 if any_hit.is_some() => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
                             2 => vk::ShaderStageFlags::COMPUTE,
@@ -724,6 +752,11 @@ impl RtPipeline {
                 vk::DeferredOperationKHR::null(),
                 vk::PipelineCache::null(),
                 &[vk::RayTracingPipelineCreateInfoKHR::default()
+                    .flags(if gpu.micromap_limits.is_some() {
+                        vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    })
                     .stages(&stages)
                     .groups(&groups)
                     .max_pipeline_ray_recursion_depth(1)

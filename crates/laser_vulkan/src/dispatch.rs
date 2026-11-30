@@ -246,17 +246,50 @@ impl TemplateBuilder<'_> {
         positions: &[[[f32; 3]; 4]],
         attributes: &[u8],
     ) -> Result<u32> {
-        let slot = self
-            .geometry
-            .len()
-            .try_into()
-            .map_err(|_| Error::InvalidInput("too many templates"))?;
+        self.build(positions, attributes, None, false)
+    }
+
+    /// 使用已安装目录按 012、023 顺序构建带 OMM 的模板。
+    pub fn build_template_with_micromap(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        indices: &[u32],
+    ) -> Result<u32> {
+        self.build_template_with_micromap_sided(positions, attributes, indices, false)
+    }
+    /// 为同一绕序策略的一组模板面选择硬件裁背，管线须同时指定射线裁背标志。
+    pub fn build_template_with_micromap_sided(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        indices: &[u32],
+        cull_back_faces: bool,
+    ) -> Result<u32> {
+        let binding = crate::micromap::Binding::new(
+            &self.dispatch.gpu,
+            self.dispatch.opacity_maps.as_ref(),
+            indices,
+            positions.len(),
+        )?;
+        self.build(positions, attributes, Some(&binding), cull_back_faces)
+    }
+    fn build(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        binding: Option<&crate::micromap::Binding>,
+        cull_back_faces: bool,
+    ) -> Result<u32> {
+        let slot = self.next_slot()?;
         self.geometry.push(RtScene::indexed_quads(
             &self.dispatch.gpu,
             positions,
             &mut self.dispatch.quad_indices,
-            self.dispatch.opaque,
+            self.dispatch.opaque && binding.is_none(),
             attributes,
+            binding,
+            cull_back_faces,
         )?);
         Ok(slot)
     }
@@ -280,6 +313,7 @@ impl TemplateBuilder<'_> {
             crate::raytracing::TemplateCatalog::new(&self.dispatch.gpu, self.geometry, self.skins)?;
         self.dispatch.replace_dynamic(Default::default(), &[])?;
         self.dispatch.templates = Some(next);
+        self.dispatch.prune_retired_maps();
         Ok(())
     }
 }
@@ -307,6 +341,8 @@ pub struct RayDispatch {
     prefix_ids: Vec<RayGeometry>,
     last_geometry: RayGeometry,
     geometries: std::collections::HashMap<RayGeometry, crate::raytracing::QuadTemplate>,
+    opacity_maps: Option<crate::micromap::Maps>,
+    retired_maps: Vec<crate::micromap::Maps>,
     // 所有 Vulkan 子对象均先于唯一设备所有者析构。
     gpu: Gpu,
 }
@@ -368,13 +404,46 @@ impl RayDispatch {
         uniform_bytes: usize,
         output: impl Into<crate::RayOutput<'a>>,
     ) -> Result<Self> {
+        Self::new_instanced_with_micromap(
+            window,
+            size,
+            validate,
+            scene_data,
+            instances,
+            program,
+            any_hit,
+            uniform_bytes,
+            output,
+            None,
+        )
+    }
+
+    /// 选择设备后，若设备可用则仅创建 OMM 变体；否则使用普通程序。
+    pub fn new_instanced_with_micromap<'a>(
+        window: Option<Window>,
+        size: PhysicalSize<u32>,
+        validate: bool,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        program: RayProgram<'_>,
+        any_hit: Option<&[u8]>,
+        uniform_bytes: usize,
+        output: impl Into<crate::RayOutput<'a>>,
+        omm: Option<(RayProgram<'_>, &[u8])>,
+    ) -> Result<Self> {
         let output = output.into();
         let gpu = Gpu::new(
             window,
             validate,
             program.debug_info
+                || omm.as_ref().is_some_and(|(p, _)| p.debug_info)
                 || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info),
+            omm.is_some(),
         )?;
+        let (program, any_hit) = match omm {
+            Some((p, h)) if gpu.micromap_limits.is_some() => (p, Some(h)),
+            _ => (program, any_hit),
+        };
         Self::with_gpu(
             gpu,
             size,
@@ -473,6 +542,8 @@ impl RayDispatch {
             film.display.as_ref().map(|d| d.view),
         );
         let mut renderer = Self {
+            opacity_maps: None,
+            retired_maps: Vec::new(),
             quad_indices: None,
             expansion: None,
             templates: None,
@@ -557,8 +628,74 @@ impl RayDispatch {
             &mut self.quad_indices,
             opaque,
             attributes,
+            None,
+            false,
         )?;
         self.store_geometry(geom)
+    }
+
+    /// 返回选中管线支持的二值、四值最大细分级别。
+    pub fn micromap_limits(&self) -> Option<[u32; 2]> {
+        self.gpu.micromap_limits
+    }
+
+    /// 同步烘焙整代 OMM 目录供后续 BLAS 构建复用。空目录仅可引用四个 special index。
+    /// 构建失败时旧目录仍有效。
+    pub fn set_opacity_maps(&mut self, maps: &[crate::OpacityMap<'_>]) -> Result<()> {
+        let next = crate::micromap::Maps::build(&self.gpu, maps)?;
+        if let Some(old) = std::mem::replace(&mut self.opacity_maps, next)
+            && !old.discardable
+        {
+            self.retired_maps.push(old);
+        }
+        self.prune_retired_maps();
+        Ok(())
+    }
+
+    // VK_FALSE 的 discardable 表示遍历仍可访问 micromap。资源代交接时按尚存 BLAS 保活。
+    fn prune_retired_maps(&mut self) {
+        self.retired_maps.retain(|map| {
+            self.geometries.values().any(|g| g.micromap == map.raw)
+                || self
+                    .templates
+                    .as_ref()
+                    .is_some_and(|c| c.geometries.iter().any(|g| g.micromap == map.raw))
+        });
+    }
+
+    /// 对每个 quad 的 012、023 分别指定一个目录索引或 Vulkan 特殊覆盖值。
+    pub fn build_quads_with_micromap(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        indices: &[u32],
+    ) -> Result<RayGeometry> {
+        self.build_quads_with_micromap_sided(positions, attributes, indices, false)
+    }
+    /// 为全单面的 BLAS 启用实例绕序裁背，双面 BLAS 继续忽略射线裁背标志。
+    pub fn build_quads_with_micromap_sided(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        indices: &[u32],
+        cull_back_faces: bool,
+    ) -> Result<RayGeometry> {
+        let binding = crate::micromap::Binding::new(
+            &self.gpu,
+            self.opacity_maps.as_ref(),
+            indices,
+            positions.len(),
+        )?;
+        let geometry = RtScene::indexed_quads(
+            &self.gpu,
+            positions,
+            &mut self.quad_indices,
+            false,
+            attributes,
+            Some(&binding),
+            cull_back_faces,
+        )?;
+        self.store_geometry(geometry)
     }
 
     fn store_geometry(&mut self, geometry: crate::raytracing::QuadTemplate) -> Result<RayGeometry> {
@@ -576,10 +713,19 @@ impl RayDispatch {
             .ok_or(Error::InvalidInput("unknown geometry"))?;
         Ok(())
     }
+    /// 为本会话创建实例展开计算管线。加载时可提前调用，之后所有实例发布复用该管线。
+    pub fn prepare_instance_pipeline(&mut self) -> Result<()> {
+        if self.expansion.is_none() {
+            self.expansion = Some(crate::instances::Expansion::new(&self.gpu)?);
+        }
+        Ok(())
+    }
+
     /// 撤下静态覆盖并释放本会话持有的所有区块几何，用于世界或配置重置。
     pub fn clear_geometry(&mut self) -> Result<()> {
         self.replace_instances(&[])?;
         self.geometries.clear();
+        self.prune_retired_maps();
         Ok(())
     }
     /// 在设备端展开平移实例并发布 TLAS。每个模板只需保活一份 BLAS 与属性，无 GPU 回读。
@@ -589,9 +735,7 @@ impl RayDispatch {
         placements: &[crate::Translation],
     ) -> Result<()> {
         self.wait_for_frame()?;
-        if self.expansion.is_none() {
-            self.expansion = Some(crate::instances::Expansion::new(&self.gpu)?);
-        }
+        self.prepare_instance_pipeline()?;
         let expand = self.expansion.as_ref().unwrap();
         let geometries = templates
             .iter()
@@ -632,9 +776,7 @@ impl RayDispatch {
         instance_data: &[u8],
     ) -> Result<()> {
         self.wait_for_frame()?;
-        if self.expansion.is_none() {
-            self.expansion = Some(crate::instances::Expansion::new(&self.gpu)?);
-        }
+        self.prepare_instance_pipeline()?;
         let scene = RtScene::translated(
             &self.gpu,
             self.expansion.as_ref().unwrap(),

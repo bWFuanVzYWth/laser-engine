@@ -6,7 +6,9 @@ mod dispatch;
 mod error;
 mod gpu;
 mod instances;
+mod micromap;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
+pub use micromap::OpacityMap;
 mod raytracing;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
@@ -74,6 +76,8 @@ pub struct BorrowedDevice {
     pub device: u64,
     pub queue: u64,
     pub family: u32,
+    /// 宿主已启用 VK_EXT_opacity_micromap 和 micromap 特性，且本会话选用 OMM 管线。
+    pub opacity_micromap: bool,
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};

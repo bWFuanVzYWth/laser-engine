@@ -1,5 +1,5 @@
 // VkAccelerationStructureInstanceKHR，由每个放置的模板槽与平移生成。
-// 模板表每项依次为 BLAS 地址与着色属性地址；输出槽与命中表同步编号。
+// 模板表每项依次为 BLAS 地址、着色属性地址和实例标志字（各 8 B）；输出槽与命中表同步编号。
 struct Expansion {
     uint *placements;
     uint2 *templates;
@@ -47,9 +47,9 @@ struct Expansion {
         }
     }
     dst[12] = i | 0xff000000;
-    dst[13] = 0x01000000;
-    uint2 address = p.templates[model * 2];
+    dst[13] = p.templates[model * 3 + 2].x;
+    uint2 address = p.templates[model * 3];
     dst[14] = address.x;
     dst[15] = address.y;
-    p.attributes[i] = p.templates[model * 2 + 1];
+    p.attributes[i] = p.templates[model * 3 + 1];
 }

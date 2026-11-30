@@ -54,13 +54,19 @@ pub struct Gpu {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub scratch_alignment: u64,
+    pub micromap_limits: Option<[u32; 2]>,
     debug: Option<DebugMessenger>,
     pub(crate) validation_events: Option<mpsc::Receiver<()>>,
 }
 
 impl Gpu {
     /// 选择支持光线追踪的设备，可按窗口启用呈现并按需启用验证层。
-    pub fn new(window: Option<Window>, validate: bool, shader_debug_info: bool) -> Result<Self> {
+    pub fn new(
+        window: Option<Window>,
+        validate: bool,
+        shader_debug_info: bool,
+        request_micromap: bool,
+    ) -> Result<Self> {
         // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
         unsafe {
             let owner = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -152,6 +158,29 @@ impl Gpu {
                 {
                     continue;
                 }
+                if request_micromap {
+                    let has = |name: &CStr| {
+                        available
+                            .iter()
+                            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == name)
+                    };
+                    let core_sync = properties.api_version >= vk::API_VERSION_1_3;
+                    if has(ash::ext::opacity_micromap::NAME)
+                        && (core_sync || has(khr::synchronization2::NAME))
+                    {
+                        let mut omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+                        instance.get_physical_device_features2(
+                            physical,
+                            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut omm),
+                        );
+                        if omm.micromap != 0 {
+                            extensions.push(ash::ext::opacity_micromap::NAME);
+                            if !core_sync {
+                                extensions.push(khr::synchronization2::NAME);
+                            }
+                        }
+                    }
+                }
                 for (family, q) in instance
                     .get_physical_device_queue_family_properties(physical)
                     .iter()
@@ -201,12 +230,17 @@ impl Gpu {
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
             let extension_ptrs: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
-            let info = vk::DeviceCreateInfo::default()
+            let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extension_ptrs)
                 .push_next(&mut bda)
                 .push_next(&mut accel_features)
                 .push_next(&mut rt_features);
+            let enable_micromap = extensions.contains(&ash::ext::opacity_micromap::NAME);
+            let mut omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
+            if enable_micromap {
+                info = info.push_next(&mut omm);
+            }
             let debug_api = if validate {
                 if !shared.extensions().contains(&ash::ext::debug_utils::NAME) {
                     return Err(Error::NoDebugUtils);
@@ -233,6 +267,7 @@ impl Gpu {
                 rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
+                micromap_limits: enable_micromap.then(|| Self::opacity_limits(&instance, physical)),
                 _surface_owner: surface_owner,
                 window,
                 _instance_owner: Some(owner),
@@ -288,6 +323,20 @@ impl Gpu {
         }
     }
 
+    fn opacity_limits(instance: &ash::Instance, physical: vk::PhysicalDevice) -> [u32; 2] {
+        let mut limits = vk::PhysicalDeviceOpacityMicromapPropertiesEXT::default();
+        unsafe {
+            instance.get_physical_device_properties2(
+                physical,
+                &mut vk::PhysicalDeviceProperties2::default().push_next(&mut limits),
+            );
+        }
+        [
+            limits.max_opacity2_state_subdivision_level,
+            limits.max_opacity4_state_subdivision_level,
+        ]
+    }
+
     pub(crate) unsafe fn borrow(host: crate::BorrowedDevice) -> Result<Self> {
         let entry = ash::Entry::load().map_err(|_| Error::InvalidInput("missing Vulkan loader"))?;
         let instance =
@@ -315,6 +364,9 @@ impl Gpu {
             swapchain_api: khr::swapchain::Device::new(&instance, &device),
             surface_api: khr::surface::Instance::new(&entry, &instance),
             memory: instance.get_physical_device_memory_properties(physical),
+            micromap_limits: host
+                .opacity_micromap
+                .then(|| Self::opacity_limits(&instance, physical)),
             physical,
             instance,
             device,
@@ -458,7 +510,14 @@ impl Buffer {
 
     /// 从偏移零写入主机可见缓冲区，数据须能放入已分配空间。
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        if data.len() as u64 > self.size {
+        self.write_at(0, data)
+    }
+
+    pub(crate) fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|n| n > self.size)
+        {
             return Err(Error::BufferWrite {
                 bytes: data.len(),
                 capacity: self.size,
@@ -468,7 +527,11 @@ impl Buffer {
             let dst =
                 self.device
                     .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), dst.cast(), data.len());
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                dst.cast::<u8>().add(offset as usize),
+                data.len(),
+            );
             self.device.unmap_memory(self.memory);
         }
         Ok(())
