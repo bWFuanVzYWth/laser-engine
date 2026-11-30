@@ -114,6 +114,8 @@ type TriangleBlas = AccelerationStructure;
 
 /// 由动态模板目录独占的局部几何。发布实例仅借用目录的设备地址表。
 pub(crate) struct QuadTemplate {
+    pub(crate) quad_count: u32,
+    pub(crate) lights: Option<crate::lights::Tree>,
     blas: AccelerationStructure,
     attributes: Buffer,
     pub(crate) micromap: vk::MicromapEXT,
@@ -172,6 +174,8 @@ impl QuadTemplate {
         }
         Ok(Self {
             micromap: vk::MicromapEXT::null(),
+            quad_count: triangles.len().div_ceil(2) as u32,
+            lights: None,
             hit_record: 0,
             blas: RtScene::upload_blas(gpu, triangles, opaque)?,
             attributes: Buffer::upload(
@@ -333,6 +337,8 @@ impl RtScene {
             blas.instance_flags = vk::GeometryInstanceFlagsKHR::empty();
         }
         Ok(QuadTemplate {
+            quad_count: count,
+            lights: None,
             micromap: binding.map_or(vk::MicromapEXT::null(), |b| b.map),
             hit_record: 0,
             blas,
@@ -621,6 +627,7 @@ impl RtPipeline {
                 vk::DescriptorType::SAMPLED_IMAGE,
                 vk::DescriptorType::SAMPLED_IMAGE,
                 vk::DescriptorType::SAMPLED_IMAGE,
+                vk::DescriptorType::STORAGE_BUFFER,
             ];
             let bindings: Vec<_> = types
                 .iter()
@@ -640,7 +647,7 @@ impl RtPipeline {
                                     | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                                     | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
-                            5 => {
+                            5 | 9 => {
                                 vk::ShaderStageFlags::RAYGEN_KHR
                                     | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                             }
@@ -667,7 +674,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
-                    descriptor_count: 2,
+                    descriptor_count: 3,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
@@ -754,6 +761,9 @@ impl RtPipeline {
             stages[0] = stages[0].specialization_info(&spec);
             let unused = vk::SHADER_UNUSED_KHR;
             let closest = stages.pop().unwrap();
+            let specialize_any =
+                any_hit.is_some() && variants.specialize_any_hit && hit_constants.len() > 0;
+            let any = specialize_any.then(|| stages.pop().unwrap());
             let first_hit_stage = stages.len() as u32;
             let hit_entries = constant_entries(
                 hit_constants
@@ -777,7 +787,11 @@ impl RtPipeline {
                         .map(|spec| closest.specialization_info(spec)),
                 );
             }
-            // 前两组为 raygen 和 miss，其余组与 hit SBT 记录一一对应，共享 any-hit。
+            let first_any_stage = stages.len() as u32;
+            if let Some(any) = any {
+                stages.extend(hit_specs.iter().map(|spec| any.specialization_info(spec)));
+            }
+            // 前两组为 raygen 和 miss，其余组与 hit SBT 记录一一对应。
             let mut groups: Vec<_> = (0..2)
                 .map(|stage| {
                     vk::RayTracingShaderGroupCreateInfoKHR::default()
@@ -793,7 +807,13 @@ impl RtPipeline {
                     .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
                     .general_shader(unused)
                     .closest_hit_shader(first_hit_stage + record)
-                    .any_hit_shader(if any_hit.is_some() { 2 } else { unused })
+                    .any_hit_shader(if specialize_any {
+                        first_any_stage + record
+                    } else if any_hit.is_some() {
+                        2
+                    } else {
+                        unused
+                    })
                     .intersection_shader(unused)
             }));
             let pipeline_result = gpu.rt.create_ray_tracing_pipelines(
@@ -902,6 +922,17 @@ impl RtPipeline {
         }
     }
 
+    pub(crate) fn bind_lights(&self, buffer: vk::Buffer) {
+        let buffers = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffers)];
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
     /// 更新场景、帧图像和应用缓冲区的描述符绑定。
     pub fn bind_resources(
         &mut self,

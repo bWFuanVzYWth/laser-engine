@@ -1,5 +1,6 @@
 //! 重导出引擎的渲染库，为应用和构建脚本提供统一入口。
 
+pub use light_tree;
 pub use {brdf, chunk_manager, color, drt, pt, rectangle_decomposition, sampling, shader_math};
 
 #[cfg(feature = "window")]

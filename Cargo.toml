@@ -26,6 +26,7 @@ pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [dependencies]
+light_tree = { path = "crates/light_tree" }
 rectangle_decomposition = { path = "crates/rectangle_decomposition" }
 chunk_manager = { path = "crates/chunk_manager" }
 color = { path = "crates/color" }

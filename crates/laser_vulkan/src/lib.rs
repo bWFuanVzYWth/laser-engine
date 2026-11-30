@@ -2,6 +2,9 @@
 //! [Vulkan 光追规范](https://docs.vulkan.org/spec/latest/chapters/raytracing.html) ·
 //! [同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)
 mod borrowed;
+mod compute;
+mod lights;
+pub use lights::LightQuad;
 mod dispatch;
 mod error;
 mod gpu;
@@ -10,6 +13,7 @@ mod micromap;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
 mod raytracing;
+mod reorder;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
 pub use dispatch::{FrameStatus, RayDispatch};
@@ -59,6 +63,7 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
+    pub(crate) specialize_any_hit: bool,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
 
@@ -72,8 +77,17 @@ impl<'a> RayProgram<'a> {
         const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
         RayProgramVariants {
             program: self,
+            specialize_any_hit: false,
             hit_constants: rows.as_flattened().chunks_exact(N),
         }
+    }
+}
+
+impl RayProgramVariants<'_> {
+    /// 将各 SBT 记录的同一组 SpecId 同时传给 any-hit。默认仅特化 closest-hit。
+    pub fn specialize_any_hit(mut self) -> Self {
+        self.specialize_any_hit = true;
+        self
     }
 }
 
@@ -94,6 +108,14 @@ pub struct TriangleInstance {
     pub transform: [f32; 12],
 }
 
+/// 请求或已协商的可选 RT 特性。Auto 只启用设备支持且应用请求的能力。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RayFeatures {
+    pub opacity_micromap: bool,
+    /// Auto 还要求驱动对 VK_EXT_ray_tracing_invocation_reorder 报告 REORDER 提示。
+    pub shader_reorder: bool,
+}
+
 /// 同一 Vulkan 宿主借出的实例、物理设备、逻辑设备和图形队列。
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -105,6 +127,8 @@ pub struct BorrowedDevice {
     pub family: u32,
     /// 宿主已启用 VK_EXT_opacity_micromap 和 micromap 特性，且本会话选用 OMM 管线。
     pub opacity_micromap: bool,
+    /// 宿主已启用 EXT 重排特性，且驱动报告 REORDER 提示、本会话选择 SER。
+    pub shader_reorder: bool,
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};

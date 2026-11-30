@@ -55,6 +55,7 @@ pub struct Gpu {
     pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub scratch_alignment: u64,
     pub micromap_limits: Option<[u32; 2]>,
+    pub shader_reorder: bool,
     debug: Option<DebugMessenger>,
     pub(crate) validation_events: Option<mpsc::Receiver<()>>,
 }
@@ -65,7 +66,7 @@ impl Gpu {
         window: Option<Window>,
         validate: bool,
         shader_debug_info: bool,
-        request_micromap: bool,
+        requested: crate::RayFeatures,
     ) -> Result<Self> {
         // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
         unsafe {
@@ -158,7 +159,15 @@ impl Gpu {
                 {
                     continue;
                 }
-                if request_micromap {
+                if requested.shader_reorder
+                    && available
+                        .iter()
+                        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == crate::reorder::NAME)
+                    && crate::reorder::recommended(&instance, physical)
+                {
+                    extensions.push(crate::reorder::NAME);
+                }
+                if requested.opacity_micromap {
                     let has = |name: &CStr| {
                         available
                             .iter()
@@ -241,6 +250,11 @@ impl Gpu {
             if enable_micromap {
                 info = info.push_next(&mut omm);
             }
+            let shader_reorder = extensions.contains(&crate::reorder::NAME);
+            let mut reorder = crate::reorder::Features::new(true);
+            if shader_reorder {
+                info = info.push_next(&mut reorder);
+            }
             let debug_api = if validate {
                 if !shared.extensions().contains(&ash::ext::debug_utils::NAME) {
                     return Err(Error::NoDebugUtils);
@@ -267,6 +281,7 @@ impl Gpu {
                 rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
+                shader_reorder,
                 micromap_limits: enable_micromap.then(|| Self::opacity_limits(&instance, physical)),
                 _surface_owner: surface_owner,
                 window,
@@ -364,6 +379,7 @@ impl Gpu {
             swapchain_api: khr::swapchain::Device::new(&instance, &device),
             surface_api: khr::surface::Instance::new(&entry, &instance),
             memory: instance.get_physical_device_memory_properties(physical),
+            shader_reorder: host.shader_reorder,
             micromap_limits: host
                 .opacity_micromap
                 .then(|| Self::opacity_limits(&instance, physical)),
@@ -783,7 +799,7 @@ mod tests {
     #[test]
     #[ignore = "requires discrete Vulkan RT and validation layers"]
     fn upload_reaches_vram_without_a_mappable_device_heap() -> Result<()> {
-        let mut gpu = Gpu::new(None, true, false, false)?;
+        let mut gpu = Gpu::new(None, true, false, Default::default())?;
         // 在有完整 BAR 的独显上也覆盖暂存路径。改变的只是分配器可选的属性。
         let types = &mut gpu.memory.memory_types[..gpu.memory.memory_type_count as usize];
         for ty in types {

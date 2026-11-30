@@ -1,0 +1,251 @@
+module light_tree;
+namespace light_tree {
+// 分支占 32 B，两个质心外的两字分别保存有符号的相对功率和分支附加量。
+// 上层保存左子树灯数，下层在叶分支保存半径。根摘要仍保存总功率。
+public struct Tree {
+    public float4 *metrics;
+    public uint2 *lookup;
+    public uint *records;
+    public uint count, leavesAndLookup;
+    public uint leaves() {
+        return leavesAndLookup & 0x3fffffff;
+    }
+    public uint lookupKind() {
+        return leavesAndLookup >> 30;
+    }
+    public uint firstID() {
+        return lookupKind() == 2 ? 0 : lookup[0].x;
+    }
+
+    // 局部树每个面占四个 float4。前三个 w 分量存面号、材质附加量和半径平方。
+    public float4 *vertices(uint rank) {
+        return (float4 *)records + 4 * rank;
+    }
+    public float radius2(uint rank) {
+        return vertices(rank)[2].w;
+    }
+    // 最深层只有双叶分支需要槽位。之前各段长度为 1 或 2，
+    // begin 减去此前段数恰好等于此前双叶分支数。
+    public uint branch(uint heap, uint begin) {
+        let width = 1u << firstbithigh(count);
+        return heap < width ? heap - 1 : width - 1 + begin - (heap - width);
+    }
+    public float4 *pair(uint packet) {
+        return metrics + 2 + 2 * packet;
+    }
+};
+public struct Quad {
+    public float xyz[12];
+    public uint quad;
+    public float power;
+    public uint userData;
+    public float3 vertex(uint i) {
+        return float3(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+    }
+};
+public struct Placement {
+    public Tree local;
+    public float4 rows[3];
+    public uint instanceAndTransform;
+    public float emission, areaScale, winding;
+    public uint instanceID() {
+        return instanceAndTransform & 0xffffff;
+    }
+    public uint transformKind() {
+        return instanceAndTransform >> 24;
+    }
+    public float3 offset() {
+        return float3(rows[0].w, rows[1].w, rows[2].w);
+    }
+    public float3 apply(float3 p) {
+        let v = float4(p, 1);
+        return float3(dot(rows[0], v), dot(rows[1], v), dot(rows[2], v));
+    }
+};
+
+[[vk::binding(9, 0)]] StructuredBuffer<Tree> world;
+public bool has_lights() {
+    return world[0].count != 0 || world[1].count != 0;
+}
+public struct LightSample {
+    public uint instance, quad, userData;
+    public float pmf, winding;
+    public float3 a, b, c, d;
+};
+static const uint SELECTORS = 1u << 24;
+
+// 旧版 24 位选择器在两个子树之间划分，给每个正功率叶至少一个格点。
+// 最后一级继续使用实例分得的区间，因此一个随机数及最终区间长度足以描述整条路径。
+uint split(float2 distance2, float2 power, uint2 leaves, uint count) {
+    let scale = max(distance2.x, distance2.y);
+    float probability;
+    if (scale == 0)
+        probability = power.x / (power.x + power.y);
+    else {
+        let score = power * (distance2.yx / scale);
+        probability = score.x + score.y > 0 ? score.x / (score.x + score.y) : 0;
+    }
+    precise let scaled = float(count) * clamp(probability, 1e-6, 1. - 1e-6);
+    return clamp(uint(round(scaled)), leaves.x, count - leaves.y);
+}
+struct Interval {
+    uint rank, selector, count;
+};
+func walk<let local : bool, let affine : bool, let reverse : bool>(Tree tree, Placement transform,
+                                                                   float3 p, uint rank,
+                                                                   uint selector, uint count)
+    -> Interval {
+    uint heap = 1, begin = 0, n = tree.count, descendants = tree.leaves();
+    while (n > 1) {
+        let half = n / 2;
+        let pair = tree.pair(tree.branch(heap, begin));
+        let a = loadAligned<16>(pair);
+        let b = loadAligned<16>(pair + 1);
+        let da = (affine ? transform.apply(a.xyz) : a.xyz) - p;
+        let db = (affine ? transform.apply(b.xyz) : b.xyz) - p;
+        var distance2 = float2(dot(da, da), dot(db, db));
+        uint2 leaves;
+        if (local) {
+            leaves = uint2(half, n - half);
+            if (half == 1) {
+                // 一对等半径叶直接共享精确半径。异半径叶保留完整 f32。
+                float2 radii = b.ww;
+                if (n == 2 && b.w < 0)
+                    radii = float2(tree.radius2(begin), tree.radius2(begin + 1));
+                distance2 +=
+                    (affine ? transform.areaScale : 1.) * float2(radii.x, n == 2 ? radii.y : 0.);
+            }
+        } else {
+            let left = asuint(b.w);
+            leaves = uint2(left, descendants - left);
+        }
+        let power = (asuint(a.w) >> 31) != 0 ? float2(abs(a.w), 1.) : float2(1., a.w);
+        let l = split(distance2, power, leaves, count);
+        if (reverse ? rank >= begin + half : selector >= l) {
+            descendants = leaves.y;
+            begin += half;
+            selector -= l;
+            count -= l;
+            heap = 2 * heap + 1;
+            n -= half;
+        } else {
+            descendants = leaves.x;
+            count = l;
+            heap = 2 * heap;
+            n = half;
+        }
+    }
+    return {begin, selector, count};
+}
+// 平移和相似变换下两子距离具有共同尺度，变换一次接收点即可在局部空间划分区间。
+func walk_local<let reverse : bool>(Placement placement, float3 receiver, uint rank, uint selector,
+                                    uint count) -> Interval {
+    if (placement.transformKind() == 2)
+        return walk<true, true, reverse>(placement.local, placement, receiver, rank, selector,
+                                         count);
+    var p = receiver - placement.offset();
+    if (placement.transformKind() == 1)
+        p = (p.x * placement.rows[0].xyz + p.y * placement.rows[1].xyz +
+             p.z * placement.rows[2].xyz) /
+            placement.areaScale;
+    return walk<true, false, reverse>(placement.local, placement, p, rank, selector, count);
+}
+// 静态覆盖和动态实例独立构建；混合根在接收点处按同一评分合并两段选择区间。
+uint static_slots(float3 receiver, Tree fixedTree, Tree movingTree) {
+    if (movingTree.count == 0)
+        return SELECTORS;
+    if (fixedTree.count == 0)
+        return 0;
+    let a = loadAligned<16>(fixedTree.metrics);
+    let b = loadAligned<16>(movingTree.metrics);
+    let da = receiver - a.xyz;
+    let db = receiver - b.xyz;
+    return split(float2(dot(da, da), dot(db, db)), float2(a.w, b.w) / max(a.w, b.w),
+                 uint2(fixedTree.leaves(), movingTree.leaves()), SELECTORS);
+}
+public LightSample select_light(float3 receiver, float u) {
+    LightSample result = {};
+    let fixedTree = world[0];
+    let movingTree = world[1];
+    let slots = static_slots(receiver, fixedTree, movingTree);
+    uint selector = min(uint(u * SELECTORS), SELECTORS - 1);
+    let fixed = selector < slots;
+    let top = fixed ? fixedTree : movingTree;
+    if (top.count == 0)
+        return result;
+    if (!fixed)
+        selector -= slots;
+    let identity = ((Placement *)top.records)[0];
+    let upper = walk<false, false, false>(top, identity, receiver, 0, selector,
+                                          fixed ? slots : SELECTORS - slots);
+    let placement = ((Placement *)top.records)[upper.rank];
+    let lower = walk_local<false>(placement, receiver, 0, upper.selector, upper.count);
+    let vertices = placement.local.vertices(lower.rank);
+    let a = loadAligned<16>(vertices);
+    let b = loadAligned<16>(vertices + 1);
+    let c = loadAligned<16>(vertices + 2);
+    let d = loadAligned<16>(vertices + 3);
+    result.instance = placement.instanceID();
+    result.quad = asuint(a.w);
+    result.userData = asuint(b.w);
+    result.pmf = float(lower.count) / SELECTORS;
+    // 正背面在 BLAS 坐标中判定；镜像仿射会翻转世界空间两条边的叉积。
+    result.winding = placement.winding;
+    if (placement.transformKind() == 0) {
+        let offset = placement.offset();
+        result.a = a.xyz + offset;
+        result.b = b.xyz + offset;
+        result.c = c.xyz + offset;
+        result.d = d.xyz + offset;
+    } else {
+        result.a = placement.apply(a.xyz);
+        result.b = placement.apply(b.xyz);
+        result.c = placement.apply(c.xyz);
+        result.d = placement.apply(d.xyz);
+    }
+    return result;
+}
+uint find_rank(Tree tree, uint id) {
+    // 连续零基编号直接索引；带少量空洞的范围用零哨兵。稀疏目录按 ID 二分。
+    if (tree.lookupKind() == 2)
+        return id < tree.count ? ((uint *)tree.lookup)[id] : tree.count;
+    if (tree.lookupKind() == 1) {
+        let bounds = tree.lookup[0];
+        let offset = id - bounds.x;
+        if (offset >= bounds.y)
+            return tree.count;
+        return min(((uint *)(tree.lookup + 1))[offset] - 1, tree.count);
+    }
+    uint lo = 0, hi = tree.count;
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2;
+        let entry = tree.lookup[mid];
+        if (entry.x == id)
+            return entry.y;
+        if (entry.x < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return tree.count;
+}
+public float light_pmf(float3 receiver, uint instance, uint quad) {
+    let fixedTree = world[0];
+    let movingTree = world[1];
+    let fixed = movingTree.count == 0 || instance < movingTree.firstID();
+    let top = fixed ? fixedTree : movingTree;
+    let region = find_rank(top, instance);
+    if (region == top.count)
+        return 0;
+    let placement = ((Placement *)top.records)[region];
+    let tree = placement.local;
+    let leaf = find_rank(tree, quad);
+    if (leaf == tree.count)
+        return 0;
+    let slots = static_slots(receiver, fixedTree, movingTree);
+    let upper = walk<false, false, true>(top, placement, receiver, region, 0,
+                                         fixed ? slots : SELECTORS - slots);
+    let lower = walk_local<true>(placement, receiver, leaf, 0, upper.count);
+    return float(lower.count) / SELECTORS;
+}
+} // namespace light_tree

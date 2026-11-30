@@ -243,6 +243,15 @@ impl TemplateBuilder<'_> {
         Ok(())
     }
 
+    /// 构建模板的局部面光源树，安装时发布。重复调用替换该槽尚未发布的灯。
+    pub fn set_lights(&mut self, slot: u32, quads: &[crate::LightQuad]) -> Result<()> {
+        let g = self
+            .geometry
+            .get_mut(slot as usize)
+            .ok_or(Error::InvalidInput("unknown light template"))?;
+        g.lights = self.dispatch.build_local_lights(quads, g.quad_count)?;
+        Ok(())
+    }
     /// 下一个模板的槽号，与安装后的地址表顺序一致。
     pub fn next_slot(&self) -> Result<u32> {
         self.geometry
@@ -330,6 +339,10 @@ impl TemplateBuilder<'_> {
 /// 管理光追与可选的图像转换、呈现和回读所需的 Vulkan 资源。
 /// 应用一次只持有一个活动会话，须先释放旧会话及其几何编号再创建新会话。
 pub struct RayDispatch {
+    light_builder: Option<crate::lights::Builder>,
+    static_lights: Option<crate::lights::World>,
+    dynamic_lights: Option<crate::lights::World>,
+    empty_lights: Buffer,
     quad_indices: Option<Buffer>,
     expansion: Option<crate::instances::Expansion>,
 
@@ -445,24 +458,61 @@ impl RayDispatch {
         let output = output.into();
         let program = program.into();
         let omm = omm.map(|(program, hit)| (program.into(), hit));
+        let debug =
+            program.program.debug_info || omm.as_ref().is_some_and(|(p, _)| p.program.debug_info);
+        let requested = crate::RayFeatures {
+            opacity_micromap: omm.is_some(),
+            shader_reorder: false,
+        };
+        Self::new_instanced_with_features(
+            window,
+            size,
+            validate,
+            scene_data,
+            instances,
+            uniform_bytes,
+            output,
+            requested,
+            debug,
+            |enabled| match omm {
+                Some((program, hit)) if enabled.opacity_micromap => (program, Some(hit)),
+                _ => (program, any_hit),
+            },
+        )
+    }
+
+    /// 创建设备后以实际启用的特性选择一次 SPIR-V 和命中变体。shader_debug_info
+    /// 须涵盖候选 shader 的调试信息，供 Vulkan 1.2 提前启用非语义指令扩展。
+    pub fn new_instanced_with_features<'a, 'shader, 'hit, P: Into<RayProgramVariants<'shader>>>(
+        window: Option<Window>,
+        size: PhysicalSize<u32>,
+        validate: bool,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        uniform_bytes: usize,
+        output: impl Into<crate::RayOutput<'a>>,
+        requested: crate::RayFeatures,
+        shader_debug_info: bool,
+        select: impl FnOnce(crate::RayFeatures) -> (P, Option<&'hit [u8]>),
+    ) -> Result<Self> {
+        let output = output.into();
         let gpu = Gpu::new(
             window,
             validate,
-            program.program.debug_info
-                || omm.as_ref().is_some_and(|(p, _)| p.program.debug_info)
+            shader_debug_info
                 || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info),
-            omm.is_some(),
+            requested,
         )?;
-        let (program, any_hit) = match omm {
-            Some((p, h)) if gpu.micromap_limits.is_some() => (p, Some(h)),
-            _ => (program, any_hit),
-        };
+        let (program, any_hit) = select(crate::RayFeatures {
+            opacity_micromap: gpu.micromap_limits.is_some(),
+            shader_reorder: gpu.shader_reorder,
+        });
         Self::with_gpu(
             gpu,
             size,
             scene_data,
             instances,
-            program,
+            program.into(),
             any_hit,
             uniform_bytes,
             output,
@@ -556,7 +606,17 @@ impl RayDispatch {
             film.color.view,
             film.display.as_ref().map(|d| d.view),
         );
+        let empty_lights = Buffer::upload(
+            &gpu,
+            bytemuck::cast_slice(&[crate::lights::Header::default(); 2]),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+        )?;
+        pipeline.bind_lights(empty_lights.raw);
         let mut renderer = Self {
+            light_builder: None,
+            static_lights: None,
+            dynamic_lights: None,
+            empty_lights,
             opacity_maps: None,
             retired_maps: Vec::new(),
             quad_indices: None,
@@ -605,12 +665,62 @@ impl RayDispatch {
     ) -> Result<()> {
         self.wait_for_frame()?;
         let scene = RtScene::new(&self.gpu, data, instances, self.opaque)?;
+        self.install_static_lights(None);
         self.bind_scene(scene);
         self.prefix = None;
         self.prefix_ids.clear();
         Ok(())
     }
 
+    fn build_local_lights(
+        &mut self,
+        quads: &[crate::LightQuad],
+        quad_count: u32,
+    ) -> Result<Option<crate::lights::Tree>> {
+        if quads.last().is_some_and(|q| q.quad >= quad_count) {
+            return Err(Error::InvalidInput("light quad outside geometry"));
+        }
+        if quads.is_empty() {
+            return Ok(None);
+        }
+        if self.light_builder.is_none() {
+            self.light_builder = Some(crate::lights::Builder::new(&self.gpu)?);
+        }
+        self.light_builder.as_ref().unwrap().local(&self.gpu, quads)
+    }
+
+    /// 同步构建几何的局部灯树。允许反复更新未发布的几何；失败时旧树仍有效。
+    pub fn set_geometry_lights(
+        &mut self,
+        id: RayGeometry,
+        quads: &[crate::LightQuad],
+    ) -> Result<()> {
+        if self.prefix_ids.contains(&id) || self.scene.geometry_ids.contains(&id) {
+            return Err(Error::InvalidInput("light geometry is still published"));
+        }
+        let count = self
+            .geometries
+            .get(&id)
+            .ok_or(Error::InvalidInput("unknown light geometry"))?
+            .quad_count;
+        let tree = self.build_local_lights(quads, count)?;
+        self.geometries.get_mut(&id).unwrap().lights = tree;
+        Ok(())
+    }
+
+    fn install_static_lights(&mut self, world: Option<crate::lights::World>) {
+        self.dynamic_lights = None;
+        self.static_lights = world;
+        self.bind_lights();
+    }
+    fn bind_lights(&mut self) {
+        let binding = self
+            .dynamic_lights
+            .as_ref()
+            .or(self.static_lights.as_ref())
+            .map_or(self.empty_lights.raw, |w| w.binding.raw);
+        self.pipeline.bind_lights(binding);
+    }
     /// 上传局部三角形构建 BLAS，并保存着色器通过设备地址读取的属性缓冲。
     pub fn build_geometry(
         &mut self,
@@ -696,19 +806,30 @@ impl RayDispatch {
         indices: &[u32],
         cull_back_faces: bool,
     ) -> Result<RayGeometry> {
-        let binding = crate::micromap::Binding::new(
-            &self.gpu,
-            self.opacity_maps.as_ref(),
-            indices,
-            positions.len(),
-        )?;
+        // 全部三角形均已知不透明时，直接以不透明几何构建并保留该实例的裁背方式。
+        let opaque = self.gpu.micromap_limits.is_some()
+            && !indices.is_empty()
+            && positions.len().checked_mul(2) == Some(indices.len())
+            && indices
+                .iter()
+                .all(|&i| i == vk::OpacityMicromapSpecialIndexEXT::FULLY_OPAQUE.as_raw() as u32);
+        let binding = if opaque {
+            None
+        } else {
+            Some(crate::micromap::Binding::new(
+                &self.gpu,
+                self.opacity_maps.as_ref(),
+                indices,
+                positions.len(),
+            )?)
+        };
         let geometry = RtScene::indexed_quads(
             &self.gpu,
             positions,
             &mut self.quad_indices,
-            false,
+            opaque,
             attributes,
-            Some(&binding),
+            binding.as_ref(),
             cull_back_faces,
         )?;
         self.store_geometry(geometry)
@@ -779,6 +900,20 @@ impl RayDispatch {
             &[],
             prefix.as_ref(),
         )?;
+        let mut lights = Vec::new();
+        for (i, placement) in placements.iter().enumerate() {
+            if let Some(tree) = &geometries[placement.template as usize].lights {
+                lights.push(crate::lights::Placement::translated(
+                    tree,
+                    i,
+                    placement.offset,
+                    1.,
+                )?);
+            }
+        }
+        let world =
+            crate::lights::World::build(&self.gpu, self.light_builder.as_ref(), &lights, None)?;
+        self.install_static_lights(world);
         self.bind_scene(scene);
         self.prefix = prefix;
         self.prefix_ids = templates.iter().map(|id| **id).collect();
@@ -800,6 +935,16 @@ impl RayDispatch {
         transforms: crate::InstanceTransforms,
         instance_data: &[u8],
     ) -> Result<()> {
+        self.replace_dynamic_lit(transforms, instance_data, &[])
+    }
+    /// 在发布同一 TLAS 时选择动态发光实例。倍率按三段姿态顺序排列，零值排除该实例；
+    /// 空切片使用 1。静态发光覆盖由上一次 replace_translations 确定。
+    pub fn replace_dynamic_lit(
+        &mut self,
+        transforms: crate::InstanceTransforms,
+        instance_data: &[u8],
+        emission: &[f32],
+    ) -> Result<()> {
         self.wait_for_frame()?;
         self.prepare_instance_pipeline()?;
         let scene = RtScene::translated(
@@ -810,6 +955,15 @@ impl RayDispatch {
             instance_data,
             self.prefix.as_ref(),
         )?;
+        let base = self.prefix.as_ref().map_or(0, |p| p.count as usize);
+        let dynamic = crate::lights::dynamic(self.templates.as_ref(), transforms, emission, base)?;
+        self.dynamic_lights = crate::lights::World::build(
+            &self.gpu,
+            self.light_builder.as_ref(),
+            &dynamic,
+            self.static_lights.as_ref(),
+        )?;
+        self.bind_lights();
         self.bind_scene(scene);
         Ok(())
     }
@@ -831,6 +985,17 @@ impl RayDispatch {
             .collect::<Result<Vec<_>>>()?;
         let mut scene = RtScene::from_geometry(&self.gpu, &geometry)?;
         scene.geometry_ids = instances.iter().map(|(id, _)| **id).collect();
+        let mut lights = Vec::new();
+        for (i, (g, t)) in geometry.iter().enumerate() {
+            if let Some(tree) = &g.lights {
+                lights.push(crate::lights::Placement::new(tree, i, *t, 1.)?);
+            }
+        }
+        let world =
+            crate::lights::World::build(&self.gpu, self.light_builder.as_ref(), &lights, None)?;
+        self.static_lights = None;
+        self.dynamic_lights = world;
+        self.bind_lights();
         self.bind_scene(scene);
         self.prefix = None;
         self.prefix_ids.clear();

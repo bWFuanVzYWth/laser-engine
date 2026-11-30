@@ -11,4 +11,12 @@ winit.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
 [build-dependencies]
+light_tree = { path = "../light_tree" }
 shader_build = { path = "../shader_build" }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "light_tree"
+harness = false

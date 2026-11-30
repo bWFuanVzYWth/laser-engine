@@ -4,7 +4,6 @@ use crate::{
     gpu::{Buffer, Gpu},
 };
 use ash::vk;
-use std::io::Cursor;
 
 /// 表索引由本次发布的模板表解释。GPU 槽号只在本次发布内有效。
 #[repr(C)]
@@ -64,54 +63,15 @@ pub(crate) struct InstanceBuffers {
     translations: u32,
     similarities: u32,
 }
-pub(crate) struct Expansion {
-    device: ash::Device,
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-}
+pub(crate) struct Expansion(crate::compute::ComputePipeline);
 impl Expansion {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
-        let code = ash::util::read_spv(&mut Cursor::new(
-            include_bytes!(concat!(env!("OUT_DIR"), "/instances.spv")).as_slice(),
-        ))?;
-        unsafe {
-            let module = gpu
-                .device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let module = scopeguard::guard(module, |h| gpu.device.destroy_shader_module(h, None));
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(56)];
-            let layout = gpu.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),
-                None,
-            )?;
-            let layout = scopeguard::guard(layout, |h| gpu.device.destroy_pipeline_layout(h, None));
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .module(*module)
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .name(c"expand_instances");
-            let pipeline = gpu
-                .device
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .stage(stage)
-                        .layout(*layout)],
-                    None,
-                )
-                .map_err(|(handles, e)| {
-                    for h in handles {
-                        gpu.device.destroy_pipeline(h, None);
-                    }
-                    e
-                })?[0];
-            Ok(Self {
-                device: gpu.device.clone(),
-                layout: scopeguard::ScopeGuard::into_inner(layout),
-                pipeline,
-            })
-        }
+        Ok(Self(crate::compute::ComputePipeline::new(
+            gpu,
+            include_bytes!(concat!(env!("OUT_DIR"), "/instances.spv")),
+            c"expand_instances",
+            56,
+        )?))
     }
     pub(crate) fn prepare(
         &self,
@@ -163,7 +123,7 @@ impl Expansion {
         let base = prefix.map_or(0, |p| p.count);
         let count = buffers.count;
         unsafe {
-            let device = &self.device;
+            let device = &self.0.device;
             if let Some(prefix) = prefix {
                 for (src, dst, stride) in [
                     (&prefix.instances, &buffers.instances, 64),
@@ -177,7 +137,7 @@ impl Expansion {
                     );
                 }
             }
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.0.pipeline);
             for first in (base..count).step_by(65535 * 64) {
                 let params = [
                     buffers.source.address(),
@@ -190,7 +150,7 @@ impl Expansion {
                 ];
                 device.cmd_push_constants(
                     cmd,
-                    self.layout,
+                    self.0.layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     bytemuck::cast_slice(&params),
@@ -215,14 +175,6 @@ impl Expansion {
                 &[],
                 &[],
             );
-        }
-    }
-}
-impl Drop for Expansion {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
         }
     }
 }

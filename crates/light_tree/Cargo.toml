@@ -1,0 +1,7 @@
+[package]
+name = "light_tree"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+shader_build = { path = "../shader_build" }
