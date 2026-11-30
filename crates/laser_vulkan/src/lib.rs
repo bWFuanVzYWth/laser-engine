@@ -22,7 +22,26 @@ pub struct DisplayProgram<'a> {
     pub debug_info: bool,
 }
 
-/// 光线生成着色器的绑定依次为 TLAS (0)、RGBA32F 累积图像 (1)、
+/// 绑定 1 的写入格式必须与 raygen 的 storage image 声明一致。
+#[derive(Clone, Copy)]
+pub enum RayOutput<'a> {
+    /// 直接写入最终颜色，可复制到宿主或读回。
+    Rgba8,
+    /// 浮点 film，可附带显示转换。
+    Hdr(Option<DisplayProgram<'a>>),
+}
+impl<'a> From<Option<DisplayProgram<'a>>> for RayOutput<'a> {
+    fn from(program: Option<DisplayProgram<'a>>) -> Self {
+        Self::Hdr(program)
+    }
+}
+impl<'a> From<DisplayProgram<'a>> for RayOutput<'a> {
+    fn from(program: DisplayProgram<'a>) -> Self {
+        Self::Hdr(Some(program))
+    }
+}
+
+/// 光线生成着色器的绑定依次为 TLAS (0)、输出图像 (1)、
 /// float4 顶点 (3)、应用存储缓冲区 (4) 和 uniform 缓冲区 (5)。绑定 2 留给显示转换。
 /// 三个 SPIR-V 入口为 `raygen_main`, `miss_main` 和
 /// `closest_hit_main`。光线生成阶段的特化常量使用 u32 ID，

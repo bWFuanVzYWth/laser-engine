@@ -19,17 +19,18 @@ struct HostImages {
 }
 
 struct Film {
-    hdr: Image,
+    color: Image,
+    format: vk::Format,
     display: Option<Image>,
     extent: vk::Extent2D,
 }
 
 impl Film {
-    fn new(gpu: &Gpu, extent: vk::Extent2D, use_display: bool) -> Result<Self> {
-        let hdr = Image::new(
+    fn new(gpu: &Gpu, extent: vk::Extent2D, format: vk::Format, use_display: bool) -> Result<Self> {
+        let color = Image::new(
             gpu,
             extent,
-            vk::Format::R32G32B32A32_SFLOAT,
+            format,
             vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
         let display = use_display
@@ -43,7 +44,7 @@ impl Film {
             })
             .transpose()?;
         gpu.immediate(|cmd| unsafe {
-            for image in std::iter::once(hdr.raw).chain(display.as_ref().map(|d| d.raw)) {
+            for image in std::iter::once(color.raw).chain(display.as_ref().map(|d| d.raw)) {
                 image_barrier(
                     gpu,
                     cmd,
@@ -62,7 +63,8 @@ impl Film {
             }
         })?;
         Ok(Self {
-            hdr,
+            color,
+            format,
             display,
             extent,
         })
@@ -189,18 +191,19 @@ fn create_render_targets(
     gpu: &Gpu,
     size: PhysicalSize<u32>,
     windowed: bool,
+    format: vk::Format,
     use_display: bool,
 ) -> Result<(Film, Option<Swapchain>)> {
     if windowed {
         let swapchain = Swapchain::new(gpu, size)?;
-        let film = Film::new(gpu, swapchain.extent, true)?;
+        let film = Film::new(gpu, swapchain.extent, format, use_display)?;
         return Ok((film, Some(swapchain)));
     }
     let extent = vk::Extent2D {
         width: size.width,
         height: size.height,
     };
-    Ok((Film::new(gpu, extent, use_display)?, None))
+    Ok((Film::new(gpu, extent, format, use_display)?, None))
 }
 
 /// 提交结果，用于通知调用方图像内容是否有效。
@@ -292,6 +295,7 @@ pub struct RayDispatch {
     pipeline: RtPipeline,
     params: Buffer,
     film: Film,
+    atlas: Option<Image>,
     swapchain: Option<Swapchain>,
     command: vk::CommandBuffer,
     fence: vk::Fence,
@@ -353,7 +357,7 @@ impl RayDispatch {
     }
 
     /// 按传入顺序建立实例，每个实例拥有独立 BLAS，可选 any-hit 处理覆盖率。
-    pub fn new_instanced(
+    pub fn new_instanced<'a>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
         validate: bool,
@@ -362,12 +366,14 @@ impl RayDispatch {
         program: RayProgram<'_>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
-        display_program: Option<crate::DisplayProgram<'_>>,
+        output: impl Into<crate::RayOutput<'a>>,
     ) -> Result<Self> {
+        let output = output.into();
         let gpu = Gpu::new(
             window,
             validate,
-            program.debug_info || display_program.is_some_and(|shader| shader.debug_info),
+            program.debug_info
+                || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info),
         )?;
         Self::with_gpu(
             gpu,
@@ -377,14 +383,14 @@ impl RayDispatch {
             program,
             any_hit,
             uniform_bytes,
-            display_program,
+            output,
         )
     }
 
     /// 在宿主设备上创建离屏光追管线与私有命令池。
     /// # Safety
     /// 句柄必须来自启用 BDA、AS 和 RT pipeline 的同一设备，宿主须保持其存活并串行提交同一队列。
-    pub unsafe fn new_borrowed(
+    pub unsafe fn new_borrowed<'a>(
         host: crate::BorrowedDevice,
         size: PhysicalSize<u32>,
         scene_data: TriangleScene<'_>,
@@ -392,7 +398,7 @@ impl RayDispatch {
         program: RayProgram<'_>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
-        display_program: crate::DisplayProgram<'_>,
+        output: impl Into<crate::RayOutput<'a>>,
     ) -> Result<Self> {
         let gpu = unsafe { Gpu::borrow(host) }?;
         Self::with_gpu(
@@ -403,7 +409,7 @@ impl RayDispatch {
             program,
             any_hit,
             uniform_bytes,
-            Some(display_program),
+            output.into(),
         )
     }
 
@@ -415,7 +421,7 @@ impl RayDispatch {
         program: RayProgram<'_>,
         any_hit: Option<&[u8]>,
         uniform_bytes: usize,
-        display_program: Option<crate::DisplayProgram<'_>>,
+        output: crate::RayOutput<'_>,
     ) -> Result<Self> {
         if size.width == 0 || size.height == 0 {
             return Err(Error::InvalidInput("empty initial render extent"));
@@ -423,26 +429,23 @@ impl RayDispatch {
         if uniform_bytes == 0 {
             return Err(Error::InvalidInput("empty uniform block"));
         }
+        let (format, display_program) = match output {
+            crate::RayOutput::Rgba8 => (vk::Format::R8G8B8A8_UNORM, None),
+            crate::RayOutput::Hdr(display) => (vk::Format::R32G32B32A32_SFLOAT, display),
+        };
         let use_display = display_program.is_some();
-        if gpu.window.is_some() && !use_display {
+        if gpu.window.is_some() && matches!(output, crate::RayOutput::Hdr(None)) {
             return Err(Error::InvalidInput(
-                "window presentation requires a display shader",
+                "window presentation requires RGBA8 output",
             ));
         }
-        let mut display_features =
-            vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
-        if gpu.window.is_some() {
-            display_features |= vk::FormatFeatureFlags::BLIT_SRC;
-        }
-        for (format, required) in [
-            (
-                vk::Format::R32G32B32A32_SFLOAT,
-                vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC,
-            ),
-            (vk::Format::R8G8B8A8_UNORM, display_features),
-        ] {
-            if format == vk::Format::R8G8B8A8_UNORM && !use_display {
-                continue;
+        for format in
+            std::iter::once(format).chain(use_display.then_some(vk::Format::R8G8B8A8_UNORM))
+        {
+            let mut required =
+                vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
+            if gpu.window.is_some() && format == vk::Format::R8G8B8A8_UNORM {
+                required |= vk::FormatFeatureFlags::BLIT_SRC;
             }
             let props = unsafe {
                 gpu.instance
@@ -461,12 +464,12 @@ impl RayDispatch {
             true,
         )?;
         let (film, swapchain) =
-            create_render_targets(&gpu, size, gpu.window.is_some(), use_display)?;
+            create_render_targets(&gpu, size, gpu.window.is_some(), format, use_display)?;
         let mut pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
         pipeline.bind_resources(
             &scene,
             &params,
-            film.hdr.view,
+            film.color.view,
             film.display.as_ref().map(|d| d.view),
         );
         let mut renderer = Self {
@@ -482,6 +485,7 @@ impl RayDispatch {
             pipeline,
             params,
             film,
+            atlas: None,
             swapchain,
             command: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -670,7 +674,7 @@ impl RayDispatch {
         self.pipeline.bind_resources(
             &scene,
             &self.params,
-            self.film.hdr.view,
+            self.film.color.view,
             self.film.display.as_ref().map(|d| d.view),
         );
         self.scene = scene;
@@ -706,12 +710,13 @@ impl RayDispatch {
             &self.gpu,
             size,
             self.gpu.window.is_some(),
+            self.film.format,
             self.film.display.is_some(),
         )?;
         self.pipeline.bind_resources(
             &self.scene,
             &self.params,
-            self.film.hdr.view,
+            self.film.color.view,
             self.film.display.as_ref().map(|d| d.view),
         );
         Ok(())
@@ -762,7 +767,10 @@ impl RayDispatch {
         if depth.is_some_and(|(image, value)| image == 0 || !(0.0..=1.0).contains(&value)) {
             return Err(Error::InvalidInput("invalid host depth clear"));
         }
-        if target == 0 || atlases.contains(&0) || self.display_group.is_none() {
+        if target == 0
+            || atlases.contains(&0)
+            || (self.film.display.is_none() && self.film.format != vk::Format::R8G8B8A8_UNORM)
+        {
             return Err(Error::InvalidInput("missing host images"));
         }
         self.submit_frame(
@@ -773,6 +781,95 @@ impl RayDispatch {
                 depth_clear: depth.map(|(image, value)| (vk::Image::from_raw(image), value)),
             }),
         )
+    }
+
+    fn bind_atlases(&self, views: [vk::ImageView; 3]) {
+        unsafe {
+            let infos = views.map(|view| {
+                vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .image_layout(vk::ImageLayout::GENERAL)
+            });
+            let writes: [_; 3] = std::array::from_fn(|i| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.pipeline.set)
+                    .dst_binding(6 + i as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&infos[i]))
+            });
+            self.gpu.device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+
+    /// 上传 RGBA8 图集，将同一视图绑定到 6、7、8。会话持有图像，替换前等待在途帧。
+    pub fn set_shared_atlas(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+        if width == 0
+            || height == 0
+            || (width as u64 * height as u64).checked_mul(4) != Some(pixels.len() as u64)
+        {
+            return Err(Error::InvalidInput("invalid RGBA8 atlas size"));
+        }
+        self.wait_for_frame()?;
+        let gpu = &self.gpu;
+        let extent = vk::Extent2D { width, height };
+        let image = Image::new(
+            gpu,
+            extent,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        )?;
+        let staging = Buffer::upload(gpu, pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        gpu.immediate(|cmd| unsafe {
+            let transfer = (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            image_barrier(
+                gpu,
+                cmd,
+                image.raw,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                ),
+                transfer,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            gpu.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.raw,
+                image.raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            image_barrier(
+                gpu,
+                cmd,
+                image.raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                transfer,
+                (
+                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                    vk::AccessFlags::SHADER_READ,
+                ),
+            );
+        })?;
+        self.bind_atlases([image.view; 3]);
+        self.atlas = Some(image);
+        Ok(())
     }
 
     fn submit_frame(&mut self, uniforms: &[u8], host: Option<HostImages>) -> Result<FrameStatus> {
@@ -788,19 +885,7 @@ impl RayDispatch {
             }
             self.params.write(uniforms)?;
             if let Some(images) = host {
-                let infos = images.atlases.map(|view| {
-                    vk::DescriptorImageInfo::default()
-                        .image_view(view)
-                        .image_layout(vk::ImageLayout::GENERAL)
-                });
-                let writes: [_; 3] = std::array::from_fn(|i| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.pipeline.set)
-                        .dst_binding(6 + i as u32)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(&infos[i]))
-                });
-                self.gpu.device.update_descriptor_sets(&writes, &[]);
+                self.bind_atlases(images.atlases);
             }
             let mut recreate = false;
             let image_index = if let Some(swapchain) = &self.swapchain {
@@ -860,7 +945,7 @@ impl RayDispatch {
             image_barrier(
                 gpu,
                 cmd,
-                self.film.hdr.raw,
+                self.film.color.raw,
                 vk::ImageLayout::GENERAL,
                 vk::ImageLayout::GENERAL,
                 (
@@ -898,12 +983,7 @@ impl RayDispatch {
             );
 
             if let Some((swapchain, index)) = image_index {
-                let display = self
-                    .film
-                    .display
-                    .as_ref()
-                    .expect("windowed film has a display image");
-                self.record_display(cmd, display);
+                let display = self.output_image(cmd);
                 image_barrier(
                     gpu,
                     cmd,
@@ -911,7 +991,8 @@ impl RayDispatch {
                     vk::ImageLayout::GENERAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     (
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
                         vk::AccessFlags::SHADER_WRITE,
                     ),
                     (
@@ -965,7 +1046,8 @@ impl RayDispatch {
                         vk::AccessFlags::TRANSFER_READ,
                     ),
                     (
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER
+                            | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
                         vk::AccessFlags::SHADER_WRITE,
                     ),
                 );
@@ -1026,8 +1108,7 @@ impl RayDispatch {
                         &[],
                     );
                 }
-                let display = self.film.display.as_ref().unwrap();
-                self.record_display(cmd, display);
+                let display = self.output_image(cmd);
                 let general = vk::ImageLayout::GENERAL;
                 let prior = (
                     vk::PipelineStageFlags::ALL_COMMANDS,
@@ -1147,13 +1228,22 @@ impl RayDispatch {
         Ok(FrameStatus::Submitted)
     }
 
+    unsafe fn output_image(&self, cmd: vk::CommandBuffer) -> &Image {
+        if let Some(display) = &self.film.display {
+            self.record_display(cmd, display);
+            display
+        } else {
+            &self.film.color
+        }
+    }
+
     unsafe fn record_display(&self, cmd: vk::CommandBuffer, display: &Image) {
         let gpu = &self.gpu;
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         image_barrier(
             gpu,
             cmd,
-            self.film.hdr.raw,
+            self.film.color.raw,
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::GENERAL,
             (
@@ -1281,11 +1371,17 @@ impl RayDispatch {
 
     /// 按 RGBA32F 格式读回线性 HDR 图像。
     pub fn read_hdr(&mut self) -> Result<Vec<u8>> {
-        self.read_image(&self.film.hdr, 16)
+        if self.film.format != vk::Format::R32G32B32A32_SFLOAT {
+            return Err(Error::InvalidInput("film is not HDR"));
+        }
+        self.read_image(&self.film.color, 16)
     }
 
     /// 按 RGBA8 格式读回显示转换后的图像。
     pub fn read_display(&mut self) -> Result<Vec<u8>> {
+        if self.film.format == vk::Format::R8G8B8A8_UNORM {
+            return self.read_image(&self.film.color, 4);
+        }
         let image = self
             .film
             .display
