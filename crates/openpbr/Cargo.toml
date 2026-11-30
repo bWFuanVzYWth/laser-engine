@@ -1,0 +1,35 @@
+[package]
+name = "openpbr"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only AND Apache-2.0"
+autotests = false
+
+[features]
+gpu = ["dep:wgpu"]
+gpu-tests = ["gpu"]
+program = []
+
+[dependencies]
+thiserror.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[build-dependencies]
+shader_build = { path = "../shader_build" }
+shader_math = { path = "../shader_math" }
+
+[dev-dependencies]
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+sha2 = "0.11"
+criterion.workspace = true
+
+[[test]]
+name = "gpu"
+required-features = ["gpu-tests"]
+
+[[bench]]
+name = "scattering"
+harness = false
+required-features = ["gpu-tests"]

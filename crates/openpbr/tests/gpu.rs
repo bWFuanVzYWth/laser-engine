@@ -1,0 +1,427 @@
+mod fixture;
+use fixture::{Case, Kernel, Result};
+use openpbr::{Material, Medium};
+const MEDIA_AND_VIEWS: [(f32, f32, f32); 3] = [(1.0, 1.5, 1.0), (1.0, 1.5, 0.2), (1.5, 1.0, 0.3)];
+
+fn stratified_cases(
+    material: Material,
+    (ior_a, ior_b, cosine): (f32, f32, f32),
+    step: usize,
+) -> Result<impl Iterator<Item = Case>> {
+    let incident = Medium::new(ior_a, [0.0; 3])?;
+    let transmitted = Medium::new(ior_b, [0.16, 0.32, 0.48])?;
+    let view = [(1.0 - cosine * cosine).sqrt(), 0.0, cosine, 0.0];
+    Ok((0..64).step_by(step).map(move |index| Case {
+        material,
+        view,
+        u: [
+            (index as f32 + 0.5) / 64.0,
+            (((index * 19) % 64) as f32 + 0.5) / 64.0,
+            (((index * 37) % 64) as f32 + 0.5) / 64.0,
+            0.0,
+        ],
+        incident,
+        transmitted,
+    }))
+}
+
+fn representative_cases() -> Result<Vec<Case>> {
+    let mut materials = Vec::new();
+    for roughness in [0.0, 0.03, 0.3, 0.9] {
+        for (metal, sss) in [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (128.0 / 255.0, 0.0),
+            (0.0, 128.0 / 255.0),
+        ] {
+            materials.push(Material::opaque(
+                [0.3, 0.6, 0.8],
+                roughness,
+                1.5,
+                metal,
+                sss,
+            )?);
+        }
+        materials.push(Material::dielectric(roughness, None)?);
+        materials.push(Material::dielectric(roughness, Some(0.0625))?);
+    }
+    let mut cases = Vec::new();
+    for material in materials {
+        for view in MEDIA_AND_VIEWS {
+            cases.extend(stratified_cases(material, view, 1)?);
+        }
+    }
+    Ok(cases)
+}
+
+fn close(actual: f32, expected: f32) {
+    assert!(
+        actual.is_finite()
+            && expected.is_finite()
+            && (actual - expected).abs() <= 3e-5 * expected.abs().max(1.0),
+        "{actual} != {expected}"
+    );
+}
+
+fn density_tolerance(case: &Case, row: &[[f32; 4]; 5]) -> f32 {
+    let words = case.material.to_words();
+    let roughness = f32::from_bits(words[3]);
+    let mut alpha = f64::from(roughness).powi(2);
+    let thin = words[8] & 2 != 0;
+    if thin {
+        let eta =
+            f64::from(case.transmitted.to_array()[0]) / f64::from(case.incident.to_array()[0]);
+        let eta = eta.max(1.0 / eta);
+        alpha *= 3.7 * (eta - 1.0) * (eta - 0.5).powi(2) / eta.powi(3);
+    }
+    if alpha == 0.0 || alpha >= 0.01 {
+        return 3e-5;
+    }
+    let transmitted = row[2][0].to_bits() & 2 != 0;
+    let eta = if !thin && transmitted {
+        f64::from(row[0][3])
+    } else {
+        1.0
+    };
+    let mut sum_squared = 0.0;
+    let mut absolute_squared = 0.0;
+    for axis in 0..3 {
+        let wi = f64::from(case.view[axis]);
+        let mut wo = f64::from(row[0][axis]);
+        if thin && transmitted && axis == 2 {
+            wo = -wo;
+        }
+        sum_squared += (wi + eta * wo).powi(2);
+        absolute_squared += (wi.abs() + (eta * wo).abs()).powi(2);
+    }
+    let u = f64::from(f32::EPSILON) * 0.5;
+    let gamma8 = 8.0 * u / (1.0 - 8.0 * u);
+    let angular_budget = gamma8 * (absolute_squared / sum_squared).sqrt();
+    let log_density_budget = 2.0 * (1.0 - alpha * alpha) / alpha * angular_budget;
+    (3e-5 + log_density_budget.exp_m1()) as f32
+}
+
+#[test]
+#[ignore = "需要 Vulkan compute：连续sample与完整闭包边缘eval/pdf一致"]
+fn continuous_samples_match_the_evaluated_marginal() -> Result {
+    let cases = representative_cases()?;
+    let actual = Kernel::new(&cases, false)?.run()?;
+    let mut compared = 0;
+    let mut deviations = Vec::new();
+    let mut maxima = std::collections::BTreeMap::<u32, [f32; 3]>::new();
+    for (index, row) in actual.iter().enumerate() {
+        let events = row[2][0].to_bits();
+        if events == 0 || events & 16 != 0 {
+            continue;
+        }
+        assert!(row[1][3] > 0.0 && row[3][3] > 0.0, "case={index} 连续PDF");
+        let tolerance = density_tolerance(&cases[index], row);
+        let group = maxima
+            .entry(cases[index].material.to_words()[3])
+            .or_default();
+        for channel in 0..4 {
+            let a = row[1][channel];
+            let b = row[3][channel];
+            let error = (a - b).abs() / b.abs().max(1.0);
+            group[usize::from(channel == 3)] = group[usize::from(channel == 3)].max(error);
+            assert!(
+                a.is_finite() && b.is_finite() && error <= tolerance,
+                "case={index}, channel={channel}, error={error}, conditioning budget={tolerance}, input={:?}",
+                cases[index]
+            );
+            if error > 3e-5 {
+                deviations.push((error, index, channel, tolerance));
+            }
+            if channel < 3 {
+                let sampled = a / row[1][3];
+                let evaluated = b / row[3][3];
+                let error = (sampled - evaluated).abs() / evaluated.abs().max(1.0);
+                group[2] = group[2].max(error);
+                assert!(
+                    sampled.is_finite() && evaluated.is_finite() && error <= 3e-5,
+                    "case={index}, channel={channel}, response/pdf 误差={error}"
+                );
+            }
+        }
+        compared += 1;
+    }
+    for (roughness, errors) in maxima {
+        eprintln!(
+            "roughness={} 最大归一化误差 response/pdf/responseOverPdf={errors:?}",
+            f32::from_bits(roughness)
+        );
+    }
+    deviations.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    for &(error, index, channel, tolerance) in deviations.iter().take(3) {
+        eprintln!(
+            "case={index}, channel={channel}, error={error}, conditioning budget={tolerance}, input={:?}",
+            cases[index]
+        );
+    }
+    assert!(compared > 1000, "连续闭包应实际执行");
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要 Vulkan compute：独立法向Fresnel、TIR与solid/thin介质所有权"]
+fn ideal_dielectric_follows_fresnel_eta_and_medium_transition() -> Result {
+    let air = Medium::VACUUM;
+    let glass = Medium::new(1.5, [0.0; 3])?;
+    let solid = Material::dielectric(0.0, None)?;
+    let thin = Material::dielectric(0.0, Some(0.0625))?;
+    let cases = [
+        Case {
+            material: solid,
+            view: [0.0, 0.0, 1.0, 0.0],
+            u: [0.5, 0.5, 0.5, 0.0],
+            incident: air,
+            transmitted: glass,
+        },
+        Case {
+            material: solid,
+            view: [0.0, 0.0, 1.0, 0.0],
+            u: [0.5, 0.5, 0.9999, 0.0],
+            incident: air,
+            transmitted: glass,
+        },
+        Case {
+            material: solid,
+            view: [0.96_f32.sqrt(), 0.0, 0.2, 0.0],
+            u: [0.5, 0.5, 0.5, 0.0],
+            incident: glass,
+            transmitted: air,
+        },
+        Case {
+            material: thin,
+            view: [0.0, 0.0, 1.0, 0.0],
+            u: [0.5, 0.5, 0.5, 0.0],
+            incident: air,
+            transmitted: glass,
+        },
+    ];
+    let rows = Kernel::new(&cases, false)?.run()?;
+    assert_eq!(rows[0][2][0].to_bits(), 2 | 16);
+    close(rows[0][0][3], 1.5);
+    close(rows[0][0][2], -1.0);
+    close(rows[0][1][3], 0.96);
+    close(rows[0][1][0] / rows[0][1][3], 1.0 / 2.25);
+    assert_eq!(rows[0][4], glass.to_array());
+    assert_eq!(rows[1][2][0].to_bits(), 1 | 16);
+    close(rows[1][1][3], 0.04);
+    assert_eq!(rows[1][4], air.to_array());
+    assert_eq!(rows[2][2][0].to_bits(), 1 | 16);
+    close(rows[2][1][3], 1.0);
+    assert_eq!(rows[2][4], glass.to_array());
+    assert_eq!(rows[3][2][0].to_bits(), 2 | 16);
+    close(rows[3][0][3], 1.0);
+    assert_eq!(rows[3][4], air.to_array());
+    Ok(())
+}
+
+fn half(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let exponent = ((bits >> 10) & 31) as i32;
+    let mantissa = f32::from(bits & 1023);
+    if exponent == 0 {
+        sign * mantissa * 2.0_f32.powi(-24)
+    } else {
+        sign * (1.0 + mantissa / 1024.0) * 2.0_f32.powi(exponent - 15)
+    }
+}
+
+#[test]
+#[ignore = "需要 Vulkan compute：原始HALF4表的D3轴序、采样和上传"]
+fn real_energy_texture_preserves_selected_half4_texels() -> Result {
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    for (x, y, z) in [
+        (0, 0, 0),
+        (43, 31, 158),
+        (21, 15, 48),
+        (5, 20, 62),
+        (35, 2, 111),
+    ] {
+        cases.push(Case {
+            material: Material::opaque([0.5; 3], 0.5, 1.5, 0.0, 0.0)?,
+            view: [
+                (x as f32 + 0.5) / 44.0,
+                (y as f32 + 0.5) / 32.0,
+                (z as f32 + 0.5) / 159.0,
+                0.0,
+            ],
+            u: [0.0, 0.0, 0.0, 1.0],
+            incident: Medium::VACUUM,
+            transmitted: Medium::VACUUM,
+        });
+        let offset = ((z * 32 + y) * 44 + x) * 8;
+        expected.push(std::array::from_fn::<_, 4, _>(|c| {
+            let bytes = &openpbr::energy_bytes()[offset + c * 2..offset + c * 2 + 2];
+            half(u16::from_le_bytes([bytes[0], bytes[1]]))
+        }));
+    }
+    for (row, expected) in Kernel::new(&cases, false)?.run()?.iter().zip(expected) {
+        for channel in 0..4 {
+            close(row[0][channel], expected[channel]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "需要 Vulkan compute：保守连续支持域与通用闭包评估"]
+fn continuous_support_preserves_scattering_directions() -> Result {
+    let color = [0.3, 0.6, 0.8];
+    let diffuse = Material::opaque(color, 0.3, 1.5, 0.0, 0.0)?;
+    let metal = Material::opaque(color, 0.3, 1.5, 1.0, 0.0)?;
+    let mixed = Material::opaque(color, 0.3, 1.5, 128.0 / 255.0, 0.0)?;
+    let subsurface = Material::opaque(color, 0.3, 1.5, 0.0, 128.0 / 255.0)?;
+    let mixed_subsurface = Material::opaque(color, 0.3, 1.5, 128.0 / 255.0, 128.0 / 255.0)?;
+    let metal_with_subsurface = Material::opaque(color, 0.3, 1.5, 1.0, 128.0 / 255.0)?;
+    let solid = Material::dielectric(0.3, None)?;
+    let thin = Material::dielectric(0.3, Some(0.0625))?;
+    let front = [0.0, 0.0, 1.0];
+    let back = [0.0, 0.0, -1.0];
+    // 同一焦点：快判不得拒绝闭包已有的连续散射；true 仍允许 tangent 零响应。
+    let queries = [
+        ("diffuse/back", diffuse, front, back, false, false),
+        ("metal/back", metal, front, back, false, false),
+        ("mixed/back", mixed, front, back, false, false),
+        (
+            "metal+SSS/back",
+            metal_with_subsurface,
+            front,
+            back,
+            false,
+            false,
+        ),
+        ("diffuse/front", diffuse, front, front, true, true),
+        ("SSS/back", subsurface, front, back, true, true),
+        ("mixed+SSS/back", mixed_subsurface, front, back, true, true),
+        ("solid/back", solid, front, back, true, true),
+        ("thin/back", thin, front, back, true, true),
+        ("tangent", diffuse, front, [1.0, 0.0, 0.0], true, false),
+        ("reversed/back", diffuse, back, front, false, false),
+        ("reversed/front", diffuse, back, back, true, true),
+    ];
+    let transmitted = Medium::new(1.5, [0.16, 0.32, 0.48])?;
+    let cases: Vec<_> = queries
+        .iter()
+        .map(|(_, material, view, direction, _, _)| Case {
+            material: *material,
+            view: [view[0], view[1], view[2], 0.0],
+            u: [direction[0], direction[1], direction[2], 2.0],
+            incident: Medium::VACUUM,
+            transmitted,
+        })
+        .collect();
+    let actual = Kernel::new(&cases, false)?.run()?;
+    for (query, a) in queries.iter().zip(&actual) {
+        let (label, _, _, _, may_evaluate, positive) = query;
+        assert_eq!(a[2][1].to_bits(), u32::from(*may_evaluate), "{label}");
+        if !*may_evaluate {
+            assert_eq!(a[3], [0.0; 4], "{label} 被拒绝的方向");
+        }
+        if *positive {
+            assert!(
+                a[3][..3].iter().any(|value| *value > 0.0) && a[3][3] > 0.0,
+                "{label} 连续散射不能因快判消失"
+            );
+        }
+    }
+    Ok(())
+}
+
+// 仅用于本 fixture 的 f32 舍入模型，不是所有 GPU 的精度保证或生产输入修复。
+// D(theta)=alpha²/[pi*(alpha²*cos²(theta)+sin²(theta))²]，
+// |d log(D)/d theta|<=2*(1-alpha²)/alpha。half-vector 的相消条件数为
+// ||abs(wi)+abs(eta*wo)||/||wi+eta*wo||；gamma(8) 为反射／重建链的舍入预算。
+// 它只放大窄高光的原始密度比较；response/pdf 仍维持严格阈值。
+fn specialized_cases(capability: usize) -> Result<Vec<Case>> {
+    let color = [0.3, 0.6, 0.8];
+    let roughnesses = if capability >= 5 {
+        &[0.0, 0.003, 0.0099][..]
+    } else {
+        &[0.0, 0.003, 0.0099, 0.01, 0.03, 0.3, 0.9][..]
+    };
+    let mut materials = Vec::new();
+    for &roughness in roughnesses {
+        match capability {
+            0 => materials.push((Material::opaque(color, roughness, 1.5, 0.0, 0.0)?, false)),
+            1 => {
+                for sss in [0.0, 128.0 / 255.0, 1.0] {
+                    materials.push((Material::opaque(color, roughness, 1.5, 0.0, sss)?, false));
+                }
+            }
+            2 | 5 => materials.push((Material::opaque(color, roughness, 1.5, 1.0, 0.0)?, false)),
+            3 | 6 => materials.push((Material::dielectric(roughness, None)?, false)),
+            4 | 7 => materials.push((Material::dielectric(roughness, Some(0.0625))?, false)),
+            _ => unreachable!("本测试只枚举公开的八个类别"),
+        }
+    }
+    if capability == 6 {
+        materials.push((Material::dielectric(0.9, None)?, true));
+    }
+    let mut cases = Vec::new();
+    for (material, index_matched_only) in materials {
+        for view in MEDIA_AND_VIEWS
+            .into_iter()
+            .chain([(1.5, 1.5, 0.6), (1.0, 1.5, -0.2)])
+        {
+            if !index_matched_only || view.0 == view.1 {
+                cases.extend(stratified_cases(material, view, 4)?);
+            }
+        }
+    }
+    if capability == 4 {
+        // 反向 IOR 的除法再倒数会落在 thin alpha 阈值下侧。
+        for choice in [0.001, 0.5] {
+            cases.push(Case {
+                material: Material::dielectric(f32::from_bits(0x3c72_a950), Some(0.0625))?,
+                view: [0.6, 0.0, 0.8, 0.0],
+                u: [0.3, 0.7, choice, 0.0],
+                incident: Medium::new(1.41688, [0.0; 3])?,
+                transmitted: Medium::new(1.0, [0.16, 0.32, 0.48])?,
+            });
+        }
+    }
+    Ok(cases)
+}
+
+const SPECIALIZATIONS: &[&[u8]] = &[
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-0.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-1.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-2.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-3.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-4.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-5.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-6.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/specialized-7.spv")),
+];
+#[test]
+#[ignore = "需要 Vulkan compute：八类编译期闭包与通用闭包物理输出一致"]
+fn specialized_closures_match_generic() -> Result {
+    for capability in 0..SPECIALIZATIONS.len() {
+        let cases = specialized_cases(capability)?;
+        let actual = Kernel::from_shader(&cases, false, SPECIALIZATIONS[capability])?.run()?;
+        let reference = Kernel::new(&cases, false)?.run()?;
+        for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
+            assert_eq!(
+                a[2][0].to_bits(),
+                b[2][0].to_bits(),
+                "cap={capability} case={index} event"
+            );
+            for row in [0, 1, 3, 4] {
+                for channel in 0..4 {
+                    let a = a[row][channel];
+                    let b = b[row][channel];
+                    assert!(
+                        a.is_finite() && b.is_finite() && (a - b).abs() <= 3e-5 * b.abs().max(1.0),
+                        "cap={capability} case={index}, row={row}, channel={channel}, port={a}, reference={b}, input={:?}",
+                        cases[index]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
