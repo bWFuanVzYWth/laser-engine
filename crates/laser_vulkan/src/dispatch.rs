@@ -456,6 +456,8 @@ pub struct RayDispatch {
     shader_history: Option<Buffer>,
     swapchain: Option<Swapchain>,
     bindings_dirty: bool,
+    #[cfg(feature = "frame-timing")]
+    fence_wait: std::time::Duration,
     in_flight: bool,
     previous: crate::submission::Submission,
     command: vk::CommandBuffer,
@@ -751,6 +753,8 @@ impl RayDispatch {
             swapchain,
             previous: Default::default(),
             bindings_dirty: true,
+            #[cfg(feature = "frame-timing")]
+            fence_wait: Default::default(),
             in_flight: false,
             command: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
@@ -1375,9 +1379,21 @@ impl RayDispatch {
         Ok(())
     }
 
+    /// 取走正常提交路径累计的前帧 fence 等待时间，查询本身不会等待设备。
+    #[cfg(feature = "frame-timing")]
+    pub fn take_fence_wait(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.fence_wait)
+    }
+
     fn complete_frame(&mut self) -> Result<()> {
         if self.in_flight {
+            #[cfg(feature = "frame-timing")]
+            let start = std::time::Instant::now();
             self.wait_for_frame()?;
+            #[cfg(feature = "frame-timing")]
+            {
+                self.fence_wait += start.elapsed();
+            }
             self.in_flight = false;
             self.previous.recycle(&self.gpu);
         }

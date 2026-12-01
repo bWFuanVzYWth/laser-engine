@@ -26,6 +26,7 @@ name = "light_tree"
 harness = false
 
 [features]
+frame-timing = []
 display-tests = []
 
 [[test]]
