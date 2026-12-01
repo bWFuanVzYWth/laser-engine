@@ -6,7 +6,7 @@
 //! 线性／三线性过滤是非负权重的凸组合，因此端点的闭区间也覆盖过滤结果；
 //! 最近点采样同样成立。带负权重的重建滤波或运行时程序纹理须另给有效上界。
 //! 本模块不读取应用资产，不假定原始 texel 的 0/1 值经过过滤后仍只有两个值。
-//! 控制构建使用 precise float32；阈值证明按 [Vulkan 运算精度] 向外求界，
+//! shader 允许 f32 乘加收缩，CPU 对阈值按 [Vulkan 运算精度] 向外求界，
 //! 仅舍入邻域无法排除时保留 delta／continuous 两域，不承诺不同 GPU 的舍入相同。
 //!
 //! [Vulkan 运算精度]: https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-precision-operation
@@ -91,7 +91,7 @@ impl Range {
     /// 合并线性粗糙度与法线分布宽度，包围 `sqrt(sqrt(min(r⁴+d⁴,1)))`。
     ///
     /// 用于资源期分析；两输入须覆盖过滤后的全部 `[0,1]` 值。端点单调，按 f64
-    /// 求值后外扩32个相邻f32，覆盖precise乘加及两次sqrt的舍入；接近下溢时下界取零。
+    /// 求值后外扩 32 个相邻 f32，为乘加与两次 sqrt 的舍入留出余量。接近下溢时下界取零。
     /// 不读取纹理、不修改shader求值，也不证明输入资源的覆盖域。
     /// # Errors
     /// 任一范围超出 `[0,1]` 返回 [`Error::Roughness`]。
@@ -265,7 +265,7 @@ impl FlowKey {
     pub const CONTINUOUS_TRANSMISSION: u32 = 1 << 9;
     /// emission 可能非零；未设置时 callable 不读取发光资源。
     pub const EMISSION: u32 = 1 << 10;
-    /// conductor 以运行时 metalness 加权；非金属分量可完全吸收，仍须保留选择概率。
+    /// conductor 响应按运行时 metalness 加权；选择概率由各分量的方向能量归一化。
     pub const MIXED_METALNESS: u32 = 1 << 11;
 
     /// 校验外部保存的键；不接受未知位或当前子集不存在的组合。
@@ -349,10 +349,11 @@ pub struct MaterialRanges {
     roughness: Range,
     model: Model,
     base_nonzero: bool,
+    subsurface_nonzero: Option<bool>,
 }
 
 impl MaterialRanges {
-    /// 已校验常量材料的精确参数范围；恒黑 RGB 不产生 diffuse／SSS 响应。
+    /// 已校验常量材料的精确参数范围，同时检查基色与独立的薄层反照率。
     pub const fn constant(material: Material) -> Self {
         let roughness = Range {
             min: material.base_roughness[3],
@@ -377,6 +378,12 @@ impl MaterialRanges {
         Self {
             roughness,
             model,
+            subsurface_nonzero: if material.flags & 4 != 0 {
+                let [r, g, b] = material.subsurface_color;
+                Some(r > 0. || g > 0. || b > 0.)
+            } else {
+                None
+            },
             base_nonzero: material.base_roughness[0] > 0.0
                 || material.base_roughness[1] > 0.0
                 || material.base_roughness[2] > 0.0,
@@ -407,6 +414,7 @@ impl MaterialRanges {
                 subsurface,
             },
             base_nonzero: true,
+            subsurface_nonzero: None,
         })
     }
 
@@ -421,26 +429,40 @@ impl MaterialRanges {
             roughness,
             model: if thin { Model::Thin } else { Model::Solid },
             base_nonzero: true,
+            subsurface_nonzero: None,
         })
     }
 
-    /// 补充解码、tint 和参数变换后的 RGB 范围；恒黑时删除无响应的 diffuse／SSS。
+    /// 补充解码、tint 和参数变换后的基色范围。使用独立薄层颜色时，其范围由 with_subsurface_color 指定。
     ///
     /// [`Self::opaque`] 默认颜色可能非零；RGB 贴图不会改变 dielectric／conductor 的判定。
     /// # Errors
     /// 任一通道范围超出 `0..=1` 时返回 [`Error::BaseColor`]。
     pub const fn with_base_color(mut self, color: [Range; 3]) -> Result<Self, FlowError> {
-        let mut axis = 0;
-        let mut nonzero = false;
-        while axis < 3 {
-            if !color[axis].unit() {
-                return Err(FlowError::Material(Error::BaseColor));
-            }
-            nonzero |= color[axis].max > 0.0;
-            axis += 1;
-        }
-        self.base_nonzero = nonzero;
+        self.base_nonzero = match Self::color_nonzero(color, Error::BaseColor) {
+            Ok(value) => value,
+            Err(error) => return Err(error),
+        };
         Ok(self)
+    }
+
+    /// 补充独立薄层反照率在命中着色时的完整范围；默认与基色共享范围。
+    /// # Errors
+    /// 任一通道超出有限单位区间时返回 [`Error::SubsurfaceColor`]。
+    pub const fn with_subsurface_color(mut self, color: [Range; 3]) -> Result<Self, FlowError> {
+        self.subsurface_nonzero = match Self::color_nonzero(color, Error::SubsurfaceColor) {
+            Ok(value) => Some(value),
+            Err(error) => return Err(error),
+        };
+        Ok(self)
+    }
+
+    const fn color_nonzero(color: [Range; 3], error: Error) -> Result<bool, FlowError> {
+        let [r, g, b] = color;
+        if !r.unit() || !g.unit() || !b.unit() {
+            return Err(FlowError::Material(error));
+        }
+        Ok(r.max > 0. || g.max > 0. || b.max > 0.)
     }
 
     /// 推导所有可达控制流；`emission` 须覆盖资源各帧、各 mip 和参数变换后的非零发光。
@@ -461,10 +483,17 @@ impl MaterialRanges {
                     if interface.canonical.max > 1.0 {
                         bits |= FlowKey::DIELECTRIC_REFLECTION;
                     }
-                    if self.base_nonzero && subsurface.min < 1.0 {
+                    // 混合闭包必须保留黑色分量的物理权重，不能折叠成另一分量的纯端点。
+                    let sss = match self.subsurface_nonzero {
+                        Some(value) => value,
+                        None => self.base_nonzero,
+                    };
+                    let colored = (self.base_nonzero && subsurface.min < 1.0)
+                        || (sss && subsurface.max > 0.0);
+                    if colored && subsurface.min < 1.0 {
                         bits |= FlowKey::DIFFUSE;
                     }
-                    if self.base_nonzero && subsurface.max > 0.0 {
+                    if colored && subsurface.max > 0.0 {
                         bits |= FlowKey::SUBSURFACE;
                     }
                 }

@@ -1,45 +1,39 @@
 fn main() -> shader_build::Result<()> {
     let imports = [(shader_math::SHADER_DIR, "math")];
-    shader_build::compile_module("openpbr_api", &imports)?;
-    shader_build::compile_module("openpbr_flow", &imports)?;
+    shader_build::compile_module("api", &imports)?;
+    shader_build::compile_module("flow", &imports)?;
     if std::env::var_os("CARGO_FEATURE_GPU_TESTS").is_some() {
+        println!("cargo:rerun-if-changed=tests/fixture.slang");
+        println!("cargo:rerun-if-changed=tests/production.slang");
+        println!("cargo:rerun-if-changed=tests/specialized_entry.slang");
         let out = shader_build::output_dir(&imports)?;
-        shader_build::compile_entry(
-            &out,
-            "shaders/test_production.slang",
-            "main",
-            "compute",
-            "spirv_1_4",
-            &[
+        let compile = |source, output: &str, define: Option<&str>| {
+            let mut options = vec![
                 "-I",
                 "shaders",
                 "-I",
+                "tests",
+                "-I",
                 shader_math::SHADER_DIR,
-                "-fp-mode",
-                "precise",
                 "-emit-spirv-directly",
-            ],
-            "production.spv",
-        )?;
-        for capability in 0..8 {
-            let define = format!("-DOPENPBR_CAPABILITY={capability}");
+            ];
+            options.extend(define);
             shader_build::compile_entry(
                 &out,
-                "shaders/test_specialized.slang",
+                source,
                 "main",
                 "compute",
                 "spirv_1_4",
-                &[
-                    "-I",
-                    "shaders",
-                    "-I",
-                    shader_math::SHADER_DIR,
-                    "-fp-mode",
-                    "precise",
-                    "-emit-spirv-directly",
-                    &define,
-                ],
+                &options,
+                output,
+            )
+        };
+        compile("tests/production.slang", "production.spv", None)?;
+        for capability in 0..8 {
+            compile(
+                "tests/specialized_entry.slang",
                 &format!("specialized-{capability}.spv"),
+                Some(&format!("-DOPENPBR_CAPABILITY={capability}")),
             )?;
         }
     }

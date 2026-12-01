@@ -18,8 +18,8 @@
     "The transport adapter carries one current medium and uses translated boundary endpoints for transmission; interface sampling, transport eta and exiting material-frame behavior follow the pinned reference."
   ],
   "productionScope": {
-    "math": "exact OpenPBR supported-domain kernels, narrow current canonical vertex adaptation",
-    "sourceKernels": "shaders/openpbr",
+    "math": "RGB isotropic subset with author-provided energy compensation and explicit thin-subsurface albedo",
+    "sourceKernels": "shaders",
     "thickSubsurface": "unsupported LabPBR thick or unproven source falls back to ordinary diffuse; only CPU-proven thin sheets support subsurface",
     "excluded": [
       "presets",

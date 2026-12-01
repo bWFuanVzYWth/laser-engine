@@ -14,5 +14,5 @@
 `reference/` 保留原作者头文件和说明，作为来源／oracle 参考，不是生产构建输入。
 原作者 Apache-2.0 许可及声明见 `robocute-Apache-2.0.txt`、`robocute-NOTICE.txt`。
 
-本次仅重定位 module/import 路径，并增加无应用依赖的 API、有效 CPU 材料类型、
-独立 texture/sampler 能量 provider。薄片厚度由调用方显式提供；不携带 MERS 字节量化、材质 ID、纹理 preset 或介质初值策略。
+引擎提供独立的 RGB 材料、介质与能量表接口，薄片厚度由调用方提供。
+与当前 RoboCute 的逐项比较见[数学审查](../MATH_AUDIT.md)。

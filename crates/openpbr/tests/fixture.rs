@@ -77,7 +77,7 @@ impl Kernel {
             mapped_at_creation: false,
         });
         let energy = GpuEnergy::new(&device, &queue)?;
-        // 模块由本 crate 构建；入口、线程组和四个描述符与 test_openpbr_fixture 一致。
+        // 模块由本 crate 构建；入口、线程组和四个描述符与 fixture 一致。
         let shader = unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 entry_points: vec![wgpu::PassthroughShaderEntryPoint {

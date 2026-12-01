@@ -15,6 +15,10 @@ fn main() -> Result {
             Material::opaque([0.3, 0.6, 0.8], 0.35, 1.5, 1., 0.)?,
         ),
         (
+            "fractional metal",
+            Material::opaque([0.3, 0.6, 0.8], 0.35, 1.5, 0.5, 0.)?,
+        ),
+        (
             "thin SSS",
             Material::opaque([0.3, 0.6, 0.8], 0.35, 1.5, 0., 0.5)?,
         ),

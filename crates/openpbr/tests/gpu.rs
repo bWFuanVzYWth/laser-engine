@@ -218,6 +218,89 @@ fn ideal_dielectric_follows_fresnel_eta_and_medium_transition() -> Result {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires Vulkan"]
+fn thin_subsurface_uses_its_linear_albedo() -> Result {
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    let base = [0.5, 0.25, 0.125];
+    for (weight, explicit) in [
+        (1., None),
+        (1., Some([0., 0.5, 1.])),
+        (0.5, Some([1., 0., 0.])),
+    ] {
+        let mut material = Material::opaque(base, 0., 1., 0., weight)?;
+        if let Some(color) = explicit {
+            material = material.with_subsurface_color(color)?;
+        }
+        let albedo = explicit.unwrap_or(base);
+        // 上层 IOR 匹配；混合器按两个漫射分量的方向能量均值选样。
+        let energy = weight * albedo.iter().sum::<f32>();
+        let p_sss = energy / (energy + (1. - weight) * base.iter().sum::<f32>());
+        for (side, probability) in [(1., 2. / 3.), (-1., 1. / 3.)] {
+            cases.push(Case {
+                material,
+                view: [0., 0., 1., 0.],
+                u: [0., 0., side, 2.],
+                incident: Medium::VACUUM,
+                transmitted: Medium::VACUUM,
+            });
+            let lambert = if side > 0. { 1. } else { 0. };
+            let mut row = [0.; 4];
+            for channel in 0..3 {
+                row[channel] = ((1. - weight) * base[channel] * lambert
+                    + weight * albedo[channel] * probability)
+                    * std::f32::consts::FRAC_1_PI;
+            }
+            row[3] = ((1. - p_sss) * lambert + p_sss * probability) * std::f32::consts::FRAC_1_PI;
+            expected.push(row);
+        }
+    }
+    for (row, expected) in Kernel::new(&cases, false)?.run()?.iter().zip(expected) {
+        for (actual, expected) in row[3].into_iter().zip(expected) {
+            close(actual, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn fractional_metal_uses_directional_energy_for_mass_and_continuous_density() -> Result {
+    let material = Material::opaque([0.25; 3], 0., 1., 0.5, 1.)?.with_subsurface_color([1.; 3])?;
+    // 法向入射、光滑 GGX 的 RoboCute 方向反照率拟合，介电端 IOR 匹配且薄层能量为 1。
+    let a = ((29.34_f32 - 0.6303 + 0.1003) / (28.96 - 1.765 + 1.)).clamp(0., 1.);
+    let b = ((1.424_f32 - 2.323 + 0.9345) / (13.08 + 0.2281 + 1.)).clamp(0., 1.);
+    let energy = 0.25 * a + b;
+    let pm = energy / (1. + energy);
+    let cases: Vec<_> = (0..128)
+        .map(|i| Case {
+            material,
+            view: [0., 0., 1., 0.],
+            u: [0.31, 0.42, (i as f32 + 0.5) / 128., 0.],
+            incident: Medium::VACUUM,
+            transmitted: Medium::VACUUM,
+        })
+        .collect();
+    for (case, row) in cases.iter().zip(Kernel::new(&cases, false)?.run()?) {
+        let delta = row[2][0].to_bits() & 16 != 0;
+        assert_eq!(delta, case.u[2] < pm);
+        if delta {
+            close(row[1][3], pm);
+            close(row[1][0], 0.125);
+        } else {
+            let z = row[0][2];
+            let side_probability = if z > 0. { 2. / 3. } else { 1. / 3. };
+            close(
+                row[1][3],
+                (1. - pm) * side_probability * z.abs() * std::f32::consts::FRAC_1_PI,
+            );
+            close(row[1][3], row[3][3]);
+        }
+    }
+    Ok(())
+}
+
 fn half(bits: u16) -> f32 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let exponent = ((bits >> 10) & 31) as i32;
@@ -349,7 +432,9 @@ fn specialized_cases(capability: usize) -> Result<Vec<Case>> {
             0 => materials.push((Material::opaque(color, roughness, 1.5, 0.0, 0.0)?, false)),
             1 => {
                 for sss in [0.0, 128.0 / 255.0, 1.0] {
-                    materials.push((Material::opaque(color, roughness, 1.5, 0.0, sss)?, false));
+                    let material = Material::opaque(color, roughness, 1.5, 0.0, sss)?;
+                    materials.push((material, false));
+                    materials.push((material.with_subsurface_color([0.0, 0.25, 1.0])?, false));
                 }
             }
             2 | 5 => materials.push((Material::opaque(color, roughness, 1.5, 1.0, 0.0)?, false)),

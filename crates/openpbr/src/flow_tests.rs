@@ -75,6 +75,33 @@ fn conductor_removes_all_nonmetal_base_paths() {
 }
 
 #[test]
+fn explicit_subsurface_color_keeps_the_reachable_weighted_lobes() {
+    let mask = FlowKey::DIFFUSE | FlowKey::SUBSURFACE;
+    for (base, sss, weight, expected) in [
+        (0., 1., 1., FlowKey::SUBSURFACE),
+        (1., 0., 1., 0),
+        (0., 1., 0.5, mask),
+        (1., 0., 0.5, mask),
+    ] {
+        let material = Material::opaque([base; 3], 0.5, 1.5, 0., weight)
+            .unwrap()
+            .with_subsurface_color([sss; 3])
+            .unwrap();
+        assert_eq!(material.flow(false).bits() & mask, expected);
+        let ranges = MaterialRanges::opaque(point(0.5), point(0.), point(weight))
+            .unwrap()
+            .with_subsurface_color([point(sss); 3])
+            .unwrap()
+            .with_base_color([point(base); 3])
+            .unwrap();
+        assert_eq!(
+            ranges.flow(InterfaceIor::UNKNOWN, false).bits() & mask,
+            expected
+        );
+    }
+}
+
+#[test]
 fn black_base_removes_diffuse_and_subsurface_without_removing_specular() {
     let key = Material::opaque([0.0; 3], 0.5, 1.5, 0.0, 0.7)
         .unwrap()

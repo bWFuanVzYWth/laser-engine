@@ -4,19 +4,19 @@
 //!
 //! 这不是完整 [OpenPBR 标准](https://academysoftwarefoundation.github.io/OpenPBR/)实现；
 //! 没有 coat、fuzz、thin-film、dispersion、衍射或厚体 SSS。
-//! 数学内核位于引擎 Slang `openpbr_api`，使用 GGX、Fresnel、完整边缘 PDF
-//! 与多次散射能量补偿，不将其替换为近似 BRDF。来源及许可见 `assets/NOTICE.md`。
+//! 数学内核位于引擎 Slang `api`，使用 GGX、Fresnel、完整边缘 PDF
+//! 与多次散射能量补偿。数学差异见 `MATH_AUDIT.md`，来源及许可见 `assets/NOTICE.md`。
 //!
 //! 本 crate 校验材料与均匀介质，并提供原作者能量表。RGB 属于调用方选择的一致线性工作空间；
 //! extinction 单位为该场景长度单位的倒数，薄片 thickness 使用同一长度单位。
 //! 调用方保证光学深度、eta 运算和响应的 f32 中间量可表示，不支持任意有限极端值。
 //! 不解析应用贴图、不决定介质初值、边界拓扑或路径调度。
-//! 自定义着色器从 `openpbr_api` 导入紧凑的 `openpbr::Material`；布置局部坐标系时
-//! 从 `openpbr_math_frame` 导入 `openpbr::kernel::Frame`。透射状态与方向转换由
-//! `openpbr_dielectric_contract` 提供。
+//! 自定义着色器从 `api` 导入紧凑的 `openpbr::Material`；布置局部坐标系时
+//! 从 `math_frame` 导入 `openpbr::kernel::Frame`。透射状态与方向转换由
+//! `dielectric_contract` 提供。
 //! Slang `may_evaluate` 提供无能量表读取的保守连续支持域快判；false 保证 response/PDF 为零。
 //! 调用方可先排除支持域、再查询可见性，最后 evaluate，避免跨光追查询保存闭包状态。
-//! `openpbr_specialized` 提供八类编译期闭包入口；调用方在发布材料时保证类别匹配。
+//! `specialized` 提供八类编译期闭包入口；调用方在发布材料时保证类别匹配。
 //! `shade_specialized` 在一次调用内共享两个连续方向及可选散射的状态；纯 delta 不准备连续闭包。
 //! `sample_delta_specialized` 仅接受纯 delta 类别，无需 Energy，标量随机数对应普通采样的 `u.z`。
 //! `evaluate_solid_continuous`／`sample_solid_continuous` 在调用方保证 roughness²≥1e-4 且实际
@@ -82,6 +82,9 @@ pub enum Error {
     /// 薄层 subsurface 权重不在有限 `0..=1`。
     #[error("OpenPBR 薄层 SSS 权重须在 0..=1")]
     Subsurface,
+    /// 薄层 SSS 的独立线性反照率超出有限单位区间。
+    #[error("OpenPBR 薄层 SSS 反照率须为有限的 0..=1 RGB")]
+    SubsurfaceColor,
     /// 薄片厚度不是有限正数。
     #[error("OpenPBR 薄片厚度须为有限正数")]
     Thickness,
@@ -137,6 +140,7 @@ pub struct Material {
     base_roughness: [f32; 4],
     surface: [f32; 4],
     flags: u32,
+    subsurface_color: [f32; 3],
 }
 
 impl Material {
@@ -176,7 +180,21 @@ impl Material {
             base_roughness: [base_color[0], base_color[1], base_color[2], roughness],
             surface: [ior, metalness, subsurface, 0.0],
             flags: 0,
+            subsurface_color: [0.; 3],
         })
+    }
+
+    /// 为薄层 SSS 指定独立的线性反照率。默认沿用基色；显式黑色表示完全吸收。
+    /// 该字段只在薄层 SSS 分量参与时使用。
+    /// # Errors
+    /// 任一通道超出有限 `0..=1` 时返回 [`Error::SubsurfaceColor`]。
+    pub const fn with_subsurface_color(mut self, color: [f32; 3]) -> Result<Self, Error> {
+        if !unit(color[0]) || !unit(color[1]) || !unit(color[2]) {
+            return Err(Error::SubsurfaceColor);
+        }
+        self.flags |= 4;
+        self.subsurface_color = color;
+        Ok(self)
     }
 
     /// 创建 solid 或 thin dielectric；两侧 IOR／extinction 通过显式 [`Medium`] 提供。
@@ -198,13 +216,14 @@ impl Material {
             base_roughness: [1.0, 1.0, 1.0, roughness],
             surface: [1.0, 0.0, 0.0, thickness],
             flags,
+            subsurface_color: [0.; 3],
         })
     }
 
     /// 返回 Slang `openpbr::Material` 的 48B 内容；不是 Rust 类型布局承诺。
     ///
     /// 前两组 float4 是 `baseRGB,roughness` 与 `opaqueIOR,metalness,subsurface,thinThickness`；
-    /// 最后一组 uint4 为 flags、0、0、0，bit0=dielectric、bit1=thin。薄介电的 IOR 取传入 medium。
+    /// 最后一组为 flags 与 SSS RGB 的 f32 位。bit0=dielectric、bit1=thin、bit2=显式 SSS RGB。
     /// RGB 可在 shader 命中后由同一工作空间的贴图值替换，其余不变量由调用方维持。
     pub const fn to_words(self) -> [u32; 12] {
         [
@@ -217,9 +236,9 @@ impl Material {
             self.surface[2].to_bits(),
             self.surface[3].to_bits(),
             self.flags,
-            0,
-            0,
-            0,
+            self.subsurface_color[0].to_bits(),
+            self.subsurface_color[1].to_bits(),
+            self.subsurface_color[2].to_bits(),
         ]
     }
 }
