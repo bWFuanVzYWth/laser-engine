@@ -1288,6 +1288,24 @@ impl RayDispatch {
         })
     }
 
+    /// 分配由本会话独占的跨帧读写区。地址有效至下一次成功分配或会话销毁。
+    /// 调用者按自己的分辨率分配并初始化；每次光追提交前同步上一帧的读写。
+    pub fn allocate_shader_history(&mut self, bytes: u64) -> Result<u64> {
+        if bytes == 0 {
+            return Err(Error::InvalidInput("empty shader history"));
+        }
+        self.complete_frame()?;
+        let next = Buffer::new(
+            &self.gpu,
+            bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            false,
+        )?;
+        let address = next.address();
+        self.shader_history = Some(next);
+        Ok(address)
+    }
+
     /// 等待上一帧的 GPU 工作完成。
     pub fn wait_for_frame(&self) -> Result<()> {
         if !self.in_flight {

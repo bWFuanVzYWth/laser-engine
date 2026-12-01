@@ -703,12 +703,12 @@ impl RtPipeline {
                             1 if use_display => {
                                 vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                             }
-                            3 | 4 | 6 | 7 | 8 => {
+                            3..=8 => {
                                 vk::ShaderStageFlags::RAYGEN_KHR
                                     | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                                     | vk::ShaderStageFlags::ANY_HIT_KHR
                             }
-                            5 | 9 => {
+                            9 => {
                                 vk::ShaderStageFlags::RAYGEN_KHR
                                     | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                             }
