@@ -1,34 +1,76 @@
 #[path = "build/aces_tables.rs"]
 mod aces_tables;
 
+#[allow(dead_code)]
+#[path = "src/prime_drt.rs"]
+mod prime_drt;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
     println!("cargo:rerun-if-changed=build/aces_tables.rs");
     aces_tables::generate(&out.join("aces2_tables.slang"))?;
-    shader_build::compile_module("drt", &[(color::SHADER_DIR, "color")])?;
+    println!("cargo:rerun-if-changed=src/prime_drt.rs");
+    let defaults = prime_drt::PrimeDrtSettings::DEFAULT
+        .prepare(1.0)?
+        .to_array();
+    let [exposure, peak, encoded, hue, saturation, start, _, _] = defaults;
+    std::fs::write(
+        out.join("prime_sdr_defaults.slang"),
+        format!(
+            "static const drt::PrimeDrtParameters PRIME_SDR_DEFAULTS = {{ {exposure:?}, {peak:?}, {encoded:?}, {hue:?}, {saturation:?}, {start:?}, float2(0) }};\n"
+        ),
+    )?;
+    for module in [
+        "drt_clamp",
+        "drt_reinhard",
+        "prime_drt",
+        "drt_exposure",
+        "drt",
+    ] {
+        shader_build::compile_module(module, &[(color::SHADER_DIR, "color")])?;
+    }
     println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
     if shader_build::emits_debug_info(&out) {
         println!("cargo:rustc-cfg=shader_debug_info");
     }
-    for (define, output) in [
-        ("-DDISPLAY_CLAMP=0", "display.spv"),
-        ("-DDISPLAY_CLAMP=1", "display_clamp.spv"),
+    let options = [
+        "-emit-spirv-directly",
+        "-I",
+        out.to_str().ok_or("invalid OUT_DIR")?,
+        "-I",
+        color::SHADER_DIR,
+        "-I",
+        "shaders",
+    ];
+    for (define, name) in [
+        ("-DDISPLAY_MAP=aces2", "display"),
+        ("-DDISPLAY_MAP=clamp", "display_clamp"),
+        ("-DDISPLAY_MAP=reinhard", "display_reinhard"),
+        ("-DDISPLAY_PRIME=1", "display_prime"),
     ] {
+        for (meter, suffix) in [("-DMETERED=0", ""), ("-DMETERED=1", "_metered")] {
+            let mut args = options.to_vec();
+            args.extend([define, meter]);
+            shader_build::compile_entry(
+                &out,
+                "shaders/display.slang",
+                "display_main",
+                "compute",
+                "spirv_1_5",
+                &args,
+                &format!("{name}{suffix}.spv"),
+            )?;
+        }
+    }
+    for entry in ["histogram_main", "update_main"] {
         shader_build::compile_entry(
             &out,
-            "shaders/display.slang",
-            "display_main",
+            "shaders/exposure_compute.slang",
+            entry,
             "compute",
             "spirv_1_5",
-            &[
-                define,
-                "-emit-spirv-directly",
-                "-I",
-                out.to_str().ok_or("invalid shader output path")?,
-                "-I",
-                color::SHADER_DIR,
-            ],
-            output,
+            &options,
+            &format!("{entry}.spv"),
         )?;
     }
     Ok(())

@@ -13,12 +13,7 @@ impl ComputePipeline {
         entry: &std::ffi::CStr,
         push_size: u32,
     ) -> Result<Self> {
-        let code = ash::util::read_spv(&mut Cursor::new(spirv))?;
         unsafe {
-            let module = gpu
-                .device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let module = scopeguard::guard(module, |h| gpu.device.destroy_shader_module(h, None));
             let ranges = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .size(push_size)];
@@ -27,25 +22,7 @@ impl ComputePipeline {
                 None,
             )?;
             let layout = scopeguard::guard(layout, |h| gpu.device.destroy_pipeline_layout(h, None));
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .module(*module)
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .name(entry);
-            let pipeline = gpu
-                .device
-                .create_compute_pipelines(
-                    vk::PipelineCache::null(),
-                    &[vk::ComputePipelineCreateInfo::default()
-                        .stage(stage)
-                        .layout(*layout)],
-                    None,
-                )
-                .map_err(|(handles, e)| {
-                    for h in handles {
-                        gpu.device.destroy_pipeline(h, None);
-                    }
-                    e
-                })?[0];
+            let pipeline = create_pipeline(&gpu.device, *layout, spirv, entry)?;
             Ok(Self {
                 device: gpu.device.clone(),
                 layout: scopeguard::ScopeGuard::into_inner(layout),
@@ -60,5 +37,39 @@ impl Drop for ComputePipeline {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
         }
+    }
+}
+
+/// layout 必须与同设备 SPIR-V 的描述符、推送常量兼容，成功时调用方接管管线。
+pub(crate) fn create_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    spirv: &[u8],
+    entry: &std::ffi::CStr,
+) -> Result<vk::Pipeline> {
+    let code = ash::util::read_spv(&mut Cursor::new(spirv))?;
+    unsafe {
+        let module = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+        let module = scopeguard::guard(module, |h| device.destroy_shader_module(h, None));
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .module(*module)
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .name(entry);
+        let pipeline = device
+            .create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(layout)],
+                None,
+            )
+            .map_err(|(handles, e)| {
+                for h in handles {
+                    device.destroy_pipeline(h, None);
+                }
+                e
+            })?[0];
+        Ok(pipeline)
     }
 }

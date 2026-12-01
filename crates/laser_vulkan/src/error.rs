@@ -2,6 +2,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(all(windows, feature = "streamline"))]
+    #[error(transparent)]
+    Streamline(#[from] streamline::Error),
+    #[error(transparent)]
+    Exposure(#[from] drt::exposure::Error),
     #[error("Vulkan call failed ({0})")]
     Vulkan(#[from] ash::vk::Result),
     #[error("failed to create presentation surface ({0})")]

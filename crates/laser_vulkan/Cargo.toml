@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+atmosphere = {path="../atmosphere", optional=true}
+streamline = { path = "../streamline", features = ["dlss-rr"], optional = true }
+drt = { path = "../drt" }
 pipeline_build = { path = "../pipeline_build" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
 ash = "0.38"
@@ -21,3 +24,15 @@ criterion.workspace = true
 [[bench]]
 name = "light_tree"
 harness = false
+
+[features]
+display-tests = []
+
+[[test]]
+name = "display"
+required-features = ["display-tests"]
+
+[[bench]]
+name = "display"
+harness = false
+required-features = ["display-tests"]

@@ -1,0 +1,33 @@
+[package]
+name = "atmosphere"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[features]
+gpu-tests = ["vulkan"]
+vulkan = ["dep:laser_compute"]
+
+[dependencies]
+bytemuck = { workspace = true, features = ["min_const_generics"] }
+thiserror.workspace = true
+laser_compute = { path = "../laser_compute", optional = true }
+
+[build-dependencies]
+half = "2"
+shader_build = { path = "../shader_build" }
+shader_math = { path = "../shader_math" }
+color = { path = "../color" }
+
+[dev-dependencies]
+pollster.workspace = true
+criterion.workspace = true
+
+[[test]]
+name = "sky"
+required-features = ["gpu-tests"]
+
+[[bench]]
+name = "sky"
+harness = false
+required-features = ["gpu-tests"]

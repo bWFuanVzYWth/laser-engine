@@ -4,16 +4,21 @@
 mod borrowed;
 mod compute;
 mod lights;
+mod metering;
 pub use lights::LightQuad;
 mod dispatch;
 mod error;
 mod gpu;
 mod instances;
 mod micromap;
+#[cfg(feature = "atmosphere")]
+mod sky;
 mod submission;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
 mod raytracing;
+#[cfg(all(windows, feature = "streamline"))]
+mod reconstruction;
 mod reorder;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
@@ -36,6 +41,8 @@ pub enum RayOutput<'a> {
     Rgba8,
     /// 浮点 film，可附带显示转换。
     Hdr(Option<DisplayProgram<'a>>),
+    /// 对每次成功绘制的 BT.709 HDR 帧自动测光，再以指定变换生成 sRGB RGBA8。
+    AutoExposure(drt::DisplayTransform),
 }
 impl<'a> From<Option<DisplayProgram<'a>>> for RayOutput<'a> {
     fn from(program: Option<DisplayProgram<'a>>) -> Self {
@@ -64,6 +71,8 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
+    pub(crate) following: &'a [&'a [u8]],
+    pub(crate) guides: Option<(&'a [u8], &'a [u8])>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
@@ -78,13 +87,28 @@ impl<'a> RayProgram<'a> {
         const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
         RayProgramVariants {
             program: self,
+            following: &[],
+            guides: None,
             any_hit_constants: 0,
             hit_constants: rows.as_flattened().chunks_exact(N),
         }
     }
 }
 
-impl RayProgramVariants<'_> {
+impl<'a> RayProgramVariants<'a> {
+    /// 按序追加全屏 raygen pass，复用 miss、hit 和描述符。相邻 pass 之间同步 shader 读写。
+    /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
+    pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
+        self.following = following;
+        self
+    }
+
+    /// 可选的 RR 光追管线。两阶段入口名与主管线相同，共用材质键、miss 和覆盖判定。
+    pub fn with_reconstruction_guides(mut self, guides: Option<(&'a [u8], &'a [u8])>) -> Self {
+        self.guides = guides;
+        self
+    }
+
     /// 将各 SBT 记录的同一组 SpecId 同时传给 any-hit。默认仅特化 closest-hit。
     pub fn specialize_any_hit(self) -> Self {
         self.specialize_any_hit_prefix(usize::MAX)
@@ -146,3 +170,18 @@ pub struct BorrowedDevice {
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};
+
+#[cfg(feature = "streamline")]
+impl BorrowedDevice {
+    /// 描述借入设备的 RR 图形/计算队列。index 是 queue 在本 family 内的编号。
+    /// 宿主创建逻辑设备时须启用 Streamline 所需扩展与特性。
+    pub fn streamline_init(&self, queue_index: u32) -> streamline::Init {
+        streamline::Init {
+            instance: self.instance,
+            physical_device: self.physical,
+            device: self.device,
+            queue_family: self.family,
+            queue_index,
+        }
+    }
+}

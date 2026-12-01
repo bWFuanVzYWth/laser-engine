@@ -1,0 +1,17 @@
+module metered_frame;
+import prime_drt;
+import drt_exposure;
+
+// 与 Vulkan 宿主的 80 字节 push constants 同布局。每个 64² 图块独占 256 个桶。
+public struct MeteredFrame {
+    public drt::PrimeDrtParameters prime;
+    public uint2 extent;
+    public uint linear709;
+    public uint reset;
+    public float delta_seconds;
+    public float compensation;
+    public uint instant;
+    public uint padding;
+    public uint *histogram;
+    public drt::ExposureState *state;
+};

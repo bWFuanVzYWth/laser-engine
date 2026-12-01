@@ -71,7 +71,7 @@ impl Context {
     }
     /// 单个存储缓冲的绑定上限。
     pub fn max_storage_buffer_range(&self) -> u64 {
-        self.device.limits().max_storage_buffer_binding_size.into()
+        self.device.limits().max_storage_buffer_binding_size
     }
     /// 创建供本设备录制的命令编码器。
     pub fn encoder(&self) -> CommandEncoder {
@@ -142,7 +142,8 @@ impl Context {
         buffer.unmap();
         Ok(bytes)
     }
-    fn checked<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {
+    /// 在本设备的验证和显存错误作用域内创建资源，返回驱动报告的错误。
+    pub fn checked<T>(&self, f: impl FnOnce() -> T) -> Result<T, Error> {
         let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let value = f();

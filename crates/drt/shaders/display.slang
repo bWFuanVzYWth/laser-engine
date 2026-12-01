@@ -1,6 +1,12 @@
 module display;
 import drt;
 import color;
+#if METERED
+import metered_frame;
+[[vk::push_constant]] ConstantBuffer<MeteredFrame> frame;
+#elif defined(DISPLAY_PRIME)
+#include "prime_sdr_defaults.slang"
+#endif
 
 [[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> hdr;
@@ -11,12 +17,24 @@ RWTexture2D<float4> display_image;
     uint w, h;
     hdr.GetDimensions(w, h);
     if (id.x < w && id.y < h) {
-        let linear = color::LinearBt709(hdr[id.xy].xyz);
-#if DISPLAY_CLAMP
-        let mapped = drt::clamp(linear);
-#else
-        let mapped = drt::aces2(linear);
+        let input = hdr[id.xy].xyz;
+#if METERED
+        var parameters = frame.prime;
+        if (frame.compensation > 0.0)
+            parameters.exposure_multiplier *= exp2(frame.state[0].exposure_ev);
+#elif defined(DISPLAY_PRIME)
+        let parameters = PRIME_SDR_DEFAULTS;
 #endif
-        display_image[id.xy] = float4(mapped.to_bt709().value(), 1.0);
+#if defined(DISPLAY_PRIME)
+        let encoded = drt::prime_drt_encoded(color::LinearBt709(input), parameters);
+#else
+#if METERED
+        let linear = color::LinearBt709(input * parameters.exposure_multiplier);
+#else
+        let linear = color::LinearBt709(input);
+#endif
+        let encoded = drt::DISPLAY_MAP(linear).to_bt709();
+#endif
+        display_image[id.xy] = float4(encoded.value(), 1.0);
     }
 }

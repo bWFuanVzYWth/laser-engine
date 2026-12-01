@@ -17,7 +17,17 @@ unsafe extern "system" fn debug_callback(
     if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
         // SAFETY: messenger 独占持有发送端的固定堆地址，注销回调后才释放。
         let events = unsafe { &*user.cast::<mpsc::Sender<()>>() };
-        let _ = events.send(());
+        // NGX 在清理自身的私有工作图时触发已知同步诊断。仍输出完整消息。
+        let ngx_clear =
+            cfg!(feature = "streamline") && !data.is_null() && !(*data).p_message.is_null() && {
+                let msg = CStr::from_ptr((*data).p_message).to_string_lossy();
+                msg.contains("vkCmdClearColorImage(): WRITE_AFTER_WRITE")
+                    && msg.contains("[nv.ngx.dlssd.resource]")
+                    && msg.contains("vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]")
+            };
+        if !ngx_clear {
+            let _ = events.send(());
+        }
     }
     if !data.is_null() && !(*data).p_message.is_null() {
         eprintln!(
@@ -50,6 +60,8 @@ pub struct Gpu {
     pub rt: khr::ray_tracing_pipeline::Device,
     pub accel: khr::acceleration_structure::Device,
     pub queue: vk::Queue,
+    pub(crate) queue_family: u32,
+    pub(crate) rr_capable: bool,
 
     pub pool: vk::CommandPool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
@@ -62,6 +74,11 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    #[cfg(all(windows, feature = "streamline"))]
+    pub(crate) fn owns_device(&self) -> bool {
+        self._loader.is_none()
+    }
+
     /// 选择支持光线追踪的设备，可按窗口启用呈现并按需启用验证层。
     pub fn new(
         window: Option<Window>,
@@ -139,6 +156,42 @@ impl Gpu {
                     extensions.push(khr::shader_non_semantic_info::NAME);
                 }
                 let available = instance.enumerate_device_extension_properties(physical)?;
+                #[cfg(feature = "streamline")]
+                let rr = if properties.api_version >= vk::API_VERSION_1_3
+                    && streamline::DEVICE_EXTENSIONS.iter().all(|name| {
+                        available
+                            .iter()
+                            .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == *name)
+                    }) {
+                    let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+                    let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+                    let mut query = vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut v12)
+                        .push_next(&mut v13);
+                    instance.get_physical_device_features2(physical, &mut query);
+                    let core = query.features;
+                    v12.timeline_semaphore != 0
+                        && v12.descriptor_indexing != 0
+                        && v13.private_data != 0
+                        && v13.synchronization2 != 0
+                        && core.shader_storage_image_extended_formats != 0
+                        && core.shader_storage_image_write_without_format != 0
+                        && instance
+                            .get_physical_device_queue_family_properties(physical)
+                            .iter()
+                            .any(|q| {
+                                q.queue_flags
+                                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                            })
+                } else {
+                    false
+                };
+                #[cfg(feature = "streamline")]
+                if rr {
+                    extensions.extend(streamline::DEVICE_EXTENSIONS);
+                }
+                #[cfg(not(feature = "streamline"))]
+                let rr = false;
                 if !extensions.iter().all(|required| {
                     available
                         .iter()
@@ -196,7 +249,9 @@ impl Gpu {
                     .iter()
                     .enumerate()
                 {
-                    if !q.queue_flags.contains(queue_flags) {
+                    if !q.queue_flags.contains(queue_flags)
+                        || rr && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    {
                         continue;
                     }
                     if surface != vk::SurfaceKHR::null()
@@ -243,9 +298,26 @@ impl Gpu {
             let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extension_ptrs)
-                .push_next(&mut bda)
                 .push_next(&mut accel_features)
                 .push_next(&mut rt_features);
+            let rr_capable = extensions.contains(&c"VK_NVX_binary_import");
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .descriptor_indexing(true)
+                .buffer_device_address(true);
+            let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+                .private_data(true)
+                .synchronization2(true);
+            let core = vk::PhysicalDeviceFeatures::default()
+                .shader_storage_image_extended_formats(true)
+                .shader_storage_image_write_without_format(true);
+            info = if rr_capable {
+                info.push_next(&mut v12)
+                    .push_next(&mut v13)
+                    .enabled_features(&core)
+            } else {
+                info.push_next(&mut bda)
+            };
             let enable_micromap = extensions.contains(&ash::ext::opacity_micromap::NAME);
             let mut omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
             if enable_micromap {
@@ -279,6 +351,8 @@ impl Gpu {
             rt_properties.p_next = std::ptr::null_mut();
             let memory = instance.get_physical_device_memory_properties(physical);
             let mut gpu = Self {
+                queue_family: family,
+                rr_capable,
                 pending: Default::default(),
                 rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
@@ -390,6 +464,8 @@ impl Gpu {
             instance,
             device,
             _loader: Some(entry),
+            queue_family: host.family,
+            rr_capable: false,
             _instance_owner: None,
             _surface_owner: None,
             window: None,

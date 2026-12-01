@@ -26,6 +26,7 @@ pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [dependencies]
+atmosphere = { path = "crates/atmosphere", features = ["vulkan"], optional = true }
 laser_compute = { path = "crates/laser_compute", optional = true }
 circular_bloom = { path = "crates/circular_bloom", optional = true }
 fft_bloom = { path = "crates/fft_bloom", features = ["vulkan"], optional = true }
@@ -43,11 +44,14 @@ sampling = { path = "crates/sampling" }
 laser_window = { path = "crates/laser_window", optional = true }
 laser_wgpu = { path = "crates/laser_wgpu", optional = true }
 laser_vulkan = { path = "crates/laser_vulkan", optional = true }
+streamline = { path = "crates/streamline", features = ["dlss-rr"], optional = true }
 laser_capture = { path = "crates/laser_capture", optional = true }
 
 shader_build = { path = "crates/shader_build", optional = true }
 
 [features]
+streamline = ["dep:streamline", "laser_vulkan?/streamline"]
+atmosphere = ["dep:atmosphere", "dep:laser_compute"]
 bloom = ["dep:laser_compute", "dep:circular_bloom", "dep:fft_bloom"]
 shader-build = ["dep:shader_build"]
 window = ["dep:laser_window"]

@@ -3,6 +3,9 @@ name = "drt"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+thiserror.workspace = true
+
 [build-dependencies]
 color = { path = "../color" }
 glam = "0.30"

@@ -20,5 +20,12 @@ pub use laser_capture as capture;
 #[cfg(feature = "shader-build")]
 pub use shader_build;
 
+#[cfg(feature = "atmosphere")]
+pub use atmosphere;
+#[cfg(any(feature = "bloom", feature = "atmosphere"))]
+pub use laser_compute as compute;
 #[cfg(feature = "bloom")]
-pub use {circular_bloom, fft_bloom, laser_compute as compute};
+pub use {circular_bloom, fft_bloom};
+
+#[cfg(feature = "streamline")]
+pub use streamline;

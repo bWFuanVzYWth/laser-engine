@@ -638,18 +638,25 @@ impl RtScene {
     }
 }
 
+pub(crate) struct RayPass {
+    device: ash::Device,
+    raw: vk::Pipeline,
+    _sbt: Buffer,
+    pub raygen: vk::StridedDeviceAddressRegionKHR,
+    pub miss: vk::StridedDeviceAddressRegionKHR,
+    pub hit: vk::StridedDeviceAddressRegionKHR,
+}
+
 pub struct RtPipeline {
     device: ash::Device,
-    pub raw: vk::Pipeline,
+    pub(crate) main: RayPass,
+    pub(crate) following: Vec<RayPass>,
+    pub(crate) guides: Option<RayPass>,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
     pub set: vk::DescriptorSet,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
-    _sbt: Buffer,
-    pub raygen: vk::StridedDeviceAddressRegionKHR,
-    pub miss: vk::StridedDeviceAddressRegionKHR,
-    pub hit: vk::StridedDeviceAddressRegionKHR,
     hit_count: u32,
 }
 
@@ -666,10 +673,10 @@ impl RtPipeline {
         variants: &RayProgramVariants<'_>,
         any_hit: Option<&[u8]>,
         display_program: Option<crate::DisplayProgram<'_>>,
+        metered: bool,
     ) -> Result<Self> {
         let program = &variants.program;
-        let hit_constants = variants.hit_constants.clone();
-        let hit_count = hit_constants.len().max(1);
+        let hit_count = variants.hit_constants.len().max(1);
         if hit_count > 1 << 24 {
             return Err(Error::InvalidInput(
                 "hit record exceeds 24-bit instance offset",
@@ -690,8 +697,10 @@ impl RtPipeline {
                 vk::DescriptorType::SAMPLED_IMAGE,
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
+            let multipass = !variants.following.is_empty();
             let bindings: Vec<_> = types
                 .iter()
+                .chain(multipass.then_some(&vk::DescriptorType::STORAGE_BUFFER))
                 .enumerate()
                 .filter(|(binding, _)| use_display || *binding != 2)
                 .map(|(binding, &ty)| {
@@ -736,7 +745,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
-                    descriptor_count: 3,
+                    descriptor_count: 3 + u32::from(multipass),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
@@ -761,25 +770,174 @@ impl RtPipeline {
                     .descriptor_pool(*descriptor_pool)
                     .set_layouts(&layouts),
             )?[0];
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(crate::metering::PUSH_SIZE)];
             let layout = gpu.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(if metered { &push } else { &[] }),
                 None,
             )?;
 
             let layout = scopeguard::guard(layout, |v| device.destroy_pipeline_layout(v, None));
+            let main = RayPass::new(
+                gpu,
+                *layout,
+                variants,
+                any_hit,
+                program.raygen,
+                program.closest_hit,
+            )?;
+            let following = variants
+                .following
+                .iter()
+                .map(|raygen| {
+                    RayPass::new(gpu, *layout, variants, any_hit, raygen, program.closest_hit)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let guides = variants
+                .guides
+                .map(|(raygen, closest)| {
+                    RayPass::new(gpu, *layout, variants, any_hit, raygen, closest)
+                })
+                .transpose()?;
+            let display = if let Some(shader) = display_program {
+                crate::compute::create_pipeline(&device, *layout, shader.spirv, shader.entry)?
+            } else {
+                vk::Pipeline::null()
+            };
+            Ok(Self {
+                device: gpu.device.clone(),
+                main,
+                following,
+                guides,
+                display,
+                layout: scopeguard::ScopeGuard::into_inner(layout),
+                set,
+                descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
+                descriptor_pool: scopeguard::ScopeGuard::into_inner(descriptor_pool),
+                hit_count,
+            })
+        }
+    }
+
+    pub(crate) fn bind_lights(&self, buffer: vk::Buffer) {
+        let buffers = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .range(vk::WHOLE_SIZE)];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(9)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buffers)];
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+    }
+    /// 更新场景、帧图像和应用缓冲区的描述符绑定。
+    pub fn bind_resources(
+        &mut self,
+        scene: &RtScene,
+        params: &Buffer,
+        hdr: vk::ImageView,
+        display: Option<vk::ImageView>,
+    ) {
+        unsafe {
+            let acceleration_structures = [scene.tlas.raw];
+            let mut acceleration = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                .acceleration_structures(&acceleration_structures);
+            let images = [
+                [vk::DescriptorImageInfo::default()
+                    .image_view(hdr)
+                    .image_layout(vk::ImageLayout::GENERAL)],
+                [vk::DescriptorImageInfo::default()
+                    .image_view(display.unwrap_or_default())
+                    .image_layout(vk::ImageLayout::GENERAL)],
+            ];
+            let buffers = [scene.vertices.raw, scene.storage, params.raw].map(|buffer| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(buffer)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE)]
+            });
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push_next(&mut acceleration),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&images[0]),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffers[0]),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buffers[1]),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(5)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&buffers[2]),
+            ];
+            self.device.update_descriptor_sets(&writes, &[]);
+            if display.is_some() {
+                self.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(&images[1])],
+                    &[],
+                );
+            }
+        }
+    }
+}
+
+impl Drop for RtPipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.display, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_layout, None);
+        }
+    }
+}
+
+impl RayPass {
+    fn new(
+        gpu: &mut Gpu,
+        layout: vk::PipelineLayout,
+        variants: &RayProgramVariants<'_>,
+        any_hit: Option<&[u8]>,
+        raygen: &[u8],
+        closest_hit: &[u8],
+    ) -> Result<Self> {
+        let device = gpu.device.clone();
+        let program = &variants.program;
+        let hit_constants = variants.hit_constants.clone();
+        let hit_count = hit_constants.len().max(1) as u32;
+        unsafe {
             let mut shaders = vec![
-                (
-                    program.raygen,
-                    c"raygen_main",
-                    vk::ShaderStageFlags::RAYGEN_KHR,
-                ),
+                (raygen, c"raygen_main", vk::ShaderStageFlags::RAYGEN_KHR),
                 (program.miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
             ];
             if let Some(bytes) = any_hit {
                 shaders.push((bytes, c"any_hit_main", vk::ShaderStageFlags::ANY_HIT_KHR));
             }
             shaders.push((
-                program.closest_hit,
+                closest_hit,
                 c"closest_hit_main",
                 vk::ShaderStageFlags::CLOSEST_HIT_KHR,
             ));
@@ -905,7 +1063,7 @@ impl RtPipeline {
                 .stages(&stages)
                 .groups(&groups)
                 .max_pipeline_ray_recursion_depth(1)
-                .layout(*layout);
+                .layout(layout);
             let raw =
                 pipeline_build::create_ray_pipeline(&gpu.instance, &gpu.device, &gpu.rt, &info)?;
             drop(modules);
@@ -947,141 +1105,35 @@ impl RtPipeline {
                 stride,
                 size,
             };
-            let display = if let Some(shader) = display_program {
-                let code = ash::util::read_spv(&mut Cursor::new(shader.spirv))?;
-                let module = gpu.device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&code),
-                    None,
-                )?;
-                let module = scopeguard::guard(module, |m| device.destroy_shader_module(m, None));
-                let stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(*module)
-                    .name(shader.entry);
-                gpu.device
-                    .create_compute_pipelines(
-                        vk::PipelineCache::null(),
-                        &[vk::ComputePipelineCreateInfo::default()
-                            .stage(stage)
-                            .layout(*layout)],
-                        None,
-                    )
-                    .map_err(|(partial, err)| {
-                        for p in partial {
-                            device.destroy_pipeline(p, None);
-                        }
-                        err
-                    })?[0]
-            } else {
-                vk::Pipeline::null()
-            };
             Ok(Self {
-                device: gpu.device.clone(),
                 raw: scopeguard::ScopeGuard::into_inner(raw),
-                display,
-                layout: scopeguard::ScopeGuard::into_inner(layout),
-                set,
-                descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
-                descriptor_pool: scopeguard::ScopeGuard::into_inner(descriptor_pool),
+                device,
                 _sbt: sbt,
                 raygen: region(0, stride),
                 miss: region(1, stride),
                 hit: region(2, hit_bytes),
-                hit_count,
             })
         }
     }
 
-    pub(crate) fn bind_lights(&self, buffer: vk::Buffer) {
-        let buffers = [vk::DescriptorBufferInfo::default()
-            .buffer(buffer)
-            .range(vk::WHOLE_SIZE)];
-        let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(9)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(&buffers)];
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-    }
-    /// 更新场景、帧图像和应用缓冲区的描述符绑定。
-    pub fn bind_resources(
-        &mut self,
-        scene: &RtScene,
-        params: &Buffer,
-        hdr: vk::ImageView,
-        display: Option<vk::ImageView>,
-    ) {
-        unsafe {
-            let acceleration_structures = [scene.tlas.raw];
-            let mut acceleration = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                .acceleration_structures(&acceleration_structures);
-            let images = [
-                [vk::DescriptorImageInfo::default()
-                    .image_view(hdr)
-                    .image_layout(vk::ImageLayout::GENERAL)],
-                [vk::DescriptorImageInfo::default()
-                    .image_view(display.unwrap_or_default())
-                    .image_layout(vk::ImageLayout::GENERAL)],
-            ];
-            let buffers = [scene.vertices.raw, scene.storage, params.raw].map(|buffer| {
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset(0)
-                    .range(vk::WHOLE_SIZE)]
-            });
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .descriptor_count(1)
-                    .push_next(&mut acceleration),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                    .image_info(&images[0]),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(3)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffers[0]),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(4)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffers[1]),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
-                    .dst_binding(5)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&buffers[2]),
-            ];
-            self.device.update_descriptor_sets(&writes, &[]);
-            if display.is_some() {
-                self.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(self.set)
-                        .dst_binding(2)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&images[1])],
-                    &[],
-                );
-            }
-        }
+    pub(crate) unsafe fn trace(&self, gpu: &Gpu, cmd: vk::CommandBuffer, extent: vk::Extent2D) {
+        gpu.device
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, self.raw);
+        gpu.rt.cmd_trace_rays(
+            cmd,
+            &self.raygen,
+            &self.miss,
+            &self.hit,
+            &vk::StridedDeviceAddressRegionKHR::default(),
+            extent.width,
+            extent.height,
+            1,
+        );
     }
 }
 
-impl Drop for RtPipeline {
+impl Drop for RayPass {
     fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_pipeline(self.display, None);
-            self.device.destroy_pipeline(self.raw, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
-            self.device
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device
-                .destroy_descriptor_set_layout(self.descriptor_layout, None);
-        }
+        unsafe { self.device.destroy_pipeline(self.raw, None) }
     }
 }
