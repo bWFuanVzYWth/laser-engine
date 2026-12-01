@@ -1,0 +1,12 @@
+[package]
+name = "perlin_noise"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+sip_hash = { path = "../sip_hash" }
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"

@@ -5,3 +5,6 @@ pub const SHADER_DIR: &str = env!("OUT_DIR");
 
 mod cie1931;
 pub use cie1931::CIE_1931_2_DEG;
+
+#[cfg(feature = "spectrum")]
+pub mod spectrum;

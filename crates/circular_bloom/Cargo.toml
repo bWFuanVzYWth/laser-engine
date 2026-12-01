@@ -1,0 +1,13 @@
+[package]
+name = "circular_bloom"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+laser_compute = { path = "../laser_compute" }
+
+[build-dependencies]
+color = { path = "../color", features = ["spectrum"] }
+libm = "0.2"
+shader_build = { path = "../shader_build" }

@@ -19,3 +19,6 @@ pub use laser_capture as capture;
 
 #[cfg(feature = "shader-build")]
 pub use shader_build;
+
+#[cfg(feature = "bloom")]
+pub use {circular_bloom, fft_bloom, laser_compute as compute};

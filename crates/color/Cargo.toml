@@ -3,7 +3,11 @@ name = "color"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+spectrum = ["dep:thiserror"]
+
 [dependencies]
+thiserror = { workspace = true, optional = true }
 
 [build-dependencies]
 shader_build = { path = "../shader_build" }

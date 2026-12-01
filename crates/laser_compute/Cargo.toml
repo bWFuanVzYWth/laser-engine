@@ -1,0 +1,9 @@
+[package]
+name = "laser_compute"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = { workspace = true, features = ["spirv", "vulkan"] }
+pollster.workspace = true
+thiserror.workspace = true

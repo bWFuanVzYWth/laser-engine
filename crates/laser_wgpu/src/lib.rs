@@ -26,8 +26,29 @@ pub struct SurfaceContext {
 impl SurfaceContext {
     /// 为窗口选择适配器、请求设备并配置呈现表面。
     pub async fn new(window: Window) -> Result<Self> {
+        let limits = if cfg!(target_arch = "wasm32") {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        Self::with_device_options(
+            window,
+            wgpu::Backends::all(),
+            wgpu::Features::empty(),
+            limits,
+        )
+        .await
+    }
+
+    /// 为窗口请求指定后端、设备特性和上限。原生泛光使用 Vulkan 和计算模块声明的设备特性。
+    pub async fn with_device_options(
+        window: Window,
+        backends: wgpu::Backends,
+        required_features: wgpu::Features,
+        required_limits: wgpu::Limits,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let owned = WindowSurface::try_new(window, |w| instance.create_surface(w))
@@ -43,12 +64,8 @@ impl SurfaceContext {
             .await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                required_features: wgpu::Features::empty(),
-                required_limits: if cfg!(target_arch = "wasm32") {
-                    wgpu::Limits::downlevel_webgl2_defaults()
-                } else {
-                    wgpu::Limits::default()
-                },
+                required_features,
+                required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 label: None,
                 memory_hints: wgpu::MemoryHints::Performance,
