@@ -1010,7 +1010,9 @@ impl RayDispatch {
         first_record: u32,
         cull_back_faces: bool,
     ) -> Result<RayGeometry> {
-        self.prepare(|this| {
+        self.prepare_with(true, |this| {
+            // 先保留编号，BLAS 录制后仅剩不可失败的登记，可与已就绪区块共用命令缓冲。
+            let id = this.last_geometry.issue()?;
             let last = u32::try_from(groups.len())
                 .ok()
                 .and_then(|n| n.checked_sub(1))
@@ -1058,7 +1060,8 @@ impl RayDispatch {
                 cull_back_faces,
             )?;
             geom.hit_record = first_record;
-            this.store_geometry(geom)
+            this.geometries.insert(id, geom);
+            Ok(id)
         })
     }
 

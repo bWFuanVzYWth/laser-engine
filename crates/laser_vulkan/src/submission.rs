@@ -20,7 +20,9 @@ pub(crate) struct Submission {
     commands: Vec<vk::CommandBuffer>,
 }
 
-const PAGE_BYTES: usize = 4 << 20;
+const PAGE_BYTES: u64 = 4 << 20;
+// 每个 fence 所属的页池只保留有限的高水位，超大的一次性上传随该提交释放。
+const RETAINED_BYTES: u64 = 64 << 20;
 
 struct UploadPage {
     buffer: Buffer,
@@ -100,11 +102,15 @@ impl Submission {
         self.failed = false;
         self.commands.clear();
         self.resources.clear();
-        self.pages.truncate(1);
-        self.pages.retain(|p| p.buffer.size <= PAGE_BYTES as u64);
-        for page in &mut self.pages {
+        let mut budget = RETAINED_BYTES;
+        self.pages.retain_mut(|page| {
+            if page.buffer.size > budget {
+                return false;
+            }
+            budget -= page.buffer.size;
             page.used = 0;
-        }
+            true
+        });
         self.page = 0;
         self.uploads.clear();
     }
@@ -245,7 +251,7 @@ impl Gpu {
         }
         let scratch = Buffer::new(
             self,
-            size,
+            size.next_multiple_of(1 << 20),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             false,
         )?;
@@ -283,24 +289,50 @@ impl Gpu {
         if self.pending.failed {
             return Err(Error::InvalidInput("failed frame preparation"));
         }
+        let bytes_needed = bytes.len() as u64;
         loop {
-            if self.pending.page == self.pending.pages.len() {
-                let size = (bytes.len() as u64 + alignment - 1).max(PAGE_BYTES as u64);
-                let mut usage = vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                    | vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
-                if self.micromap_limits.is_some() {
-                    usage |= vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
+            let cursor = self.pending.page;
+            // 已写入的前缀属于当前命令。只调整空闲后缀，失败时仍可按 checkpoint 回卷。
+            if self
+                .pending
+                .pages
+                .get(cursor)
+                .is_none_or(|page| page.used == 0)
+            {
+                let size = (bytes_needed + alignment - 1)
+                    .next_multiple_of(PAGE_BYTES)
+                    .max(PAGE_BYTES);
+                let free = self.pending.pages[cursor..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        (p.address.next_multiple_of(alignment) - p.address) + bytes_needed
+                            <= p.buffer.size
+                    })
+                    .min_by_key(|(_, p)| p.buffer.size)
+                    .map(|(i, _)| i + cursor);
+                if let Some(free) = free {
+                    self.pending.pages.swap(cursor, free);
+                } else {
+                    let mut usage = vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+                    if self.micromap_limits.is_some() {
+                        usage |= vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
+                    }
+                    let buffer = Buffer::new(self, size, usage, true)?;
+                    let mapped = buffer.map_upload()?;
+                    self.pending.pages.insert(
+                        cursor,
+                        UploadPage {
+                            address: buffer.address(),
+                            buffer,
+                            used: 0,
+                            mapped,
+                        },
+                    );
                 }
-                let buffer = Buffer::new(self, size, usage, true)?;
-                let mapped = buffer.map_upload()?;
-                self.pending.pages.push(UploadPage {
-                    address: buffer.address(),
-                    buffer,
-                    used: 0,
-                    mapped,
-                });
             }
             let page = &mut self.pending.pages[self.pending.page];
             let address = (page.address + page.used as u64).next_multiple_of(alignment);

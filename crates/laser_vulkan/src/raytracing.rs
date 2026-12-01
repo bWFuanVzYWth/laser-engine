@@ -328,11 +328,12 @@ impl RtScene {
         }
         let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        let largest_group = groups.iter().map(|g| g.0).max().unwrap();
         if indices
             .as_ref()
-            .is_none_or(|buffer| buffer.size < u64::from(count) * 24)
+            .is_none_or(|buffer| buffer.size < u64::from(largest_group) * 24)
         {
-            let capacity = count.next_power_of_two().min(u32::MAX / 4);
+            let capacity = largest_group.next_power_of_two().min(u32::MAX / 4);
             let words: Vec<_> = (0..capacity)
                 .flat_map(|i| [0, 1, 2, 0, 2, 3].map(|v| 4 * i + v))
                 .collect();
@@ -341,6 +342,7 @@ impl RtScene {
                 gpu.retire(old);
             }
         }
+        let index_address = indices.as_ref().unwrap().address();
         let vertices = gpu.input(bytemuck::cast_slice(quads), 16)?;
         let mut opacity: Vec<_> = groups
             .iter()
@@ -365,7 +367,7 @@ impl RtScene {
                 })
                 .index_type(vk::IndexType::UINT32)
                 .index_data(vk::DeviceOrHostAddressConstKHR {
-                    device_address: indices.as_ref().unwrap().address(),
+                    device_address: index_address,
                 });
             if let Some(info) = map {
                 triangles = triangles.push_next(info);
