@@ -123,6 +123,28 @@ impl<R> State<R> {
         Ok(())
     }
 
+    /// 刷新结果与可见版本相同，保留资源并结束请求。若期间再次失效，返回 false，
+    /// 保留下次刷新的标记。初建或过期的票据不能确认一个可见版本。
+    pub fn complete_unchanged(&mut self, ticket: Ticket) -> Result<bool, StateError> {
+        let node = self
+            .node_mut(ticket.handle)
+            .map_err(|_| StateError::StaleTicket)?;
+        if !matches!(node.phase, ResourcePhase::Refreshing { ticket: active, .. } if active == ticket)
+        {
+            return Err(StateError::StaleTicket);
+        }
+        let ResourcePhase::Refreshing { current, .. } =
+            std::mem::replace(&mut node.phase, ResourcePhase::Empty)
+        else {
+            unreachable!()
+        };
+        node.phase = ResourcePhase::Visible(current);
+        let clean = !node.invalidated;
+        self.pending_requests -= 1;
+        self.wake(ticket.handle);
+        Ok(clean)
+    }
+
     /// 失败后保留旧可见资源；没有旧资源时恢复为空，后续规划可重试。
     pub fn fail(&mut self, ticket: Ticket) -> Result<(), StateError> {
         self.fail_request(ticket, false)

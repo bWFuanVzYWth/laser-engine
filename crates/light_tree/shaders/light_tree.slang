@@ -85,7 +85,7 @@ uint split(float2 distance2, float2 power, uint2 leaves, uint count) {
         let score = power * (distance2.yx / scale);
         probability = score.x + score.y > 0 ? score.x / (score.x + score.y) : 0;
     }
-    precise let scaled = float(count) * clamp(probability, 1e-6, 1. - 1e-6);
+    let scaled = float(count) * clamp(probability, 1e-6, 1. - 1e-6);
     return clamp(uint(round(scaled)), leaves.x, count - leaves.y);
 }
 struct Interval {

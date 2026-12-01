@@ -53,7 +53,7 @@ pub(crate) struct Prefix {
     pub count: u32,
 }
 pub(crate) struct InstanceBuffers {
-    source: Buffer,
+    source: crate::submission::Input,
 
     table: u64,
     pub instances: Buffer,
@@ -75,16 +75,15 @@ impl Expansion {
     }
     pub(crate) fn prepare(
         &self,
-        gpu: &Gpu,
+        gpu: &mut Gpu,
         table: u64,
         transforms: InstanceTransforms,
         base: u32,
     ) -> Result<InstanceBuffers> {
         let usage =
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER;
-        let stream = |bytes: &[u8]| {
-            Buffer::host_input(gpu, if bytes.is_empty() { &[0; 4] } else { bytes }, usage)
-        };
+        let mut stream =
+            |bytes: &[u8]| gpu.input(if bytes.is_empty() { &[0; 4] } else { bytes }, 16);
         let ranges: [&[u8]; 3] = [
             bytemuck::cast_slice(transforms.translations),
             bytemuck::cast_slice(transforms.similarities),

@@ -26,7 +26,12 @@ struct Film {
 }
 
 impl Film {
-    fn new(gpu: &Gpu, extent: vk::Extent2D, format: vk::Format, use_display: bool) -> Result<Self> {
+    fn new(
+        gpu: &mut Gpu,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        use_display: bool,
+    ) -> Result<Self> {
         let color = Image::new(
             gpu,
             extent,
@@ -43,7 +48,7 @@ impl Film {
                 )
             })
             .transpose()?;
-        gpu.immediate(|cmd| unsafe {
+        gpu.record(|gpu, cmd| unsafe {
             for image in std::iter::once(color.raw).chain(display.as_ref().map(|d| d.raw)) {
                 image_barrier(
                     gpu,
@@ -188,7 +193,7 @@ impl Drop for Swapchain {
 }
 
 fn create_render_targets(
-    gpu: &Gpu,
+    gpu: &mut Gpu,
     size: PhysicalSize<u32>,
     windowed: bool,
     format: vk::Format,
@@ -232,6 +237,48 @@ pub struct TemplateBuilder<'a> {
     geometry: Vec<crate::raytracing::QuadTemplate>,
     skins: Vec<Buffer>,
 }
+trait Prepare: Sized {
+    fn dispatch(&mut self) -> &mut RayDispatch;
+
+    fn prepare<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.prepare_with(false, work)
+    }
+
+    /// 只有最后一步录制一次 GPU 工作的操作可以直接追加到同一命令缓冲。
+    fn prepare_with<T>(
+        &mut self,
+        append: bool,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(checkpoint) = self.dispatch().gpu.checkpoint(append)? else {
+            return work(self);
+        };
+        let mut guard = scopeguard::guard((self, checkpoint), |(owner, checkpoint)| {
+            let dispatch = owner.dispatch();
+            dispatch.gpu.end_preparation(checkpoint, false);
+            // 索引前缀可能刚扩容，其初始化上传也已撤回。旧命令引用的缓冲仍由本帧持有。
+            if let Some(indices) = dispatch.quad_indices.take() {
+                dispatch.gpu.retire(indices);
+            }
+        });
+        let result = work(guard.0);
+        if result.is_ok() {
+            let (owner, checkpoint) = scopeguard::ScopeGuard::into_inner(guard);
+            owner.dispatch().gpu.end_preparation(checkpoint, true);
+        }
+        result
+    }
+}
+impl Prepare for TemplateBuilder<'_> {
+    fn dispatch(&mut self) -> &mut RayDispatch {
+        self.dispatch
+    }
+}
+impl Prepare for RayDispatch {
+    fn dispatch(&mut self) -> &mut RayDispatch {
+        self
+    }
+}
 impl TemplateBuilder<'_> {
     /// 指定模板实例的 SBT 命中记录，须在 install 之前完成。新模板默认使用记录 0。
     pub fn set_hit_record(&mut self, slot: u32, record: u32) -> Result<()> {
@@ -245,12 +292,17 @@ impl TemplateBuilder<'_> {
 
     /// 构建模板的局部面光源树，安装时发布。重复调用替换该槽尚未发布的灯。
     pub fn set_lights(&mut self, slot: u32, quads: &[crate::LightQuad]) -> Result<()> {
-        let g = self
-            .geometry
-            .get_mut(slot as usize)
-            .ok_or(Error::InvalidInput("unknown light template"))?;
-        g.lights = self.dispatch.build_local_lights(quads, g.quad_count)?;
-        Ok(())
+        self.prepare_with(true, |this| {
+            let g = this
+                .geometry
+                .get_mut(slot as usize)
+                .ok_or(Error::InvalidInput("unknown light template"))?;
+            let tree = this.dispatch.build_local_lights(quads, g.quad_count)?;
+            if let Some(old) = std::mem::replace(&mut g.lights, tree) {
+                this.dispatch.gpu.retire(old);
+            }
+            Ok(())
+        })
     }
     /// 下一个模板的槽号，与安装后的地址表顺序一致。
     pub fn next_slot(&self) -> Result<u32> {
@@ -259,7 +311,7 @@ impl TemplateBuilder<'_> {
             .try_into()
             .map_err(|_| Error::InvalidInput("too many templates"))
     }
-    /// 同步构建部件 BLAS，返回本代固定槽号。
+    /// 录制部件 BLAS 构建，返回本代固定槽号。
     pub fn build_template(
         &mut self,
         positions: &[[[f32; 3]; 4]],
@@ -286,7 +338,7 @@ impl TemplateBuilder<'_> {
         cull_back_faces: bool,
     ) -> Result<u32> {
         let binding = crate::micromap::Binding::new(
-            &self.dispatch.gpu,
+            &mut self.dispatch.gpu,
             self.dispatch.opacity_maps.as_ref(),
             indices,
             positions.len(),
@@ -300,43 +352,82 @@ impl TemplateBuilder<'_> {
         binding: Option<&crate::micromap::Binding>,
         cull_back_faces: bool,
     ) -> Result<u32> {
-        let slot = self.next_slot()?;
-        self.geometry.push(RtScene::indexed_quads(
-            &self.dispatch.gpu,
-            positions,
-            &mut self.dispatch.quad_indices,
-            self.dispatch.opaque && binding.is_none(),
-            attributes,
-            binding,
-            cull_back_faces,
-        )?);
-        Ok(slot)
+        self.prepare_with(true, |this| {
+            let slot = this.next_slot()?;
+            this.geometry.push(RtScene::indexed_quads(
+                &mut this.dispatch.gpu,
+                positions,
+                &mut this.dispatch.quad_indices,
+                this.dispatch.opaque && binding.is_none(),
+                attributes,
+                binding,
+                cull_back_faces,
+            )?);
+            Ok(slot)
+        })
     }
     /// 上传代内只读数据；返回的设备地址有效至模板换代或会话关闭。
     pub fn upload_shader_data(&mut self, bytes: &[u8]) -> Result<u64> {
-        if bytes.is_empty() {
-            return Err(Error::InvalidInput("empty shader data"));
-        }
-        let data = Buffer::upload(
-            &self.dispatch.gpu,
-            bytes,
-            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
-        )?;
-        let address = data.address();
-        self.skins.push(data);
-        Ok(address)
+        self.prepare_with(true, |this| {
+            if bytes.is_empty() {
+                return Err(Error::InvalidInput("empty shader data"));
+            }
+            let data = Buffer::upload(
+                &mut this.dispatch.gpu,
+                bytes,
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            let address = data.address();
+            this.skins.push(data);
+            Ok(address)
+        })
     }
     /// 在途工作结束且旧 TLAS 已撤下后替换目录。失败时保留旧代。
     pub fn install(self) -> Result<()> {
-        let next =
-            crate::raytracing::TemplateCatalog::new(&self.dispatch.gpu, self.geometry, self.skins)?;
-        self.dispatch.replace_dynamic(Default::default(), &[])?;
-        self.dispatch.templates = Some(next);
-        self.dispatch.prune_retired_maps();
-        Ok(())
+        self.install_catalog(true)
+    }
+
+    /// 安装目录时保留当前静态场景。仅当场景仍引用旧模板时撤回动态实例。
+    pub fn install_preserving_static(self) -> Result<()> {
+        let withdraw = self.dispatch.scene_uses_templates;
+        self.install_catalog(withdraw)
+    }
+
+    fn install_catalog(mut self, withdraw: bool) -> Result<()> {
+        self.prepare(|this| {
+            let table = crate::raytracing::TemplateCatalog::prepare_table(
+                &mut this.dispatch.gpu,
+                &this.geometry,
+            )?;
+            if withdraw {
+                this.dispatch.replace_dynamic(Default::default(), &[])?;
+            }
+            let next = crate::raytracing::TemplateCatalog::new(
+                table,
+                std::mem::take(&mut this.geometry),
+                std::mem::take(&mut this.skins),
+            );
+            if let Some(old) = this.dispatch.templates.replace(next) {
+                this.dispatch.gpu.retire(old);
+            }
+            this.dispatch.prune_retired_maps();
+            Ok(())
+        })
+    }
+}
+impl Drop for TemplateBuilder<'_> {
+    fn drop(&mut self) {
+        if !self.geometry.is_empty() || !self.skins.is_empty() {
+            self.dispatch.gpu.retire((
+                std::mem::take(&mut self.geometry),
+                std::mem::take(&mut self.skins),
+            ));
+        }
     }
 }
 /// 管理光追与可选的图像转换、呈现和回读所需的 Vulkan 资源。
+/// 上传和构建先录入本帧，返回的几何编号可立即用于后续准备工作。
+/// 绘制时一次提交上传、构建及光追；显式跳帧或回读也会提交已准备的工作。
 /// 应用一次只持有一个活动会话，须先释放旧会话及其几何编号再创建新会话。
 pub struct RayDispatch {
     light_builder: Option<crate::lights::Builder>,
@@ -347,14 +438,18 @@ pub struct RayDispatch {
     expansion: Option<crate::instances::Expansion>,
 
     scene: RtScene,
+    scene_uses_templates: bool,
     // 场景先析构，随后才释放被 TLAS 引用的模板。
     templates: Option<crate::raytracing::TemplateCatalog>,
     pipeline: RtPipeline,
     params: Buffer,
-    params_staging: Option<Buffer>,
     film: Film,
     atlas: Option<Image>,
+    shader_resources: Option<Buffer>,
     swapchain: Option<Swapchain>,
+    bindings_dirty: bool,
+    in_flight: bool,
+    previous: crate::submission::Submission,
     command: vk::CommandBuffer,
     fence: vk::Fence,
     acquired: vk::Semaphore,
@@ -546,7 +641,7 @@ impl RayDispatch {
     }
 
     fn with_gpu(
-        gpu: Gpu,
+        mut gpu: Gpu,
         size: PhysicalSize<u32>,
         scene_data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
@@ -587,31 +682,22 @@ impl RayDispatch {
                 return Err(Error::ImageFormat(format));
             }
         }
-        let scene = RtScene::new(&gpu, scene_data, instances, any_hit.is_none())?;
+        let scene = RtScene::new(&mut gpu, scene_data, instances, any_hit.is_none())?;
 
         let params = Buffer::resident(
             &gpu,
             uniform_bytes as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
-        let params_staging = (!params.mapped_write)
-            .then(|| Buffer::new(&gpu, params.size, vk::BufferUsageFlags::TRANSFER_SRC, true))
-            .transpose()?;
+        let windowed = gpu.window.is_some();
         let (film, swapchain) =
-            create_render_targets(&gpu, size, gpu.window.is_some(), format, use_display)?;
-        let mut pipeline = RtPipeline::new(&gpu, &program, any_hit, display_program)?;
-        pipeline.bind_resources(
-            &scene,
-            &params,
-            film.color.view,
-            film.display.as_ref().map(|d| d.view),
-        );
+            create_render_targets(&mut gpu, size, windowed, format, use_display)?;
+        let pipeline = RtPipeline::new(&mut gpu, &program, any_hit, display_program)?;
         let empty_lights = Buffer::upload(
-            &gpu,
+            &mut gpu,
             bytemuck::cast_slice(&[crate::lights::Header::default(); 2]),
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
-        pipeline.bind_lights(empty_lights.raw);
         let mut renderer = Self {
             light_builder: None,
             static_lights: None,
@@ -628,12 +714,16 @@ impl RayDispatch {
             geometries: Default::default(),
             gpu,
             scene,
+            scene_uses_templates: false,
             pipeline,
             params,
-            params_staging,
             film,
             atlas: None,
+            shader_resources: None,
             swapchain,
+            previous: Default::default(),
+            bindings_dirty: true,
+            in_flight: false,
             command: vk::CommandBuffer::null(),
             fence: vk::Fence::null(),
             acquired: vk::Semaphore::null(),
@@ -663,13 +753,16 @@ impl RayDispatch {
         data: TriangleScene<'_>,
         instances: &[crate::TriangleInstance],
     ) -> Result<()> {
-        self.wait_for_frame()?;
-        let scene = RtScene::new(&self.gpu, data, instances, self.opaque)?;
-        self.install_static_lights(None);
-        self.bind_scene(scene);
-        self.prefix = None;
-        self.prefix_ids.clear();
-        Ok(())
+        self.prepare(|this| {
+            let scene = RtScene::new(&mut this.gpu, data, instances, this.opaque)?;
+            this.install_static_lights(None);
+            this.bind_scene(scene, false);
+            if let Some(old) = this.prefix.take() {
+                this.gpu.retire(old);
+            }
+            this.prefix_ids.clear();
+            Ok(())
+        })
     }
 
     fn build_local_lights(
@@ -686,40 +779,68 @@ impl RayDispatch {
         if self.light_builder.is_none() {
             self.light_builder = Some(crate::lights::Builder::new(&self.gpu)?);
         }
-        self.light_builder.as_ref().unwrap().local(&self.gpu, quads)
+        self.light_builder
+            .as_ref()
+            .unwrap()
+            .local(&mut self.gpu, quads)
     }
 
-    /// 同步构建几何的局部灯树。允许反复更新未发布的几何；失败时旧树仍有效。
+    /// 录制几何的局部灯树构建。允许反复更新未发布的几何；失败时旧树仍有效。
     pub fn set_geometry_lights(
         &mut self,
         id: RayGeometry,
         quads: &[crate::LightQuad],
     ) -> Result<()> {
-        if self.prefix_ids.contains(&id) || self.scene.geometry_ids.contains(&id) {
-            return Err(Error::InvalidInput("light geometry is still published"));
-        }
-        let count = self
-            .geometries
-            .get(&id)
-            .ok_or(Error::InvalidInput("unknown light geometry"))?
-            .quad_count;
-        let tree = self.build_local_lights(quads, count)?;
-        self.geometries.get_mut(&id).unwrap().lights = tree;
-        Ok(())
+        self.prepare(|this| {
+            if this.prefix_ids.contains(&id) || this.scene.geometry_ids.contains(&id) {
+                return Err(Error::InvalidInput("light geometry is still published"));
+            }
+            let count = this
+                .geometries
+                .get(&id)
+                .ok_or(Error::InvalidInput("unknown light geometry"))?
+                .quad_count;
+            let tree = this.build_local_lights(quads, count)?;
+            if let Some(old) =
+                std::mem::replace(&mut this.geometries.get_mut(&id).unwrap().lights, tree)
+            {
+                this.gpu.retire(old);
+            }
+            Ok(())
+        })
     }
 
     fn install_static_lights(&mut self, world: Option<crate::lights::World>) {
-        self.dynamic_lights = None;
-        self.static_lights = world;
-        self.bind_lights();
+        if let Some(old) = self.dynamic_lights.take() {
+            self.gpu.retire(old);
+        }
+        if let Some(old) = std::mem::replace(&mut self.static_lights, world) {
+            self.gpu.retire(old);
+        }
+        self.bindings_dirty = true;
     }
-    fn bind_lights(&mut self) {
-        let binding = self
-            .dynamic_lights
-            .as_ref()
-            .or(self.static_lights.as_ref())
-            .map_or(self.empty_lights.raw, |w| w.binding.raw);
-        self.pipeline.bind_lights(binding);
+    // 上一帧的描述符要保活到 fence。准备阶段只替换所有者，最终提交前才更新绑定。
+    fn update_bindings(&mut self, host: Option<HostImages>) {
+        if self.bindings_dirty {
+            self.pipeline.bind_resources(
+                &self.scene,
+                &self.params,
+                self.film.color.view,
+                self.film.display.as_ref().map(|d| d.view),
+            );
+            let binding = self
+                .dynamic_lights
+                .as_ref()
+                .or(self.static_lights.as_ref())
+                .map_or(self.empty_lights.raw, |w| w.binding.raw);
+            self.pipeline.bind_lights(binding);
+            self.bindings_dirty = false;
+        }
+        if let Some(images) = host {
+            self.bind_atlases(images.atlases);
+        } else if let Some(atlas) = &self.atlas {
+            self.bind_atlases([atlas.view; 3]);
+        }
     }
     /// 上传局部三角形构建 BLAS，并保存着色器通过设备地址读取的属性缓冲。
     pub fn build_geometry(
@@ -727,13 +848,19 @@ impl RayDispatch {
         triangles: &[[[f32; 4]; 3]],
         attributes: &[u8],
     ) -> Result<crate::RayGeometry> {
-        let geometry =
-            crate::raytracing::QuadTemplate::new(&self.gpu, triangles, attributes, self.opaque)?;
-        self.store_geometry(geometry)
+        self.prepare(|this| {
+            let geometry = crate::raytracing::QuadTemplate::new(
+                &mut this.gpu,
+                triangles,
+                attributes,
+                this.opaque,
+            )?;
+            this.store_geometry(geometry)
+        })
     }
 
     /// 四个局部 xyz 顶点定义一个 quad，设备共用 012、023 索引前缀。
-    /// 图元号右移一位得到本批 quad 槽；同步构建完成后即可回收输入顶点。
+    /// 图元号右移一位得到本批 quad 槽；输入顶点在调用返回后即可回收。
     pub fn build_quads(
         &mut self,
         positions: &[[[f32; 3]; 4]],
@@ -748,16 +875,18 @@ impl RayDispatch {
         attributes: &[u8],
         opaque: bool,
     ) -> Result<crate::RayGeometry> {
-        let geom = RtScene::indexed_quads(
-            &self.gpu,
-            positions,
-            &mut self.quad_indices,
-            opaque,
-            attributes,
-            None,
-            false,
-        )?;
-        self.store_geometry(geom)
+        self.prepare(|this| {
+            let geom = RtScene::indexed_quads(
+                &mut this.gpu,
+                positions,
+                &mut this.quad_indices,
+                opaque,
+                attributes,
+                None,
+                false,
+            )?;
+            this.store_geometry(geom)
+        })
     }
 
     /// 返回选中管线支持的二值、四值最大细分级别。
@@ -765,28 +894,34 @@ impl RayDispatch {
         self.gpu.micromap_limits
     }
 
-    /// 同步烘焙整代 OMM 目录供后续 BLAS 构建复用。空目录仅可引用四个 special index。
+    /// 录制整代 OMM 目录的烘焙命令供后续 BLAS 构建复用。空目录仅可引用四个 special index。
     /// 构建失败时旧目录仍有效。
     pub fn set_opacity_maps(&mut self, maps: &[crate::OpacityMap<'_>]) -> Result<()> {
-        let next = crate::micromap::Maps::build(&self.gpu, maps)?;
-        if let Some(old) = std::mem::replace(&mut self.opacity_maps, next)
-            && !old.discardable
-        {
-            self.retired_maps.push(old);
-        }
-        self.prune_retired_maps();
-        Ok(())
+        self.prepare(|this| {
+            let next = crate::micromap::Maps::build(&mut this.gpu, maps)?;
+            if let Some(old) = std::mem::replace(&mut this.opacity_maps, next) {
+                if old.discardable {
+                    this.gpu.retire(old);
+                } else {
+                    this.retired_maps.push(old);
+                }
+            }
+            this.prune_retired_maps();
+            Ok(())
+        })
     }
 
     // VK_FALSE 的 discardable 表示遍历仍可访问 micromap。资源代交接时按尚存 BLAS 保活。
     fn prune_retired_maps(&mut self) {
-        self.retired_maps.retain(|map| {
-            self.geometries.values().any(|g| g.micromap == map.raw)
+        for map in self.retired_maps.extract_if(.., |map| {
+            !(self.geometries.values().any(|g| g.micromap == map.raw)
                 || self
                     .templates
                     .as_ref()
-                    .is_some_and(|c| c.geometries.iter().any(|g| g.micromap == map.raw))
-        });
+                    .is_some_and(|c| c.geometries.iter().any(|g| g.micromap == map.raw)))
+        }) {
+            self.gpu.retire(map);
+        }
     }
 
     /// 对每个 quad 的 012、023 分别指定一个目录索引或 Vulkan 特殊覆盖值。
@@ -806,33 +941,97 @@ impl RayDispatch {
         indices: &[u32],
         cull_back_faces: bool,
     ) -> Result<RayGeometry> {
-        // 全部三角形均已知不透明时，直接以不透明几何构建并保留该实例的裁背方式。
-        let opaque = self.gpu.micromap_limits.is_some()
-            && !indices.is_empty()
-            && positions.len().checked_mul(2) == Some(indices.len())
-            && indices
+        self.prepare(|this| {
+            // 全部三角形均已知不透明时，直接以不透明几何构建并保留该实例的裁背方式。
+            let opaque = this.gpu.micromap_limits.is_some()
+                && !indices.is_empty()
+                && positions.len().checked_mul(2) == Some(indices.len())
+                && indices.iter().all(|&i| {
+                    i == vk::OpacityMicromapSpecialIndexEXT::FULLY_OPAQUE.as_raw() as u32
+                });
+            let binding = if opaque {
+                None
+            } else {
+                Some(crate::micromap::Binding::new(
+                    &mut this.gpu,
+                    this.opacity_maps.as_ref(),
+                    indices,
+                    positions.len(),
+                )?)
+            };
+            let geometry = RtScene::indexed_quads(
+                &mut this.gpu,
+                positions,
+                &mut this.quad_indices,
+                opaque,
+                attributes,
+                binding.as_ref(),
+                cull_back_faces,
+            )?;
+            this.store_geometry(geometry)
+        })
+    }
+
+    /// 把连续材质段建在同一 BLAS。射线须使用 SBT geometry stride 1，调用方的属性布局
+    /// 须支持 GeometryIndex。非空微映射索引每个 quad 两个，所有段共用当前资源代。
+    pub fn build_quad_groups(
+        &mut self,
+        positions: &[[[f32; 3]; 4]],
+        attributes: &[u8],
+        groups: &[crate::QuadGroup<'_>],
+        first_record: u32,
+        cull_back_faces: bool,
+    ) -> Result<RayGeometry> {
+        self.prepare(|this| {
+            let last = u32::try_from(groups.len())
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| n.checked_add(first_record))
+                .ok_or(Error::InvalidInput("invalid SBT span"))?;
+            this.pipeline.check_hit_record(last)?;
+            let mut bindings = Vec::with_capacity(groups.len());
+            for g in groups {
+                let mapped = !g.opacity_indices.is_empty();
+                if mapped
+                    && (this.gpu.micromap_limits.is_none()
+                        || g.opacity_indices.len() as u64 != 2 * u64::from(g.count))
+                {
+                    return Err(Error::InvalidInput("invalid grouped opacity indices"));
+                }
+                let opaque = if mapped {
+                    g.opacity_indices.iter().all(|&n| {
+                        n == vk::OpacityMicromapSpecialIndexEXT::FULLY_OPAQUE.as_raw() as u32
+                    })
+                } else {
+                    g.opaque
+                };
+                let binding = if mapped && !opaque {
+                    Some(crate::micromap::Binding::new(
+                        &mut this.gpu,
+                        this.opacity_maps.as_ref(),
+                        g.opacity_indices,
+                        g.count as usize,
+                    )?)
+                } else {
+                    None
+                };
+                bindings.push((g.count, opaque, binding));
+            }
+            let ranges: Vec<_> = bindings
                 .iter()
-                .all(|&i| i == vk::OpacityMicromapSpecialIndexEXT::FULLY_OPAQUE.as_raw() as u32);
-        let binding = if opaque {
-            None
-        } else {
-            Some(crate::micromap::Binding::new(
-                &self.gpu,
-                self.opacity_maps.as_ref(),
-                indices,
-                positions.len(),
-            )?)
-        };
-        let geometry = RtScene::indexed_quads(
-            &self.gpu,
-            positions,
-            &mut self.quad_indices,
-            opaque,
-            attributes,
-            binding.as_ref(),
-            cull_back_faces,
-        )?;
-        self.store_geometry(geometry)
+                .map(|(count, opaque, binding)| (*count, *opaque, binding.as_ref()))
+                .collect();
+            let mut geom = RtScene::indexed_quad_groups(
+                &mut this.gpu,
+                positions,
+                &mut this.quad_indices,
+                attributes,
+                &ranges,
+                cull_back_faces,
+            )?;
+            geom.hit_record = first_record;
+            this.store_geometry(geom)
+        })
     }
 
     fn store_geometry(&mut self, geometry: crate::raytracing::QuadTemplate) -> Result<RayGeometry> {
@@ -842,11 +1041,16 @@ impl RayDispatch {
     }
     /// 选择此几何在下次实例发布时使用的命中记录。已发布的 TLAS 及静态前缀保留原记录。
     pub fn set_geometry_hit_record(&mut self, id: RayGeometry, record: u32) -> Result<()> {
-        self.pipeline.check_hit_record(record)?;
-        self.geometries
+        let g = self
+            .geometries
             .get_mut(&id)
-            .ok_or(Error::InvalidInput("unknown geometry"))?
-            .hit_record = record;
+            .ok_or(Error::InvalidInput("unknown geometry"))?;
+        self.pipeline.check_hit_record(
+            record
+                .checked_add(g.record_count - 1)
+                .ok_or(Error::InvalidInput("invalid SBT span"))?,
+        )?;
+        g.hit_record = record;
         Ok(())
     }
     /// 释放已撤下的几何。本会话中已释放或仍由当前场景引用的标识返回错误。
@@ -854,9 +1058,11 @@ impl RayDispatch {
         if self.prefix_ids.contains(&id) || self.scene.geometry_ids.contains(&id) {
             return Err(Error::InvalidInput("geometry still published"));
         }
-        self.geometries
+        let retired = self
+            .geometries
             .remove(&id)
             .ok_or(Error::InvalidInput("unknown geometry"))?;
+        self.gpu.retire(retired);
         Ok(())
     }
     /// 为本会话创建实例展开计算管线。加载时可提前调用，之后所有实例发布复用该管线。
@@ -870,7 +1076,9 @@ impl RayDispatch {
     /// 撤下静态覆盖并释放本会话持有的所有区块几何，用于世界或配置重置。
     pub fn clear_geometry(&mut self) -> Result<()> {
         self.replace_instances(&[])?;
-        self.geometries.clear();
+        for (_, geometry) in self.geometries.drain() {
+            self.gpu.retire(geometry);
+        }
         self.prune_retired_maps();
         Ok(())
     }
@@ -880,47 +1088,79 @@ impl RayDispatch {
         templates: &[&crate::RayGeometry],
         placements: &[crate::Translation],
     ) -> Result<()> {
-        self.wait_for_frame()?;
-        self.prepare_instance_pipeline()?;
-        let expand = self.expansion.as_ref().unwrap();
-        let geometries = templates
-            .iter()
-            .map(|id| {
-                self.geometries
-                    .get(id)
-                    .ok_or(Error::InvalidInput("unknown geometry"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let prefix = RtScene::prepare_static(&self.gpu, expand, &geometries, placements)?;
-        let scene = RtScene::translated(
-            &self.gpu,
-            expand,
-            None,
-            Default::default(),
-            &[],
-            prefix.as_ref(),
-        )?;
-        let mut lights = Vec::new();
-        for (i, placement) in placements.iter().enumerate() {
-            if let Some(tree) = &geometries[placement.template as usize].lights {
-                lights.push(crate::lights::Placement::translated(
-                    tree,
-                    i,
-                    placement.offset,
-                    1.,
-                )?);
-            }
-        }
-        let world =
-            crate::lights::World::build(&self.gpu, self.light_builder.as_ref(), &lights, None)?;
-        self.install_static_lights(world);
-        self.bind_scene(scene);
-        self.prefix = prefix;
-        self.prefix_ids = templates.iter().map(|id| **id).collect();
-        Ok(())
+        self.replace_translations_and_dynamic(templates, placements, Default::default(), &[], &[])
     }
 
-    /// 显式构建新模板代。构建器借用会话，放弃构建会释放候选资源。
+    /// 原子替换静态前缀和本帧动态流，只构建最终 TLAS。失败时保留旧场景和两级灯树。
+    pub fn replace_translations_and_dynamic(
+        &mut self,
+        templates: &[&crate::RayGeometry],
+        placements: &[crate::Translation],
+        transforms: crate::InstanceTransforms,
+        instance_data: &[u8],
+        emission: &[f32],
+    ) -> Result<()> {
+        self.prepare(|this| {
+            this.prepare_instance_pipeline()?;
+            let expand = this.expansion.as_ref().unwrap();
+            let geometries = templates
+                .iter()
+                .map(|id| {
+                    this.geometries
+                        .get(id)
+                        .ok_or(Error::InvalidInput("unknown geometry"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let prefix = RtScene::prepare_static(&mut this.gpu, expand, &geometries, placements)?;
+            let scene = RtScene::translated(
+                &mut this.gpu,
+                expand,
+                this.templates.as_ref(),
+                transforms,
+                instance_data,
+                prefix.as_ref(),
+            )?;
+            let mut lights = Vec::new();
+            for (i, placement) in placements.iter().enumerate() {
+                if let Some(tree) = &geometries[placement.template as usize].lights {
+                    lights.push(crate::lights::Placement::translated(
+                        tree,
+                        i,
+                        placement.offset,
+                        1.,
+                    )?);
+                }
+            }
+            let world = crate::lights::World::build(
+                &mut this.gpu,
+                this.light_builder.as_ref(),
+                &lights,
+                None,
+            )?;
+            let dynamic = crate::lights::dynamic(
+                this.templates.as_ref(),
+                transforms,
+                emission,
+                placements.len(),
+            )?;
+            let dynamic_world = crate::lights::World::build(
+                &mut this.gpu,
+                this.light_builder.as_ref(),
+                &dynamic,
+                world.as_ref(),
+            )?;
+            this.install_static_lights(world);
+            this.dynamic_lights = dynamic_world;
+            this.bind_scene(scene, transforms.len() != 0);
+            if let Some(old) = std::mem::replace(&mut this.prefix, prefix) {
+                this.gpu.retire(old);
+            }
+            this.prefix_ids = templates.iter().map(|id| **id).collect();
+            Ok(())
+        })
+    }
+
+    /// 显式构建新模板代。构建器借用会话，放弃构建的候选资源在帧完成后释放。
     pub fn begin_templates(&mut self) -> TemplateBuilder<'_> {
         TemplateBuilder {
             dispatch: self,
@@ -945,27 +1185,32 @@ impl RayDispatch {
         instance_data: &[u8],
         emission: &[f32],
     ) -> Result<()> {
-        self.wait_for_frame()?;
-        self.prepare_instance_pipeline()?;
-        let scene = RtScene::translated(
-            &self.gpu,
-            self.expansion.as_ref().unwrap(),
-            self.templates.as_ref(),
-            transforms,
-            instance_data,
-            self.prefix.as_ref(),
-        )?;
-        let base = self.prefix.as_ref().map_or(0, |p| p.count as usize);
-        let dynamic = crate::lights::dynamic(self.templates.as_ref(), transforms, emission, base)?;
-        self.dynamic_lights = crate::lights::World::build(
-            &self.gpu,
-            self.light_builder.as_ref(),
-            &dynamic,
-            self.static_lights.as_ref(),
-        )?;
-        self.bind_lights();
-        self.bind_scene(scene);
-        Ok(())
+        self.prepare(|this| {
+            this.prepare_instance_pipeline()?;
+            let scene = RtScene::translated(
+                &mut this.gpu,
+                this.expansion.as_ref().unwrap(),
+                this.templates.as_ref(),
+                transforms,
+                instance_data,
+                this.prefix.as_ref(),
+            )?;
+            let base = this.prefix.as_ref().map_or(0, |p| p.count as usize);
+            let dynamic =
+                crate::lights::dynamic(this.templates.as_ref(), transforms, emission, base)?;
+            let next_lights = crate::lights::World::build(
+                &mut this.gpu,
+                this.light_builder.as_ref(),
+                &dynamic,
+                this.static_lights.as_ref(),
+            )?;
+            if let Some(old) = std::mem::replace(&mut this.dynamic_lights, next_lights) {
+                this.gpu.retire(old);
+            }
+            this.bindings_dirty = true;
+            this.bind_scene(scene, transforms.len() != 0);
+            Ok(())
+        })
     }
 
     /// 从当前会话的几何重建 TLAS。绑定 4 为按实例顺序排列的 64 位属性地址表。
@@ -973,43 +1218,50 @@ impl RayDispatch {
         &mut self,
         instances: &[(&crate::RayGeometry, [f32; 12])],
     ) -> Result<()> {
-        self.wait_for_frame()?;
-        let geometry = instances
-            .iter()
-            .map(|(id, t)| {
-                self.geometries
-                    .get(id)
-                    .map(|g| (g, *t))
-                    .ok_or(Error::InvalidInput("unknown geometry"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut scene = RtScene::from_geometry(&self.gpu, &geometry)?;
-        scene.geometry_ids = instances.iter().map(|(id, _)| **id).collect();
-        let mut lights = Vec::new();
-        for (i, (g, t)) in geometry.iter().enumerate() {
-            if let Some(tree) = &g.lights {
-                lights.push(crate::lights::Placement::new(tree, i, *t, 1.)?);
+        self.prepare(|this| {
+            let geometry = instances
+                .iter()
+                .map(|(id, t)| {
+                    this.geometries
+                        .get(id)
+                        .map(|g| (g, *t))
+                        .ok_or(Error::InvalidInput("unknown geometry"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut scene = RtScene::from_geometry(&mut this.gpu, &geometry)?;
+            scene.geometry_ids = instances.iter().map(|(id, _)| **id).collect();
+            let mut lights = Vec::new();
+            for (i, (g, t)) in geometry.iter().enumerate() {
+                if let Some(tree) = &g.lights {
+                    lights.push(crate::lights::Placement::new(tree, i, *t, 1.)?);
+                }
             }
-        }
-        let world =
-            crate::lights::World::build(&self.gpu, self.light_builder.as_ref(), &lights, None)?;
-        self.static_lights = None;
-        self.dynamic_lights = world;
-        self.bind_lights();
-        self.bind_scene(scene);
-        self.prefix = None;
-        self.prefix_ids.clear();
-        Ok(())
+            let world = crate::lights::World::build(
+                &mut this.gpu,
+                this.light_builder.as_ref(),
+                &lights,
+                None,
+            )?;
+            if let Some(old) = this.static_lights.take() {
+                this.gpu.retire(old);
+            }
+            if let Some(old) = std::mem::replace(&mut this.dynamic_lights, world) {
+                this.gpu.retire(old);
+            }
+            this.bindings_dirty = true;
+            this.bind_scene(scene, false);
+            if let Some(old) = this.prefix.take() {
+                this.gpu.retire(old);
+            }
+            this.prefix_ids.clear();
+            Ok(())
+        })
     }
 
-    fn bind_scene(&mut self, scene: RtScene) {
-        self.pipeline.bind_resources(
-            &scene,
-            &self.params,
-            self.film.color.view,
-            self.film.display.as_ref().map(|d| d.view),
-        );
-        self.scene = scene;
+    fn bind_scene(&mut self, scene: RtScene, uses_templates: bool) {
+        self.scene_uses_templates = uses_templates;
+        self.bindings_dirty = true;
+        self.gpu.retire(std::mem::replace(&mut self.scene, scene));
     }
 
     /// 返回渲染器是否因窗口尺寸为零而暂停绘制。
@@ -1017,8 +1269,30 @@ impl RayDispatch {
         self.minimized
     }
 
+    /// 发布一份代内只读的着色资源。返回设备地址，有效至下次成功替换或会话销毁。
+    pub fn replace_shader_resources(&mut self, bytes: &[u8]) -> Result<u64> {
+        self.prepare(|this| {
+            if bytes.is_empty() {
+                return Err(Error::InvalidInput("empty shader resources"));
+            }
+            let next = Buffer::upload(
+                &mut this.gpu,
+                bytes,
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            let address = next.address();
+            if let Some(old) = this.shader_resources.replace(next) {
+                this.gpu.retire(old);
+            }
+            Ok(address)
+        })
+    }
+
     /// 等待上一帧的 GPU 工作完成。
     pub fn wait_for_frame(&self) -> Result<()> {
+        if !self.in_flight {
+            return Ok(());
+        }
         unsafe {
             self.gpu
                 .device
@@ -1027,31 +1301,42 @@ impl RayDispatch {
         Ok(())
     }
 
+    fn complete_frame(&mut self) -> Result<()> {
+        if self.in_flight {
+            self.wait_for_frame()?;
+            self.in_flight = false;
+            self.previous.recycle(&self.gpu);
+        }
+        Ok(())
+    }
+
     /// 调整渲染目标尺寸，零尺寸时暂停绘制。
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<()> {
-        self.minimized = size.width == 0 || size.height == 0;
-        if self.minimized {
-            return Ok(());
-        }
-        unsafe {
-            self.gpu.device.device_wait_idle()?;
-        }
-        // 先移除旧 swapchain，避免在同一 surface 上留两个未 retired 的 swapchain。
-        self.swapchain = None;
-        (self.film, self.swapchain) = create_render_targets(
-            &self.gpu,
-            size,
-            self.gpu.window.is_some(),
-            self.film.format,
-            self.film.display.is_some(),
-        )?;
-        self.pipeline.bind_resources(
-            &self.scene,
-            &self.params,
-            self.film.color.view,
-            self.film.display.as_ref().map(|d| d.view),
-        );
-        Ok(())
+        self.prepare(|this| {
+            this.minimized = size.width == 0 || size.height == 0;
+            if this.minimized {
+                return Ok(());
+            }
+            if this.swapchain.is_some() {
+                unsafe {
+                    this.gpu.device.queue_wait_idle(this.gpu.queue)?;
+                }
+            }
+            // 先移除旧 swapchain，避免在同一 surface 上留两个未 retired 的 swapchain。
+            this.swapchain = None;
+            let windowed = this.gpu.window.is_some();
+            let (film, swap) = create_render_targets(
+                &mut this.gpu,
+                size,
+                windowed,
+                this.film.format,
+                this.film.display.is_some(),
+            )?;
+            this.gpu.retire(std::mem::replace(&mut this.film, film));
+            this.swapchain = swap;
+            this.bindings_dirty = true;
+            Ok(())
+        })
     }
 
     /// 使用本帧的 uniform 字节提交渲染，返回是否已绘制。
@@ -1135,93 +1420,99 @@ impl RayDispatch {
 
     /// 上传 RGBA8 图集，将同一视图绑定到 6、7、8。会话持有图像，替换前等待在途帧。
     pub fn set_shared_atlas(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
-        if width == 0
-            || height == 0
-            || (width as u64 * height as u64).checked_mul(4) != Some(pixels.len() as u64)
-        {
-            return Err(Error::InvalidInput("invalid RGBA8 atlas size"));
+        self.prepare(|this| {
+            if width == 0
+                || height == 0
+                || (width as u64 * height as u64).checked_mul(4) != Some(pixels.len() as u64)
+            {
+                return Err(Error::InvalidInput("invalid RGBA8 atlas size"));
+            }
+            let gpu = &mut this.gpu;
+            let extent = vk::Extent2D { width, height };
+            let image = Image::new(
+                gpu,
+                extent,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            let staging = gpu.input(pixels, 4)?;
+            gpu.record(|gpu, cmd| unsafe {
+                let transfer = (
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    image.raw,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    (
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::AccessFlags::empty(),
+                    ),
+                    transfer,
+                );
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(staging.offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                gpu.device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.raw,
+                    image.raw,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                image_barrier(
+                    gpu,
+                    cmd,
+                    image.raw,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    transfer,
+                    (
+                        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                        vk::AccessFlags::SHADER_READ,
+                    ),
+                );
+            })?;
+            if let Some(old) = this.atlas.replace(image) {
+                this.gpu.retire(old);
+            }
+            Ok(())
+        })
+    }
+
+    /// 本帧没有可绘制的相机或附件时，仅提交已经准备好的上传和构建。
+    pub fn skip_frame(&mut self) -> Result<FrameStatus> {
+        if self.gpu.pending.has_work() {
+            self.complete_frame()?;
+            self.gpu
+                .submit_commands(&mut self.previous, None, self.fence, None)?;
+            self.in_flight = true;
         }
-        self.wait_for_frame()?;
-        let gpu = &self.gpu;
-        let extent = vk::Extent2D { width, height };
-        let image = Image::new(
-            gpu,
-            extent,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        let staging = Buffer::host_input(gpu, pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        gpu.immediate(|cmd| unsafe {
-            let transfer = (
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::TRANSFER_WRITE,
-            );
-            image_barrier(
-                gpu,
-                cmd,
-                image.raw,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                (
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::AccessFlags::empty(),
-                ),
-                transfer,
-            );
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            gpu.device.cmd_copy_buffer_to_image(
-                cmd,
-                staging.raw,
-                image.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            image_barrier(
-                gpu,
-                cmd,
-                image.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::GENERAL,
-                transfer,
-                (
-                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-                    vk::AccessFlags::SHADER_READ,
-                ),
-            );
-        })?;
-        self.bind_atlases([image.view; 3]);
-        self.atlas = Some(image);
-        Ok(())
+        Ok(FrameStatus::Skipped)
     }
 
     fn submit_frame(&mut self, uniforms: &[u8], host: Option<HostImages>) -> Result<FrameStatus> {
         if self.minimized {
-            return Ok(FrameStatus::Skipped);
+            return self.skip_frame();
         }
+        self.complete_frame()?;
         unsafe {
-            self.gpu
-                .device
-                .wait_for_fences(&[self.fence], true, u64::MAX)?;
             if uniforms.len() as u64 != self.params.size {
                 return Err(Error::InvalidInput("uniform block size changed"));
             }
-            self.params_staging
-                .as_mut()
-                .unwrap_or(&mut self.params)
-                .write(uniforms)?;
-            if let Some(images) = host {
-                self.bind_atlases(images.atlases);
-            }
+            self.update_bindings(host);
             let mut recreate = false;
             let image_index = if let Some(swapchain) = &self.swapchain {
                 match self.gpu.swapchain_api.acquire_next_image(
@@ -1259,10 +1550,6 @@ impl RayDispatch {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-
-            if let Some(staging) = &self.params_staging {
-                self.params.copy_from_host(gpu, cmd, staging);
-            }
 
             if host.is_some() {
                 // 宿主可能刚上传动态图集，先让同队列的写入对光追采样可见。
@@ -1518,21 +1805,14 @@ impl RayDispatch {
                 );
             }
             gpu.device.end_command_buffer(cmd)?;
-            gpu.device.reset_fences(&[self.fence])?;
-            let commands = [cmd];
-            let waits = [self.acquired];
-            let stages = [vk::PipelineStageFlags::TRANSFER];
-            let finished = image_index.map(|(swapchain, index)| swapchain.finished[index]);
-            let mut submission = vk::SubmitInfo::default().command_buffers(&commands);
-            if image_index.is_some() {
-                submission = submission
-                    .wait_semaphores(&waits)
-                    .wait_dst_stage_mask(&stages)
-                    .signal_semaphores(finished.as_slice());
-            }
-            gpu.device
-                .queue_submit(gpu.queue, &[submission], self.fence)?;
-
+            self.gpu.stage(&self.params, uniforms)?;
+            self.gpu.submit_commands(
+                &mut self.previous,
+                Some(cmd),
+                self.fence,
+                image_index.map(|(swapchain, index)| (self.acquired, swapchain.finished[index])),
+            )?;
+            self.in_flight = true;
             if let Some((swapchain, index)) = image_index {
                 self.gpu
                     .window
@@ -1541,10 +1821,10 @@ impl RayDispatch {
                     .pre_present_notify();
                 let swaps = [swapchain.raw];
                 let indices = [index as u32];
-                match gpu.swapchain_api.queue_present(
-                    gpu.queue,
+                match self.gpu.swapchain_api.queue_present(
+                    self.gpu.queue,
                     &vk::PresentInfoKHR::default()
-                        .wait_semaphores(finished.as_slice())
+                        .wait_semaphores(&[swapchain.finished[index]])
                         .swapchains(&swaps)
                         .image_indices(&indices),
                 ) {
@@ -1624,18 +1904,37 @@ impl RayDispatch {
         );
     }
 
-    fn read_image(&self, image: &Image, bytes_per_pixel: u64) -> Result<Vec<u8>> {
+    fn read_image(&mut self, display: bool, bytes_per_pixel: u64) -> Result<Vec<u8>> {
+        self.complete_frame()?;
+        self.update_bindings(None);
         let gpu = &self.gpu;
-        unsafe {
-            gpu.device.wait_for_fences(&[self.fence], true, u64::MAX)?;
-        }
+        let image = if display {
+            self.film
+                .display
+                .as_ref()
+                .ok_or(Error::InvalidInput("display output was not requested"))?
+        } else {
+            &self.film.color
+        };
         let readback = Buffer::new(
             gpu,
             self.film.extent.width as u64 * self.film.extent.height as u64 * bytes_per_pixel,
             vk::BufferUsageFlags::TRANSFER_DST,
             true,
         )?;
-        gpu.immediate(|cmd| unsafe {
+        let cmd = self.command;
+        unsafe {
+            gpu.device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            gpu.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if display && self.swapchain.is_none() {
+                self.record_display(cmd, image);
+            }
+
             image_barrier(
                 gpu,
                 cmd,
@@ -1696,7 +1995,16 @@ impl RayDispatch {
                     vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
                 ),
             );
-        })?;
+            gpu.device.end_command_buffer(cmd)?;
+        }
+        self.gpu
+            .submit_commands(&mut self.previous, Some(cmd), self.fence, None)?;
+        self.in_flight = true;
+        // 读回缓冲在等待失败时也要保活，直到设备结束本次提交。
+        if let Err(e) = self.complete_frame() {
+            self.gpu.retire(readback);
+            return Err(e);
+        }
         readback.read()
     }
 
@@ -1713,24 +2021,12 @@ impl RayDispatch {
         if self.film.format != vk::Format::R32G32B32A32_SFLOAT {
             return Err(Error::InvalidInput("film is not HDR"));
         }
-        self.read_image(&self.film.color, 16)
+        self.read_image(false, 16)
     }
 
     /// 按 RGBA8 格式读回显示转换后的图像。
     pub fn read_display(&mut self) -> Result<Vec<u8>> {
-        if self.film.format == vk::Format::R8G8B8A8_UNORM {
-            return self.read_image(&self.film.color, 4);
-        }
-        let image = self
-            .film
-            .display
-            .as_ref()
-            .ok_or(Error::InvalidInput("display output was not requested"))?;
-        if self.swapchain.is_none() {
-            self.gpu
-                .immediate(|cmd| unsafe { self.record_display(cmd, image) })?;
-        }
-        self.read_image(image, 4)
+        self.read_image(self.film.format != vk::Format::R8G8B8A8_UNORM, 4)
     }
 }
 
@@ -1738,11 +2034,18 @@ impl Drop for RayDispatch {
     fn drop(&mut self) {
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
+            self.previous.recycle(&self.gpu);
+            {
+                let mut batch = std::mem::take(&mut self.gpu.pending);
+                batch.recycle(&self.gpu);
+            }
             self.gpu.device.destroy_fence(self.fence, None);
             self.gpu.device.destroy_semaphore(self.acquired, None);
-            self.gpu
-                .device
-                .free_command_buffers(self.gpu.pool, &[self.command]);
+            if self.command != vk::CommandBuffer::null() {
+                self.gpu
+                    .device
+                    .free_command_buffers(self.gpu.pool, &[self.command]);
+            }
         }
     }
 }

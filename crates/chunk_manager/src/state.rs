@@ -1691,6 +1691,37 @@ mod coverage_tests {
     }
 
     #[test]
+    fn unchanged_refresh_keeps_the_visible_resource_and_later_invalidations() {
+        let mut state = State::new(Config::new(1, 4).unwrap());
+        let handle = state.reserve_root(Chunk::new([0; 3], 0)).unwrap();
+        let first = state.request(handle).unwrap().ticket;
+        assert_eq!(
+            state.complete_unchanged(first),
+            Err(StateError::StaleTicket)
+        );
+        state.complete(first, 17).unwrap();
+        let patch = state.prepare_activate(handle).unwrap();
+        state.publish(patch.token, 0).unwrap();
+        state.presented();
+
+        let old = state.request_refresh(handle).unwrap().ticket;
+        state.invalidate(handle).unwrap();
+        assert_eq!(state.complete_unchanged(old), Ok(false));
+        assert_eq!(state.pending_requests(), 0);
+        let latest = state.request_refresh(handle).unwrap().ticket;
+        assert_eq!(state.complete_unchanged(old), Err(StateError::StaleTicket));
+        assert_eq!(state.pending_requests(), 1);
+        assert_eq!(state.complete_unchanged(latest), Ok(true));
+        assert_eq!(
+            state.complete_unchanged(latest),
+            Err(StateError::StaleTicket)
+        );
+        assert_eq!(state.pending_requests(), 0);
+        assert_eq!(state.resource(handle), Some(&17));
+        assert_eq!(state.take_retired(u64::MAX), None);
+    }
+
+    #[test]
     fn late_refresh_completion_after_an_edit_cannot_publish_the_stale_candidate() {
         let (mut state, parent, _) = family(16);
         let old = state.request_refresh(parent).unwrap();

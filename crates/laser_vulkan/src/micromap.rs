@@ -33,23 +33,12 @@ impl Drop for Maps {
 }
 
 /// 每份构建输入的首地址必须对齐到 256 字节，独立于设备给缓冲区的默认对齐。
-fn upload_input(gpu: &Gpu, bytes: &[u8]) -> Result<(Buffer, vk::DeviceOrHostAddressConstKHR)> {
-    let usage = vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT
-        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-    let mut buffer = Buffer::new(gpu, bytes.len() as u64 + 255, usage, true)?;
-    let base = buffer.address();
-    let aligned = align_up(base, 256);
-    buffer.write_at(aligned - base, bytes)?;
-    Ok((
-        buffer,
-        vk::DeviceOrHostAddressConstKHR {
-            device_address: aligned,
-        },
-    ))
+fn upload_input(gpu: &mut Gpu, bytes: &[u8]) -> Result<crate::submission::Input> {
+    gpu.input(bytes, 256)
 }
 
 impl Maps {
-    pub(crate) fn build(gpu: &Gpu, maps: &[OpacityMap<'_>]) -> Result<Option<Self>> {
+    pub(crate) fn build(gpu: &mut Gpu, maps: &[OpacityMap<'_>]) -> Result<Option<Self>> {
         let limits = gpu
             .micromap_limits
             .ok_or(Error::InvalidInput("OMM pipeline is disabled"))?;
@@ -97,16 +86,20 @@ impl Maps {
             directory.extend_from_slice(&map.level.to_ne_bytes());
             directory.extend_from_slice(&(format as u16).to_ne_bytes());
         }
-        let (_bytes, data) = upload_input(gpu, &bytes)?;
-        let (_directory, triangles) = upload_input(gpu, &directory)?;
+        let data = upload_input(gpu, &bytes)?;
+        let triangles = upload_input(gpu, &directory)?;
         let api = opacity_micromap::Device::new(&gpu.instance, &gpu.device);
         let mut build = vk::MicromapBuildInfoEXT::default()
             .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP)
             .flags(vk::BuildMicromapFlagsEXT::PREFER_FAST_TRACE)
             .mode(vk::BuildMicromapModeEXT::BUILD)
             .usage_counts(&usage)
-            .data(data)
-            .triangle_array(triangles)
+            .data(vk::DeviceOrHostAddressConstKHR {
+                device_address: data.address(),
+            })
+            .triangle_array(vk::DeviceOrHostAddressConstKHR {
+                device_address: triangles.address(),
+            })
             .triangle_array_stride(8);
         let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
         unsafe {
@@ -152,7 +145,7 @@ impl Maps {
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: align_up(scratch.address(), gpu.scratch_alignment),
             });
-        gpu.immediate(|cmd| unsafe {
+        gpu.record(|gpu, cmd| unsafe {
             (maps.api.fp().cmd_build_micromaps_ext)(cmd, 1, &build);
             // ALL_COMMANDS 包含 EXT 的 64 位 micromap build stage，兼容 Vulkan 1.2 提交接口。
             gpu.device.cmd_pipeline_barrier(
@@ -167,19 +160,20 @@ impl Maps {
                 &[],
             );
         })?;
+        gpu.retire(scratch);
         maps.usage = usage;
         Ok(Some(maps))
     }
 }
 
 pub(crate) struct Binding {
-    indices: Buffer,
+    indices: crate::submission::Input,
     usage: Vec<vk::MicromapUsageEXT>,
     pub(crate) map: vk::MicromapEXT,
 }
 impl Binding {
     pub(crate) fn new(
-        gpu: &Gpu,
+        gpu: &mut Gpu,
         maps: Option<&Maps>,
         indices: &[u32],
         quads: usize,
@@ -212,12 +206,7 @@ impl Binding {
         } else {
             maps.unwrap().raw
         };
-        let indices = Buffer::host_input(
-            gpu,
-            bytemuck::cast_slice(indices),
-            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-                | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-        )?;
+        let indices = gpu.input(bytemuck::cast_slice(indices), 4)?;
         Ok(Self {
             indices,
             usage,

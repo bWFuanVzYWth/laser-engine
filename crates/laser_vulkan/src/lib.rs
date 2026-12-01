@@ -10,6 +10,7 @@ mod error;
 mod gpu;
 mod instances;
 mod micromap;
+mod submission;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
 mod raytracing;
@@ -63,7 +64,7 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
-    pub(crate) specialize_any_hit: bool,
+    pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
 
@@ -77,7 +78,7 @@ impl<'a> RayProgram<'a> {
         const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
         RayProgramVariants {
             program: self,
-            specialize_any_hit: false,
+            any_hit_constants: 0,
             hit_constants: rows.as_flattened().chunks_exact(N),
         }
     }
@@ -85,8 +86,13 @@ impl<'a> RayProgram<'a> {
 
 impl RayProgramVariants<'_> {
     /// 将各 SBT 记录的同一组 SpecId 同时传给 any-hit。默认仅特化 closest-hit。
-    pub fn specialize_any_hit(mut self) -> Self {
-        self.specialize_any_hit = true;
+    pub fn specialize_any_hit(self) -> Self {
+        self.specialize_any_hit_prefix(usize::MAX)
+    }
+
+    /// any-hit 仅读取键的前 count 列。相同前缀的记录共享同一个阶段。
+    pub fn specialize_any_hit_prefix(mut self, count: usize) -> Self {
+        self.any_hit_constants = count;
         self
     }
 }
@@ -95,6 +101,14 @@ impl<'a> From<RayProgram<'a>> for RayProgramVariants<'a> {
     fn from(program: RayProgram<'a>) -> Self {
         program.with_hit_constants::<1>(&[])
     }
+}
+
+/// 分组 BLAS 的连续 quad 段。第 i 段用实例的 SBT 基址 + i，空段占位。
+#[derive(Clone, Copy, Default)]
+pub struct QuadGroup<'a> {
+    pub count: u32,
+    pub opaque: bool,
+    pub opacity_indices: &'a [u32],
 }
 
 pub struct TriangleScene<'a> {

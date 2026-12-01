@@ -308,7 +308,18 @@ pub fn plan<R>(
     budget: Budget,
     output: &mut Plan,
 ) -> Result<Stats, PlanError> {
-    plan_while(state, target, budget, output, || true)
+    plan_while(state, target, budget, output, true, || true)
+}
+
+/// 规划捕获和撤销请求，把就绪覆盖留给随后的 `plan` 整批发布。
+/// 可在同一展示帧中重复调用。即使构建额度耗尽或提前无请求，也应调用一次常规规划。
+pub fn plan_builds<R>(
+    state: &mut State<R>,
+    target: Target,
+    budget: Budget,
+    output: &mut Plan,
+) -> Result<Stats, PlanError> {
+    plan_while(state, target, budget, output, false, || true)
 }
 
 /// 在截止时间前按同一套优先级规划。到期时保留发现与搜索进度，返回本次已有的输出。
@@ -322,7 +333,9 @@ pub fn plan_until<R>(
     deadline: Instant,
     output: &mut Plan,
 ) -> Result<Stats, PlanError> {
-    plan_while(state, target, budget, output, || Instant::now() < deadline)
+    plan_while(state, target, budget, output, true, || {
+        Instant::now() < deadline
+    })
 }
 
 fn plan_while<R>(
@@ -330,6 +343,7 @@ fn plan_while<R>(
     target: Target,
     budget: Budget,
     output: &mut Plan,
+    publish: bool,
     mut has_time: impl FnMut() -> bool,
 ) -> Result<Stats, PlanError> {
     if !output.is_empty() {
@@ -371,7 +385,7 @@ fn plan_while<R>(
                 advance_node(state, h, budget, output, &mut stats)
             }
             None => {
-                let allowed = available_jobs(state, budget, output);
+                let allowed = available_jobs(state, budget, output, publish);
                 let (location, job) =
                     match state
                         .schedule
@@ -491,16 +505,17 @@ fn retry_mask<R>(state: &State<R>, budget: Budget, output: &Plan) -> u128 {
             0
         })
 }
-fn available_jobs<R>(state: &State<R>, budget: Budget, output: &Plan) -> u8 {
+fn available_jobs<R>(state: &State<R>, budget: Budget, output: &Plan, publish: bool) -> u8 {
     let build = request_available(budget, output);
     let retire = state.available_retirements();
     let mut mask = 0;
     for job in Job::ALL {
         let ok = match job {
             Job::Build | Job::Refresh => build,
-            Job::Activate | Job::Cancel => true,
-            Job::Replace | Job::Split | Job::Remove => retire != 0,
-            Job::Merge => retire >= 8,
+            Job::Cancel => true,
+            Job::Activate => publish,
+            Job::Replace | Job::Split | Job::Remove => publish && retire != 0,
+            Job::Merge => publish && retire >= 8,
         };
         mask |= u8::from(ok) << (job as u8);
     }
@@ -566,7 +581,7 @@ mod tests {
         let expired = plan_until(&mut state, old, budget, Instant::now(), &mut output).unwrap();
         assert!(expired.deadline_reached && expired.pending && output.is_empty());
         let mut ticks = 0..20;
-        let partial = plan_while(&mut state, old, budget, &mut output, || {
+        let partial = plan_while(&mut state, old, budget, &mut output, true, || {
             ticks.next().is_some()
         })
         .unwrap();
@@ -587,7 +602,7 @@ mod tests {
         let mut issued = Vec::new();
         for _ in 0..10000 {
             let mut ticks = 0..7;
-            let stats = plan_while(&mut state, target, budget, &mut output, || {
+            let stats = plan_while(&mut state, target, budget, &mut output, true, || {
                 ticks.next().is_some()
             })
             .unwrap();

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pipeline_build = { path = "../pipeline_build" }
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
 ash = "0.38"
 scopeguard = "1.2"

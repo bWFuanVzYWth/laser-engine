@@ -35,6 +35,7 @@ struct DebugMessenger {
 }
 
 pub struct Gpu {
+    pub(crate) pending: crate::submission::Submission,
     // 这些 owner 最后自动析构。绝不手动 destroy wgpu 借出的 instance/surface。
     _surface_owner: Option<wgpu::Surface<'static>>,
     pub(crate) window: Option<Window>,
@@ -278,6 +279,7 @@ impl Gpu {
             rt_properties.p_next = std::ptr::null_mut();
             let memory = instance.get_physical_device_memory_properties(physical);
             let mut gpu = Self {
+                pending: Default::default(),
                 rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
@@ -374,6 +376,7 @@ impl Gpu {
             None,
         )?;
         Ok(Self {
+            pending: Default::default(),
             rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
             accel: khr::acceleration_structure::Device::new(&instance, &device),
             swapchain_api: khr::swapchain::Device::new(&instance, &device),
@@ -423,45 +426,16 @@ impl Gpu {
             )?[0])
         }
     }
-
-    // 初始化/读回使用同步的一次性提交；帧循环另外显式展示 fence/semaphore。
-    /// 录制一次性命令并等待提交完成。
-    pub fn immediate(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<()> {
-        unsafe {
-            let cmd = scopeguard::guard(self.commands()?, |cmd| {
-                self.device.free_command_buffers(self.pool, &[cmd]);
-            });
-            self.device.begin_command_buffer(
-                *cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            record(*cmd);
-            self.device.end_command_buffer(*cmd)?;
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
-            let fence = scopeguard::guard(fence, |fence| self.device.destroy_fence(fence, None));
-            let commands = [*cmd];
-            self.device.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&commands)],
-                *fence,
-            )?;
-            if let Err(error) = self.device.wait_for_fences(&[*fence], true, u64::MAX) {
-                // 已提交的命令可能尚在执行，释放临时资源前先等待队列。
-                self.device.queue_wait_idle(self.queue)?;
-                return Err(error.into());
-            }
-            Ok(())
-        }
-    }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            {
+                let mut pending = std::mem::take(&mut self.pending);
+                pending.recycle(self);
+            }
             self.device.destroy_command_pool(self.pool, None);
             if self._instance_owner.is_some() {
                 self.device.destroy_device(None);
@@ -478,7 +452,6 @@ pub struct Buffer {
     pub raw: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
-    pub(crate) mapped_write: bool,
 }
 
 impl Buffer {
@@ -489,31 +462,6 @@ impl Buffer {
         } else {
             vk::MemoryPropertyFlags::DEVICE_LOCAL
         };
-        Self::allocate(gpu, size, usage, required, false)
-    }
-
-    fn mapped_flags() -> vk::MemoryPropertyFlags {
-        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-    }
-
-    /// Shader 持续读取的资源必须驻留在设备本地堆。完整 BAR 或 UMA 可直接写入同一堆。
-    pub(crate) fn resident(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
-        Self::allocate(
-            gpu,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            true,
-        )
-    }
-
-    fn allocate(
-        gpu: &Gpu,
-        size: u64,
-        usage: vk::BufferUsageFlags,
-        required: vk::MemoryPropertyFlags,
-        prefer_mapped: bool,
-    ) -> Result<Self> {
         unsafe {
             let raw = gpu.device.create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -527,26 +475,9 @@ impl Buffer {
                 raw,
                 memory: vk::DeviceMemory::null(),
                 size,
-                mapped_write: false,
             };
             let req = gpu.device.get_buffer_memory_requirements(raw);
-            let default_type = gpu.memory_type(req.memory_type_bits, required)?;
-            let mut memory_type = default_type;
-            if prefer_mapped {
-                let heap = gpu.memory.memory_types[default_type as usize].heap_index;
-                // 小 BAR 可能单列为受限堆，避免把全部场景挤入那个窗口。
-                memory_type = (0..gpu.memory.memory_type_count)
-                    .find(|&index| {
-                        let ty = gpu.memory.memory_types[index as usize];
-                        req.memory_type_bits & (1 << index) != 0
-                            && ty.heap_index == heap
-                            && ty.property_flags.contains(required | Self::mapped_flags())
-                    })
-                    .unwrap_or(default_type);
-            }
-            buffer.mapped_write = gpu.memory.memory_types[memory_type as usize]
-                .property_flags
-                .contains(Self::mapped_flags());
+            let memory_type = gpu.memory_type(req.memory_type_bits, required)?;
             let mut allocation_flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default()
@@ -561,87 +492,30 @@ impl Buffer {
         }
     }
 
-    /// 上传一次后由 GPU 反复读取。不可映射的设备本地堆通过暂存缓冲复制。
-    pub fn upload(gpu: &Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
-        let mut buffer = Self::resident(gpu, data.len() as u64, usage)?;
-        buffer.initialize(gpu, data)?;
+    fn mapped_flags() -> vk::MemoryPropertyFlags {
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+    }
+
+    /// GPU 长期使用的缓冲只需设备本地内存，上传通过帧暂存页复制。
+    pub(crate) fn resident(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
+        Self::new(gpu, size, usage | vk::BufferUsageFlags::TRANSFER_DST, false)
+    }
+
+    /// 创建设备本地缓冲区，把初始化复制加入当前帧的上传阶段。
+    pub fn upload(gpu: &mut Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
+        let buffer = Self::resident(gpu, data.len() as u64, usage)?;
+        gpu.stage(&buffer, data)?;
         Ok(buffer)
     }
 
-    /// 初始化设备本地缓冲区，包括需要先取得目标地址才能填充内容的 SBT。
-    pub(crate) fn initialize(&mut self, gpu: &Gpu, data: &[u8]) -> Result<()> {
-        if self.mapped_write {
-            return self.write(data);
-        }
-        if data.len() as u64 != self.size {
-            return Err(Error::InvalidInput("device upload size mismatch"));
-        }
-        let staging = Self::host_input(gpu, data, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        gpu.immediate(|cmd| self.copy_from_host(gpu, cmd, &staging))
-    }
-
-    /// 在同一队列的后续读取前完成复制。调用者保持两个等长缓冲区存活至提交结束。
-    pub(crate) fn copy_from_host(&self, gpu: &Gpu, cmd: vk::CommandBuffer, src: &Self) {
-        unsafe {
-            gpu.device.cmd_copy_buffer(
-                cmd,
-                src.raw,
-                self.raw,
-                &[vk::BufferCopy::default().size(self.size)],
-            );
-            let barrier = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::MEMORY_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(self.raw)
-                .size(self.size);
-            gpu.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[barrier],
-                &[],
-            );
-        }
-    }
-
-    /// 仅用于 GPU 消费一次的构建输入或暂存数据。
-    pub fn host_input(gpu: &Gpu, data: &[u8], usage: vk::BufferUsageFlags) -> Result<Self> {
-        let mut buffer = Self::new(gpu, data.len() as u64, usage, true)?;
-        buffer.write(data)?;
-        Ok(buffer)
-    }
-
-    /// 从偏移零写入主机可见缓冲区，数据须能放入已分配空间。
-    pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        self.write_at(0, data)
-    }
-
-    pub(crate) fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<()> {
-        if offset
-            .checked_add(data.len() as u64)
-            .is_none_or(|n| n > self.size)
-        {
-            return Err(Error::BufferWrite {
-                bytes: data.len(),
-                capacity: self.size,
-            });
-        }
-        unsafe {
-            let dst =
-                self.device
-                    .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                dst.cast::<u8>().add(offset as usize),
-                data.len(),
-            );
-            self.device.unmap_memory(self.memory);
-        }
-        Ok(())
+    /// 持续映射新建的 HOST_COHERENT 上传页。调用者独占写入并按 fence 控制重用；
+    /// vkFreeMemory 在页析构时同时解除映射。
+    pub(crate) fn map_upload(&self) -> Result<std::ptr::NonNull<u8>> {
+        let ptr = unsafe {
+            self.device
+                .map_memory(self.memory, 0, self.size, vk::MemoryMapFlags::empty())?
+        };
+        std::ptr::NonNull::new(ptr.cast()).ok_or(crate::Error::InvalidInput("null upload mapping"))
     }
 
     /// 将整个主机可见缓冲区复制到 CPU 内存。
@@ -812,10 +686,10 @@ mod tests {
         }
         let bytes = b"device local upload";
         let usage = vk::BufferUsageFlags::TRANSFER_SRC;
-        let dest = Buffer::upload(&gpu, bytes, usage)?;
-        assert!(!dest.mapped_write);
+        let dest = Buffer::upload(&mut gpu, bytes, usage)?;
+
         let readback = Buffer::new(&gpu, dest.size, vk::BufferUsageFlags::TRANSFER_DST, true)?;
-        gpu.immediate(|cmd| unsafe {
+        gpu.record(|gpu, cmd| unsafe {
             gpu.device.cmd_copy_buffer(
                 cmd,
                 dest.raw,
@@ -835,6 +709,18 @@ mod tests {
                 &[],
             );
         })?;
+        let fence = unsafe {
+            gpu.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)?
+        };
+        let mut submitted = Default::default();
+        gpu.submit_commands(&mut submitted, None, fence, None)?;
+        unsafe {
+            gpu.device.wait_for_fences(&[fence], true, u64::MAX)?;
+            gpu.device.destroy_fence(fence, None);
+        }
+        submitted.recycle(&gpu);
+        drop(submitted);
         assert_eq!(readback.read()?, bytes);
         drop((dest, readback));
         let errors = gpu.validation_events.take().unwrap();

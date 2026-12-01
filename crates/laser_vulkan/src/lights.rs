@@ -70,7 +70,7 @@ impl Builder {
             size_of::<Build>() as u32,
         )?))
     }
-    pub(crate) fn local(&self, gpu: &Gpu, quads: &[LightQuad]) -> Result<Option<Tree>> {
+    pub(crate) fn local(&self, gpu: &mut Gpu, quads: &[LightQuad]) -> Result<Option<Tree>> {
         if quads.is_empty() {
             return Ok(None);
         }
@@ -95,7 +95,7 @@ impl Builder {
     }
     fn build(
         &self,
-        gpu: &Gpu,
+        gpu: &mut Gpu,
         records: &[u8],
         count: usize,
         upper: bool,
@@ -148,7 +148,7 @@ impl Builder {
         };
         let mut input = scratch.as_ref().map_or(0, Buffer::address);
         let mut output = input + 16 * u64::from(count);
-        gpu.immediate(|cmd| unsafe {
+        gpu.record(|_, cmd| unsafe {
             let kernel = &self.0;
             let device = &kernel.device;
             if lookup_kind == 1 {
@@ -227,6 +227,7 @@ impl Builder {
                 pass(2, level, 1 << level, input, output);
             }
         })?;
+        gpu.retire((source, scratch));
         Ok(Tree {
             header,
             _storage: storage,
@@ -241,7 +242,7 @@ pub(crate) struct World {
 }
 impl World {
     pub(crate) fn build(
-        gpu: &Gpu,
+        gpu: &mut Gpu,
         builder: Option<&Builder>,
         entries: &[Placement],
         prefix: Option<&World>,

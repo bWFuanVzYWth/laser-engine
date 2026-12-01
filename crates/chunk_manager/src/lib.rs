@@ -132,7 +132,9 @@ pub use geometry::{
     RootDiffCursor, Target,
 };
 pub use neighbors::{Face, FaceNeighbor, FaceNeighbors, NeighborStep};
-pub use planner::{Budget, BuildPlan, CoveragePlan, Plan, PlanError, Stats, plan, plan_until};
+pub use planner::{
+    Budget, BuildPlan, CoveragePlan, Plan, PlanError, Stats, plan, plan_builds, plan_until,
+};
 pub use state::{
     Build, Change, GrowthError, Handle, Patch, PatchPublication, PatchToken, Rejected, State,
     StateError, Ticket,

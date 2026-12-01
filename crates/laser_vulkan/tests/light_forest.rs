@@ -99,7 +99,8 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
         sparse,
         &lights.iter().step_by(5).copied().collect::<Vec<_>>(),
     )?;
-    templates.install()?;
+    templates.install_preserving_static()?;
+    assert!(sample(&mut gpu, true)?.iter().all(|&id| id == 0));
     let actors = [
         Translation {
             template: slot,
@@ -117,6 +118,19 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
     gpu.replace_dynamic_lit(poses, &[0; 16], &[0., 2.])?;
     let groups = sample(&mut gpu, true)?;
     assert!(groups.contains(&0) && groups.contains(&2) && !groups.contains(&1));
+    // 同帧提交新前缀和姿态必须与分开提交得到相同的实例编号和发光权重。
+    let prefix = [Translation {
+        template: 0,
+        offset: [0.; 3],
+    }];
+    gpu.replace_translations_and_dynamic(&[&g], &prefix, poses, &[0; 16], &[0., 2.])?;
+    assert_eq!(sample(&mut gpu, true)?, groups);
+    // 在新 TLAS 录制后拒绝非法发光倍率，旧发布仍可完整采样。
+    assert!(
+        gpu.replace_translations_and_dynamic(&[], &[], poses, &[0; 16], &[-1., 2.])
+            .is_err()
+    );
+    assert_eq!(sample(&mut gpu, true)?, groups);
     gpu.replace_dynamic_lit(poses, &[0; 16], &[0., 0.])?;
     assert!(sample(&mut gpu, true)?.iter().all(|&id| id == 0));
     gpu.replace_instances(&[])?;
@@ -139,6 +153,10 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
     gpu.replace_dynamic(poses, &[0; 16])?;
     let groups = sample(&mut gpu, true)?;
     assert!(groups.contains(&0) && groups.contains(&1));
+    let mut next = gpu.begin_templates();
+    next.build_template(&points, &[0; 16])?;
+    next.install_preserving_static()?;
+    sample(&mut gpu, false)?;
     gpu.close()?;
     Ok(())
 }
