@@ -1,0 +1,126 @@
+{
+  "scene": {
+    "cache": "C:\\repositories\\laser-engine\\target\\pt-optimization\\terrain-cache",
+    "width": 1280,
+    "height": 720,
+    "radius": 128,
+    "eye": [
+      1621.678,
+      64.95741,
+      1899.56
+    ],
+    "target": [
+      1620.845,
+      64.78,
+      1899.036
+    ],
+    "frames": 512,
+    "sampleGroup": 256,
+    "seed": 0,
+    "rouletteStart": 2,
+    "startAfterSubmits": 64,
+    "limitToSubmits": 12
+  },
+  "runs": {
+    "baseline": {
+      "input": {
+        "bytes": 75699011,
+        "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-baseline-compact\\captures\\app_2026_12_03_19_13_18.ngfx-gputrace",
+        "sha256": "52030b3cc19811232c1ef4e49b7e15377192b8f1e661955dcf77d4774079a676"
+      },
+      "analysis": "C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-baseline-final",
+      "ptDispatchMs": [
+        5.376832,
+        5.59984,
+        5.830848,
+        6.904224,
+        5.483904,
+        6.540736,
+        5.679584,
+        7.792256,
+        5.477696,
+        5.585152,
+        5.46544,
+        5.492032
+      ],
+      "ptDispatchMeanMs": 5.935712,
+      "ptSamples": 7908779,
+      "ptNoInstSamples": 4532274,
+      "ptNoInstPercent": 57.30687379176988,
+      "closestHitCount": 18,
+      "closestHitBytes": 1952896,
+      "closestHitMaxBytes": 137344,
+      "closestHitRegisterMetadataMax": 124,
+      "independentlyValidatedXorPrefixBytes": 546936,
+      "fullSpirvMatches": 4,
+      "pcHistogramUnavailable": true
+    },
+    "optimized": {
+      "input": {
+        "bytes": 79159733,
+        "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-optimized-compact\\captures\\app_2026_12_03_19_15_37.ngfx-gputrace",
+        "sha256": "8603ba8275434a503e14c3ce47eace6b776f0274a83fb39c033ff9f9babe3d83"
+      },
+      "analysis": "C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-optimized-final-v2",
+      "ptDispatchMs": [
+        6.080096,
+        6.442016,
+        6.265248,
+        6.271008,
+        5.768448,
+        6.245376,
+        6.2192,
+        6.37392,
+        6.3016,
+        6.334496,
+        6.24736,
+        6.223808
+      ],
+      "ptDispatchMeanMs": 6.2310479999999995,
+      "ptSamples": 8091768,
+      "ptNoInstSamples": 4501024,
+      "ptNoInstPercent": 55.62472873666175,
+      "closestHitCount": 18,
+      "closestHitBytes": 1708544,
+      "closestHitMaxBytes": 114304,
+      "closestHitRegisterMetadataMax": 118,
+      "independentlyValidatedXorPrefixBytes": 551364,
+      "fullSpirvMatches": 4,
+      "pcHistogramUnavailable": true
+    }
+  },
+  "standalone128spp": {
+    "baseline": [
+      593.67,
+      637.77,
+      664.66
+    ],
+    "optimized": [
+      593.42,
+      589.24,
+      612.18
+    ]
+  },
+  "image": {
+    "shape": [
+      720,
+      1280,
+      3
+    ],
+    "meanAbsolute8bit": 0.9067256221064814,
+    "rmse8bit": 5.416075254839797,
+    "psnrDb": 33.457109806309425,
+    "maxAbsolute8bit": 251.0,
+    "changedPixelFraction": 0.6349424913194445
+  },
+  "limitations": [
+    "All four optimizations are combined; no single-change attribution.",
+    "Unprofiled timing is CPU wall time for accumulation; not GPU timing.",
+    "GPU Trace mean time did not improve in this short capture.",
+    "One extra setup submission can shift the PT sample sequence by one frame.",
+    "No clock locking or comparable clock telemetry was recorded for these measurements.",
+    "Instruction-cache misses, dynamic spills and exact RT live state remain unmeasured.",
+    "PC/function reason totals are complete; detailed PC histogram hit the configured key budget.",
+    "SPIR-V grew from extra compile-time flow branches although specialized machine code shrank."
+  ]
+}

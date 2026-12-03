@@ -42,6 +42,17 @@ public func store_status(index : uint, events : uint = 0, detail : uint = 0) -> 
     store(index, 2, asfloat(uint4(events, detail, index + 1, 0)));
 }
 
+// 每个 invocation 独占自己的行，用普通读写统计 lookup；没有跨线程共享或原子计数。
+public func count_lookup(uint index) {
+    var row = output[index * 5 + 2];
+    row.w += 1.;
+    output[index * 5 + 2] = row;
+}
+/// 回读本 invocation 独占行的 LUT 调用次数。
+public func lookup_count(uint index) -> float {
+    return output[index * 5 + 2].w;
+}
+
 public func store_evaluation(index : uint, value : openpbr::Evaluation) -> void {
     store(index, 3, float4(value.response, value.pdf));
 }

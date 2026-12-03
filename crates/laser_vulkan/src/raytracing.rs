@@ -650,6 +650,7 @@ pub(crate) struct RayPass {
 }
 
 pub struct RtPipeline {
+    pub(crate) evidence: Option<crate::evidence::Evidence>,
     device: ash::Device,
     pub(crate) main: RayPass,
     pub(crate) following: Vec<RayPass>,
@@ -756,6 +757,25 @@ impl RtPipeline {
                         .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
                 }));
             }
+            bindings.extend(
+                [
+                    (18, vk::DescriptorType::STORAGE_BUFFER),
+                    (19, vk::DescriptorType::SAMPLED_IMAGE),
+                    (20, vk::DescriptorType::SAMPLER),
+                ]
+                .map(|(binding, ty)| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(ty)
+                        .descriptor_count(1)
+                        .stage_flags(
+                            vk::ShaderStageFlags::RAYGEN_KHR
+                                | vk::ShaderStageFlags::MISS_KHR
+                                | vk::ShaderStageFlags::CLOSEST_HIT_KHR
+                                | vk::ShaderStageFlags::ANY_HIT_KHR,
+                        )
+                }),
+            );
             let device = gpu.device.clone();
             let descriptor_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -775,14 +795,18 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
-                    descriptor_count: 3 + u32::from(multipass),
+                    descriptor_count: 4 + u32::from(multipass),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
-                    descriptor_count: 3,
+                    descriptor_count: 4,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],
+                    descriptor_count: 1,
+                },
+                vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::SAMPLER,
                     descriptor_count: 1,
                 },
             ];
@@ -849,12 +873,24 @@ impl RtPipeline {
                     )
                 })
                 .transpose()?;
+            use ash::vk::Handle;
+            let evidence = crate::evidence::Evidence::new(
+                gpu,
+                variants,
+                any_hit,
+                serde_json::json!({
+                    "main":format!("0x{:x}", main.raw.as_raw()),
+                    "following":following.iter().map(|p|format!("0x{:x}",p.raw.as_raw())).collect::<Vec<_>>(),
+                    "guides":guides.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
+                }),
+            )?;
             let display = if let Some(shader) = display_program {
                 crate::compute::create_pipeline(&device, *layout, shader.spirv, shader.entry)?
             } else {
                 vk::Pipeline::null()
             };
             Ok(Self {
+                evidence,
                 device: gpu.device.clone(),
                 main,
                 following,

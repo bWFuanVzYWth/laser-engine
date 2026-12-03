@@ -1,0 +1,280 @@
+{
+  "checks": [
+    {
+      "name": "pt-opt-engine-check",
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-features",
+        "--all-targets"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 82.81,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-engine-check.log"
+    },
+    {
+      "name": "pt-opt-prime-check",
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 61.92,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-prime-check.log"
+    },
+    {
+      "name": "pt-opt-core-tests",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "color",
+        "-p",
+        "openpbr",
+        "-p",
+        "nsight_trace",
+        "-p",
+        "laser_vulkan",
+        "--all-features"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 86.0,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-core-tests.log"
+    },
+    {
+      "name": "pt-opt-prime-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--all-features",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 157.8,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-prime-tests.log"
+    },
+    {
+      "name": "pt-opt-openpbr-final",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--features",
+        "gpu-tests",
+        "--test",
+        "gpu",
+        "--",
+        "--ignored",
+        "--test-threads=1"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 58.88,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-openpbr-final.log"
+    },
+    {
+      "name": "pt-opt-renderer-gpu-stack",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "prime_renderer",
+        "--tests",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target",
+        "--",
+        "--ignored",
+        "--test-threads=1"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 178.17,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-renderer-gpu-stack.log"
+    },
+    {
+      "name": "pt-opt-core-clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "color",
+        "-p",
+        "openpbr",
+        "-p",
+        "nsight_trace",
+        "--all-features",
+        "--all-targets",
+        "--no-deps",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 48.31,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-core-clippy-final.log"
+    },
+    {
+      "name": "pt-opt-vulkan-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "laser_vulkan",
+        "--all-features",
+        "--all-targets",
+        "--no-deps"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 60.42,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-vulkan-clippy.log"
+    },
+    {
+      "name": "pt-opt-table-final2",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "laser_vulkan",
+        "--features",
+        "atmosphere,streamline",
+        "--test",
+        "shader_tables",
+        "--",
+        "--ignored"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 5.16,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-table-final2.log"
+    },
+    {
+      "name": "pt-opt-core-clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "color",
+        "-p",
+        "openpbr",
+        "-p",
+        "nsight_trace",
+        "--all-features",
+        "--all-targets",
+        "--no-deps",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 48.31,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\pt-opt-core-clippy-final.log"
+    }
+  ],
+  "format": [
+    {
+      "repository": "C:\\repositories\\laser-engine",
+      "formattedFileCount": 21,
+      "status": "passed"
+    },
+    {
+      "repository": "C:\\repositories\\prime_pt",
+      "formattedFileCount": 13,
+      "status": "passed"
+    }
+  ],
+  "adminCaptureProbes": [
+    {
+      "directory": "C:\\repositories\\laser-engine\\target\\nsight\\admin-probe-counters-20261203",
+      "result": {
+        "captures": [
+          {
+            "bytes": 1593712,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\admin-probe-counters-20261203\\captures\\cornell_box_2026_12_03_18_58_18.ngfx-gputrace",
+            "sha256": "a73f4b085d9e724095ad6c0ed4e69887ffd32311cc1aab6aca624e7f94ec3f51"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0
+      }
+    },
+    {
+      "directory": "C:\\repositories\\laser-engine\\target\\nsight\\evidence-probe-pc-20261203",
+      "result": {
+        "captures": [
+          {
+            "bytes": 1679850,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\evidence-probe-pc-20261203\\captures\\cornell_box_2026_12_03_18_58_55.ngfx-gputrace",
+            "sha256": "002e5505040d9a3b8334ab60d300ad45ff2a42ae691af6a9884c8196a75d7f94"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0
+      }
+    },
+    {
+      "directory": "C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-baseline-compact",
+      "result": {
+        "captures": [
+          {
+            "bytes": 75699011,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-baseline-compact\\captures\\app_2026_12_03_19_13_18.ngfx-gputrace",
+            "sha256": "52030b3cc19811232c1ef4e49b7e15377192b8f1e661955dcf77d4774079a676"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0
+      }
+    },
+    {
+      "directory": "C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-optimized-compact",
+      "result": {
+        "captures": [
+          {
+            "bytes": 79159733,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\pt-ab-optimized-compact\\captures\\app_2026_12_03_19_15_37.ngfx-gputrace",
+            "sha256": "8603ba8275434a503e14c3ce47eace6b776f0274a83fb39c033ff9f9babe3d83"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0
+      }
+    },
+    {
+      "directory": "C:\\repositories\\laser-engine\\target\\nsight\\capture-helper-final-probe",
+      "result": {
+        "captures": [
+          {
+            "bytes": 1960258,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\capture-helper-final-probe\\captures\\cornell_box_2026_12_03_19_35_28.ngfx-gputrace",
+            "sha256": "85ec8f2ff8211da3be68a64ed755da00696a4dbe4515797b138b9191e1a086e5"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0,
+        "gpuStatusAfter": {
+          "exitCode": 0,
+          "stderr": "",
+          "stdout": "NVIDIA GeForce RTX 4090, GPU-9f5a4759-91be-f80f-2e59-f8ae2a04bf6c, 616.56, P0, 2235, 10501, 34, 82.70\r\n"
+        }
+      }
+    }
+  ],
+  "strictClippyLimitation": "laser_vulkan and pipeline_build contain pre-existing warnings; ordinary Vulkan Clippy passed. New files were checked separately.",
+  "gpuTestStack": "RUST_MIN_STACK=16777216; default-stack RR test initially overflowed; full test assertions then passed."
+}

@@ -279,7 +279,9 @@ impl Kernel {
         e.resolve_query_set(&q, 0..2 * pairs, &ticks, 0);
         Ok(self
             .read::<u64>(e, &ticks)?
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|v| (v[1] - v[0]) as f64 * f64::from(self.queue.get_timestamp_period()))
             .collect())
     }

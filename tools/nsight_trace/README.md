@@ -1,8 +1,52 @@
 # Nsight Trace 离线分析
 
+优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)。
+
+## 新捕获与证据冻结
+
+`nsight_capture` 缺省只写计划，只有 `--run` 才启动目标；`--admin` 使用隐藏 UAC helper，回写实际权限令牌。
+输出目录必须全新。`--repo` 保存 revision、补丁及非忽略的未跟踪文件，附 SHA-256；忽略的场景资源须另行冻结。
+采集前后记录可用的 `nvidia-smi` 时钟、功率、温度和驱动信息，不更改设备设置。
+
+```powershell
+cargo build -p nsight_trace --release
+$ngfx = 'C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.1.0/host/windows-desktop-nomad-x64/ngfx.exe'
+./target/release/nsight_capture.exe --ngfx $ngfx --exe C:/path/to/app.exe --dir C:/path/to/project --args='--headless --frames 512' --out target/nsight/new-pc --mode pc --start-after-submits 64 --limit-to-submits 12 --repo C:/repositories/laser-engine --repo C:/repositories/prime_pt --run --admin
+```
+
+有 Present 的固定游戏场景，不指定触发参数时默认 F11，缺省捕获三帧。分开运行 `--mode pc` 与 `--mode counters`。
+Nsight 2026.1 的 `--help-all` 说明 PC profiler 会占用部分 SM/L1TEX 采集资源。
+Counters 模式关闭实时 Shader Profiler，以帧结束时启用 multi-pass；headless 的 `--limit-to-submits` 不启用 multi-pass。
+两轮须固定相机、动画、场景、种子、分辨率、SPP、warmup；不同随机帧不是同一帧精确重放。
+保留 Shader Pipeline / external shader debug collection，使用含 NonSemantic debug info 的 `nsight` 构建。
+本机 Nsight 目标参数曾损坏中文目录名，本次用 ASCII junction 指向同一只读地形缓存。
+
+助手向目标传递 `LASER_SHADER_EVIDENCE_DIR` 和 revision。本版引擎每条管线输出实际 Vulkan SPIR-V（含后续 pass/RR guide）及 SHA-256，
+`pipeline.json` 保存管线句柄、SBT/SpecId、any-hit 前缀、raygen 特化、debug 状态、设备和驱动；
+`frames.jsonl` 保存提交序号、主机时间、尺寸和绑定 5 的原始 u32 参数。主机时间不能直接当作 GPU Ptimer。
+逐次写主机文件可能影响性能，须另抓关闭证据输出的 timing-only 数据。旧目标缺失这些信息时保留 unavailable。
+
+混淆 shader 用同捕获的冻结 SPIR-V 明确指定 `--xor-reference-blob` 派生映射，再用其他完整 SPIR-V hash 独立验证。
+`unavailableObjects` 给出 blob、字节数及同尺寸候选；尺寸相同不证明身份，SPIR-V 身份也不能代替 SBT/参数证据。
+大型捕获可超过 16 个 LZ4 块，本版按输入边界验证实际块数。缺省单 chunk 512 MiB、总解压 2048 MiB，
+可显式设置 `--max-chunk-mib` / `--max-total-mib`。必要时提高 `--max-pc-keys`，并用小 `--pc-top` 控制 JSON 体积。
+函数/reason 全量计数与 PC 截断分别报告。
+
+详细 local load/store、thread activity、直接 instruction-cache 指标未必在默认 metric set；
+应在有 Present 的 UI 选择可用指标并做 multi-pass，确认覆盖后解释数值。
+精确 RT live state / continuation stack 需 Shader Profiler 的 Live State/Stack；REG 或 CUDA LOCAL/STACK 不能代替。
+本机两种 headless 探针均成功，但 local load/store 等仍不可用，未填零。
+
+官方说明：[overview](https://docs.nvidia.com/nsight-graphics/UserGuide/gpu-trace-overview.html)、
+[GPU Trace UI](https://docs.nvidia.com/nsight-graphics/UserGuide/gpu-trace-ui.html)、
+[counter permission](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)。
+
+## 离线分析
+
 从 `simple_engine/scripts/nsight/nsight_diagnostics` 移植为 Rust。
 来源、逐文件 hash 与工具范围见 `port.lock.json`。生产工具不调用 Python。
 只读取已有捕获并执行 CPU 工具，不启动应用、GPU capture 或 replay；输入在分析前后校验完整 SHA-256。
+采集由独立的 `nsight_capture` 程序显式执行，见上节；离线分析程序的行为不变。
 
 ```powershell
 cargo build -p nsight_trace --release

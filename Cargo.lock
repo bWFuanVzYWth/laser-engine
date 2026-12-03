@@ -1379,6 +1379,8 @@ dependencies = [
  "light_tree",
  "pipeline_build",
  "scopeguard",
+ "serde_json",
+ "sha2",
  "shader_build",
  "streamline",
  "thiserror 2.0.21",

@@ -44,7 +44,13 @@ pub fn unpack(bytes: &[u8], max_chunk: usize, max_total: usize) -> Result<Vec<Ch
         let count = u64_at(bytes, cursor + 8)?;
         let size = usize::try_from(u64_at(bytes, cursor + 16)?)?;
         let id = marker >> 32;
-        if !matches!(marker & 0xffff_ffff, 0x1234 | 0x11234) || !(1..=16).contains(&count) {
+        // 大型捕获实际含 21 个块。块数只受输入中容得下的 24B 块头约束，
+        // 解压内存仍由 chunk / total 上限和逐块剩余空间约束。
+        let remaining_headers = bytes.len().saturating_sub(cursor + 24) / 24;
+        if !matches!(marker & 0xffff_ffff, 0x1234 | 0x11234)
+            || count == 0
+            || count > remaining_headers as u64
+        {
             return Err("unsupported chunk marker or block count".into());
         }
         if !ids.insert(id) {
@@ -109,6 +115,27 @@ mod tests {
         for n in 0..data.len() {
             assert!(unpack(&data[..n], 10, 10).is_err(), "length {n}");
         }
+    }
+    #[test]
+    fn large_capture_with_twenty_one_blocks_preserves_order_and_total() {
+        let mut data = b"WRPV\x0a\0\0\0".to_vec();
+        for n in [0x11234u64, 21, 21] {
+            data.extend(n.to_le_bytes());
+        }
+        for i in 0..21u8 {
+            for n in [0x14321u64, 2, 1] {
+                data.extend(n.to_le_bytes());
+            }
+            data.extend([0x10, i]);
+        }
+        assert_eq!(
+            unpack(&data, 21, 21).unwrap()[0].bytes,
+            (0..21).collect::<Vec<u8>>()
+        );
+        assert!(unpack(&data, 20, 21).is_err());
+        assert!(unpack(&data[..data.len() - 1], 21, 21).is_err());
+        data[16..24].copy_from_slice(&1000u64.to_le_bytes());
+        assert!(unpack(&data, 21, 21).is_err());
     }
     #[test]
     fn rejects_duplicates_unknown_flags_and_capacity_before_decompression() {

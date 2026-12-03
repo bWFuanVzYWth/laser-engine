@@ -14,6 +14,7 @@ fn main() -> shader_build::Result<()> {
     if std::env::var_os("CARGO_FEATURE_GPU_TESTS").is_some() {
         println!("cargo:rerun-if-changed=tests/fixture.slang");
         println!("cargo:rerun-if-changed=tests/production.slang");
+        println!("cargo:rerun-if-changed=tests/opaque_reference.slang");
         println!("cargo:rerun-if-changed=tests/specialized_entry.slang");
         println!("cargo:rerun-if-changed=tests/spectral_entry.slang");
         let out = shader_build::output_dir(&imports)?;

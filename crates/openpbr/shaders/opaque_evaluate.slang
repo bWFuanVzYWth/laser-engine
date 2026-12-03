@@ -6,26 +6,30 @@ module opaque_evaluate;
 import opaque_state;
 import opaque_lobes;
 import contract_flags;
+import math_microfacet_distribution;
 
 namespace openpbr {
 namespace kernel {
 public func opaque_evaluate(wi : float3, wo : float3, state : OpaqueState) -> LocalEvaluation {
-    var result : LocalEvaluation;
-    if (state.metalness > 0.0 && state.metalness < 1.0) {
-        result.response = mix_eval(opaque_layer_eval(wi, wo, state, LOBE_ALL),
-                                   conductor_eval(wi, wo, state, LOBE_ALL), state.metalness);
-        result.pdf =
-            state.metal_proposal.first_sample_weight * opaque_layer_pdf(wi, wo, state) +
-            state.metal_proposal.second_sample_weight * conductor_pdf(wi, wo, state, LOBE_ALL);
-        return result;
+    return opaque_evaluate_impl<false>(wi, wo, state);
+}
+
+/// continuous 仅在资源已证明没有离散反射时启用。
+public func opaque_evaluate_impl<let continuous : bool, let mixed_metal : bool = true>(
+    wi : float3, wo : float3, state : OpaqueState) -> LocalEvaluation {
+    // 响应、PDF 及金属混合共享同一半向量、GGX 分布和遮蔽几何。
+    let reflection =
+        evaluate_reflection_impl<continuous>(wi, wo, state.microfacet, LOBE_ALL, LOBE_REFLECTION);
+    if (mixed_metal && state.metalness > 0.0 && state.metalness < 1.0) {
+        let layer = opaque_layer_evaluate_from_base<continuous>(wi, wo, state, reflection);
+        let metal = conductor_eval_from_base<continuous>(reflection, state);
+        return {mix_eval(layer.response, metal, state.metalness),
+                state.metal_proposal.first_sample_weight * layer.pdf +
+                    state.metal_proposal.second_sample_weight * reflection.pdf};
     }
-    result.response = state.kind == FULL_COMPACT_OPAQUE_CONDUCTOR
-                          ? conductor_eval(wi, wo, state, LOBE_ALL)
-                          : opaque_layer_eval(wi, wo, state, LOBE_ALL);
-    result.pdf = state.kind == FULL_COMPACT_OPAQUE_CONDUCTOR
-                     ? conductor_pdf(wi, wo, state, LOBE_ALL)
-                     : opaque_layer_pdf(wi, wo, state);
-    return result;
+    if (state.kind == FULL_COMPACT_OPAQUE_CONDUCTOR)
+        return {conductor_eval_from_base<continuous>(reflection, state), reflection.pdf};
+    return opaque_layer_evaluate_from_base<continuous>(wi, wo, state, reflection);
 }
 
 public func opaque_evaluate_components(wi : float3, wo : float3, state : OpaqueState)

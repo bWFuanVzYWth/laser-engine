@@ -1,0 +1,350 @@
+{
+  "date": "2026-12-04",
+  "baseline": "Uncommitted first-four optimizations before staged refactor; not HEAD",
+  "workload": {
+    "gpu": "RTX 4090",
+    "size": [
+      1280,
+      720
+    ],
+    "radius": 128,
+    "eye": [
+      1621.678,
+      64.95741,
+      1899.56
+    ],
+    "target": [
+      1620.845,
+      64.78,
+      1899.036
+    ],
+    "seed": 0,
+    "sampleGroup": 256,
+    "rouletteStart": 2,
+    "regions": 134,
+    "quads": 2712720,
+    "OMM": false,
+    "SER": true,
+    "RR": false,
+    "clockLocked": false
+  },
+  "versions": {
+    "before": {
+      "analysisDir": "C:\\repositories\\laser-engine\\target\\nsight\\staged-before-final",
+      "capture": {
+        "captures": [
+          {
+            "bytes": 72066126,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\staged-before-20261204\\captures\\app-before-staged_2026_12_04_04_45_13.ngfx-gputrace",
+            "sha256": "9c280c9be470351d45ea6784816016c969f4a2f047df842f7a2012b68694627b"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0,
+        "gpuStatusAfter": {
+          "exitCode": 0,
+          "stderr": "",
+          "stdout": "NVIDIA GeForce RTX 4090, GPU-9f5a4759-91be-f80f-2e59-f8ae2a04bf6c, 616.56, P0, 2235, 10501, 36, 90.86\r\n"
+        }
+      },
+      "ptDispatchCount": 12,
+      "ptMeanMs": 5.649861333333333,
+      "pcTotalSamples": 7364769,
+      "pcNoinstSamples": 3738498,
+      "pcNoinstPercent": 50.76191799091051,
+      "ptDurationWeightedMetrics": {
+        "LTS.TriageSCG.lts__throughput.avg.pct_of_peak_sustained_elapsed": 45.462900567069795,
+        "lts__throughput.avg.pct_of_peak_sustained_elapsed": 44.295566931422044,
+        "lts__average_t_sector_hit_rate_realtime.pct": 95.10236176452743,
+        "tpc__warp_launch_cycles_stalled_shader_cs_reason_register_allocation.avg.pct_of_peak_sustained_elapsed": 37.62872764359153
+      },
+      "machineCode": {
+        "CLOSEST_HIT": {
+          "sections": 18,
+          "bytes": 1708544,
+          "maxRegisterMetadata": 118
+        },
+        "RAYGEN": {
+          "sections": 24,
+          "bytes": 88192,
+          "maxRegisterMetadata": 128
+        },
+        "MISS": {
+          "sections": 1,
+          "bytes": 6656,
+          "maxRegisterMetadata": 92
+        },
+        "ANY_HIT": {
+          "sections": 4,
+          "bytes": 26112,
+          "maxRegisterMetadata": 109
+        }
+      },
+      "machineCodeBytes": 1829504,
+      "xorValidatedPrefixBytes": 551364,
+      "analysisErrors": [],
+      "counterBadRanges": []
+    },
+    "after": {
+      "analysisDir": "C:\\repositories\\laser-engine\\target\\nsight\\staged-verified-final",
+      "capture": {
+        "captures": [
+          {
+            "bytes": 57444160,
+            "path": "\\\\?\\C:\\repositories\\laser-engine\\target\\nsight\\staged-verified-20261204\\captures\\app_2026_12_04_05_04_17.ngfx-gputrace",
+            "sha256": "63d228fae89f4138c920fa81fcda88c4154a0bf0211962c54fe40ab287b96cc6"
+          }
+        ],
+        "elevated": true,
+        "exitCode": 0,
+        "gpuStatusAfter": {
+          "exitCode": 0,
+          "stderr": "",
+          "stdout": "NVIDIA GeForce RTX 4090, GPU-9f5a4759-91be-f80f-2e59-f8ae2a04bf6c, 616.56, P0, 2235, 10501, 36, 90.98\r\n"
+        }
+      },
+      "ptDispatchCount": 12,
+      "ptMeanMs": 4.636178666666667,
+      "pcTotalSamples": 6219219,
+      "pcNoinstSamples": 2919577,
+      "pcNoinstPercent": 46.94443144709971,
+      "ptDurationWeightedMetrics": {
+        "LTS.TriageSCG.lts__throughput.avg.pct_of_peak_sustained_elapsed": 34.59053187396106,
+        "lts__throughput.avg.pct_of_peak_sustained_elapsed": 33.30558222550828,
+        "lts__average_t_sector_hit_rate_realtime.pct": 94.6239051248222,
+        "tpc__warp_launch_cycles_stalled_shader_cs_reason_register_allocation.avg.pct_of_peak_sustained_elapsed": 39.11662323411654
+      },
+      "machineCode": {
+        "CLOSEST_HIT": {
+          "sections": 18,
+          "bytes": 172800,
+          "maxRegisterMetadata": 94
+        },
+        "RAYGEN": {
+          "sections": 22,
+          "bytes": 437632,
+          "maxRegisterMetadata": 128
+        },
+        "MISS": {
+          "sections": 1,
+          "bytes": 256,
+          "maxRegisterMetadata": 84
+        },
+        "ANY_HIT": {
+          "sections": 4,
+          "bytes": 26112,
+          "maxRegisterMetadata": 101
+        }
+      },
+      "machineCodeBytes": 636800,
+      "xorValidatedPrefixBytes": 662772,
+      "analysisErrors": [],
+      "counterBadRanges": [
+        {
+          "range": 8622,
+          "reason": "unavailable/nonpositive sample time",
+          "status": 0
+        }
+      ]
+    }
+  },
+  "image128spp": {
+    "mae8": 5.763070384837963,
+    "rmse8": 8.151191292556396,
+    "psnrDb": 29.90638190265278,
+    "maxError8": 251.0,
+    "differentPixelFraction": 0.9948036024305555
+  },
+  "standalone128spp": [
+    {
+      "mode": "before",
+      "run": 0,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  807.67 ms accumulation (128 frames)  3.241s total  C:\\repositories\\laser-engine\\target\\pt-staged\\before-verified-0.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 1.102s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    },
+    {
+      "mode": "staged",
+      "run": 0,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  487.98 ms accumulation (128 frames)  4.795s total  C:\\repositories\\laser-engine\\target\\pt-staged\\staged-verified-0.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 1.178s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    },
+    {
+      "mode": "before",
+      "run": 1,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  610.70 ms accumulation (128 frames)  2.916s total  C:\\repositories\\laser-engine\\target\\pt-staged\\before-verified-1.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 1.054s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    },
+    {
+      "mode": "staged",
+      "run": 1,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  459.70 ms accumulation (128 frames)  2.378s total  C:\\repositories\\laser-engine\\target\\pt-staged\\staged-verified-1.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 0.811s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    },
+    {
+      "mode": "before",
+      "run": 2,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  565.29 ms accumulation (128 frames)  2.563s total  C:\\repositories\\laser-engine\\target\\pt-staged\\before-verified-2.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 0.826s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    },
+    {
+      "mode": "staged",
+      "run": 2,
+      "exitCode": 0,
+      "stdout": "GPU: NVIDIA GeForce RTX 4090\n1280x720  128 spp  461.37 ms accumulation (128 frames)  2.395s total  C:\\repositories\\laser-engine\\target\\pt-staged\\staged-verified-2.png\n",
+      "stderr": "Loaded 134 regions, 2712720 quads in 0.800s; eye=[1621.678, 64.95741, 1899.56], target=[1620.845, 64.78, 1899.036]\nRay tracing features: OMM=false, SER=true\n"
+    }
+  ],
+  "validation": [
+    {
+      "name": "staged-workspace-tests",
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--all-features",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 68.09,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-workspace-tests.log"
+    },
+    {
+      "name": "staged-check-final",
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-features",
+        "--all-targets",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 54.83,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-check-final.log"
+    },
+    {
+      "name": "staged-core-tests",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--all-features"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 36.45,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-core-tests.log"
+    },
+    {
+      "name": "staged-clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "openpbr",
+        "--all-features",
+        "--all-targets",
+        "--no-deps",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 33.73,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-clippy-final.log"
+    },
+    {
+      "name": "staged-openpbr-all",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--features",
+        "gpu-tests",
+        "--test",
+        "gpu",
+        "--",
+        "--ignored",
+        "--test-threads=1"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 42.98,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-openpbr-all.log"
+    },
+    {
+      "name": "staged-compact-final",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--features",
+        "gpu-tests",
+        "--test",
+        "gpu",
+        "compact_state",
+        "--",
+        "--ignored",
+        "--nocapture"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 41.83,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-compact-final.log"
+    },
+    {
+      "name": "staged-renderer-final",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "prime_renderer",
+        "--tests",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target",
+        "--",
+        "--ignored",
+        "--test-threads=1"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 119.39,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-renderer-final.log"
+    },
+    {
+      "name": "staged-app-verified",
+      "command": [
+        "cargo",
+        "build",
+        "-p",
+        "app",
+        "--profile",
+        "nsight",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 55.97,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\staged-app-verified.log"
+    }
+  ],
+  "formatChecks": {
+    "clangFormat": "passed for current-stage touched Slang files",
+    "rustfmt": "passed for current-stage touched Rust files",
+    "primeGitDiffCheck": "passed"
+  }
+}

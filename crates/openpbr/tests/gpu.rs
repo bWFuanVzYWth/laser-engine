@@ -2,6 +2,172 @@ mod fixture;
 use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
 
+#[test]
+#[ignore = "requires Vulkan compute: compact states, independent oracle and per-case LUT reads"]
+fn compact_state_preserves_observables_and_reads_energy_once() -> Result {
+    let mut cases = Vec::new();
+    for base in [[0.; 3], [0.3, 0.6, 0.8]] {
+        for roughness in [0., 1. / 255., 2. / 255., 3. / 255., 0.4, 1.] {
+            for metal in [0., 0.3, 1.] {
+                for sss in [0., 0.4, 1.] {
+                    for ior in [1., 1.5, 2.5] {
+                        let material = Material::opaque(base, roughness, ior, metal, sss)?;
+                        for view in [
+                            [0., 0., 1., 0.],
+                            [0.8, 0., 0.6, 0.],
+                            [0.999, 0., 0.04471018, 0.],
+                        ] {
+                            for u in [
+                                [0., 0., 0.],
+                                [0.1, 0.3, 0.1],
+                                [0.3, 0.8, 0.9],
+                                [0.99999, 0.999, 0.5],
+                            ] {
+                                for mode in [9., 10., 11.] {
+                                    cases.push(Case {
+                                        material,
+                                        view,
+                                        u: [u[0], u[1], u[2], mode],
+                                        incident: Medium::VACUUM,
+                                        transmitted: Medium::VACUUM,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rows = Kernel::new(&cases, false)?.run()?;
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[2][0].to_bits(), row[2][1].to_bits(), "case={i}: flags");
+        assert_eq!(row[2][3].to_bits() >> 16, 76, "compact state ABI");
+        let words = cases[i].material.to_words();
+        let ior = f32::from_bits(words[4]);
+        let metal = f32::from_bits(words[5]);
+        let expected = if metal == 1. || ior == 1. { 0 } else { 1 };
+        assert_eq!(row[2][3].to_bits() & 65535, expected, "case={i}: LUT reads");
+        for (a, b) in [(row[0], row[1]), (row[3], row[4])] {
+            for c in 0..4 {
+                assert!(
+                    a[c].is_finite()
+                        && b[c].is_finite()
+                        && (a[c] - b[c]).abs() <= 3e-5 * b[c].abs().max(1.),
+                    "case={i} channel={c}: {} != {}",
+                    a[c],
+                    b[c]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan compute: resource-proven flows versus the original sampler"]
+fn resource_proven_flows_preserve_random_mapping_response_and_pdf() -> Result {
+    let mut cases = Vec::new();
+    for roughness in [0., 1. / 255., 2. / 255., 3. / 255., 0.4, 1.] {
+        for metal in [0., 0.3, 1.] {
+            for sss in [0., 0.4, 1.] {
+                for ior in [1., 1.5] {
+                    let material = Material::opaque([0.3, 0.6, 0.8], roughness, ior, metal, sss)?;
+                    for view in [[0., 0., 1., 0.], [0.8, 0., 0.6, 0.]] {
+                        for u in [
+                            [0., 0., 0., 8.],
+                            [0.1, 0.3, 0.1, 8.],
+                            [0.3, 0.8, 0.9, 8.],
+                            [0.99999, 0.999, 0.5, 8.],
+                        ] {
+                            cases.push(Case {
+                                material,
+                                view,
+                                u,
+                                incident: Medium::VACUUM,
+                                transmitted: Medium::VACUUM,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rows = Kernel::new(&cases, false)?.run()?;
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row[2][0].to_bits(),
+            row[2][1].to_bits(),
+            "case={i}: {:?} rows={row:?}",
+            cases[i]
+        );
+        for (a, b) in [(row[0], row[1]), (row[3], row[4])] {
+            for c in 0..4 {
+                assert!(
+                    a[c].is_finite()
+                        && b[c].is_finite()
+                        && (a[c] - b[c]).abs() <= 3e-5 * b[c].abs().max(1.),
+                    "case={i} channel={c}: {} != {}",
+                    a[c],
+                    b[c]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan compute: joint evaluation versus independent response/PDF oracle"]
+fn joint_opaque_evaluation_preserves_response_pdf_and_flags() -> Result {
+    let mut cases = Vec::new();
+    for base in [[0.; 3], [0.3, 0.6, 0.8]] {
+        for roughness in [0., 0.03, 0.4, 1.] {
+            for metal in [0., 0.3, 1.] {
+                for sss in [0., 0.4, 1.] {
+                    for ior in [1., 1.5] {
+                        let material = Material::opaque(base, roughness, ior, metal, sss)?;
+                        for view in [[0., 0., 1., 0.], [0.8, 0., 0.6, 0.]] {
+                            for direction in [
+                                [0., 0., 1.],
+                                [0.6, 0., 0.8],
+                                [-0.8, 0., 0.6],
+                                [0., 0.8, -0.6],
+                                [1., 0., 0.],
+                            ] {
+                                cases.push(Case {
+                                    material,
+                                    view,
+                                    u: [direction[0], direction[1], direction[2], 7.],
+                                    incident: Medium::VACUUM,
+                                    transmitted: Medium::VACUUM,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rows = Kernel::new(&cases, false)?.run()?;
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row[2][0].to_bits(),
+            row[2][1].to_bits(),
+            "case={index}: flags"
+        );
+        for channel in 0..4 {
+            let a = row[3][channel];
+            let b = row[4][channel];
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= 3e-5 * b.abs().max(1.),
+                "case={index} channel={channel}: {a} != {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // 系数先过滤再用 nm 多项式求值，会放大硬件过滤权重的定点误差。
 // 以每轴 1/256 texel 的包络和 f32 运算舍入界验证，不能要求 GPU 等于全精度 CPU 插值。
 fn reflectance_filter_bounds(rgb: [f32; 3], nm: f32, texture: &[[f32; 4]]) -> [f64; 2] {
@@ -677,9 +843,9 @@ const SPECIALIZATIONS: &[&[u8]] = &[
 #[test]
 #[ignore = "需要 Vulkan compute：八类编译期闭包与通用闭包物理输出一致"]
 fn specialized_closures_match_generic() -> Result {
-    for capability in 0..SPECIALIZATIONS.len() {
+    for (capability, shader) in SPECIALIZATIONS.iter().enumerate() {
         let cases = specialized_cases(capability)?;
-        let actual = Kernel::from_shader(&cases, false, SPECIALIZATIONS[capability])?.run()?;
+        let actual = Kernel::from_shader(&cases, false, shader)?.run()?;
         let reference = Kernel::new(&cases, false)?.run()?;
         for (index, (a, b)) in actual.iter().zip(reference).enumerate() {
             assert_eq!(

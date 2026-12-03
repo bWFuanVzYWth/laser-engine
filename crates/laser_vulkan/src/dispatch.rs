@@ -459,6 +459,7 @@ pub struct RayDispatch {
     film: Film,
     atlas: Option<Image>,
     shader_resources: Option<Buffer>,
+    shader_tables: Option<crate::shader_tables::ShaderTables>,
     shader_history: Option<Buffer>,
     swapchain: Option<Swapchain>,
     bindings_dirty: bool,
@@ -780,6 +781,7 @@ impl RayDispatch {
             film,
             atlas: None,
             shader_resources: None,
+            shader_tables: None,
             shader_history: None,
             swapchain,
             previous: Default::default(),
@@ -897,6 +899,9 @@ impl RayDispatch {
                 .or(self.static_lights.as_ref())
                 .map_or(self.empty_lights.raw, |w| w.binding.raw);
             self.pipeline.bind_lights(binding);
+            if let Some(tables) = &self.shader_tables {
+                tables.bind(self.pipeline.set);
+            }
             self.bindings_dirty = false;
         }
         if let Some(images) = host {
@@ -1351,6 +1356,26 @@ impl RayDispatch {
                 this.gpu.retire(old);
             }
             Ok(address)
+        })
+    }
+
+    /// 安装本会话独占的只读表：绑定 18 为 f32 数组，19 为 RGBA16F 三维纹理，20 为线性夹取 sampler。
+    /// size 按 x、y、z 排列，x 连续，z 至少为 2；着色器应使用 SampleLevel(..., 0)。
+    /// 替换成功前旧表保持有效，在途帧结束后才更新描述符；失败时保留旧表。
+    pub fn set_shader_tables(
+        &mut self,
+        scalars: &[f32],
+        size: [u32; 3],
+        rgba16: &[u8],
+    ) -> Result<()> {
+        self.prepare(|this| {
+            let tables =
+                crate::shader_tables::ShaderTables::new(&mut this.gpu, scalars, size, rgba16)?;
+            if let Some(old) = this.shader_tables.replace(tables) {
+                this.gpu.retire(old);
+            }
+            this.bindings_dirty = true;
+            Ok(())
         })
     }
 
@@ -2196,6 +2221,9 @@ impl RayDispatch {
             }
             if let Some(meter) = &mut self.meter {
                 meter.timeline.submitted();
+            }
+            if let Some(evidence) = &mut self.pipeline.evidence {
+                evidence.frame([self.film.extent.width, self.film.extent.height], uniforms)?;
             }
             if let Some((swapchain, index)) = image_index {
                 self.gpu

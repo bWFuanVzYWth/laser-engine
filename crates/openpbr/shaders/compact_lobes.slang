@@ -91,10 +91,19 @@ public func metallic_state<EnergyLut>(energy : EnergyLut, color : float3, sss_co
                                       roughness : float, interface_ior : float, subsurface : float,
                                       metalness : float, wi : float3) -> OpaqueState where EnergyLut
     : openpbr::IEnergyLut {
+    return metallic_state_impl<false>(energy, color, sss_color, roughness, interface_ior,
+                                      subsurface, metalness, wi);
+}
+
+/// 资源范围证明 continuous / smooth 后，裁剪不可达的微表面测度。
+public func metallic_state_impl<let continuous : bool, let smooth : bool = false, EnergyLut>(
+    energy : EnergyLut, color : float3, sss_color : float3, roughness : float,
+    interface_ior : float, subsurface : float, metalness : float, wi : float3)
+    -> OpaqueState where EnergyLut : openpbr::IEnergyLut {
     var metalness = metalness;
-    var state : OpaqueState =
-                    opaque_state(energy, color, sss_color, roughness, interface_ior, subsurface,
-                                 metalness == 1.0, saturate(color), float3(1.0), wi);
+    var state : OpaqueState = opaque_state_impl<continuous, smooth>(
+                    energy, color, sss_color, roughness, interface_ior, subsurface,
+                    metalness == 1.0, saturate(color), float3(1.0), wi);
     if (metalness == 0.0 || metalness == 1.0)
         return state;
     state.metalness = metalness;
@@ -103,7 +112,7 @@ public func metallic_state<EnergyLut>(energy : EnergyLut, color : float3, sss_co
     state.conductor_fresnel.f90 = float3(1.0);
     state.conductor_fresnel.weight = 1.0;
     state.conductor_fresnel.energy_f0 = saturate(color);
-    state.conductor_ess = microfacet_effectively_smooth(state.microfacet)
+    state.conductor_ess = (!continuous && microfacet_effectively_smooth(state.microfacet))
                               ? 1.0
                               : microfacet_directional_albedo_reflection(state.microfacet, wi.z,
                                                                          float3(1.0), float3(1.0))
@@ -144,9 +153,16 @@ public func transmission_state<EnergyLut>(energy : EnergyLut, roughness : float,
 // retaining the legacy sampler's exact selected direction and random mapping.
 public func sample_opaque_marginal(wi : float3, random_value : float3, state : OpaqueState)
     -> Proposal {
-    var sampled : Proposal = opaque_sample(wi, random_value, state);
+    return sample_opaque_marginal_impl<false>(wi, random_value, state);
+}
+
+/// 端点和测度条件由资源扫描证明，随机数映射保持与通用实现相同。
+public func sample_opaque_marginal_impl<let continuous : bool, let mixed_metal : bool = true>(
+    wi : float3, random_value : float3, state : OpaqueState) -> Proposal {
+    var sampled : Proposal = opaque_sample_impl<continuous, mixed_metal>(wi, random_value, state);
     if (state.metalness == 0.0 && has_sample(sampled) && !is_delta(sampled.response.flags)) {
-        let evaluated : LocalEvaluation = opaque_evaluate(wi, sampled.wo, state);
+        let evaluated : LocalEvaluation =
+                            opaque_evaluate_impl<continuous, mixed_metal>(wi, sampled.wo, state);
         sampled.response.value = evaluated.response.value;
         sampled.pdf = evaluated.pdf;
     }

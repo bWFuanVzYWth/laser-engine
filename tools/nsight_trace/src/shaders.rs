@@ -121,6 +121,7 @@ pub fn known_mapping(
 struct Expected {
     path: PathBuf,
     hash: String,
+    bytes: usize,
 }
 fn expected_sources(root: Option<&Path>) -> Result<Vec<Expected>> {
     let mut found = Vec::new();
@@ -142,6 +143,7 @@ fn expected_sources(root: Option<&Path>) -> Result<Vec<Expected>> {
                 found.push(Expected {
                     path,
                     hash: sha256(&data),
+                    bytes: data.len(),
                 });
             }
         }
@@ -324,8 +326,32 @@ pub fn analyze(
                     Ok(())
                 })();
                 if let Err(e) = result {
-                    failures
-                        .push(json!({"device":di,"module":mi,"kind":kind,"reason":e.to_string()}));
+                    let mut row =
+                        json!({"device":di,"module":mi,"kind":kind,"reason":e.to_string()});
+                    // 只给出候选尺寸，不能把同长度误当成已验证的 SPIR-V 身份。
+                    let index = if kind == "graphicsAPIModule" {
+                        index_at(m, &["bytecode", "idx"])
+                    } else {
+                        index_at(m, &["cubin", "ref", "idx"])
+                    };
+                    if let Ok(index) = index {
+                        row["blob"] = json!(index);
+                        if let Some(blob) = blobs.get(index)
+                            && let Ok(data) = unpack(blob, 512 * 1024 * 1024)
+                        {
+                            row["bytes"] = json!(data.len());
+                            if kind == "graphicsAPIModule" {
+                                row["sameSizeSpirvCandidates"] = json!(
+                                    expected
+                                        .iter()
+                                        .filter(|s| s.bytes == data.len())
+                                        .map(|s| &s.path)
+                                        .collect::<Vec<_>>()
+                                );
+                            }
+                        }
+                    }
+                    failures.push(row);
                 }
             }
         }

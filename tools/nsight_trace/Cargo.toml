@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
+[[bin]]
+name = "nsight_capture"
+path = "src/capture.rs"
+
 [dependencies]
 clap.workspace = true
 serde = { version = "1", features = ["derive"] }

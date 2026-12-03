@@ -54,6 +54,8 @@ struct Args {
     source_pair: Vec<SourcePair>,
     #[arg(long, default_value_t = 512)]
     max_chunk_mib: usize,
+    #[arg(long, default_value_t = 2048)]
+    max_total_mib: usize,
     #[arg(long, default_value_t = 0)]
     pc_top: usize,
     #[arg(long, requires = "nsight_host")]
@@ -223,7 +225,7 @@ fn report(summary: &Value, counters: &Value, shaders: &Value, out: &Path) -> Res
 fn run(args: &Args) -> Result<i32> {
     let trace_path = std::fs::canonicalize(args.trace.as_deref().ok_or("trace is required")?)?;
     let out = std::path::absolute(args.out.as_deref().ok_or("--out is required")?)?;
-    if args.max_chunk_mib == 0 || args.max_pc_keys == 0 {
+    if args.max_chunk_mib == 0 || args.max_total_mib == 0 || args.max_pc_keys == 0 {
         return Err("capacity limits must be positive".into());
     }
     if out == trace_path || out.starts_with(&trace_path) {
@@ -241,11 +243,14 @@ fn run(args: &Args) -> Result<i32> {
             .max_chunk_mib
             .checked_mul(1024 * 1024)
             .ok_or("chunk capacity overflow")?;
-        if std::fs::metadata(&trace_path)?.len() > 2 * 1024 * 1024 * 1024 {
+        let total_limit = args
+            .max_total_mib
+            .checked_mul(1024 * 1024)
+            .ok_or("total capacity overflow")?;
+        if std::fs::metadata(&trace_path)?.len() > total_limit as u64 {
             return Err("input capacity exceeded".into());
         }
-        let chunks =
-            container::unpack(&std::fs::read(&trace_path)?, limit, 2 * 1024 * 1024 * 1024)?;
+        let chunks = container::unpack(&std::fs::read(&trace_path)?, limit, total_limit)?;
         std::fs::create_dir(out.join("chunks"))?;
         for chunk in &chunks {
             std::fs::write(
@@ -280,8 +285,7 @@ fn run(args: &Args) -> Result<i32> {
             &args.xor_reference_spv,
             args.xor_reference_blob,
         ) {
-            let reference_chunks =
-                container::unpack(&std::fs::read(path)?, limit, 2 * 1024 * 1024 * 1024)?;
+            let reference_chunks = container::unpack(&std::fs::read(path)?, limit, total_limit)?;
             let reference = schema::trace(
                 &pool,
                 &reference_chunks

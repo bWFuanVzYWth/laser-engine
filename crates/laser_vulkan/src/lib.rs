@@ -8,9 +8,11 @@ mod metering;
 pub use lights::LightQuad;
 mod dispatch;
 mod error;
+mod evidence;
 mod gpu;
 mod instances;
 mod micromap;
+mod shader_tables;
 #[cfg(feature = "atmosphere")]
 mod sky;
 #[cfg(feature = "atmosphere")]

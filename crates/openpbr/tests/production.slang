@@ -2,12 +2,137 @@ module production;
 import api;
 import fixture;
 import denoise;
+import opaque_reference;
+import opaque_evaluate;
+import opaque_state;
+import math_microfacet_energy;
+import compact_lobes;
+import contract_sample;
+import compact_opaque;
+
+public struct CountedEnergy : openpbr::IEnergyLut {
+    public openpbr::Energy energy;
+    public uint index;
+    public func lookup(float3 uvw) -> float4 {
+        count_lookup(index);
+        return energy.lookup(uvw);
+    }
+};
 
 [shader("compute")][numthreads(64, 1, 1)] func main(uint3 id : SV_DispatchThreadID) -> void {
     var c : Case;
     if (!read_case(id.x, c))
         return;
     let energy = energy_lut();
+    if (c.u.w == 9. || c.u.w == 10. || c.u.w == 11.) {
+        store_status(id.x);
+        CountedEnergy counted = {energy, id.x};
+        let compact = openpbr::kernel::prepare_compact_opaque(
+            counted, c.material.base_roughness.xyz, c.material.subsurface_albedo(),
+            c.material.base_roughness.w, c.material.surface.x / c.incident.x, c.material.surface.z,
+            c.material.surface.y, c.view.xyz);
+        let reference = openpbr::kernel::metallic_state(
+            energy, c.material.base_roughness.xyz, c.material.subsurface_albedo(),
+            c.material.base_roughness.w, c.material.surface.x / c.incident.x, c.material.surface.z,
+            c.material.surface.y, c.view.xyz);
+        // 同一紧凑状态先后展开三次，确保 evaluate/sample 均不能回到 LUT。
+        let a = openpbr::kernel::opaque_evaluate(c.view.xyz, c.u.xyz,
+                                                 openpbr::kernel::expand_compact_opaque(compact));
+        let b = openpbr::kernel::opaque_evaluate(c.view.xyz, -c.u.xyz,
+                                                 openpbr::kernel::expand_compact_opaque(compact));
+        let sample = openpbr::kernel::sample_opaque_marginal(
+            c.view.xyz, c.u.xyz, openpbr::kernel::expand_compact_opaque(compact));
+        let calls = lookup_count(id.x);
+        if (c.u.w == 9.) {
+            let old = openpbr::reference::sample(c.view.xyz, c.u.xyz, reference);
+            store(id.x, 0, float4(sample.wo, 0));
+            store(id.x, 1, float4(old.wo, 0));
+            store(id.x, 2,
+                  asfloat(uint4(sample.response.flags, old.response.flags, id.x + 1,
+                                (uint(sizeof(openpbr::kernel::CompactOpaqueState)) << 16) |
+                                    uint(calls))));
+            store(id.x, 3, float4(sample.response.value, sample.pdf));
+            store(id.x, 4, float4(old.response.value, old.pdf));
+        } else if (c.u.w == 10.) {
+            let old = openpbr::reference::evaluate(c.view.xyz, c.u.xyz, reference);
+            let old_b = openpbr::reference::evaluate(c.view.xyz, -c.u.xyz, reference);
+            store(id.x, 0, float4(b.response.value, b.pdf));
+            store(id.x, 1, float4(old_b.response.value, old_b.pdf));
+            store(id.x, 2,
+                  asfloat(uint4(a.response.flags, old.response.flags, id.x + 1,
+                                (uint(sizeof(openpbr::kernel::CompactOpaqueState)) << 16) |
+                                    uint(calls))));
+            store(id.x, 3, float4(a.response.value, a.pdf));
+            store(id.x, 4, float4(old.response.value, old.pdf));
+        } else {
+            // 三个消费者全部进入可观察结果，不能被优化成只展开一次。
+            let old_a = openpbr::reference::evaluate(c.view.xyz, c.u.xyz, reference);
+            let old_b = openpbr::reference::evaluate(c.view.xyz, -c.u.xyz, reference);
+            let old_sample = openpbr::reference::sample(c.view.xyz, c.u.xyz, reference);
+            store(id.x, 0, float4(sample.wo, sample.pdf));
+            store(id.x, 1, float4(old_sample.wo, old_sample.pdf));
+            let flags = sample.response.flags | (a.response.flags << 8) | (b.response.flags << 16);
+            let old_flags = old_sample.response.flags | (old_a.response.flags << 8) |
+                            (old_b.response.flags << 16);
+            store(id.x, 2,
+                  asfloat(uint4(flags, old_flags, id.x + 1,
+                                (uint(sizeof(openpbr::kernel::CompactOpaqueState)) << 16) |
+                                    uint(calls))));
+            store(id.x, 3,
+                  float4(sample.response.value + a.response.value + b.response.value,
+                         sample.pdf + a.pdf + b.pdf));
+            store(id.x, 4,
+                  float4(old_sample.response.value + old_a.response.value + old_b.response.value,
+                         old_sample.pdf + old_a.pdf + old_b.pdf));
+        }
+        return;
+    }
+    if (c.u.w == 8.0) {
+        let r = c.material.base_roughness.w;
+        let m = c.material.surface.y;
+        let base = c.material.base_roughness.xyz;
+        let sss = c.material.subsurface_albedo();
+        let ior = c.material.surface.x / c.incident.x;
+        let thin = c.material.surface.z;
+        let continuous = r * r >= 1e-4;
+        let state = continuous ? openpbr::kernel::metallic_state_impl<true>(
+                                     energy, base, sss, r, ior, thin, m, c.view.xyz)
+                               : openpbr::kernel::metallic_state_impl<false, true>(
+                                     energy, base, sss, r, ior, thin, m, c.view.xyz);
+        let old_state =
+            openpbr::kernel::metallic_state(energy, base, sss, r, ior, thin, m, c.view.xyz);
+        openpbr::kernel::Proposal value;
+        if (m == 0. || m == 1.)
+            value = continuous ? openpbr::kernel::sample_opaque_marginal_impl<true, false>(
+                                     c.view.xyz, c.u.xyz, state)
+                               : openpbr::kernel::sample_opaque_marginal_impl<false, false>(
+                                     c.view.xyz, c.u.xyz, state);
+        else
+            value =
+                continuous
+                    ? openpbr::kernel::sample_opaque_marginal_impl<true>(c.view.xyz, c.u.xyz, state)
+                    : openpbr::kernel::sample_opaque_marginal_impl<false>(c.view.xyz, c.u.xyz,
+                                                                          state);
+        let reference = openpbr::reference::sample(c.view.xyz, c.u.xyz, old_state);
+        store_status(id.x, value.response.flags, reference.response.flags);
+        store(id.x, 0, float4(value.wo, 0));
+        store(id.x, 1, float4(reference.wo, 0));
+        store(id.x, 3, float4(value.response.value, value.pdf));
+        store(id.x, 4, float4(reference.response.value, reference.pdf));
+        return;
+    }
+    if (c.u.w == 7.0) {
+        let state = openpbr::kernel::metallic_state(
+            energy, c.material.base_roughness.xyz, c.material.subsurface_albedo(),
+            c.material.base_roughness.w, c.material.surface.x / c.incident.x, c.material.surface.z,
+            c.material.surface.y, c.view.xyz);
+        let value = openpbr::kernel::opaque_evaluate(c.view.xyz, c.u.xyz, state);
+        let reference = openpbr::reference::evaluate(c.view.xyz, c.u.xyz, state);
+        store_status(id.x, value.response.flags, reference.response.flags);
+        store(id.x, 3, float4(value.response.value, value.pdf));
+        store(id.x, 4, float4(reference.response.value, reference.pdf));
+        return;
+    }
     if (c.u.w == 5.0) {
         let value = openpbr::denoise_albedos(energy, c.material, float3(0, 0, 1), c.view.xyz,
                                              c.incident, c.transmitted);
