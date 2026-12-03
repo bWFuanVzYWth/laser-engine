@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter},
     path::Path,
 };
 
@@ -16,7 +16,7 @@ pub struct Image {
 }
 
 impl Image {
-    /// 读取线性 EXR/PFM 或按 sRGB 解码的 PNG；忽略 alpha。
+    /// 读取线性 EXR 或按 sRGB 解码的 PNG；忽略 alpha。
     pub fn read(path: &Path) -> Result<Self> {
         if extension_is(path, "png") {
             return Self::read_srgb_png(path);
@@ -39,8 +39,7 @@ impl Image {
             image.validate()?;
             return Ok(image);
         }
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()).into())
+        Err("Image input uses .exr or .png".into())
     }
 
     fn read_srgb_png(path: &Path) -> Result<Self> {
@@ -74,60 +73,6 @@ impl Image {
         Ok(Self {
             width: info.width as usize,
             height: info.height as usize,
-            pixels,
-        })
-    }
-
-    fn decode(mut bytes: &[u8]) -> Result<Self> {
-        fn line<'a>(bytes: &mut &'a [u8]) -> Result<&'a str> {
-            loop {
-                let end = bytes
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .ok_or("incomplete PFM header")?;
-                let line = std::str::from_utf8(&bytes[..end])?.trim();
-                *bytes = &bytes[end + 1..];
-                if !line.is_empty() && !line.starts_with('#') {
-                    return Ok(line);
-                }
-            }
-        }
-        if line(&mut bytes)? != "PF" {
-            return Err("expected a linear RGB PFM".into());
-        }
-        let mut size = line(&mut bytes)?.split_whitespace();
-        let width: usize = size.next().ok_or("missing width")?.parse()?;
-        let height: usize = size.next().ok_or("missing height")?.parse()?;
-        let scale: f32 = line(&mut bytes)?.parse()?;
-        if size.next().is_some() || width == 0 || height == 0 || !scale.is_finite() || scale == 0.0
-        {
-            return Err("invalid PFM dimensions or scale".into());
-        }
-        if width.checked_mul(height).and_then(|n| n.checked_mul(12)) != Some(bytes.len()) {
-            return Err("PFM data length does not match dimensions".into());
-        }
-        let mut pixels = Vec::with_capacity(width * height);
-        // PFM 从底行开始，报告坐标以左上角为原点。
-        for row in bytes.chunks_exact(width * 12).rev() {
-            for pixel in row.as_chunks::<12>().0 {
-                let mut rgb = [0.0; 3];
-                for (value, raw) in rgb.iter_mut().zip(pixel.as_chunks::<4>().0) {
-                    *value = scale.abs()
-                        * if scale < 0.0 {
-                            f32::from_le_bytes(*raw)
-                        } else {
-                            f32::from_be_bytes(*raw)
-                        };
-                    if !value.is_finite() {
-                        return Err("non-finite PFM pixel".into());
-                    }
-                }
-                pixels.push(rgb);
-            }
-        }
-        Ok(Self {
-            width,
-            height,
             pixels,
         })
     }
@@ -168,7 +113,7 @@ impl Image {
         Ok(())
     }
 
-    /// 以 EXR 或 PFM 保存线性 RGB 像素。
+    /// 以 EXR 保存线性 RGB 像素；显示编码后的 PNG 使用 [`write_png`]。
     pub fn write(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if extension_is(path, "exr") {
@@ -176,17 +121,8 @@ impl Image {
                 let [r, g, b] = self.pixels[y * self.width + x];
                 (r, g, b)
             })?;
-        } else if extension_is(path, "pfm") {
-            let mut file = BufWriter::new(fs::File::create(path)?);
-            write!(file, "PF\n{} {}\n-1.0\n", self.width, self.height)?;
-            for row in self.pixels.chunks_exact(self.width).rev() {
-                for sample in row.iter().flatten() {
-                    file.write_all(&sample.to_le_bytes())?;
-                }
-            }
-            file.flush()?;
         } else {
-            return Err("HDR screenshots use .exr or .pfm".into());
+            return Err("HDR screenshots use .exr".into());
         }
         Ok(())
     }
@@ -246,7 +182,7 @@ mod tests {
             .collect::<Vec<_>>();
         let image = Image::from_rgba32f(3, 2, &bytes)?;
         let expected = rgba.map(|[r, g, b, _]| [r, g, b]);
-        for name in ["image.exr", "image.pfm"] {
+        for name in ["image.exr", "image.EXR"] {
             let path = dir.path().join(name);
             image.write(&path)?;
             let decoded = Image::read(&path)?;

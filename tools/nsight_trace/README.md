@@ -1,0 +1,68 @@
+# Nsight Trace 离线分析
+
+从 `simple_engine/scripts/nsight/nsight_diagnostics` 移植为 Rust。
+来源、逐文件 hash 与工具范围见 `port.lock.json`。生产工具不调用 Python。
+只读取已有捕获并执行 CPU 工具，不启动应用、GPU capture 或 replay；输入在分析前后校验完整 SHA-256。
+
+```powershell
+cargo build -p nsight_trace --release
+$hostDir = 'C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.1.0/host/windows-desktop-nomad-x64'
+./target/release/nsight_trace.exe C:/capture.ngfx-gputrace --out target/nsight/run --nsight-host $hostDir --pc-reasons --pc-top 10000 --internal-rt
+```
+
+`--out` 必须为新目录或空目录，已有证据不覆盖。退出码：0 完整、3 部分可用、2 失败。
+缺失 counter、混淆对象或未知 profile 都独立记录，部分可用不是测量值为零。
+
+支持 WRPV v10、严格 LZ4 容量上限、安装 DLL 内嵌或 `--schema-dir` 缓存的 protobuf descriptor，
+五份 descriptor 的精确 hash 必须匹配已审查 profile。未知字段和缺失 required 字段拒绝解码。
+支持捕获帧、Dispatch/TraceRays 相邻 GPU Ptimer、管线绑定与原始调用参数。
+多时钟值、重复 timestamp 或非正区间不推测耗时。
+
+周期 counter 由隔离 Windows x64 worker 调用 graphics NVPerf host 白名单，最长 300 秒；
+百分比按窗口重叠 ns 加权，sum 按样本内均匀假设分摊，缺失覆盖不外推。
+`--metric` 可重复指定指标。输出包括原始 `chunks/`、`schemas/`、元数据、GPU 窗口、
+`counter-samples.csv`、`counters.json`、`shaders.json`、`summary.json` 和 `report.md`。
+PCIe 指标包含 profiler 的数据采集流量，不能直接归为应用的 PCIe 瓶颈。
+
+## Shader、PC 与源码
+
+导出 SPIR-V、用户 CUBIN、标准 shader instructions/debug ELF 和内部 RT redacted ELF。
+ELF 符号归属使用经过边界检查的绝对 GPU VA；反汇编副本只规范化符号地址，校验 text 字节未变。
+redacted 对象只提供具名范围，不推断缺失的指令、寄存器或 RT continuation stack。
+
+混淆对象需要 `--xor-reference-trace`、`--xor-reference-device`、`--xor-reference-blob` 和
+`--xor-reference-spv` 的明确参考；映射长度严格受参考限制。
+`--expected-spv-dir` 递归扫描独立冻结的 SPIR-V，以完整 hash 比对。
+参考对象自身的 hash 匹配被标为 `referenceDerivedSelfMatch/notIndependent`，不充当独立验证；
+其他完整匹配用于记录已独立验证的映射前缀。
+
+`--cuda-bin` 指定 CPU `nvdisasm.exe` / `cuobjdump.exe`。
+`--spirv-dis` 配合可重复 `--source-pair device:cubinModule=spirvModule` 关联调试源。
+源码、内联调用链、静态指令组成和 PC 样本分别保留。
+SASS 首指令允许指向配对 SPIR-V 入口的函数体内指令，修复旧脚本只接受 `OpFunction` 而跳过真实 closest-hit 源码的问题。
+已导出 SASS 的源码分析可以单独重跑，不重复求值 counter 或反汇编：
+
+```powershell
+./target/release/nsight_trace.exe --source-input target/nsight/run --out target/nsight/source-run --spirv-dis C:/VulkanSDK/1.4.363.1/Bin/spirv-dis.exe --source-pair 0:18=76
+```
+
+PC 数据只接受已审查 PerSM version 1 和 16 字节记录。`--pc-reasons` 同时校验
+WarpVizPlugin SHA、捕获 Arch=400/Impl=2 及 record version；新安装不沿用旧版私有 reason 枚举。
+`--max-pc-keys` 限制所有窗口累计唯一 PC/raw pair，超限时明确关闭频次表；
+完整的窗口/函数/reason 计数继续保留，不受 top-N 截断影响。
+PC 样本比例不是耗时、调用数、动态指令数或 I-cache miss 计数。REG metadata 不是峰值 live state。
+
+## 验证
+
+`cargo test -p nsight_trace` 运行边界、解压、ABI、PC、SASS 和源位置回归。
+有旧工具冻结结果时，可用不含 NVIDIA 测试数据的集成测试逐项比较：
+
+```powershell
+$env:LASER_NSIGHT_ORACLE = 'C:/oracle/run'
+$env:LASER_NSIGHT_RESULT = 'C:/rust/run'
+cargo test -p nsight_trace --test captures -- --ignored
+```
+
+测试从 `LASER_NSIGHT_RESULT/summary.json` 读取捕获、host 与参考路径，实际调用当前新编译的 Rust CLI 到临时目录，
+再对照旧工具的输入 hash、帧/调用时间、pipeline、PC/reason 计数、counter 覆盖与有限指标；
+指标数值的相对误差门限为 1e-12。2026-12-03 两份捕获的结论和重现命令见 `reports/2026-12-03-prime.md`。

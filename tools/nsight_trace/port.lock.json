@@ -1,0 +1,43 @@
+{
+  "sourceRepository": "C:\\repositories\\simple_engine",
+  "sourceCommit": "ed33c3ed6c93d4739b90f2a4944281bc2eab14b6",
+  "sourceLicense": "GPL-3.0-only",
+  "sourceFiles": {
+    "scripts/nsight/nsight_diagnostics/__init__.py": "5af340f322b0d1216469d7823e99b21e0aad8ee51954a637e01777e0c1c79e31",
+    "scripts/nsight/nsight_diagnostics/analysis.py": "b0e341e72e6249747fdc1a33331163679753f54d39f2ceb34e67d05cbeb5e281",
+    "scripts/nsight/nsight_diagnostics/cli.py": "d1d3e17e61001c0d2e7588ee7d5ac00ad90a770a018c41c2531337c879a6e8e1",
+    "scripts/nsight/nsight_diagnostics/correlation.py": "e891f0b25890e29b3cab61c96b41d0c634965bd12011adb01726d53d228ab0a5",
+    "scripts/nsight/nsight_diagnostics/format.py": "9681ba46759f1f74f0c67a62e34eb82219f9cb438d6ece2bc19b87207e7cb35d",
+    "scripts/nsight/nsight_diagnostics/internal_rt.py": "542e0a226d749da8b505c073bffeaa97c8ee20e4c5a868557dd0c41c2f56aab8",
+    "scripts/nsight/nsight_diagnostics/nvperf.py": "c326f68f0899ed882f2d2792767c4ef487fc7a9f9e6d0de679fece9c3d4ff331",
+    "scripts/nsight/nsight_diagnostics/pc_reasons.py": "7d1a1af68f8d8c3f9a3577442f66ed48284170d0afe0bc48241947c6419c3a1f",
+    "scripts/nsight/nsight_diagnostics/report.py": "a3ce6b1e50ab3dbbaf9b99d14882a3565637659b8154e7134555d48df7fa646f",
+    "scripts/nsight/nsight_diagnostics/sass.py": "7d8438cef9c6b19cbfbfb67d0068b1f6083f49ddda9067d8625945f8e44d2f80",
+    "scripts/nsight/nsight_diagnostics/shaders.py": "7cd5ea5581dbbbdb8ba4a718ecb4ab94c5af2a7b326b5ea6dbb308ab6519e812",
+    "scripts/nsight/nsight_diagnostics/spirv_debug.py": "3ca6c4e43b2ad23b485604855481a6e72deb6a8dc4d1c34484f4559fd6ed8c5f"
+  },
+  "implementation": "Rust; no Python subprocess in production",
+  "descriptorProfile": "wrpv10-reviewed-wire-v1",
+  "reasonProfile": "ngfx-2026.1.0-arch400-impl2-persm1",
+  "portedCapabilities": [
+    "bounded WRPV v10/LZ4",
+    "hash-gated descriptor extraction and dynamic protobuf validation",
+    "GPU Ptimer windows/pipeline bindings",
+    "isolated NVPerf host ABI and overlap aggregation",
+    "shader obfuscation references/full SHA identity",
+    "ELF functions and text-preserving normalization",
+    "PC histograms and versioned stall reasons",
+    "redacted internal RT symbol ranges/PC attribution",
+    "CPU nvdisasm/cuobjdump invocation",
+    "NonSemantic.Shader.DebugInfo.100 source/inline correlation",
+    "Markdown/JSON/CSV reports"
+  ],
+  "changes": [
+    "Recursive expected SPIR-V discovery.",
+    "Entry-point body anchors accept first SASS annotations on OpLoad, not only OpFunction.",
+    "Per-function stall counts are complete independently of top-N histogram export.",
+    "Source-only reanalysis validates exported shader hashes.",
+    "Static source footprint and inline-context accounting are included."
+  ],
+  "nvidiaRedistributedData": false
+}

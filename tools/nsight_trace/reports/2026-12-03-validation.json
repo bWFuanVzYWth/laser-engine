@@ -1,0 +1,186 @@
+{
+  "status": "passed",
+  "regularTests": 85,
+  "openpbrGpuTests": 9,
+  "captureRegression": "Both original captures re-parsed by the current debug CLI in temporary directories; GPU windows, pipelines, PC/reason counts and NVPerf metrics match the original Python tool.",
+  "captureCounterRelativeTolerance": 1e-12,
+  "format": {
+    "rustFiles": 31,
+    "slangFiles": 3,
+    "rustfmt": "passed",
+    "clangFormat": "passed",
+    "gitDiffCheck": "passed"
+  },
+  "rgbSpectrumRegeneration": {
+    "rec2020.f32le": "89070e5a1bf684778329900c137c330647cac5071502effca8c940eae5e3e0ea",
+    "d65_normalized.f32le": "88a3e2f0d49efd9c540cb0dc53be6fba2bbbfbac57a6a45700ff5902e0414d40"
+  },
+  "checks": [
+    {
+      "name": "nsight-spectrum-tests",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "nsight_trace",
+        "-p",
+        "color",
+        "-p",
+        "openpbr",
+        "-p",
+        "perlin_noise",
+        "-p",
+        "laser_capture",
+        "-p",
+        "render_analysis",
+        "--all-features"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 55.42,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-spectrum-tests.log"
+    },
+    {
+      "name": "nsight-spectrum-gpu",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--features",
+        "gpu-tests",
+        "--test",
+        "gpu",
+        "--",
+        "--include-ignored"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 31.83,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-spectrum-gpu.log"
+    },
+    {
+      "name": "nsight-spectrum-examples",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "cornell_box",
+        "-p",
+        "cornell_box_restir",
+        "-p",
+        "cornell_box_spectral",
+        "--all-targets",
+        "--all-features"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 17.02,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-spectrum-examples.log"
+    },
+    {
+      "name": "nsight-spectrum-clippy",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "nsight_trace",
+        "-p",
+        "color",
+        "-p",
+        "openpbr",
+        "-p",
+        "perlin_noise",
+        "-p",
+        "laser_capture",
+        "-p",
+        "render_analysis",
+        "--all-features",
+        "--all-targets"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 37.31,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-spectrum-clippy.log"
+    },
+    {
+      "name": "nsight-color-clippy-final",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "nsight_trace",
+        "-p",
+        "color",
+        "--all-features",
+        "--all-targets",
+        "--no-deps",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 0.86,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-color-clippy-final.log"
+    },
+    {
+      "name": "nsight-color-tests-final",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "nsight_trace",
+        "-p",
+        "color",
+        "--all-features"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 21.0,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\nsight-color-tests-final.log"
+    },
+    {
+      "name": "spectrum-prime-compatibility-isolated",
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--all-targets",
+        "--all-features",
+        "--locked",
+        "--target-dir",
+        "C:\\repositories\\laser-engine\\target"
+      ],
+      "cwd": "C:\\repositories\\prime_pt",
+      "exit_code": 0,
+      "seconds": 37.25,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\spectrum-prime-compatibility-isolated.log"
+    },
+    {
+      "name": "spectrum-gpu-final",
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "openpbr",
+        "--features",
+        "gpu-tests",
+        "--test",
+        "gpu",
+        "spectral_",
+        "--",
+        "--ignored"
+      ],
+      "cwd": "C:\\repositories\\laser-engine",
+      "exit_code": 0,
+      "seconds": 64.44,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\spectrum-gpu-final.log"
+    }
+  ],
+  "notes": [
+    "Full Clippy completed; unchanged dependency/legacy bench and GPU test suggestions remain. New nsight_trace and color targets pass Clippy with -D warnings.",
+    "The first Prime check encountered locked proc-macro DLLs in its default target directory; the full workspace/all-target/all-feature locked check passed using the engine target directory.",
+    "No PT shader performance fix or A/B speedup is claimed."
+  ]
+}

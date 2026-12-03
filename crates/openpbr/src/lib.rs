@@ -248,5 +248,9 @@ mod gpu;
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuEnergy, GpuError};
 
+/// 线性 Rec.2020 材料与介质的三波长光谱准备；同一包沿整条路径保持不变。
+#[cfg(feature = "spectrum")]
+pub mod spectral;
+
 #[cfg(test)]
 mod tests;

@@ -13,14 +13,14 @@ target/release/render_analysis bench target/release/cornell_box.exe > runs.csv
 依赖 workspace 内的 `tools/render_analysis` 后，可直接传入 `render_analysis::Image`。空间误差使用 `analysis::Analyzer::compare`，连续帧使用 `covariance::analyze`。低频与正残差统计使用 `noise::analyze(&reference, frames, &options)`，其中 frames 为已知长度、逐帧返回 `Result<(Image, Image)>` 的迭代器。图像所有权随每次迭代交给库，返回结构体独立持有结果。输入或读回出错时返回 Err。磁盘序列可由 `covariance::paired_frames` 提供。
 
 ```powershell
-target/release/render_analysis noise run_a run_b reference.pfm --threshold 0.25 --wavelength 32 --lags 1,4,16,32
+target/release/render_analysis noise run_a run_b reference.exr --threshold 0.25 --wavelength 32 --lags 1,4,16,32
 ```
 
 阈值以线性 BT.709 正亮度残差计量。低频排除 DC，按给定波长截取 FFT 径向频段，报告累积方差及各时间间隔的归一化交叉功率。截断对照先裁剪每次运行的正残差，再做频域统计。事件率以每百万像素帧计，复现率以符合时间间隔的起点事件数归一。对侧独立运行提供位置基线，八邻域超额按有效邻居计数。无事件或无频段能量时相应比例返回 None，CSV 留空。参考图须与测试图匹配曝光、像素滤波和几何。
 
 ## 通用图像与序列输入
 
-`analyze` 与 `covariance` 可用于任意来源的 EXR、PFM 和 PNG。PNG 按 sRGB 转线性，忽略 alpha 和嵌入的色彩配置。渲染辐射量分析使用显示变换前的 EXR/PFM。
+`analyze` 与 `covariance` 可用于任意来源的 EXR 和 PNG。PNG 按 sRGB 转线性，忽略 alpha 和嵌入的色彩配置。渲染辐射量分析使用显示变换前的 EXR。
 
 `render_analysis covariance run_a run_b` 从两个目录读取同一渲染配置、不同随机种子的重复实验。文件名主体使用连续整数，起点任意，按数值对齐。每行 CSV 对应从首帧至第 n 帧的前缀。两个实验应使用相同时间线、曝光和像素配准。
 
@@ -50,7 +50,7 @@ foreach ($name in 'cornell_box_restir', 'cornell_box') {
 
 ## 两张图像的空间误差
 
-输入为尺寸相同、采用相同曝光的线性 RGB 图像。示例通过 `--output frame.exr` 导出 OpenEXR，保留三个通道的 32 位浮点线性值，包括负值和高亮。分析工具也可读取原有的 PFM，两种格式可混合比较。所有差值均为候选图减参考图。全图给出 RGB RMSE 和有符号 RGB 均值。亮度使用线性 BT.709 权重。
+输入为尺寸相同、采用相同曝光的线性 RGB 图像。示例通过 `--output frame.exr` 导出 OpenEXR，保留三个通道的 32 位浮点线性值，包括负值和高亮。所有差值均为候选图减参考图。全图给出 RGB RMSE 和有符号 RGB 均值。亮度使用线性 BT.709 权重。
 
 对亮度差减去整图均值后做全帧二维 FFT。频率单位为周期/像素，按径向倍频程统计，包含上界。每个频段的功率为其中所有系数模平方之和除以像素数的平方。各频段功率之和等于亮度差的空间方差，加上单列的 DC 功率即为亮度 MSE。`y_low_power` 汇总波长至少 32 像素的非零频率。比较宽条纹或大块亮暗斑时可同时观察该值和各频段分布。同一张误差图的频谱包含稳定偏差和随机噪声，也包含有限 spp 参考图的误差。径向汇总会丢失纹理方向。
 
@@ -83,10 +83,10 @@ $out = 'target/cornell-ablation'
 New-Item -ItemType Directory -Force $out | Out-Null
 foreach ($depth in 1,16) {
     $renderArgs = @('--headless','--width',256,'--height',256,'--frames',2048,'--seed',101,'--bounces',$depth)
-    $ref = "$out/$depth-101-spectral.pfm"
+    $ref = "$out/$depth-101-spectral.exr"
     target/release/cornell_box_spectral.exe @renderArgs --output $ref
     foreach ($mode in 'legacy','lamp-only','calibrated') {
-        $candidate = "$out/$depth-101-$mode.pfm"
+        $candidate = "$out/$depth-101-$mode.exr"
         target/release/cornell_box.exe @renderArgs --rgb-parameters $mode --output $candidate
         target/release/render_analysis.exe analyze $ref $candidate
     }

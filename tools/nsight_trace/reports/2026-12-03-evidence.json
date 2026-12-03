@@ -1,0 +1,3420 @@
+{
+  "captureRoles": {
+    "09:31:39": "primary rays only, independent workload",
+    "09:42:42": "path tracing; no performance-regression comparison is made"
+  },
+  "inputs": [
+    {
+      "bytes": 17544376,
+      "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_03_09_31_39.ngfx-gputrace",
+      "sha256": "a8b613437b4baa31e35b7b544baf6755749ef231a856b1b3565da7ad99787add"
+    },
+    {
+      "bytes": 84071944,
+      "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_03_09_42_42.ngfx-gputrace",
+      "sha256": "d210b7ff3da0d35ca796ac6fd14ea3d80e24b1734f65405339be3562240f1a72"
+    }
+  ],
+  "gpu": "RTX 4090 / AD102",
+  "capturedProducer": "Nsight Graphics 2026.1.0",
+  "ptWindow": {
+    "id": "device-0/queue-0/stream-15/call-4",
+    "device": 0,
+    "function": "vkCmdTraceRaysKHR",
+    "pipeline": "0x0000021a800358d0",
+    "parameters": {
+      "arguments": [
+        {
+          "name": "pRaygenShaderBindingTable",
+          "rawType": "const VkStridedDeviceAddressRegionKHR*",
+          "structureValue": {
+            "arguments": [
+              {
+                "name": "deviceAddress",
+                "rawType": "VkDeviceAddress",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 13088194560
+                }
+              },
+              {
+                "name": "stride",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 32
+                }
+              },
+              {
+                "name": "size",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 32
+                }
+              }
+            ]
+          },
+          "type": "Structure"
+        },
+        {
+          "name": "pMissShaderBindingTable",
+          "rawType": "const VkStridedDeviceAddressRegionKHR*",
+          "structureValue": {
+            "arguments": [
+              {
+                "name": "deviceAddress",
+                "rawType": "VkDeviceAddress",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 13088194624
+                }
+              },
+              {
+                "name": "stride",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 32
+                }
+              },
+              {
+                "name": "size",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 32
+                }
+              }
+            ]
+          },
+          "type": "Structure"
+        },
+        {
+          "name": "pHitShaderBindingTable",
+          "rawType": "const VkStridedDeviceAddressRegionKHR*",
+          "structureValue": {
+            "arguments": [
+              {
+                "name": "deviceAddress",
+                "rawType": "VkDeviceAddress",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 13088194688
+                }
+              },
+              {
+                "name": "stride",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 32
+                }
+              },
+              {
+                "name": "size",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 2464
+                }
+              }
+            ]
+          },
+          "type": "Structure"
+        },
+        {
+          "name": "pCallableShaderBindingTable",
+          "rawType": "const VkStridedDeviceAddressRegionKHR*",
+          "structureValue": {
+            "arguments": [
+              {
+                "name": "deviceAddress",
+                "rawType": "VkDeviceAddress",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 0
+                }
+              },
+              {
+                "name": "stride",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 0
+                }
+              },
+              {
+                "name": "size",
+                "rawType": "VkDeviceSize",
+                "type": "UInt64",
+                "uint64Value": {
+                  "value": 0
+                }
+              }
+            ]
+          },
+          "type": "Structure"
+        },
+        {
+          "name": "width",
+          "rawType": "uint32_t",
+          "type": "UInt32",
+          "uint32Value": {
+            "value": 3840
+          }
+        },
+        {
+          "name": "height",
+          "rawType": "uint32_t",
+          "type": "UInt32",
+          "uint32Value": {
+            "value": 2054
+          }
+        },
+        {
+          "name": "depth",
+          "rawType": "uint32_t",
+          "type": "UInt32",
+          "uint32Value": {
+            "value": 1
+          }
+        }
+      ],
+      "functionName": "vkCmdTraceRaysKHR"
+    },
+    "startNs": 1796262155312784256,
+    "endNs": 1796262155328816416,
+    "durationNs": 16032160,
+    "containedFrameIds": [
+      "device-0/swapchain-0/frame-0"
+    ]
+  },
+  "ptCounterWindow": {
+    "coverage": 1.0,
+    "coveredNs": 16032160,
+    "derivedSimtActivity": {
+      "activeLanePercent": 74.73252347332948,
+      "activeLanesPerWarpInstruction": 23.91440751146543,
+      "pairedCoveredNs": 16032160,
+      "proratedThreadInstructions": 87845208396.88626,
+      "proratedWarpInstructions": 3673317365.4739337
+    },
+    "durationNs": 16032160,
+    "endNs": 1796262155328816416,
+    "metrics": {
+      "LTS.TriageSCG.lts__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 75.2196357054421,
+        "finiteSampleCount": 2367,
+        "max": 96.65684284328351,
+        "min": 0.33802242609582056,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "TriageSCG.sm__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 7.991411291985081,
+        "finiteSampleCount": 2367,
+        "max": 14.746573004325043,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "dramc__read_throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 2.340552897657996,
+        "finiteSampleCount": 2367,
+        "max": 40.89853117505996,
+        "min": 0.6790216086434574,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "dramc__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 4.081796772781606,
+        "finiteSampleCount": 2367,
+        "max": 42.47039868105516,
+        "min": 0.9191176470588236,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "dramc__write_throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 1.7412438751236032,
+        "finiteSampleCount": 2367,
+        "max": 4.033648081534772,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "gpu__time_duration.sum": {
+        "durationWeightedMean": 6777.80873244778,
+        "finiteSampleCount": 2367,
+        "max": 6784.0,
+        "min": 6752.0,
+        "overlapProratedSum": 16032160.0,
+        "unit": "nanoseconds",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "l1tex__t_bytes_pipe_lsu_mem_local_op_ld.sum": {
+        "durationWeightedMean": null,
+        "finiteSampleCount": 0,
+        "max": null,
+        "min": null,
+        "overlapProratedSum": null,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 0
+      },
+      "l1tex__t_bytes_pipe_lsu_mem_local_op_st.sum": {
+        "durationWeightedMean": null,
+        "finiteSampleCount": 0,
+        "max": null,
+        "min": null,
+        "overlapProratedSum": null,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 0
+      },
+      "lts__average_t_sector_hit_rate_realtime.pct": {
+        "durationWeightedMean": 99.1108964751002,
+        "finiteSampleCount": 2367,
+        "max": 99.84169680433467,
+        "min": 50.128534704370175,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "lts__t_bytes_op_read.sum": {
+        "durationWeightedMean": null,
+        "finiteSampleCount": 0,
+        "max": null,
+        "min": null,
+        "overlapProratedSum": null,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 0
+      },
+      "lts__t_bytes_op_write.sum": {
+        "durationWeightedMean": null,
+        "finiteSampleCount": 0,
+        "max": null,
+        "min": null,
+        "overlapProratedSum": null,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 0
+      },
+      "lts__t_sectors.sum": {
+        "durationWeightedMean": null,
+        "finiteSampleCount": 0,
+        "max": null,
+        "min": null,
+        "overlapProratedSum": null,
+        "unit": "sectors",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 0
+      },
+      "lts__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 75.2020918147249,
+        "finiteSampleCount": 2367,
+        "max": 96.65684284328351,
+        "min": 0.20998980632008157,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "pcie__read_bytes.sum": {
+        "durationWeightedMean": 5.68099719563677,
+        "finiteSampleCount": 2367,
+        "max": 10752.0,
+        "min": 0.0,
+        "overlapProratedSum": 13430.900473933649,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "pcie__throughput.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 11.645880522549216,
+        "finiteSampleCount": 2367,
+        "max": 12.029908202546638,
+        "min": 7.215808170515098,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "pcie__write_bytes.sum": {
+        "durationWeightedMean": 24824.272556162116,
+        "finiteSampleCount": 2367,
+        "max": 25600.0,
+        "min": 15360.0,
+        "overlapProratedSum": 58719316.92890995,
+        "unit": "bytes",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "rtcore__cycles_executed.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 23.75286811659259,
+        "finiteSampleCount": 2367,
+        "max": 77.85999458268515,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "rtcore__cycles_executed.sum": {
+        "durationWeightedMean": 230023.93964331693,
+        "finiteSampleCount": 2367,
+        "max": 750241.0,
+        "min": 0.0,
+        "overlapProratedSum": 544103060.0,
+        "unit": "cycles",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "sm__inst_executed.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 20.04345138635831,
+        "finiteSampleCount": 2367,
+        "max": 34.014413164507275,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "smsp__average_thread_inst_executed_per_inst_executed.pct": {
+        "durationWeightedMean": 73.48945966687796,
+        "finiteSampleCount": 2367,
+        "max": 99.99863182283958,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "smsp__inst_executed.sum": {
+        "durationWeightedMean": 1552942.193195677,
+        "finiteSampleCount": 2367,
+        "max": 2606617.0,
+        "min": 0.0,
+        "overlapProratedSum": 3673317365.4739337,
+        "unit": "instructions",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "smsp__thread_inst_executed.sum": {
+        "durationWeightedMean": 37137725.31912256,
+        "finiteSampleCount": 2367,
+        "max": 67221423.0,
+        "min": 0.0,
+        "overlapProratedSum": 87845208396.88626,
+        "unit": "instructions",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "tpc__warp_launch_cycles_stalled_shader_cs_reason_register_allocation.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 48.161604280256675,
+        "finiteSampleCount": 2367,
+        "max": 49.21840273015015,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "tpc__warps_active_shader_cs_realtime.avg.pct_of_peak_sustained_elapsed": {
+        "durationWeightedMean": 32.09616415576226,
+        "finiteSampleCount": 2367,
+        "max": 32.78403482469944,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "percent",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "tpc__warps_active_shader_cs_realtime.avg.per_cycle_elapsed": {
+        "durationWeightedMean": 30.81231758953167,
+        "finiteSampleCount": 2367,
+        "max": 31.472673431711456,
+        "min": 0.0,
+        "overlapProratedSum": null,
+        "unit": "per_cycle",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      },
+      "tpc__warps_launched_shader_cs.sum": {
+        "durationWeightedMean": 6.144377800620752,
+        "finiteSampleCount": 2367,
+        "max": 1888.0,
+        "min": 0.0,
+        "overlapProratedSum": 14533.322274881515,
+        "unit": "warps",
+        "unitSource": "metricNameSuffix",
+        "validDurationNs": 16032160
+      }
+    },
+    "sampleCount": 2367,
+    "startNs": 1796262155312784256,
+    "windowId": "device-0/queue-0/stream-15/call-4"
+  },
+  "ptPcSummary": {
+    "totalSamples": 2181939,
+    "unmappedSamples": 691236,
+    "pcReasons": {
+      "counts": [
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_drain",
+          "rawReasonCode": 1,
+          "samples": 9
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+          "rawReasonCode": 2,
+          "samples": 146
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+          "rawReasonCode": 3,
+          "samples": 6762
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+          "rawReasonCode": 4,
+          "samples": 28333
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_sleeping",
+          "rawReasonCode": 5,
+          "samples": 362
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+          "rawReasonCode": 6,
+          "samples": 59356
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+          "rawReasonCode": 7,
+          "samples": 205131
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+          "rawReasonCode": 8,
+          "samples": 281066
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+          "rawReasonCode": 9,
+          "samples": 485283
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+          "rawReasonCode": 10,
+          "samples": 47283
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+          "rawReasonCode": 11,
+          "samples": 855210
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+          "rawReasonCode": 12,
+          "samples": 11635
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_tex_throttle",
+          "rawReasonCode": 13,
+          "samples": 2
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+          "rawReasonCode": 14,
+          "samples": 16408
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+          "rawReasonCode": 15,
+          "samples": 16605
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+          "rawReasonCode": 16,
+          "samples": 22194
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+          "rawReasonCode": 17,
+          "samples": 3017
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+          "rawReasonCode": 18,
+          "samples": 116734
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+          "rawReasonCode": 19,
+          "samples": 25785
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+          "rawReasonCode": 20,
+          "samples": 618
+        }
+      ],
+      "profileId": "ngfx-2026.1.0-arch400-impl2-persm1",
+      "status": "decoded",
+      "unknownSamples": 0
+    },
+    "unmappedReasons": [
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_drain",
+        "rawReasonCode": 1,
+        "samples": 9
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+        "rawReasonCode": 2,
+        "samples": 69
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+        "rawReasonCode": 3,
+        "samples": 6762
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+        "rawReasonCode": 4,
+        "samples": 28333
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_sleeping",
+        "rawReasonCode": 5,
+        "samples": 362
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+        "rawReasonCode": 6,
+        "samples": 27890
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+        "rawReasonCode": 7,
+        "samples": 72900
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+        "rawReasonCode": 8,
+        "samples": 281066
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+        "rawReasonCode": 9,
+        "samples": 69274
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+        "rawReasonCode": 10,
+        "samples": 16844
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+        "rawReasonCode": 11,
+        "samples": 111755
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+        "rawReasonCode": 12,
+        "samples": 4211
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+        "rawReasonCode": 14,
+        "samples": 16408
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+        "rawReasonCode": 15,
+        "samples": 1646
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+        "rawReasonCode": 16,
+        "samples": 17081
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+        "rawReasonCode": 17,
+        "samples": 1111
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+        "rawReasonCode": 18,
+        "samples": 27158
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+        "rawReasonCode": 19,
+        "samples": 7901
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+        "rawReasonCode": 20,
+        "samples": 456
+      }
+    ]
+  },
+  "ptNoInstructionFunctions": [
+    {
+      "functionIndex": 23,
+      "module": 18,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_8ae4c3b49e36cb8c",
+      "bytes": 99712,
+      "registersSectionInfo": 116,
+      "noInstructionSamples": 327085
+    },
+    {
+      "functionIndex": 10,
+      "module": 5,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_b99dac21ed5ed3aa",
+      "bytes": 91520,
+      "registersSectionInfo": 110,
+      "noInstructionSamples": 54040
+    },
+    {
+      "functionIndex": 99,
+      "module": 84,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_f706b4fd3fef8cf2",
+      "bytes": 135808,
+      "registersSectionInfo": 117,
+      "noInstructionSamples": 53490
+    },
+    {
+      "functionIndex": 92,
+      "module": 75,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_4b758cf8f9d57bf8",
+      "bytes": 94592,
+      "registersSectionInfo": 110,
+      "noInstructionSamples": 41922
+    },
+    {
+      "functionIndex": 87,
+      "module": 68,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_306d35cc2e4fd62a",
+      "bytes": 134272,
+      "registersSectionInfo": 117,
+      "noInstructionSamples": 35752
+    },
+    {
+      "functionIndex": 45,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_3",
+      "bytes": 6144,
+      "registersSectionInfo": 128,
+      "noInstructionSamples": 30767
+    },
+    {
+      "functionIndex": 41,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_grq_pack",
+      "bytes": 2944,
+      "registersSectionInfo": 94,
+      "noInstructionSamples": 25968
+    },
+    {
+      "functionIndex": 47,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_5",
+      "bytes": 3968,
+      "registersSectionInfo": 128,
+      "noInstructionSamples": 25010
+    },
+    {
+      "functionIndex": 40,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_grq_remat",
+      "bytes": 3968,
+      "registersSectionInfo": 98,
+      "noInstructionSamples": 24525
+    },
+    {
+      "functionIndex": 43,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_1",
+      "bytes": 1664,
+      "registersSectionInfo": 128,
+      "noInstructionSamples": 18194
+    },
+    {
+      "functionIndex": 59,
+      "module": 39,
+      "symbol": "_rtx_MISS_9_miss_main_3_ef2de1a81e464424",
+      "bytes": 6656,
+      "registersSectionInfo": 92,
+      "noInstructionSamples": 15914
+    },
+    {
+      "functionIndex": 13,
+      "module": 8,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_178ac84f924c259c",
+      "bytes": 102272,
+      "registersSectionInfo": 124,
+      "noInstructionSamples": 15118
+    },
+    {
+      "functionIndex": 106,
+      "module": 92,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_65dd0b76f1633298",
+      "bytes": 72832,
+      "registersSectionInfo": 104,
+      "noInstructionSamples": 14125
+    },
+    {
+      "functionIndex": 42,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_0",
+      "bytes": 3328,
+      "registersSectionInfo": 128,
+      "noInstructionSamples": 14101
+    },
+    {
+      "functionIndex": 44,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_2",
+      "bytes": 1536,
+      "registersSectionInfo": 127,
+      "noInstructionSamples": 12584
+    },
+    {
+      "functionIndex": 46,
+      "module": 35,
+      "symbol": "_rtx_RAYGEN_11_raygen_main_3_dcbee99cf0471963_ss_4",
+      "bytes": 4736,
+      "registersSectionInfo": 128,
+      "noInstructionSamples": 12401
+    },
+    {
+      "functionIndex": 76,
+      "module": 57,
+      "symbol": "_rtx_ANY_HIT_12_any_hit_main_3_35d969b1946d61be",
+      "bytes": 4096,
+      "registersSectionInfo": 102,
+      "noInstructionSamples": 10233
+    },
+    {
+      "functionIndex": 67,
+      "module": 47,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_fdf7076d0b247de9",
+      "bytes": 92416,
+      "registersSectionInfo": 116,
+      "noInstructionSamples": 5474
+    },
+    {
+      "functionIndex": 25,
+      "module": 20,
+      "symbol": "_rtx_ANY_HIT_12_any_hit_main_3_8465681e07d45e0a",
+      "bytes": 4608,
+      "registersSectionInfo": 106,
+      "noInstructionSamples": 3742
+    },
+    {
+      "functionIndex": 65,
+      "module": 45,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_d47131d9abd00998",
+      "bytes": 132736,
+      "registersSectionInfo": 117,
+      "noInstructionSamples": 1195
+    },
+    {
+      "functionIndex": 27,
+      "module": 22,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_7cc59407415592fc",
+      "bytes": 114560,
+      "registersSectionInfo": 124,
+      "noInstructionSamples": 919
+    },
+    {
+      "functionIndex": 102,
+      "module": 88,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_702dad93a0a91223",
+      "bytes": 85760,
+      "registersSectionInfo": 116,
+      "noInstructionSamples": 456
+    },
+    {
+      "functionIndex": 104,
+      "module": 90,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_b28882feef699dbc",
+      "bytes": 72192,
+      "registersSectionInfo": 108,
+      "noInstructionSamples": 217
+    },
+    {
+      "functionIndex": 21,
+      "module": 16,
+      "symbol": "_rtx_ANY_HIT_12_any_hit_main_3_dd3306d348ad91af",
+      "bytes": 4608,
+      "registersSectionInfo": 108,
+      "noInstructionSamples": 132
+    },
+    {
+      "functionIndex": 71,
+      "module": 52,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_f8cdccfcc4a4eab0",
+      "bytes": 117760,
+      "registersSectionInfo": 124,
+      "noInstructionSamples": 27
+    },
+    {
+      "functionIndex": 89,
+      "module": 71,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_9729f88156328012",
+      "bytes": 116736,
+      "registersSectionInfo": 124,
+      "noInstructionSamples": 13
+    },
+    {
+      "functionIndex": 60,
+      "module": 40,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_531dfaca47b86095",
+      "bytes": 106880,
+      "registersSectionInfo": 113,
+      "noInstructionSamples": 12
+    },
+    {
+      "functionIndex": 86,
+      "module": 67,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_fffc309059cdb99e",
+      "bytes": 150272,
+      "registersSectionInfo": 120,
+      "noInstructionSamples": 10
+    },
+    {
+      "functionIndex": 114,
+      "module": null,
+      "symbol": null,
+      "bytes": 23040,
+      "registersSectionInfo": null,
+      "noInstructionSamples": 10
+    },
+    {
+      "functionIndex": 32,
+      "module": 27,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_d31a135af2754eec",
+      "bytes": 179456,
+      "registersSectionInfo": 124,
+      "noInstructionSamples": 5
+    },
+    {
+      "functionIndex": 110,
+      "module": 96,
+      "symbol": "_rtx_ANY_HIT_12_any_hit_main_3_71592175b9afae6d",
+      "bytes": 6656,
+      "registersSectionInfo": 107,
+      "noInstructionSamples": 5
+    },
+    {
+      "functionIndex": 115,
+      "module": null,
+      "symbol": null,
+      "bytes": 10624,
+      "registersSectionInfo": null,
+      "noInstructionSamples": 4
+    },
+    {
+      "functionIndex": 80,
+      "module": 61,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_4031c35d3c1b178c",
+      "bytes": 148992,
+      "registersSectionInfo": 121,
+      "noInstructionSamples": 3
+    },
+    {
+      "functionIndex": 18,
+      "module": 13,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_4ec70edc12e15a48",
+      "bytes": 84352,
+      "registersSectionInfo": 118,
+      "noInstructionSamples": 1
+    },
+    {
+      "functionIndex": 68,
+      "module": 48,
+      "symbol": "_rtx_CLOSEST_HIT_16_closest_hit_main_3_14f464f136ca96fd",
+      "bytes": 107648,
+      "registersSectionInfo": 116,
+      "noInstructionSamples": 1
+    }
+  ],
+  "ptInternalRt": {
+    "activeFunctions": [
+      {
+        "functionIndex": 318,
+        "samples": 2298
+      },
+      {
+        "functionIndex": 322,
+        "samples": 367105
+      },
+      {
+        "functionIndex": 324,
+        "samples": 2
+      },
+      {
+        "functionIndex": 326,
+        "samples": 8
+      },
+      {
+        "functionIndex": 327,
+        "samples": 86
+      },
+      {
+        "functionIndex": 330,
+        "samples": 288594
+      },
+      {
+        "functionIndex": 331,
+        "samples": 7566
+      },
+      {
+        "functionIndex": 332,
+        "samples": 25577
+      }
+    ],
+    "functionReasons": [
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 604
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 66
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 1584
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+            "rawReasonCode": 12,
+            "samples": 9
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+            "rawReasonCode": 17,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 28
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 6
+          }
+        ],
+        "functionIndex": 318
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 4755
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 11193
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 8,
+            "samples": 281066
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 9,
+            "samples": 9774
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+            "rawReasonCode": 10,
+            "samples": 210
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 25396
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+            "rawReasonCode": 12,
+            "samples": 777
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+            "rawReasonCode": 14,
+            "samples": 16408
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+            "rawReasonCode": 15,
+            "samples": 238
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+            "rawReasonCode": 16,
+            "samples": 8823
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+            "rawReasonCode": 17,
+            "samples": 231
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 6669
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 1558
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+            "rawReasonCode": 20,
+            "samples": 7
+          }
+        ],
+        "functionIndex": 322
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+            "rawReasonCode": 2,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+            "rawReasonCode": 4,
+            "samples": 1
+          }
+        ],
+        "functionIndex": 324
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+            "rawReasonCode": 2,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+            "rawReasonCode": 3,
+            "samples": 3
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+            "rawReasonCode": 4,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 9,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 1
+          }
+        ],
+        "functionIndex": 326
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+            "rawReasonCode": 2,
+            "samples": 38
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+            "rawReasonCode": 3,
+            "samples": 4
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 4
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 2
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 36
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 1
+          }
+        ],
+        "functionIndex": 327
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_drain",
+            "rawReasonCode": 1,
+            "samples": 2
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+            "rawReasonCode": 2,
+            "samples": 27
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+            "rawReasonCode": 4,
+            "samples": 27684
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_sleeping",
+            "rawReasonCode": 5,
+            "samples": 362
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 22385
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 57449
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 9,
+            "samples": 56171
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+            "rawReasonCode": 10,
+            "samples": 14579
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 84471
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+            "rawReasonCode": 12,
+            "samples": 2245
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+            "rawReasonCode": 15,
+            "samples": 497
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+            "rawReasonCode": 16,
+            "samples": 745
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+            "rawReasonCode": 17,
+            "samples": 742
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 16560
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 4359
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+            "rawReasonCode": 20,
+            "samples": 316
+          }
+        ],
+        "functionIndex": 330
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_drain",
+            "rawReasonCode": 1,
+            "samples": 7
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+            "rawReasonCode": 2,
+            "samples": 2
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+            "rawReasonCode": 3,
+            "samples": 4225
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+            "rawReasonCode": 4,
+            "samples": 647
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 129
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 390
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 9,
+            "samples": 1710
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+            "rawReasonCode": 10,
+            "samples": 94
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 63
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+            "rawReasonCode": 12,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+            "rawReasonCode": 15,
+            "samples": 1
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+            "rawReasonCode": 16,
+            "samples": 3
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+            "rawReasonCode": 17,
+            "samples": 6
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 150
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 5
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+            "rawReasonCode": 20,
+            "samples": 133
+          }
+        ],
+        "functionIndex": 331
+      },
+      {
+        "counts": [
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+            "rawReasonCode": 3,
+            "samples": 2530
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+            "rawReasonCode": 6,
+            "samples": 13
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+            "rawReasonCode": 7,
+            "samples": 3799
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+            "rawReasonCode": 9,
+            "samples": 1618
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+            "rawReasonCode": 10,
+            "samples": 1961
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+            "rawReasonCode": 11,
+            "samples": 205
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+            "rawReasonCode": 12,
+            "samples": 1179
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+            "rawReasonCode": 15,
+            "samples": 910
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+            "rawReasonCode": 16,
+            "samples": 7510
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+            "rawReasonCode": 17,
+            "samples": 131
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+            "rawReasonCode": 18,
+            "samples": 3749
+          },
+          {
+            "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+            "rawReasonCode": 19,
+            "samples": 1972
+          }
+        ],
+        "functionIndex": 332
+      }
+    ],
+    "pcReasons": {
+      "counts": [
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_drain",
+          "rawReasonCode": 1,
+          "samples": 9
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+          "rawReasonCode": 2,
+          "samples": 146
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_barrier",
+          "rawReasonCode": 3,
+          "samples": 6762
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_membar",
+          "rawReasonCode": 4,
+          "samples": 28333
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_sleeping",
+          "rawReasonCode": 5,
+          "samples": 362
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+          "rawReasonCode": 6,
+          "samples": 59356
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+          "rawReasonCode": 7,
+          "samples": 205131
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+          "rawReasonCode": 8,
+          "samples": 281066
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+          "rawReasonCode": 9,
+          "samples": 485283
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+          "rawReasonCode": 10,
+          "samples": 47283
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+          "rawReasonCode": 11,
+          "samples": 855210
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+          "rawReasonCode": 12,
+          "samples": 11635
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_tex_throttle",
+          "rawReasonCode": 13,
+          "samples": 2
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+          "rawReasonCode": 14,
+          "samples": 16408
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+          "rawReasonCode": 15,
+          "samples": 16605
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+          "rawReasonCode": 16,
+          "samples": 22194
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+          "rawReasonCode": 17,
+          "samples": 3017
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+          "rawReasonCode": 18,
+          "samples": 116734
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+          "rawReasonCode": 19,
+          "samples": 25785
+        },
+        {
+          "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+          "rawReasonCode": 20,
+          "samples": 618
+        }
+      ],
+      "profileId": "ngfx-2026.1.0-arch400-impl2-persm1",
+      "status": "decoded",
+      "unknownSamples": 0
+    },
+    "totalSamples": 2181939,
+    "unmappedReasons": [
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_imc_miss",
+        "rawReasonCode": 2,
+        "samples": 77
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_branch_resolving",
+        "rawReasonCode": 6,
+        "samples": 31466
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_wait",
+        "rawReasonCode": 7,
+        "samples": 132231
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_long_scoreboard",
+        "rawReasonCode": 9,
+        "samples": 416009
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_short_scoreboard",
+        "rawReasonCode": 10,
+        "samples": 30439
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_no_instructions",
+        "rawReasonCode": 11,
+        "samples": 743455
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_math_pipe_throttle",
+        "rawReasonCode": 12,
+        "samples": 7424
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_tex_throttle",
+        "rawReasonCode": 13,
+        "samples": 2
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_lg_throttle",
+        "rawReasonCode": 15,
+        "samples": 14959
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_mio_throttle",
+        "rawReasonCode": 16,
+        "samples": 5113
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_dispatch_stall",
+        "rawReasonCode": 17,
+        "samples": 1906
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_selected",
+        "rawReasonCode": 18,
+        "samples": 89576
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_not_selected",
+        "rawReasonCode": 19,
+        "samples": 17884
+      },
+      {
+        "metric": "smsp__pcsamp_warps_issue_stalled_misc",
+        "rawReasonCode": 20,
+        "samples": 162
+      }
+    ],
+    "unmappedSamples": 1490703,
+    "windowId": "device-0/queue-0/stream-15/call-4"
+  },
+  "internalRanges": [
+    {
+      "index": 318,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 256,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8609943808,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 77,
+      "symbol": "Ray Tracing Internal Logic"
+    },
+    {
+      "index": 322,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 4736,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8609954048,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 74,
+      "symbol": "Ray Tracing Traversal"
+    },
+    {
+      "index": 324,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 4096,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8609960704,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 74,
+      "symbol": "Ray Tracing Scheduler"
+    },
+    {
+      "index": 326,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 18304,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8609990400,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 74,
+      "symbol": "Ray Tracing Scheduler"
+    },
+    {
+      "index": 327,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 640,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8610008832,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 74,
+      "symbol": "Ray Tracing Scheduler"
+    },
+    {
+      "index": 330,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 20480,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8610033920,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 74,
+      "symbol": "Ray Tracing Scheduler"
+    },
+    {
+      "index": 331,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 6784,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8610056448,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 33,
+      "symbol": "Ray Tracing Scheduler"
+    },
+    {
+      "index": 332,
+      "addressMode": "captureAbsoluteVA/redactedSymbol",
+      "bytes": 38400,
+      "codeAvailable": false,
+      "device": 0,
+      "gpuVA": 8610063616,
+      "kind": "rtCoreInternalRedactedCubin",
+      "module": 33,
+      "symbol": "Ray Tracing Scheduler"
+    }
+  ],
+  "sourceIdentity": [
+    {
+      "blob": 0,
+      "bytes": 16932,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 0,
+      "obfuscation": 2,
+      "sha256": "c48b1959b86bf3eb4d7728ab0e0b946122515611008dd1715b6d17c57f797710",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\laser_vulkan\\bd34937156b13c55\\out\\instances.spv"
+      ]
+    },
+    {
+      "blob": 3,
+      "bytes": 84804,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 1,
+      "obfuscation": 2,
+      "sha256": "7ebbfb5e7c8a4efce5b49950e0b2acaebe9c60ee211242521a1aa241b24ca879",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\laser_vulkan\\bd34937156b13c55\\out\\light_build.spv"
+      ]
+    },
+    {
+      "blob": 6,
+      "bytes": 175428,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 2,
+      "obfuscation": 2,
+      "sha256": "8c5d990f64c86362492cb5828389081567ec6058f9e332fccf25efeb2ed10411",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\atmosphere\\1e06104293433079\\out\\build_sky.spv"
+      ]
+    },
+    {
+      "blob": 57,
+      "bytes": 542844,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 51,
+      "obfuscation": 2,
+      "sha256": "185979ea88f6e848dae771ca9d5d62f9d12fe689762d765b52d7a4ff94cdc07b",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\5d46df6dbc583664\\out\\any_hit_main_omm.spv"
+      ]
+    },
+    {
+      "blob": 76,
+      "bytes": 397096,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 70,
+      "obfuscation": 2,
+      "sha256": "3b352bb930c2a341125290f98cf96ae85ddd454edaa058a1af51abaf35d4867d",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\5d46df6dbc583664\\out\\miss_main.spv"
+      ]
+    },
+    {
+      "blob": 82,
+      "bytes": 2053608,
+      "device": 0,
+      "identityEvidence": "referenceDerivedSelfMatch/notIndependent",
+      "module": 76,
+      "obfuscation": 2,
+      "sha256": "af5e8e7fa971dede6f33e471f7c27f9e3fa5b9e079c747efa7fa4c1f9489da2e",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\5d46df6dbc583664\\out\\closest_hit_main.spv"
+      ]
+    },
+    {
+      "blob": 92,
+      "bytes": 401112,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 86,
+      "obfuscation": 2,
+      "sha256": "fb66e7d67df6e527b64c6a4279cac6e45e327756a462c1144af798fcc04c4808",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\5d46df6dbc583664\\out\\raygen_main_omm_ser.spv"
+      ]
+    },
+    {
+      "blob": 104,
+      "bytes": 54976,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 98,
+      "obfuscation": 2,
+      "sha256": "14ac3b927ef49380b61476b6af42bcfd68dc92305b4505a9bb56de57d847114d",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\drt\\0deea251f6eb74df\\out\\histogram_main.spv"
+      ]
+    },
+    {
+      "blob": 107,
+      "bytes": 58316,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 99,
+      "obfuscation": 2,
+      "sha256": "bb3620715f42f8153f30da00ec6c2c5512749fa617193a25c03d2284a4fdf0fd",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\drt\\0deea251f6eb74df\\out\\update_main.spv"
+      ]
+    },
+    {
+      "blob": 125,
+      "bytes": 102856,
+      "device": 0,
+      "identityEvidence": "independentFullShaMatch",
+      "module": 100,
+      "obfuscation": 2,
+      "sha256": "75eccad8aa1d92ddbdf9c3bdabe5543c32f1bf6330b5d1ad2def86bdf7df9773",
+      "sources": [
+        "C:\\repositories\\prime_pt\\target\\nsight\\build\\drt\\0deea251f6eb74df\\out\\display_prime_metered.spv"
+      ]
+    }
+  ],
+  "mappingIndependentlyValidatedPrefixBytes": 542844,
+  "codeFootprint": [
+    {
+      "identity": {
+        "cubinModule": 18,
+        "device": 0,
+        "spirvModule": 76
+      },
+      "spirvOpcodeCounts": {
+        "OpAccessChain": 192,
+        "OpAll": 15,
+        "OpAny": 13,
+        "OpBitReverse": 27,
+        "OpBitcast": 274,
+        "OpBitwiseAnd": 286,
+        "OpBitwiseOr": 93,
+        "OpBitwiseXor": 168,
+        "OpBranch": 2009,
+        "OpBranchConditional": 1067,
+        "OpCapability": 4,
+        "OpCompositeConstruct": 598,
+        "OpCompositeExtract": 960,
+        "OpConstant": 705,
+        "OpConstantComposite": 109,
+        "OpConstantFalse": 1,
+        "OpConstantTrue": 1,
+        "OpConvertFToS": 25,
+        "OpConvertFToU": 22,
+        "OpConvertSToF": 31,
+        "OpConvertUToF": 166,
+        "OpCopyObject": 22,
+        "OpDecorate": 100,
+        "OpDot": 143,
+        "OpEntryPoint": 1,
+        "OpExtInst": 37230,
+        "OpExtInstImport": 2,
+        "OpExtension": 4,
+        "OpFAdd": 589,
+        "OpFDiv": 277,
+        "OpFMul": 1348,
+        "OpFNegate": 44,
+        "OpFOrdEqual": 123,
+        "OpFOrdGreaterThan": 175,
+        "OpFOrdGreaterThanEqual": 36,
+        "OpFOrdLessThan": 180,
+        "OpFOrdLessThanEqual": 135,
+        "OpFSub": 377,
+        "OpFUnordGreaterThanEqual": 1,
+        "OpFUnordLessThanEqual": 7,
+        "OpFUnordNotEqual": 3,
+        "OpFunction": 1,
+        "OpFunctionEnd": 1,
+        "OpIAdd": 359,
+        "OpIEqual": 175,
+        "OpIMul": 336,
+        "OpINotEqual": 139,
+        "OpISub": 164,
+        "OpImageFetch": 15,
+        "OpImageQuerySizeLod": 14,
+        "OpLabel": 3296,
+        "OpLoad": 741,
+        "OpLogicalEqual": 1,
+        "OpLogicalNot": 25,
+        "OpLogicalNotEqual": 2,
+        "OpLogicalOr": 2,
+        "OpLoopMerge": 26,
+        "OpMatrixTimesVector": 2,
+        "OpMemberDecorate": 114,
+        "OpMemberName": 133,
+        "OpMemoryModel": 1,
+        "OpName": 1575,
+        "OpPhi": 1397,
+        "OpPtrAccessChain": 577,
+        "OpReturn": 1,
+        "OpSGreaterThanEqual": 2,
+        "OpSelect": 249,
+        "OpSelectionMerge": 1286,
+        "OpShiftLeftLogical": 54,
+        "OpShiftRightArithmetic": 18,
+        "OpShiftRightLogical": 252,
+        "OpSource": 1,
+        "OpSpecConstant": 4,
+        "OpSpecConstantOp": 9,
+        "OpStore": 127,
+        "OpString": 1016,
+        "OpSwitch": 219,
+        "OpTranspose": 5,
+        "OpTypeArray": 4,
+        "OpTypeBool": 1,
+        "OpTypeFloat": 1,
+        "OpTypeForwardPointer": 2,
+        "OpTypeFunction": 1,
+        "OpTypeImage": 1,
+        "OpTypeInt": 2,
+        "OpTypeMatrix": 3,
+        "OpTypePointer": 55,
+        "OpTypeRuntimeArray": 6,
+        "OpTypeStruct": 21,
+        "OpTypeVector": 10,
+        "OpTypeVoid": 1,
+        "OpUDiv": 45,
+        "OpUGreaterThan": 11,
+        "OpUGreaterThanEqual": 30,
+        "OpULessThan": 53,
+        "OpULessThanEqual": 6,
+        "OpUMod": 11,
+        "OpUMulExtended": 42,
+        "OpUndef": 18,
+        "OpVariable": 37,
+        "OpVectorShuffle": 215,
+        "OpVectorTimesMatrix": 10,
+        "OpVectorTimesScalar": 383
+      },
+      "staticSourceBreakdown": {
+        "files": [
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 733
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 679
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 449
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+            "staticInstructions": 425
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 418
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 375
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\color\\shaders\\color.slang",
+            "staticInstructions": 358
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\sobol_bits.slang",
+            "staticInstructions": 290
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 287
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 267
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+            "staticInstructions": 250
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mers\\shaders\\mers.slang",
+            "staticInstructions": 207
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+            "staticInstructions": 184
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+            "staticInstructions": 176
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 163
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+            "staticInstructions": 130
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_spectrum.slang",
+            "staticInstructions": 108
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+            "staticInstructions": 92
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter.slang",
+            "staticInstructions": 89
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\dielectric.slang",
+            "staticInstructions": 88
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_sanitization.slang",
+            "staticInstructions": 84
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_frame.slang",
+            "staticInstructions": 79
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\contract_sample.slang",
+            "staticInstructions": 40
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_delta.slang",
+            "staticInstructions": 31
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\labpbr_surface.slang",
+            "staticInstructions": 22
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_conversion.slang",
+            "staticInstructions": 15
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+            "staticInstructions": 14
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_sample.slang",
+            "staticInstructions": 10
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\contract_flags.slang",
+            "staticInstructions": 5
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_measure.slang",
+            "staticInstructions": 1
+          }
+        ],
+        "functions": [
+          {
+            "distinctInlineContexts": 17,
+            "function": "color.Bt709.to_linear_bt709",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\color\\shaders\\color.slang",
+            "staticInstructions": 320
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "select_uv",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 283
+          },
+          {
+            "distinctInlineContexts": 21,
+            "function": "sampling.sobol_bits.owen_reversed",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\sobol_bits.slang",
+            "staticInstructions": 223
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+            "staticInstructions": 186
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "emitter_alias.proposal",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+            "staticInstructions": 175
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "mers.lookup",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mers\\shaders\\mers.slang",
+            "staticInstructions": 170
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "light_uv",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 168
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "next_bounded",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 162
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "leaf_texel",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 146
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "rectangle_texel",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 142
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 115
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "Surface.sample_atlas",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 96
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "light_tree.walk",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 94
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "PathPayload.shade",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 93
+          },
+          {
+            "distinctInlineContexts": 7,
+            "function": "openpbr.kernel.reflection_factor",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 86
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "light_tree.split",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 85
+          },
+          {
+            "distinctInlineContexts": 5,
+            "function": "openpbr.kernel.dielectric_polarized_amplitude",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 83
+          },
+          {
+            "distinctInlineContexts": 6,
+            "function": "openpbr.kernel.evaluate_reflection_impl",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 78
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "openpbr.kernel.dielectric_energy",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+            "staticInstructions": 76
+          },
+          {
+            "distinctInlineContexts": 21,
+            "function": "mul64",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 75
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 72
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "pt.triangle_endpoint",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 72
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 72
+          },
+          {
+            "distinctInlineContexts": 7,
+            "function": "openpbr.kernel.ggx_distribution",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 70
+          },
+          {
+            "distinctInlineContexts": 9,
+            "function": "sampling.cycles_hash",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+            "staticInstructions": 70
+          },
+          {
+            "distinctInlineContexts": 7,
+            "function": "Surface.tint_rgb",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 70
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+            "staticInstructions": 68
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+            "staticInstructions": 62
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "pt.connection_ray",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 60
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "pt.reconstruct_triangle",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 60
+          }
+        ],
+        "note": "Static instruction occurrences only; optimized debug locations are approximate and do not measure dynamic work.",
+        "staticInstructions": 6232,
+        "unmappedStaticInstructions": 163,
+        "selectedInlineContexts": [
+          {
+            "function": "color.Bt709.to_linear_bt709",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.decode_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 255
+              },
+              {
+                "function": "Surface.decode_texel",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 258
+              },
+              {
+                "function": "Surface.sample_fixed_rectangle",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 278
+              },
+              {
+                "function": "Surface.decode",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 400
+              },
+              {
+                "function": "decode_hit",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 189
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 285
+              }
+            ],
+            "staticInstructions": 19
+          },
+          {
+            "function": "color.Bt709.to_linear_bt709",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.decode_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 255
+              },
+              {
+                "function": "Surface.tint_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 270
+              },
+              {
+                "function": "Surface.sample_fixed_rectangle",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 279
+              },
+              {
+                "function": "Surface.decode",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 400
+              },
+              {
+                "function": "decode_hit",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 189
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 285
+              }
+            ],
+            "staticInstructions": 19
+          },
+          {
+            "function": "select_uv",
+            "inlinedCallChain": [
+              {
+                "function": "light_uv",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 203
+              },
+              {
+                "function": "emitter_alias.proposal",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+                "sourceLine": 19
+              },
+              {
+                "function": "lighting.sample_local",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+                "sourceLine": 72
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 118
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 96
+          },
+          {
+            "function": "select_uv",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.sample_tile",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 299
+              },
+              {
+                "function": "Surface.sample",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 350
+              },
+              {
+                "function": "Surface.sample_dynamic",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 413
+              },
+              {
+                "function": "emitter.radiance",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter.slang",
+                "sourceLine": 101
+              },
+              {
+                "function": "lighting.sample_local",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+                "sourceLine": 100
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 118
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 94
+          },
+          {
+            "function": "sampling.sobol_bits.owen_reversed",
+            "inlinedCallChain": [
+              {
+                "function": "sampling.CyclesPure.sample_1d",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+                "sourceLine": 59
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 300
+              }
+            ],
+            "staticInstructions": 11
+          },
+          {
+            "function": "sampling.sobol_bits.owen_reversed",
+            "inlinedCallChain": [
+              {
+                "function": "sampling.CyclesPure.sample_1d",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+                "sourceLine": 60
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 300
+              }
+            ],
+            "staticInstructions": 11
+          },
+          {
+            "function": "openpbr.kernel.reflection_factor",
+            "inlinedCallChain": [
+              {
+                "function": "openpbr.kernel.evaluate_reflection_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+                "sourceLine": 185
+              },
+              {
+                "function": "openpbr.kernel.dielectric_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 320
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 500
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 489
+              },
+              {
+                "function": "openpbr.kernel.opaque_evaluate",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_evaluate.slang",
+                "sourceLine": 12
+              },
+              {
+                "function": "direct_response",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 76
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 131
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 17
+          },
+          {
+            "function": "openpbr.kernel.reflection_factor",
+            "inlinedCallChain": [
+              {
+                "function": "openpbr.kernel.evaluate_reflection_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+                "sourceLine": 185
+              },
+              {
+                "function": "openpbr.kernel.dielectric_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 320
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 500
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 489
+              },
+              {
+                "function": "openpbr.kernel.opaque_evaluate",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_evaluate.slang",
+                "sourceLine": 12
+              },
+              {
+                "function": "direct_response",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 76
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 141
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 17
+          },
+          {
+            "function": "EnergyLut.fetch",
+            "inlinedCallChain": [
+              {
+                "function": "EnergyLut.lookup",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+                "sourceLine": 53
+              },
+              {
+                "function": "openpbr.kernel.dielectric_energy",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+                "sourceLine": 105
+              },
+              {
+                "function": "openpbr.kernel.opaque_state_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 69
+              },
+              {
+                "function": "openpbr.kernel.opaque_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 33
+              },
+              {
+                "function": "openpbr.kernel.metallic_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 95
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 126
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 8
+          },
+          {
+            "function": "EnergyLut.fetch",
+            "inlinedCallChain": [
+              {
+                "function": "EnergyLut.lookup",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+                "sourceLine": 54
+              },
+              {
+                "function": "openpbr.kernel.dielectric_energy",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+                "sourceLine": 105
+              },
+              {
+                "function": "openpbr.kernel.opaque_state_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 69
+              },
+              {
+                "function": "openpbr.kernel.opaque_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 33
+              },
+              {
+                "function": "openpbr.kernel.metallic_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 95
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 126
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 8
+          }
+        ]
+      }
+    },
+    {
+      "identity": {
+        "cubinModule": 84,
+        "device": 0,
+        "spirvModule": 76
+      },
+      "spirvOpcodeCounts": {
+        "OpAccessChain": 192,
+        "OpAll": 15,
+        "OpAny": 13,
+        "OpBitReverse": 27,
+        "OpBitcast": 274,
+        "OpBitwiseAnd": 286,
+        "OpBitwiseOr": 93,
+        "OpBitwiseXor": 168,
+        "OpBranch": 2009,
+        "OpBranchConditional": 1067,
+        "OpCapability": 4,
+        "OpCompositeConstruct": 598,
+        "OpCompositeExtract": 960,
+        "OpConstant": 705,
+        "OpConstantComposite": 109,
+        "OpConstantFalse": 1,
+        "OpConstantTrue": 1,
+        "OpConvertFToS": 25,
+        "OpConvertFToU": 22,
+        "OpConvertSToF": 31,
+        "OpConvertUToF": 166,
+        "OpCopyObject": 22,
+        "OpDecorate": 100,
+        "OpDot": 143,
+        "OpEntryPoint": 1,
+        "OpExtInst": 37230,
+        "OpExtInstImport": 2,
+        "OpExtension": 4,
+        "OpFAdd": 589,
+        "OpFDiv": 277,
+        "OpFMul": 1348,
+        "OpFNegate": 44,
+        "OpFOrdEqual": 123,
+        "OpFOrdGreaterThan": 175,
+        "OpFOrdGreaterThanEqual": 36,
+        "OpFOrdLessThan": 180,
+        "OpFOrdLessThanEqual": 135,
+        "OpFSub": 377,
+        "OpFUnordGreaterThanEqual": 1,
+        "OpFUnordLessThanEqual": 7,
+        "OpFUnordNotEqual": 3,
+        "OpFunction": 1,
+        "OpFunctionEnd": 1,
+        "OpIAdd": 359,
+        "OpIEqual": 175,
+        "OpIMul": 336,
+        "OpINotEqual": 139,
+        "OpISub": 164,
+        "OpImageFetch": 15,
+        "OpImageQuerySizeLod": 14,
+        "OpLabel": 3296,
+        "OpLoad": 741,
+        "OpLogicalEqual": 1,
+        "OpLogicalNot": 25,
+        "OpLogicalNotEqual": 2,
+        "OpLogicalOr": 2,
+        "OpLoopMerge": 26,
+        "OpMatrixTimesVector": 2,
+        "OpMemberDecorate": 114,
+        "OpMemberName": 133,
+        "OpMemoryModel": 1,
+        "OpName": 1575,
+        "OpPhi": 1397,
+        "OpPtrAccessChain": 577,
+        "OpReturn": 1,
+        "OpSGreaterThanEqual": 2,
+        "OpSelect": 249,
+        "OpSelectionMerge": 1286,
+        "OpShiftLeftLogical": 54,
+        "OpShiftRightArithmetic": 18,
+        "OpShiftRightLogical": 252,
+        "OpSource": 1,
+        "OpSpecConstant": 4,
+        "OpSpecConstantOp": 9,
+        "OpStore": 127,
+        "OpString": 1016,
+        "OpSwitch": 219,
+        "OpTranspose": 5,
+        "OpTypeArray": 4,
+        "OpTypeBool": 1,
+        "OpTypeFloat": 1,
+        "OpTypeForwardPointer": 2,
+        "OpTypeFunction": 1,
+        "OpTypeImage": 1,
+        "OpTypeInt": 2,
+        "OpTypeMatrix": 3,
+        "OpTypePointer": 55,
+        "OpTypeRuntimeArray": 6,
+        "OpTypeStruct": 21,
+        "OpTypeVector": 10,
+        "OpTypeVoid": 1,
+        "OpUDiv": 45,
+        "OpUGreaterThan": 11,
+        "OpUGreaterThanEqual": 30,
+        "OpULessThan": 53,
+        "OpULessThanEqual": 6,
+        "OpUMod": 11,
+        "OpUMulExtended": 42,
+        "OpUndef": 18,
+        "OpVariable": 37,
+        "OpVectorShuffle": 215,
+        "OpVectorTimesMatrix": 10,
+        "OpVectorTimesScalar": 383
+      },
+      "staticSourceBreakdown": {
+        "files": [
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 1684
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 770
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 733
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 570
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 490
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 449
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+            "staticInstructions": 431
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\color\\shaders\\color.slang",
+            "staticInstructions": 358
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\sobol_bits.slang",
+            "staticInstructions": 290
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 285
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 267
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+            "staticInstructions": 251
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+            "staticInstructions": 247
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mers\\shaders\\mers.slang",
+            "staticInstructions": 210
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_spectrum.slang",
+            "staticInstructions": 176
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+            "staticInstructions": 176
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+            "staticInstructions": 175
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+            "staticInstructions": 129
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\contract_sample.slang",
+            "staticInstructions": 98
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_sanitization.slang",
+            "staticInstructions": 86
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\dielectric.slang",
+            "staticInstructions": 86
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_frame.slang",
+            "staticInstructions": 77
+          },
+          {
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter.slang",
+            "staticInstructions": 76
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+            "staticInstructions": 56
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_sample.slang",
+            "staticInstructions": 34
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_delta.slang",
+            "staticInstructions": 31
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_conversion.slang",
+            "staticInstructions": 31
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_discrete.slang",
+            "staticInstructions": 29
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_measure.slang",
+            "staticInstructions": 23
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_evaluate.slang",
+            "staticInstructions": 17
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\service_sample.slang",
+            "staticInstructions": 10
+          },
+          {
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\contract_flags.slang",
+            "staticInstructions": 6
+          }
+        ],
+        "functions": [
+          {
+            "distinctInlineContexts": 4,
+            "function": "select_uv",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 362
+          },
+          {
+            "distinctInlineContexts": 29,
+            "function": "openpbr.kernel.reflection_factor",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 346
+          },
+          {
+            "distinctInlineContexts": 17,
+            "function": "color.Bt709.to_linear_bt709",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\color\\shaders\\color.slang",
+            "staticInstructions": 320
+          },
+          {
+            "distinctInlineContexts": 28,
+            "function": "openpbr.kernel.evaluate_reflection_impl",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 316
+          },
+          {
+            "distinctInlineContexts": 28,
+            "function": "openpbr.kernel.ggx_distribution",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 280
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 262
+          },
+          {
+            "distinctInlineContexts": 18,
+            "function": "openpbr.kernel.ggx_reflection_pdf",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 248
+          },
+          {
+            "distinctInlineContexts": 12,
+            "function": "openpbr.kernel.schlick_f82_tint",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 243
+          },
+          {
+            "distinctInlineContexts": 21,
+            "function": "sampling.sobol_bits.owen_reversed",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\sobol_bits.slang",
+            "staticInstructions": 223
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "next_bounded",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 216
+          },
+          {
+            "distinctInlineContexts": 11,
+            "function": "openpbr.kernel.dielectric_polarized_amplitude",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 194
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "emitter_alias.proposal",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+            "staticInstructions": 174
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "mers.lookup",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mers\\shaders\\mers.slang",
+            "staticInstructions": 170
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "light_uv",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 168
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "openpbr.kernel.sample_ggx_vndf",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+            "staticInstructions": 164
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+            "staticInstructions": 158
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "leaf_texel",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 153
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "openpbr.kernel.microfacet_directional_albedo_coefficients",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+            "staticInstructions": 147
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "rectangle_texel",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\terrain_uv.slang",
+            "staticInstructions": 143
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 115
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "PathPayload.shade",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 97
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "Surface.sample_atlas",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+            "staticInstructions": 96
+          },
+          {
+            "distinctInlineContexts": 3,
+            "function": "light_tree.walk",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 94
+          },
+          {
+            "distinctInlineContexts": 26,
+            "function": "mul64",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\legacy_random.slang",
+            "staticInstructions": 92
+          },
+          {
+            "distinctInlineContexts": 4,
+            "function": "light_tree.split",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\light_tree\\shaders\\light_tree.slang",
+            "staticInstructions": 85
+          },
+          {
+            "distinctInlineContexts": 7,
+            "function": "openpbr.kernel.conductor_eval_from_base",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+            "staticInstructions": 84
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_fresnel.slang",
+            "staticInstructions": 78
+          },
+          {
+            "distinctInlineContexts": 1,
+            "function": "openpbr.kernel.dielectric_energy",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+            "staticInstructions": 75
+          },
+          {
+            "distinctInlineContexts": 0,
+            "function": "",
+            "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+            "staticInstructions": 73
+          },
+          {
+            "distinctInlineContexts": 2,
+            "function": "pt.triangle_endpoint",
+            "sourceFile": "C:\\repositories\\laser-engine\\crates\\pt\\shaders\\self_intersection_avoidance.slang",
+            "staticInstructions": 72
+          }
+        ],
+        "note": "Static instruction occurrences only; optimized debug locations are approximate and do not measure dynamic work.",
+        "staticInstructions": 8488,
+        "unmappedStaticInstructions": 137,
+        "selectedInlineContexts": [
+          {
+            "function": "color.Bt709.to_linear_bt709",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.decode_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 255
+              },
+              {
+                "function": "Surface.decode_texel",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 258
+              },
+              {
+                "function": "Surface.sample_tile",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 301
+              },
+              {
+                "function": "Surface.sample",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 350
+              },
+              {
+                "function": "Surface.decode",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 403
+              },
+              {
+                "function": "decode_hit",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 189
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 285
+              }
+            ],
+            "staticInstructions": 19
+          },
+          {
+            "function": "color.Bt709.to_linear_bt709",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.decode_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 255
+              },
+              {
+                "function": "Surface.tint_rgb",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 270
+              },
+              {
+                "function": "Surface.sample_tile",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 301
+              },
+              {
+                "function": "Surface.sample",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 350
+              },
+              {
+                "function": "Surface.decode",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 403
+              },
+              {
+                "function": "decode_hit",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 189
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 285
+              }
+            ],
+            "staticInstructions": 19
+          },
+          {
+            "function": "select_uv",
+            "inlinedCallChain": [
+              {
+                "function": "light_uv",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 203
+              },
+              {
+                "function": "emitter_alias.proposal",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter_alias.slang",
+                "sourceLine": 19
+              },
+              {
+                "function": "lighting.sample_local",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+                "sourceLine": 72
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 118
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 95
+          },
+          {
+            "function": "select_uv",
+            "inlinedCallChain": [
+              {
+                "function": "Surface.sample_tile",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 287
+              },
+              {
+                "function": "Surface.sample",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 350
+              },
+              {
+                "function": "Surface.sample_dynamic",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\mc_rt_surface\\shaders\\surface.slang",
+                "sourceLine": 413
+              },
+              {
+                "function": "emitter.radiance",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\emitter.slang",
+                "sourceLine": 101
+              },
+              {
+                "function": "lighting.sample_local",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\lighting.slang",
+                "sourceLine": 100
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 118
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 94
+          },
+          {
+            "function": "sampling.sobol_bits.owen_reversed",
+            "inlinedCallChain": [
+              {
+                "function": "sampling.CyclesPure.sample_1d",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+                "sourceLine": 59
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 300
+              }
+            ],
+            "staticInstructions": 11
+          },
+          {
+            "function": "sampling.sobol_bits.owen_reversed",
+            "inlinedCallChain": [
+              {
+                "function": "sampling.CyclesPure.sample_1d",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\sampling\\shaders\\cycles_sobol.slang",
+                "sourceLine": 60
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 300
+              }
+            ],
+            "staticInstructions": 11
+          },
+          {
+            "function": "openpbr.kernel.reflection_factor",
+            "inlinedCallChain": [
+              {
+                "function": "openpbr.kernel.evaluate_reflection_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+                "sourceLine": 185
+              },
+              {
+                "function": "openpbr.kernel.dielectric_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 320
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 500
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 489
+              },
+              {
+                "function": "openpbr.kernel.opaque_evaluate",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_evaluate.slang",
+                "sourceLine": 12
+              },
+              {
+                "function": "openpbr.kernel.sample_opaque_marginal",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 149
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 157
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 18
+          },
+          {
+            "function": "openpbr.kernel.reflection_factor",
+            "inlinedCallChain": [
+              {
+                "function": "openpbr.kernel.evaluate_reflection_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_distribution.slang",
+                "sourceLine": 185
+              },
+              {
+                "function": "openpbr.kernel.dielectric_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 320
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 500
+              },
+              {
+                "function": "openpbr.kernel.opaque_layer_eval",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_lobes.slang",
+                "sourceLine": 489
+              },
+              {
+                "function": "openpbr.kernel.opaque_evaluate",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\opaque_evaluate.slang",
+                "sourceLine": 15
+              },
+              {
+                "function": "direct_response",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 76
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 131
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 17
+          },
+          {
+            "function": "EnergyLut.fetch",
+            "inlinedCallChain": [
+              {
+                "function": "EnergyLut.lookup",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+                "sourceLine": 53
+              },
+              {
+                "function": "openpbr.kernel.dielectric_energy",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+                "sourceLine": 105
+              },
+              {
+                "function": "openpbr.kernel.opaque_state_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 69
+              },
+              {
+                "function": "openpbr.kernel.opaque_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 33
+              },
+              {
+                "function": "openpbr.kernel.metallic_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 95
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 126
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 8
+          },
+          {
+            "function": "EnergyLut.fetch",
+            "inlinedCallChain": [
+              {
+                "function": "EnergyLut.lookup",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\materials.slang",
+                "sourceLine": 54
+              },
+              {
+                "function": "openpbr.kernel.dielectric_energy",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\math_microfacet_energy.slang",
+                "sourceLine": 105
+              },
+              {
+                "function": "openpbr.kernel.opaque_state_impl",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 69
+              },
+              {
+                "function": "openpbr.kernel.opaque_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 33
+              },
+              {
+                "function": "openpbr.kernel.metallic_state",
+                "sourceFile": "C:\\repositories\\laser-engine\\crates\\openpbr\\shaders\\compact_lobes.slang",
+                "sourceLine": 95
+              },
+              {
+                "function": "PathPayload.shade",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 126
+              },
+              {
+                "function": "closest_hit_main",
+                "sourceFile": "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang",
+                "sourceLine": 308
+              }
+            ],
+            "staticInstructions": 8
+          }
+        ]
+      }
+    }
+  ],
+  "sourceCoverage": [
+    {
+      "windowId": "device-0/queue-0/stream-15/call-4",
+      "totalSamples": 2181939,
+      "exportedPcSamples": 2123278,
+      "sourceMappedSamples": 1026585,
+      "allPcsExported": false
+    }
+  ],
+  "rawEvidenceDirectories": [
+    "C:\\repositories\\laser-engine\\target\\nsight\\20261203-primary",
+    "C:\\repositories\\laser-engine\\target\\nsight\\20261203-pt",
+    "C:\\repositories\\laser-engine\\target\\nsight\\20261203-0942-full",
+    "C:\\repositories\\laser-engine\\target\\nsight\\20261203-0942-source-v4"
+  ],
+  "validation": {
+    "pythonOracleCounterMaxRelativeError": 4.4610956621841135e-15,
+    "timeWindowsPipelinesPcReasonsCounts": "exact match",
+    "inputUnchanged": true
+  }
+}

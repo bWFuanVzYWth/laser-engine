@@ -1,6 +1,198 @@
 mod fixture;
 use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
+
+// 系数先过滤再用 nm 多项式求值，会放大硬件过滤权重的定点误差。
+// 以每轴 1/256 texel 的包络和 f32 运算舍入界验证，不能要求 GPU 等于全精度 CPU 插值。
+fn reflectance_filter_bounds(rgb: [f32; 3], nm: f32, texture: &[[f32; 4]]) -> [f64; 2] {
+    if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+        return [f64::from(rgb[0]) - 1e-6, f64::from(rgb[0]) + 1e-6];
+    }
+    let [r, g, b] = rgb;
+    let group = if r > g {
+        if r > b { 0 } else { 2 }
+    } else if g > b {
+        1
+    } else {
+        2
+    };
+    let z = f64::from(rgb[group]).max(1e-6);
+    let inverse = |v: f64| 0.5 - ((1. - 2. * v).clamp(-1., 1.).asin() / 3.).sin();
+    let p = [
+        f64::from(rgb[(group + 1) % 3]) / z,
+        f64::from(rgb[(group + 2) % 3]) / z,
+        inverse(inverse(z)),
+    ]
+    .map(|v| v * 63.);
+    let left = p.map(|v| (v as usize).min(62));
+    let weight = std::array::from_fn::<_, 3, _>(|i| p[i] - left[i] as f64);
+    let mut bounds = [f64::INFINITY, f64::NEG_INFINITY];
+    let nm = f64::from(nm);
+    for corner in 0..8 {
+        let w = std::array::from_fn::<_, 3, _>(|i| {
+            (weight[i]
+                + if (corner >> i) & 1 == 0 {
+                    -1. / 256.
+                } else {
+                    1. / 256.
+                })
+            .clamp(0., 1.)
+        });
+        let mut coefficients = [0.; 3];
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let k = [dx, dy, dz]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| if *d == 0 { 1. - w[i] } else { w[i] })
+                        .product::<f64>();
+                    let texel = texture
+                        [((left[2] + dz) * 64 + left[1] + dy) * 192 + group * 64 + left[0] + dx];
+                    for c in 0..3 {
+                        coefficients[c] += k * f64::from(texel[c]);
+                    }
+                }
+            }
+        }
+        let [a, b, c] = coefficients;
+        let value = (a * nm + b) * nm + c;
+        let rounding =
+            32. * f64::from(f32::EPSILON) * (a.abs() * nm * nm + b.abs() * nm + c.abs() + 1.);
+        bounds[0] = bounds[0].min(value - rounding);
+        bounds[1] = bounds[1].max(value + rounding);
+    }
+    bounds.map(|x| 0.5 * x / (x * x + 1.).sqrt() + 0.5)
+}
+
+#[test]
+#[ignore = "requires Vulkan compute and float32 texture filtering"]
+fn spectral_hardware_lookup_matches_cpu_and_preserves_material_units() -> Result {
+    use color::rgb_spectrum::{self, Wavelengths};
+    let wavelengths = Wavelengths::new([420., 550., 720.])?;
+    let mut cases = Vec::new();
+    for rgb in [
+        [0.; 3],
+        [1.; 3],
+        [0.18; 3],
+        [0.7, 0.1, 0.02],
+        [0.02, 0.65, 0.1],
+        [0.01, 0.05, 0.8],
+        [0.2, 0.4, 0.7],
+        [1., 0.9, 0.2],
+        [0.3, 0.3, 0.1],
+        [0.3, 0.1, 0.3],
+        [0.1, 0.3, 0.3],
+    ] {
+        cases.push(Case {
+            material: Material::opaque(rgb, 0.4, 1.5, 0.2, 0.3)?
+                .with_subsurface_color([0.15, 0.5, 0.8])?,
+            view: [0., 0., 1., 0.],
+            u: [0.23, 0.47, 0.61, 6.],
+            incident: Medium::VACUUM,
+            transmitted: Medium::new(1.5, [0.2, 0.4, 0.6])?,
+        });
+    }
+    let actual = Kernel::spectral(&cases)?.run()?;
+    let sss = rgb_spectrum::reflectance([0.15, 0.5, 0.8])?.sample_packet(wavelengths);
+    let sigma = rgb_spectrum::coefficient([0.2, 0.4, 0.6])?.sample_packet(wavelengths);
+    let texture = rgb_spectrum::texture_texels();
+    let mut maximum_error = 0.0f32;
+    for (case, row) in cases.iter().zip(actual) {
+        let words = case.material.to_words();
+        let rgb = std::array::from_fn(|c| f32::from_bits(words[c]));
+        let base = rgb_spectrum::reflectance(rgb)?.sample_packet(wavelengths);
+        let emission = rgb_spectrum::emission(rgb.map(|v| v * 4.))?.sample_packet(wavelengths);
+        for c in 0..3 {
+            let nm = wavelengths.to_array()[c];
+            let base_bounds = reflectance_filter_bounds(rgb, nm, &texture);
+            let sss_bounds = reflectance_filter_bounds([0.15, 0.5, 0.8], nm, &texture);
+            let sigma_bounds = reflectance_filter_bounds([0.2 / 1.2, 0.4 / 1.2, 0.5], nm, &texture)
+                .map(|v| v * 1.2);
+            let scale = 2. * rgb.iter().map(|v| v * 4.).fold(1e-4, f32::max);
+            let emission_bounds =
+                reflectance_filter_bounds(rgb.map(|v| v * 4. / scale), nm, &texture)
+                    .map(|v| v * f64::from(scale) * f64::from(rgb_spectrum::d65_normalized(nm)));
+            for (a, b, bounds) in [
+                (row[0][c], base[c], base_bounds),
+                (row[1][c], sss[c], sss_bounds),
+                (row[3][c + 1], sigma[c], sigma_bounds),
+                (row[4][c], emission[c], emission_bounds),
+            ] {
+                maximum_error = maximum_error.max((a - b).abs() / b.abs().max(1.));
+                assert!(
+                    a.is_finite() && f64::from(a) >= bounds[0] && f64::from(a) <= bounds[1],
+                    "{rgb:?} lane={c}: GPU={a}, CPU={b}, hardware bounds={bounds:?}"
+                );
+            }
+        }
+        assert_eq!(row[0][3], 0.4);
+        assert_eq!(row[3][0], 1.5);
+    }
+    eprintln!("spectral hardware lookup maximum normalized error: {maximum_error}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan compute and float32 texture filtering"]
+fn spectral_bsdf_matches_independently_prepared_cpu_inputs() -> Result {
+    use color::rgb_spectrum::Wavelengths;
+    let wavelengths = Wavelengths::new([420., 550., 720.])?;
+    let mut source = Vec::new();
+    for material in [
+        Material::opaque([0.3, 0.6, 0.8], 0.4, 1.5, 0., 0.)?,
+        Material::opaque([0.7, 0.3, 0.1], 0.6, 1.5, 1., 0.)?,
+        Material::opaque([0.2, 0.4, 0.6], 0.5, 1.5, 0.3, 0.4)?
+            .with_subsurface_color([0.8, 0.2, 0.4])?,
+        Material::dielectric(0.5, None)?,
+        Material::dielectric(0.5, Some(0.25))?,
+        Material::dielectric(0., None)?,
+    ] {
+        for u in [[0.23, 0.47, 0.11, 0.], [0.67, 0.31, 0.79, 0.]] {
+            source.push(Case {
+                material,
+                view: [0.6, 0., 0.8, 0.],
+                u,
+                incident: Medium::VACUUM,
+                transmitted: Medium::new(1.5, [0.2, 0.4, 0.6])?,
+            });
+        }
+    }
+    let prepared = source
+        .iter()
+        .map(|c| {
+            Ok(Case {
+                material: openpbr::spectral::Material::from_rec2020(c.material, wavelengths)
+                    .sampled(),
+                incident: openpbr::spectral::Medium::from_rec2020(c.incident, wavelengths)?
+                    .sampled(),
+                transmitted: openpbr::spectral::Medium::from_rec2020(c.transmitted, wavelengths)?
+                    .sampled(),
+                ..c.clone()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let expected = Kernel::new(&prepared, false)?.run()?;
+    let actual = Kernel::spectral(&source)?.run()?;
+    for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            a[2].map(f32::to_bits),
+            b[2].map(f32::to_bits),
+            "case {index}: events"
+        );
+        for row in [0, 1, 3, 4] {
+            for c in 0..4 {
+                assert!(
+                    (a[row][c] - b[row][c]).abs() < 0.003 * b[row][c].abs().max(1.),
+                    "case={index}, row={row}, lane={c}: {} != {}",
+                    a[row][c],
+                    b[row][c]
+                );
+            }
+        }
+    }
+    Ok(())
+}
 const MEDIA_AND_VIEWS: [(f32, f32, f32); 3] = [(1.0, 1.5, 1.0), (1.0, 1.5, 0.2), (1.5, 1.0, 0.3)];
 
 fn stratified_cases(

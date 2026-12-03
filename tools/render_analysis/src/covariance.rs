@@ -9,10 +9,7 @@ fn sequence(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if ["exr", "pfm", "png"]
-            .iter()
-            .any(|ext| extension_is(&path, ext))
-        {
+        if ["exr", "png"].iter().any(|ext| extension_is(&path, ext)) {
             let index = path
                 .file_stem()
                 .and_then(|s| s.to_str())

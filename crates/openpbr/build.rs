@@ -2,10 +2,20 @@ fn main() -> shader_build::Result<()> {
     let imports = [(shader_math::SHADER_DIR, "math")];
     shader_build::compile_module("api", &imports)?;
     shader_build::compile_module("flow", &imports)?;
+    if std::env::var_os("CARGO_FEATURE_SPECTRUM").is_some() {
+        shader_build::compile_module(
+            "spectral",
+            &[
+                (shader_math::SHADER_DIR, "math"),
+                (color::SHADER_DIR, "rgb_spectrum"),
+            ],
+        )?;
+    }
     if std::env::var_os("CARGO_FEATURE_GPU_TESTS").is_some() {
         println!("cargo:rerun-if-changed=tests/fixture.slang");
         println!("cargo:rerun-if-changed=tests/production.slang");
         println!("cargo:rerun-if-changed=tests/specialized_entry.slang");
+        println!("cargo:rerun-if-changed=tests/spectral_entry.slang");
         let out = shader_build::output_dir(&imports)?;
         let compile = |source, output: &str, define: Option<&str>| {
             let mut options = vec![
@@ -15,6 +25,8 @@ fn main() -> shader_build::Result<()> {
                 "tests",
                 "-I",
                 shader_math::SHADER_DIR,
+                "-I",
+                color::SHADER_DIR,
                 "-emit-spirv-directly",
             ];
             options.extend(define);
@@ -29,6 +41,7 @@ fn main() -> shader_build::Result<()> {
             )
         };
         compile("tests/production.slang", "production.spv", None)?;
+        compile("tests/spectral_entry.slang", "spectral.spv", None)?;
         for capability in 0..8 {
             compile(
                 "tests/specialized_entry.slang",

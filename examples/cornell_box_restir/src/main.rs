@@ -225,7 +225,7 @@ fn motion_budgets(r: &mut Renderer, dir: &std::path::Path, duration_ms: u32) -> 
         let next = poses.get(i + 1).map_or(f64::INFINITY, |v| v.1);
         for budget in [200, 300, 400, 500] {
             if ms <= budget as f64 && next > budget as f64 {
-                r.finish(Some(&dir.join(format!("{budget}.pfm"))))?;
+                r.finish(Some(&dir.join(format!("{budget}.exr"))))?;
                 ledger.push_str(&format!(
                     "{budget},{ms},{},{},{t}\n",
                     i + 1,
@@ -269,7 +269,7 @@ fn main() -> Result<()> {
             if let Some(dir) = &options.frames_dir {
                 let (width, height) = r.gpu.extent();
                 laser_capture::Image::from_rgba32f(width, height, &r.gpu.read_hdr()?)?
-                    .write(&dir.join(format!("{n:06}.pfm")))?;
+                    .write(&dir.join(format!("{n:06}.exr")))?;
             }
         }
         if let Some(start) = steady_start {

@@ -1,35 +1,37 @@
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
-fn write_pfm(
+fn write_exr(
     path: &Path,
     width: usize,
     height: usize,
     pixel: impl Fn(usize, usize) -> f32,
 ) -> Result {
-    let mut file = fs::File::create(path)?;
-    write!(file, "PF\n{width} {height}\n-1.0\n")?;
-    for y in (0..height).rev() {
-        for x in 0..width {
-            for _ in 0..3 {
-                file.write_all(&pixel(x, y).to_le_bytes())?;
-            }
-        }
+    let pixels = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| [pixel(x, y); 3])
+        .collect();
+    laser_capture::Image {
+        width,
+        height,
+        pixels,
     }
+    .write(path)
+    .map_err(|error| error as Box<dyn std::error::Error>)?;
     Ok(())
 }
 
 #[test]
 fn equal_rmse_different_frequencies_and_local_hotspot() -> Result {
     let temp = tempfile::tempdir()?;
-    let a = temp.path().join("ref.pfm");
-    let b = temp.path().join("test.pfm");
+    let a = temp.path().join("ref.exr");
+    let b = temp.path().join("test.exr");
     let tiles = temp.path().join("tiles.csv");
     let (w, h) = (96, 35);
-    write_pfm(&a, w, h, |_, _| 0.0)?;
+    write_exr(&a, w, h, |_, _| 0.0)?;
     for frequency in [1, 24] {
-        write_pfm(&b, w, h, |x, _| {
+        write_exr(&b, w, h, |x, _| {
             (2.0 + (std::f64::consts::TAU * (frequency * x) as f64 / w as f64).cos()) as f32
         })?;
         let output = Command::new(env!("CARGO_BIN_EXE_render_analysis"))
@@ -64,7 +66,7 @@ fn equal_rmse_different_frequencies_and_local_hotspot() -> Result {
             .collect::<std::result::Result<_, _>>()?;
         assert!((powers.iter().sum::<f64>() - 0.5).abs() < 1e-6);
     }
-    write_pfm(&b, w, h, |x, y| if x >= 64 && y >= 32 { 4.0 } else { 0.0 })?;
+    write_exr(&b, w, h, |x, y| if x >= 64 && y >= 32 { 4.0 } else { 0.0 })?;
     let output = Command::new(env!("CARGO_BIN_EXE_render_analysis"))
         .arg("analyze")
         .arg(a)
@@ -90,10 +92,10 @@ fn alternating_noise_cancels_in_two_frame_mean() -> Result {
     fs::create_dir(&a)?;
     fs::create_dir(&b)?;
     for (i, d) in [(9, 2.0), (10, -2.0)] {
-        write_pfm(&a.join(format!("{i}.pfm")), 2, 1, |x, _| {
+        write_exr(&a.join(format!("{i}.exr")), 2, 1, |x, _| {
             10.0 * x as f32 + d
         })?;
-        write_pfm(&b.join(format!("{i}.pfm")), 2, 1, |x, _| 10.0 * x as f32)?;
+        write_exr(&b.join(format!("{i}.exr")), 2, 1, |x, _| 10.0 * x as f32)?;
     }
     let output = Command::new(env!("CARGO_BIN_EXE_render_analysis"))
         .arg("covariance")

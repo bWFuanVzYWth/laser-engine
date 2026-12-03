@@ -44,7 +44,7 @@ struct Options {
     /// 最大反弹数
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: u32,
-    /// 保存显示图像（.png）或线性 HDR（.exr，兼容 .pfm）
+    /// 保存显示图像（.png）或线性 HDR（.exr）
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// 32 位十进制采样种子

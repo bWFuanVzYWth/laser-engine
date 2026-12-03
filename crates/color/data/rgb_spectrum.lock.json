@@ -1,0 +1,40 @@
+{
+  "algorithm": "Jakob & Hanika 2019 sigmoid quadratic; RoboCute inverse-smoothstep texture lookup",
+  "robocute": {
+    "revision": "0d982c77b3fd26c2c5a3c0852be3bd05e5860bd8",
+    "files": {
+      "rbc/shader/include/spectrum/spectrum.hpp": "1a77f8214e619c1ddb377bf4ed66a0496fb1aba4dde0f27e94dd07b9a1aa7bee",
+      "rbc/shader/include/spectrum/spectrum_args.hpp": "47f584ac8c4f46b16ac9f914f9700c3095287ab4f10ac78b4723ebd2e2693451",
+      "rbc/shader/src/texture_process/spectrum_unpack.cpp": "f98f32e17ab10df6ccceca42cdf5977bb8b40d9833b4861b2d51cad6e892ce6c"
+    }
+  },
+  "tableGenerator": {
+    "url": "https://github.com/mitsuba-renderer/rgb2spec",
+    "revision": "721145dedf2491851bd46ab8fd165955cb38ddaf",
+    "command": "clang++ -O3 -DNDEBUG -std=c++17 rgb2spec_opt.cpp -o rgb2spec_opt.exe; rgb2spec_opt.exe 64 rec2020.spec REC2020",
+    "compiler": "clang 22.1.8 (llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1), Windows x86_64",
+    "sourceSha256": "8f298ea1cf5979074cb315eb86a792e4d05720b774899a1a85283a32c6fde5ca",
+    "originalSpecSha256": "909f4e2c742643a92b1fa0c2e8d2fae672d80df02561bb060d238e522135873a"
+  },
+  "space": "linear Rec.2020, D65",
+  "resolution": 64,
+  "packedOrder": "[maxChannel][z][y][x][a,b,c], little-endian f32; a*lambda_nm^2+b*lambda_nm+c",
+  "textureExtent": [
+    192,
+    64,
+    64
+  ],
+  "textureOrder": "texel[(z*64+y)*192+maxChannel*64+x]=[a,b,c,0]",
+  "coefficientsSha256": "89070e5a1bf684778329900c137c330647cac5071502effca8c940eae5e3e0ea",
+  "d65Normalization": 98.89001165954528,
+  "d65SampleRangeNm": [
+    360,
+    830
+  ],
+  "d65StepNm": 10,
+  "d65Sha256": "88a3e2f0d49efd9c540cb0dc53be6fba2bbbfbac57a6a45700ff5902e0414d40",
+  "notes": [
+    "RoboCute rec2020.bytes was not present in the source checkout; this table is regenerated from the pinned original author implementation, not claimed byte-identical.",
+    "The analytic neutral case preserves exact black/white and avoids singular endpoint coefficients."
+  ]
+}

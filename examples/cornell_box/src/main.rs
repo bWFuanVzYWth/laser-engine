@@ -64,7 +64,7 @@ struct Options {
     /// 最大反弹数
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: u32,
-    /// 保存显示图像（.png）或线性 HDR（.exr，兼容 .pfm）
+    /// 保存显示图像（.png）或线性 HDR（.exr）
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
     /// 将累积前的线性 RGB 帧写入新目录。
@@ -262,7 +262,7 @@ fn main() -> Result<()> {
                         height,
                         &renderer.backend.read_hdr()?,
                     )?
-                    .write(&dir.join(format!("{n:06}.pfm")))?;
+                    .write(&dir.join(format!("{n:06}.exr")))?;
                 }
             }
             if let Some(start) = steady_start {

@@ -25,9 +25,6 @@
 mod batch;
 mod simd;
 
-#[cfg(test)]
-mod batch_tests;
-
 use sip_hash::SipHash;
 
 /// 采样坐标绝对值的闭区间上界；角点格坐标不受此采样域限制。

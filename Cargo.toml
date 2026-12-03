@@ -5,7 +5,7 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "experiment"]
+members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "tools/nsight_trace", "experiment"]
 
 [profile.release-lto]
 inherits = "release"

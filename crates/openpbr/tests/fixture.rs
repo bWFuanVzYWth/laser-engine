@@ -45,6 +45,23 @@ impl Kernel {
         )
     }
     pub fn from_shader(cases: &[Case], timed: bool, shader_bytes: &[u8]) -> Result<Self> {
+        Self::from_shader_resources(cases, timed, shader_bytes, false)
+    }
+    #[allow(dead_code)]
+    pub fn spectral(cases: &[Case]) -> Result<Self> {
+        Self::from_shader_resources(
+            cases,
+            false,
+            include_bytes!(concat!(env!("OUT_DIR"), "/spectral.spv")),
+            true,
+        )
+    }
+    fn from_shader_resources(
+        cases: &[Case],
+        timed: bool,
+        shader_bytes: &[u8],
+        spectral: bool,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -54,6 +71,11 @@ impl Kernel {
             eprintln!("GPU: {}", adapter.get_info().name);
         }
         let features = wgpu::Features::PASSTHROUGH_SHADERS
+            | if spectral {
+                wgpu::Features::FLOAT32_FILTERABLE
+            } else {
+                wgpu::Features::empty()
+            }
             | if timed {
                 wgpu::Features::TIMESTAMP_QUERY
             } else {
@@ -77,7 +99,10 @@ impl Kernel {
             mapped_at_creation: false,
         });
         let energy = GpuEnergy::new(&device, &queue)?;
-        // 模块由本 crate 构建；入口、线程组和四个描述符与 fixture 一致。
+        let spectrum = spectral
+            .then(|| color::GpuRgbSpectrum::new(&device, &queue))
+            .transpose()?;
+        // 模块由本 crate 构建；光谱入口增加系数、D65 与 sampler 三个描述符。
         let shader = unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 entry_points: vec![wgpu::PassthroughShaderEntryPoint {
@@ -89,7 +114,7 @@ impl Kernel {
                 ..Default::default()
             })
         };
-        let entries = [
+        let mut entries = vec![
             wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
@@ -107,28 +132,60 @@ impl Kernel {
             },
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         ];
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupLayoutEntry {
+        if spectral {
+            entries.extend([
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ]);
+        }
+        let layout_entries = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, ty)| wgpu::BindGroupLayoutEntry {
                 binding: i as u32,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: entries[i],
+                ty,
                 count: None,
-            }),
+            })
+            .collect::<Vec<_>>();
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &layout_entries,
         });
-        let resources = [
+        let mut resources = vec![
             input.as_entire_binding(),
             output.as_entire_binding(),
             wgpu::BindingResource::TextureView(energy.view()),
             wgpu::BindingResource::Sampler(energy.sampler()),
         ];
+        if let Some(spectrum) = &spectrum {
+            resources.extend([
+                wgpu::BindingResource::TextureView(spectrum.coefficients_view()),
+                wgpu::BindingResource::TextureView(spectrum.d65_view()),
+                wgpu::BindingResource::Sampler(spectrum.sampler()),
+            ]);
+        }
+        let binding_entries = resources
+            .into_iter()
+            .enumerate()
+            .map(|(i, resource)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource,
+            })
+            .collect::<Vec<_>>();
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout,
-            entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupEntry {
-                binding: i as u32,
-                resource: resources[i].clone(),
-            }),
+            entries: &binding_entries,
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,

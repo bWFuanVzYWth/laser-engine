@@ -8,3 +8,12 @@ pub use cie1931::CIE_1931_2_DEG;
 
 #[cfg(feature = "spectrum")]
 pub mod spectrum;
+
+/// 线性 Rec.2020 RGB 的反射率／发射／系数光谱重建。
+#[cfg(feature = "spectrum")]
+pub mod rgb_spectrum;
+
+#[cfg(feature = "gpu")]
+mod spectrum_gpu;
+#[cfg(feature = "gpu")]
+pub use spectrum_gpu::GpuRgbSpectrum;

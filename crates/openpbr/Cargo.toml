@@ -7,16 +7,19 @@ autotests = false
 
 [features]
 gpu = ["dep:wgpu"]
-gpu-tests = ["gpu"]
+gpu-tests = ["gpu", "spectrum", "color/gpu"]
 program = []
+spectrum = ["dep:color", "color/spectrum"]
 
 [dependencies]
 thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
+color = { path = "../color", optional = true }
 
 [build-dependencies]
 shader_build = { path = "../shader_build" }
 shader_math = { path = "../shader_math" }
+color = { path = "../color" }
 
 [dev-dependencies]
 wgpu.workspace = true
