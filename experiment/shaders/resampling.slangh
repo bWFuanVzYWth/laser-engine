@@ -1,0 +1,117 @@
+uint tileIndex(uint2 p) {
+    return (p.y / 8) * ((frameDim().x + 7) / 8) + p.x / 8;
+}
+uint orderAddress(uint2 p) {
+    return 448 * params.layoutInfo.x + 256 * tileIndex(p);
+}
+void sortTile(uint2 pixel) {
+    if (any((pixel % 8) != 0))
+        return;
+    uint ids[64], groups[64];
+    float values[64];
+    uint count = 0;
+    for (uint k = 0; k < 64; k++) {
+        uint2 p = pixel + uint2(k % 8, k / 8);
+        if (any(p >= frameDim()))
+            continue;
+        uint i = pixelIndex(p);
+        uint group = primary(i, false).data.x;
+        PathReservoir r = loadReservoir(reservoirAddr(i, false));
+        float value = target(r.integrand) * r.weight;
+        uint j = count++;
+        while (j > 0 &&
+               (groups[j - 1] > group || (groups[j - 1] == group && values[j - 1] > value))) {
+            ids[j] = ids[j - 1];
+            groups[j] = groups[j - 1];
+            values[j] = values[j - 1];
+            j--;
+        }
+        ids[j] = i;
+        groups[j] = group;
+        values[j] = value;
+    }
+    for (uint j = 0; j < count; j++)
+        arena.Store(orderAddress(pixel) + 4 * j, ids[j]);
+}
+// 数字移位的二维 Sobol 点。每帧使用一个点，两个坐标分别决定候选秩和最终 CDF 位置。
+float2 stratifiedPoint(uint2 p) {
+    uint gray = params.frame.x ^ (params.frame.x >> 1);
+    uint2 bits = uint2(seed(pixelIndex(p), params.frame.w ^ 0x91u),
+                       seed(pixelIndex(p), params.frame.w ^ 0x320u));
+    uint v = 1u << 31;
+    for (uint j = 0; gray != 0; j++, gray >>= 1) {
+        if (gray & 1)
+            bits ^= uint2(0x80000000u >> j, v);
+        v ^= v >> 1;
+    }
+    return float2(bits >> 8) * 0x1p-24;
+}
+void selectStrata(uint2 pixel, uint i, HitInfo h) {
+    uint offset = orderAddress(pixel);
+    uint2 extent = min(uint2(8), frameDim() - (pixel / 8) * 8);
+    uint start = 0, count = 0;
+    for (uint j = 0; j < extent.x * extent.y; j++) {
+        uint group = primary(arena.Load(offset + 4 * j), false).data.x;
+        if (group < h.data.x)
+            start++;
+        if (group == h.data.x)
+            count++;
+    }
+    uint3 ids;
+    for (uint k = 0; k < 3; k++) {
+        uint rank = stratifiedRank(stratifiedPoint(pixel).x, count, k);
+        uint index = arena.Load(offset + 4 * (start + rank));
+        ids[k] = index == i ? 0xffffffffu : index;
+    }
+    arena.Store3(neighborListAddr(i), ids);
+}
+uint stratifiedRank(float u, uint count, uint k) {
+    // 三个空间槽与中心候选共同参与 MIS；中心对称的分层位置。
+    uint rotate = uint(u * 3);
+    float t = frac(u * 3);
+    uint stratum = (k + rotate) % 3;
+    float z = (stratum + (stratum == 1 ? 1 - t : t)) / 3;
+    return min(count - 1, uint(z * count));
+}
+float ditherPosition(uint2 p, uint salt) {
+    uint phase = seed(params.frame.w ^ salt, params.frame.x);
+    uint2 q = (p + uint2(phase, phase >> 16)) & 63u;
+    uint rank = q.x + 64 * q.y;
+    uint addr = params.layoutInfo.y * 32 + 3 * 65536 * 2 + 8192 * 8 + (rank / 2) * 4;
+    uint bits = (sceneData.Load(addr) >> (16 * (rank & 1))) & 65535;
+    uint jitter = seed(pixelIndex(p), phase ^ 0xb62u);
+    return min(0.99999994, (bits + uniform(jitter)) / 4096);
+}
+PathReservoir orderedResample(PathReservoir candidates[4], float jac[4], float mis[4], uint count,
+                              uint2 pixel) {
+    float weights[4], values[4], sum = 0;
+    uint order[4];
+    for (uint k = 0; k < count; k++) {
+        values[k] = target(candidates[k].integrand) * candidates[k].weight;
+        weights[k] = values[k] * mis[k] * jac[k];
+        if (!isfinite(weights[k]))
+            weights[k] = 0;
+        sum += weights[k];
+        uint j = k;
+        while (j > 0 && values[order[j - 1]] > values[k]) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = k;
+    }
+    float pos = sum * (histogramMode() ? stratifiedPoint(pixel).y : ditherPosition(pixel, 42));
+    uint chosen = order[count - 1];
+    for (uint j = 0; j < count; j++) {
+        uint k = order[j];
+        pos -= weights[k];
+        if (pos < 0) {
+            chosen = k;
+            break;
+        }
+    }
+    PathReservoir result = {};
+    for (uint k = 0; k < count; k++)
+        result.merge(candidates[k].integrand, jac[k], candidates[k], k == chosen ? 0.0 : 1.0,
+                     mis[k]);
+    return result;
+}

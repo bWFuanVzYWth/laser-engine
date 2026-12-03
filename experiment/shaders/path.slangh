@@ -1,0 +1,350 @@
+// Hybrid shift 的前缀在主样本空间重放，连接边使用立体角测度。
+// Lambert 材质的后缀只依赖出射半球，可以直接缓存重连点沿 wi 的贡献。
+float footprint(Surface s, Camera c) {
+    float3 d = s.point.position - c.origin.xyz;
+    // Falcor ReSTIRPT.computePrimaryRayFootprint 的球面伪 PDF 为 1/(4*pi)。
+    return 12.5663706 * dot(d, d) / max(1e-8, abs(dot(normalize(d), s.n)));
+}
+float threshold(Surface s, Camera c, uint pathSeed) {
+    uint state = seed(pathSeed, 0x4f16);
+    float2 u = uniform2(state);
+    return footprint(s, c) * 0.0002 *
+           max(0.0, 1 + 0.2 * sqrt(-2 * log(max(u.x, 1e-8))) * cos(6.2831853 * u.y));
+}
+float cosinePdf(Surface s, float3 wi) {
+    return invPi * max(0.0, dot(s.n, wi));
+}
+bool connectible(Surface from, Surface to, float3 wi, float pdfNext, float bound) {
+    float pdf = cosinePdf(from, wi);
+    return pdf > 0 && pdf * geometryTerm(to, from.point.position) * bound <= 1 &&
+           pdfNext * geometryTerm(from, to.point.position) * bound <= 1;
+}
+float3 scatterDirection(Surface s, uint pathSeed, uint depth) {
+    uint rng = seed(pathSeed, depth);
+    return brdf::lambertian_sample(s.n, uniform2(rng));
+}
+struct Connection {
+    HitInfo hit;
+    float geometry, pdf;
+    float3 wi, suffix;
+    uint length;
+};
+void candidate(inout PathReservoir r, inout float total, float3 estimate, float3 mixed,
+               Connection rc, uint bounce, bool nee, uint randomSeed, inout uint rng, float w) {
+    if (!(w > 0) || !isfinite(w))
+        return;
+    total += w;
+    if (uniform(rng) * total >= w)
+        return;
+    r.integrand = mixed;
+    r.initRandomSeed = randomSeed;
+    r.pathFlags.insertPathLength(bounce);
+    r.pathFlags.insertRcVertexLength(rc.length);
+    r.pathFlags.insertLastVertexNEE(nee);
+    r.pathFlags.insertLightType(1);
+    r.reconnectionHit = rc.hit;
+    r.reconnectionJacobian = rc.geometry;
+    r.reconnectionIncidentRadiance = rc.suffix;
+    r.reconnectionWi = rc.wi;
+    r.lightPdf = rc.pdf;
+}
+PathReservoir initialPath(HitInfo primaryHit, uint pathSeed) {
+    PathReservoir colors[3];
+    float3 totals = 0;
+    for (uint ch = 0; ch < 3; ch++) {
+        colors[ch] = (PathReservoir)0;
+        colors[ch].M = 1;
+    }
+    PathReservoir r = {};
+    r.M = 1;
+    if (!primaryHit.data.x) {
+        if (params.mode.x == RGB)
+            for (uint ch = 0; ch < 3; ch++)
+                saveReservoir(reservoirAddr(pixelIndex(DispatchRaysIndex().xy) +
+                                                ch * (params.layoutInfo.x / 3),
+                                            false),
+                              r);
+        return r;
+    }
+    uint rng = seed(pathSeed, 0xd00d);
+    Surface s = surface(primaryHit, params.camera.origin.xyz);
+    float bound = threshold(s, params.camera, pathSeed);
+    float3 beta = 1, suffixBeta = 1;
+    float total = 0, survival = 1, connectionPdf = 1;
+    Connection rc = {};
+    Surface pred = s;
+    HitInfo currentHit = primaryHit;
+    float3 incoming = 0;
+    float incomingPdf = 1, correction = 1;
+    float2 firstUV = 0;
+    for (uint depth = 0; depth <= params.frame.z; depth++) {
+        bool continuation = depth < params.frame.z;
+        float2 lightUV = uniform2(rng);
+        HitInfo light = lightHit(lightUV);
+        Surface endpoint = surface(light, s.point.position);
+        float3 wi = normalize(endpoint.point.position - s.point.position);
+        float g = geometryTerm(endpoint, s.point.position);
+        float p = cosinePdf(s, wi);
+        if (g > 0 && p > 0 && any(endpoint.emission > 0) && visible(s, endpoint)) {
+            float pdf = 1 / (g * lightArea());
+            float3 lighting =
+                s.color * p * endpoint.emission * (continuation ? balance(pdf, p) : 1) / pdf;
+            Connection choice = rc;
+            float mixedPdf = connectionPdf;
+            if (rc.hit.data.x == 0 && depth > 0 && connectible(pred, s, incoming, p, bound)) {
+                choice.hit = currentHit;
+                choice.geometry = geometryTerm(s, pred.point.position);
+                choice.length = depth;
+                choice.wi = wi;
+                choice.suffix = endpoint.emission;
+                choice.pdf = pdf;
+                mixedPdf = incomingPdf * pdf;
+            } else if (!rc.hit.data.x) {
+                choice.hit = light;
+                choice.geometry = g;
+                choice.length = depth + 1;
+                choice.suffix = endpoint.emission;
+                choice.pdf = 1 / lightArea();
+                choice.wi = wi;
+                mixedPdf = pdf;
+            } else
+                choice.suffix = suffixBeta * lighting;
+            float3 estimate = beta * lighting / survival;
+            if (params.mode.x == RGB) {
+                for (uint ch = 0; ch < 3; ch++) {
+                    uint pick = seed(pathSeed, depth * 6 + ch + 0);
+                    float t = totals[ch];
+                    candidate(colors[ch], t, estimate, beta * lighting * mixedPdf, choice, depth,
+                              true, pathSeed, pick, estimate[ch]);
+                    totals[ch] = t;
+                }
+            } else
+                candidate(r, total, estimate, beta * lighting * mixedPdf, choice, depth, true,
+                          pathSeed, rng, target(estimate) * correction);
+            if (params.mode.x == MCMC_REPLAY && r.pathFlags.lastVertexNEE() &&
+                uint(r.pathFlags.pathLength()) == depth)
+                r.reconnectionWi.xy = lightUV;
+        }
+        if (!continuation)
+            break;
+        float survive = saturate(dot(beta / survival, float3(0.2126, 0.7152, 0.0722)));
+        if (uniform(rng) >= survive)
+            break;
+        survival *= survive;
+        float3 dir = scatterDirection(s, pathSeed, depth);
+        if (params.mode.x == PATH_GUIDING && depth == 0) {
+            firstUV = guidedUV(s, pathSeed, correction);
+            if (!(correction > 0))
+                break;
+            dir = brdf::lambertian_sample(s.n, firstUV);
+        }
+        HitInfo hit = trace(pt::offset_origin(s.point, dir), dir, 1e20);
+        if (!hit.data.x)
+            break;
+        Surface next = surface(hit, s.point.position);
+        float pdf = cosinePdf(s, dir);
+        float geom = geometryTerm(next, s.point.position);
+        bool newRc = rc.hit.data.x == 0 && depth > 0 && connectible(pred, s, incoming, pdf, bound);
+        if (newRc) {
+            rc.hit = currentHit;
+            rc.length = depth;
+            rc.geometry = geometryTerm(s, pred.point.position);
+            rc.wi = dir;
+            connectionPdf = incomingPdf * pdf;
+            suffixBeta = 1;
+        }
+        if (any(next.emission > 0) && geom > 0) {
+            float3 emission = next.emission * balance(pdf, 1 / (geom * lightArea()));
+            Connection choice = rc;
+            float mixedPdf = connectionPdf;
+            if (!rc.hit.data.x) {
+                choice.hit = hit;
+                choice.geometry = geom;
+                choice.length = depth + 1;
+                choice.suffix = next.emission;
+                choice.pdf = 1 / lightArea();
+                choice.wi = dir;
+                mixedPdf = pdf;
+                if (!connectible(s, next, dir, 0.5 * invPi, bound)) {
+                    choice.length = 255;
+                    mixedPdf = 1;
+                }
+            } else if (depth == rc.length) {
+                choice.suffix = emission;
+            } else
+                choice.suffix = suffixBeta * s.color * emission;
+            float3 estimate = beta * s.color * emission / survival;
+            if (params.mode.x == RGB) {
+                for (uint ch = 0; ch < 3; ch++) {
+                    uint pick = seed(pathSeed, depth * 6 + ch + 3);
+                    float t = totals[ch];
+                    candidate(colors[ch], t, estimate, beta * s.color * emission * mixedPdf, choice,
+                              depth, false, pathSeed, pick, estimate[ch]);
+                    totals[ch] = t;
+                }
+            } else
+                candidate(r, total, estimate, beta * s.color * emission * mixedPdf, choice, depth,
+                          false, pathSeed, rng, target(estimate) * correction);
+        }
+        if (!newRc)
+            suffixBeta *= s.color;
+        beta *= s.color;
+        pred = s;
+        currentHit = hit;
+        incoming = dir;
+        incomingPdf = pdf;
+        s = next;
+    }
+    if (params.mode.x == RGB) {
+        uint i = pixelIndex(DispatchRaysIndex().xy);
+        for (uint ch = 0; ch < 3; ch++) {
+            float f = colors[ch].integrand[ch];
+            colors[ch].weight = f > 0 ? totals[ch] / f : 0;
+            saveReservoir(reservoirAddr(i + ch * (params.layoutInfo.x / 3), false), colors[ch]);
+        }
+        return colors[0];
+    }
+    if ((params.mode.x == MCMC_REPLAY || params.mode.x == MCMC_PARTIAL) && total > 0) {
+        uint id = pixelIndex(DispatchRaysIndex().xy);
+        r.rcNextVertexBounceSeed = pssAddress(id, 0);
+        uint last = uint(r.pathFlags.pathLength());
+        for (uint j = 0; j <= last; j++) {
+            uint state = seed(pathSeed, j);
+            float2 uv = uniform2(state);
+            if (j == last && r.pathFlags.lastVertexNEE())
+                uv = r.reconnectionWi.xy;
+            arena.Store2(r.rcNextVertexBounceSeed + 8 * j, asuint(uv));
+        }
+        if (params.mode.x == MCMC_REPLAY)
+            r.integrand = replayContribution(primaryHit, r, 0, false);
+    }
+    if (params.mode.x == PATH_GUIDING) {
+        r.rcNextVertexBounceSeed = asuint(firstUV.x);
+        r.reconnectionHit.data.w = asuint(firstUV.y);
+    }
+    r.weight = total;
+    r.finalizeReservoirWeight();
+    return r;
+}
+ReconnectionData retraceProposal(HitInfo h, Camera camera, PathReservoir source, uint mutationSeed,
+                                 bool mutate) {
+    ReconnectionData rc = {};
+    if (!h.data.x || !(source.weight > 0))
+        return rc;
+    float3 origin = prefixOrigin(h, camera.origin.xyz);
+    Surface s = surface(h, origin);
+    float bound = threshold(s, camera, source.initRandomSeed);
+    float3 beta = 1;
+    Surface pred = s;
+    float3 incoming = 0;
+    if (params.mode.x == MCMC_REPLAY) {
+        rc.pathThroughput = replayContribution(h, source, 0, false);
+        return rc;
+    }
+    uint rcLength = uint(source.pathFlags.rcVertexLength());
+    bool fullReplay = rcLength == 255;
+    uint steps = fullReplay ? uint(source.pathFlags.pathLength()) + 1 : rcLength - 1;
+    for (uint depth = 0; depth < steps; depth++) {
+        float3 wi =
+            params.mode.x == MCMC_PARTIAL
+                ? brdf::lambertian_sample(s.n, replayUV(source, depth, mutationSeed, mutate))
+                : scatterDirection(s, source.initRandomSeed, depth);
+        if (params.mode.x == PATH_GUIDING && depth == 0)
+            wi = brdf::lambertian_sample(
+                s.n, asfloat(uint2(source.rcNextVertexBounceSeed, source.reconnectionHit.data.w)));
+        float pdf = cosinePdf(s, wi);
+        if (depth > 0 && connectible(pred, s, incoming, pdf, bound))
+            return rc;
+        HitInfo nextHit = trace(pt::offset_origin(s.point, wi), wi, 1e20);
+        if (!nextHit.data.x)
+            return rc;
+        Surface next = surface(nextHit, s.point.position);
+        beta *= s.color;
+        if (fullReplay && depth + 1 == steps) {
+            if (connectible(s, next, wi, 0.5 * invPi, bound))
+                return rc;
+            float g = geometryTerm(next, s.point.position);
+            if (g > 0)
+                rc.pathThroughput = beta * next.emission * balance(pdf, 1 / (g * lightArea()));
+            return rc;
+        }
+        origin = s.point.position;
+        pred = s;
+        incoming = wi;
+        s = next;
+        h = nextHit;
+    }
+    // 若重连前一段满足正向 footprint，逆向检查还须使用新连接的 PDF。
+    rc.rcFootprintFactor = -1;
+    if (steps > 0 && cosinePdf(pred, incoming) * geometryTerm(s, pred.point.position) * bound <= 1)
+        rc.rcFootprintFactor = 1 / (geometryTerm(pred, s.point.position) * bound);
+    rc.rcPrevHit = h;
+    rc.rcPrevWo = normalize(origin - s.point.position);
+    rc.pathThroughput = beta;
+    return rc;
+}
+ReconnectionData retrace(HitInfo h, Camera camera, PathReservoir source) {
+    return retraceProposal(h, camera, source, 0, false);
+}
+PrecomputedShiftData shift(ReconnectionData rc, PathReservoir source, float bound) {
+    PrecomputedShiftData v = {};
+    if (params.mode.x == MCMC_REPLAY || source.pathFlags.rcVertexLength() == 255) {
+        v.pathThroughput = rc.pathThroughput;
+        v.Jacobian = 1;
+        return v;
+    }
+    if (!rc.rcPrevHit.data.x)
+        return v;
+    // 恢复带方向的法线。重建时使用 wo，避免世界坐标舍入导致两面混淆。
+    Surface s = surface(rc.rcPrevHit, 0);
+    s.n = dot(s.point.normal, rc.rcPrevWo) > 0 ? s.point.normal : -s.point.normal;
+    Surface to = surface(source.reconnectionHit, s.point.position);
+    float3 delta = to.point.position - s.point.position;
+    float d2 = dot(delta, delta);
+    if (d2 <= 0)
+        return v;
+    float3 wi = delta * rsqrt(d2);
+    float pdf = cosinePdf(s, wi);
+    if (pdf <= 0)
+        return v;
+    if (rc.rcFootprintFactor >= pdf)
+        return v;
+    float g = geometryTerm(to, s.point.position);
+    if (g <= 0 || source.reconnectionJacobian <= 0)
+        return v;
+    float3 lo = source.reconnectionIncidentRadiance;
+    if (source.pathFlags.rcVertexLength() == source.pathFlags.pathLength() + 1) {
+        if (!source.pathFlags.lastVertexNEE() && !connectible(s, to, wi, 0.5 * invPi, bound))
+            return v;
+        if (!any(to.emission > 0))
+            return v;
+        float pdfLight = source.lightPdf / g;
+        lo = to.emission *
+             (source.pathFlags.lastVertexNEE()
+                  ? (uint(source.pathFlags.pathLength()) == params.frame.z ? 1
+                                                                           : balance(pdfLight, pdf))
+                  : balance(pdf, pdfLight));
+    } else {
+        float secondPdf = cosinePdf(to, source.reconnectionWi);
+        if (secondPdf <= 0 || !connectible(s, to, wi, secondPdf, bound))
+            return v;
+        lo *= to.color * secondPdf;
+        if (source.pathFlags.lastVertexNEE() &&
+            source.pathFlags.pathLength() == source.pathFlags.rcVertexLength() &&
+            uint(source.pathFlags.pathLength()) < params.frame.z)
+            lo *= balance(source.lightPdf, secondPdf);
+    }
+    if (!visible(s, to))
+        return v;
+    v.pathThroughput = rc.pathThroughput * s.color * pdf * lo;
+    v.Jacobian = g / source.reconnectionJacobian;
+    v.reconnectionJacobian = g;
+    return v;
+}
+
+PrecomputedShiftData shifted(uint index, bool previous, uint slot, PathReservoir source, uint dst) {
+    Camera cam = previous ? params.previous : params.camera;
+    float bound =
+        threshold(surface(primary(dst, previous), cam.origin.xyz), cam, source.initRandomSeed);
+    return shift(loadReplay(replayAddr(index, slot)), source, bound);
+}

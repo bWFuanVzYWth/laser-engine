@@ -6,7 +6,10 @@ use atmosphere::{
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::time::{Duration, Instant};
 fn sky(c: &mut Criterion) {
-    let (ctx, _) = pollster::block_on(Context::headless(Default::default())).unwrap();
+    let (ctx, _) = pollster::block_on(Context::headless(
+        laser_compute::wgpu::Features::FLOAT32_FILTERABLE,
+    ))
+    .unwrap();
     let mut group = c.benchmark_group("atmosphere");
     group.sample_size(10);
     group.bench_function("initialize", |b| {

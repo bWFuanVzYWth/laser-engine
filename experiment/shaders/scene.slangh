@@ -1,0 +1,222 @@
+// 静态三角形、双面 Lambert 反射和单面矩形灯。所有方向均在世界空间。
+struct Camera {
+    float4 origin, forward, right, up;
+};
+struct Params {
+    Camera camera, previous;
+    uint4 frame; // 帧序号、历史有效、最大散射深度、随机种子
+    uint4
+        layoutInfo; // padded pixel count, material count, first light triangle, accumulation count
+    float4 corner, edgeU, edgeV;
+    uint4 mode, tuning;
+};
+[[vk::binding(0)]] RaytracingAccelerationStructure scene;
+[[vk::binding(1)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> film;
+[[vk::binding(3)]] StructuredBuffer<float4> vertices;
+[[vk::binding(4)]] ByteAddressBuffer sceneData;
+[[vk::binding(5)]] ConstantBuffer<Params> params;
+[[vk::binding(10)]] RWByteAddressBuffer arena;
+
+static const uint MCMC = 1, CONDITIONAL = 2, COMPATIBILITY = 3, RGB = 4, REFERENCE = 5;
+static const uint MCMC_REPLAY = 6, MCMC_VERTEX = 7, MCMC_PARTIAL = 8;
+uint channel() {
+#if PASS == 12
+    return 0;
+#else
+    return params.mode.x == RGB ? DispatchRaysIndex().x / params.mode.y : 0;
+#endif
+}
+uint2 frameDim() {
+#if PASS == 12
+    return uint2(params.mode.y, params.tuning.z);
+#else
+    uint2 dim = DispatchRaysDimensions().xy;
+    if (params.mode.x == RGB)
+        dim.x = params.mode.y;
+    return dim;
+#endif
+}
+static const uint HISTOGRAM = 9, BLUE_DITHER = 10, PATH_GUIDING = 11;
+static const uint HISTOGRAM_PARALLEL = 12, HISTOGRAM_PAIRED = 13, CONDITIONAL_PAIRED = 14;
+bool conditionalMode() {
+#ifdef SPLIT_PATHS
+    return false;
+#else
+    return params.mode.x == CONDITIONAL || params.mode.x == CONDITIONAL_PAIRED;
+#endif
+}
+bool pairedMode() {
+    return params.mode.x == HISTOGRAM_PAIRED || params.mode.x == CONDITIONAL_PAIRED;
+}
+bool histogramMode() {
+    return params.mode.x == HISTOGRAM || params.mode.x == HISTOGRAM_PARALLEL || pairedMode();
+}
+float target(float3 c) {
+    return params.mode.x == RGB ? c[channel()] : dot(c, float3(0.299, 0.587, 0.114));
+}
+struct Payload {
+    uint primitive;
+    float2 bary;
+};
+[shader("closesthit")] void closest_hit_main(inout Payload p,
+                                             BuiltInTriangleIntersectionAttributes a) {
+    p.primitive = PrimitiveIndex() + 1;
+    p.bary = a.barycentrics;
+}[shader("miss")] void miss_main(inout Payload p) {
+    p.primitive = 0;
+}
+HitInfo trace(float3 origin, float3 direction, float limit) {
+    RayDesc r = {origin, 0.0, direction, limit};
+    Payload p = {};
+    TraceRay(scene, RAY_FLAG_FORCE_OPAQUE, 255, 0, 0, 0, r, p);
+    HitInfo hit = {uint4(p.primitive, asuint(p.bary), 0)};
+    return hit;
+}
+struct Surface {
+    pt::TriangleEndpoint endpoint;
+    pt::SurfacePoint point;
+    float3 n, color, emission;
+};
+// 条件前缀按帧双缓冲；二次命中记录携带其主顶点的地址加一。
+float3 prefixOrigin(HitInfo h, float3 origin) {
+    if (!conditionalMode() || h.data.w == 0)
+        return origin;
+    uint4 first = arena.Load4(h.data.w - 1);
+    uint base = (first.x - 1) * 3;
+    return pt::surface_point(pt::triangle_endpoint(vertices[base].xyz, vertices[base + 1].xyz,
+                                                   vertices[base + 2].xyz, asfloat(first.yz)))
+        .position;
+}
+Surface surface(HitInfo h, float3 origin) {
+    origin = prefixOrigin(h, origin);
+    uint base = (h.data.x - 1) * 3;
+    float4 a = vertices[base];
+    Surface s;
+    s.endpoint = pt::triangle_endpoint(a.xyz, vertices[base + 1].xyz, vertices[base + 2].xyz,
+                                       asfloat(h.data.yz));
+    s.point = pt::surface_point(s.endpoint);
+    bool front = dot(s.point.normal, origin - s.point.position) > 0;
+    s.n = front ? s.point.normal : -s.point.normal;
+    s.color = asfloat(sceneData.Load3(uint(a.w) * 32));
+    s.emission = front ? asfloat(sceneData.Load3(uint(a.w) * 32 + 16)) : float3(0);
+    return s;
+}
+HitInfo lightHit(float2 uv) {
+    bool first = uv.x >= uv.y;
+    float2 bary = first ? float2(uv.x - uv.y, uv.y) : float2(uv.x, uv.y - uv.x);
+    HitInfo h = {uint4(params.layoutInfo.z + (first ? 1 : 2), asuint(bary), 0)};
+    return h;
+}
+bool visible(Surface a, Surface b) {
+    let connection = pt::connection_ray(a.point, b.endpoint);
+    if (!connection.hasValue)
+        return false;
+    let r = connection.value;
+    return !trace(r.origin, r.direction, r.t_max).data.x;
+}
+float3 directionAt(uint2 p) {
+    float2 ndc = (float2(p) + 0.5) / frameDim() * 2 - 1;
+    return normalize(params.camera.forward.xyz + ndc.x * params.camera.right.xyz -
+                     ndc.y * params.camera.up.xyz);
+}
+uint pixelIndex(uint2 p) {
+    uint2 v = p & 15u;
+    v = (v | (v << 2)) & 0x33;
+    v = (v | (v << 1)) & 0x55;
+    return channel() * (params.layoutInfo.x / 3) +
+           ((p.y / 16) * ((frameDim().x + 15) / 16) + p.x / 16) * 256 + v.x + 2 * v.y;
+}
+uint randomBits(inout uint state) {
+    state = 1664525u * state + 1013904223u;
+    return state;
+}
+float uniform(inout uint state) {
+    return float(randomBits(state) >> 8) * 0x1p-24;
+}
+float2 uniform2(inout uint s) {
+    float x = uniform(s);
+    return float2(x, uniform(s));
+}
+uint seed(uint a, uint b) {
+    uint sum = 0;
+    for (uint i = 0; i < 8; i++) {
+        sum += 0x9e3779b9;
+        a += ((b << 4) + 0xa341316c) ^ (b + sum) ^ ((b >> 5) + 0xc8013ea4);
+        b += ((a << 4) + 0xad90777d) ^ (a + sum) ^ ((a >> 5) + 0x7e95761e);
+    }
+    return a;
+}
+float lightArea() {
+    return length(cross(params.edgeU.xyz, params.edgeV.xyz));
+}
+static const float invPi = 0.3183098861837907;
+float geometryTerm(Surface to, float3 from) {
+    float3 d = from - to.point.position;
+    float d2 = dot(d, d);
+    return d2 > 0 ? abs(dot(to.point.normal, d)) * rsqrt(d2) / d2 : 0;
+}
+float balance(float a, float b) {
+    return a > 0 ? a / (a + b) : 0;
+}
+// 与 Falcor 相同，主可见性和两个 reservoir 平面使用 16×16 Morton tile。
+uint hitAddr(uint i, bool prev) {
+    if (params.mode.x == RGB)
+        i %= params.layoutInfo.x / 3;
+    return 16 * (i + ((params.frame.x ^ uint(prev)) & 1) * params.layoutInfo.x);
+}
+HitInfo primary(uint i, bool prev) {
+    HitInfo h = {arena.Load4(hitAddr(i, prev))};
+    return h;
+}
+uint reservoirAddr(uint i, bool saved) {
+    return 32 * params.layoutInfo.x + 80 * (i + uint(saved) * params.layoutInfo.x);
+}
+uint shiftAddr(uint i, uint slot) {
+    return 192 * params.layoutInfo.x + 20 * (i * 3 + slot);
+}
+uint maskAddr(uint i) {
+    return 252 * params.layoutInfo.x + i * 8;
+}
+uint replayAddr(uint i, uint slot) {
+    return 260 * params.layoutInfo.x + 44 * (i * 3 + slot);
+}
+int donorPixel(uint i) {
+    if (!params.frame.y)
+        return -1;
+    HitInfo h = primary(i, false);
+    if (!h.data.x)
+        return -1;
+    if (conditionalMode())
+        return primary(i, true).data.x ? int(i) : -1;
+    float3 d = surface(h, params.camera.origin.xyz).point.position - params.previous.origin.xyz;
+    Camera c = params.previous;
+    float z = dot(d, c.forward.xyz);
+    if (z <= 0)
+        return -1;
+    float2 ndc = float2(dot(d, c.right.xyz) / dot(c.right.xyz, c.right.xyz),
+                        -dot(d, c.up.xyz) / dot(c.up.xyz, c.up.xyz)) /
+                 z;
+    float2 uv = ndc * 0.5 + 0.5;
+    if (any(uv < 0) || any(uv >= 1))
+        return -1;
+    uint j = pixelIndex(uint2(uv * frameDim()));
+    return primary(j, true).data.x ? int(j) : -1;
+}
+int neighbor(uint2 pixel, uint slot) {
+    uint2 dim = frameDim();
+    uint r = seed(params.frame.w, params.frame.x);
+    int n = int(uint3(254, 232, 196)[slot]);
+    int2 q = (int2(pixel) + int2((r & 32767) % dim.x, ((r >> 15) & 16383) % dim.y)) % n;
+    bool2 flip = bool2(r & (1u << 29), r & (1u << 30));
+    q = select(flip, n - 1 - q, q);
+    if (r >> 31)
+        q = q.yx;
+    uint ix = slot * 65536 + q.y * n + q.x;
+    uint packed =
+        (sceneData.Load(params.layoutInfo.y * 32 + (ix / 2) * 4) >> (16 * (ix & 1))) & 65535;
+    int2 delta = int2(packed & 255, packed >> 8) - 128;
+    if (r >> 31)
+        delta = delta.yx;
+    int2 p = int2(pixel) + select(flip, -delta, delta);
+    return all(p >= 0) && all(p < int2(dim)) ? int(pixelIndex(uint2(p))) : -1;
+}

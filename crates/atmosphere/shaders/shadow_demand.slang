@@ -1,5 +1,6 @@
 // 先投影本帧参与积分的极线，再按级联和行独占写入需求位图。
 import atmosphere_terrain_frame;
+import atmosphere_epipolar;
 import atmosphere_shadow_math;
 using namespace atmosphere;
 [[vk::binding(0, 0)]] var frames : StructuredBuffer<TerrainFrame>;

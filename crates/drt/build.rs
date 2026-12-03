@@ -48,9 +48,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("-DDISPLAY_MAP=reinhard", "display_reinhard"),
         ("-DDISPLAY_PRIME=1", "display_prime"),
     ] {
-        for (meter, suffix) in [("-DMETERED=0", ""), ("-DMETERED=1", "_metered")] {
+        for (meter, suffix) in [
+            ("-DMETERED=0", ""),
+            ("-DMETERED=1", "_metered"),
+            ("-DMETERED=1", "_rr"),
+        ] {
             let mut args = options.to_vec();
             args.extend([define, meter]);
+            if suffix == "_rr" {
+                args.push("-DRR_FILM=1");
+            }
             shader_build::compile_entry(
                 &out,
                 "shaders/display.slang",
@@ -62,6 +69,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
     }
+    let mut rr = options.to_vec();
+    rr.push("-DRR_FILM=1");
+    shader_build::compile_entry(
+        &out,
+        "shaders/exposure_compute.slang",
+        "histogram_main",
+        "compute",
+        "spirv_1_5",
+        &rr,
+        "histogram_rr.spv",
+    )?;
     for entry in ["histogram_main", "update_main"] {
         shader_build::compile_entry(
             &out,

@@ -13,6 +13,8 @@ mod instances;
 mod micromap;
 #[cfg(feature = "atmosphere")]
 mod sky;
+#[cfg(feature = "atmosphere")]
+mod sky_solve;
 mod submission;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
@@ -43,6 +45,8 @@ pub enum RayOutput<'a> {
     Hdr(Option<DisplayProgram<'a>>),
     /// 对每次成功绘制的 BT.709 HDR 帧自动测光，再以指定变换生成 sRGB RGBA8。
     AutoExposure(drt::DisplayTransform),
+    /// RR 输入由 raygen 写入绑定 11 至 17；SDK 直接写入 RGBA16F film，显示时翻转 Y。
+    Reconstruction(drt::DisplayTransform),
 }
 impl<'a> From<Option<DisplayProgram<'a>>> for RayOutput<'a> {
     fn from(program: Option<DisplayProgram<'a>>) -> Self {
@@ -71,8 +75,9 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
+    pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) following: &'a [&'a [u8]],
-    pub(crate) guides: Option<(&'a [u8], &'a [u8])>,
+    pub(crate) guides: Option<[&'a [u8]; 3]>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
@@ -88,6 +93,7 @@ impl<'a> RayProgram<'a> {
         RayProgramVariants {
             program: self,
             following: &[],
+            compute_before: None,
             guides: None,
             any_hit_constants: 0,
             hit_constants: rows.as_flattened().chunks_exact(N),
@@ -103,8 +109,21 @@ impl<'a> RayProgramVariants<'a> {
         self
     }
 
+    /// 在指定后续 ray pass 前插入二维 compute。入口为 compute_main，绑定 5 和 10
+    /// 分别提供逐帧参数和工作区。工作组尺寸须与 shader 声明一致，边界组由 shader 裁剪。
+    pub fn with_compute_before(mut self, index: usize, shader: &'a [u8], group: [u32; 2]) -> Self {
+        self.compute_before = Some((index, shader, group));
+        self
+    }
+
     /// 可选的 RR 光追管线。两阶段入口名与主管线相同，共用材质键、miss 和覆盖判定。
     pub fn with_reconstruction_guides(mut self, guides: Option<(&'a [u8], &'a [u8])>) -> Self {
+        self.guides = guides.map(|(raygen, closest)| [raygen, self.program.miss, closest]);
+        self
+    }
+
+    /// 为具有独立载荷的 RR 管线指定 raygen、miss、closest-hit。覆盖判定沿用主管线。
+    pub fn with_guide_stages(mut self, guides: Option<[&'a [u8]; 3]>) -> Self {
         self.guides = guides;
         self
     }

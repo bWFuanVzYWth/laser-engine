@@ -5,11 +5,11 @@ const SAMPLES: usize = 64;
 const SETS: usize = 8;
 type Point = [f64; 2];
 
-fn dispatch(
+fn dispatch<const N: usize>(
     shader: &str,
     groups: [u32; 2],
     records: usize,
-) -> Result<Vec<[u32; 4]>, Box<dyn Error>> {
+) -> Result<Vec<[u32; N]>, Box<dyn Error>> {
     let compiled = shader_build::compiler(Path::new(env!("OUT_DIR")))
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +48,7 @@ fn dispatch(
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = (records * 16) as u64;
+    let size = (records * N * 4) as u64;
     let buffer = |usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -87,15 +87,13 @@ fn dispatch(
     rx.recv()??;
     let view = readback.slice(..).get_mapped_range()?;
     Ok(view
-        .as_chunks::<16>()
-        .0
-        .iter()
+        .chunks_exact(N * 4)
         .map(|record| {
             record
                 .as_chunks::<4>()
                 .0
                 .try_into()
-                .map(|words: &[[u8; 4]; 4]| words.map(u32::from_le_bytes))
+                .map(|words: &[[u8; 4]; N]| words.map(u32::from_le_bytes))
         })
         .collect::<Result<_, _>>()?)
 }
@@ -103,7 +101,7 @@ fn dispatch(
 #[test]
 fn cycles_matches_upstream() -> Result<(), Box<dyn Error>> {
     // 本地 Blender 0dc747e6a92 原始 Pure 的 48 点排布参考值。
-    let rows = dispatch("cycles.slang", [1, 1], 2)?;
+    let rows = dispatch::<4>("cycles.slang", [1, 1], 2)?;
     assert_eq!(rows[0], [1050346895, 1047281425, 1046307599, 0]);
     assert_eq!(rows[1], [1055516230, 1063663660, 1034791860, 0]);
     Ok(())
@@ -153,7 +151,7 @@ fn band_power(points: &[Point], inner: i32, outer: i32) -> f64 {
 
 #[test]
 fn complete_nets_have_low_discrepancy_and_low_frequency_power() -> Result<(), Box<dyn Error>> {
-    let records: Vec<_> = dispatch(
+    let records: Vec<_> = dispatch::<2>(
         "points.slang",
         [SAMPLES as u32 / 64, SETS as u32],
         SAMPLES * SETS,
@@ -162,45 +160,36 @@ fn complete_nets_have_low_discrepancy_and_low_frequency_power() -> Result<(), Bo
     .map(|row| row.map(f32::from_bits))
     .collect();
     assert_eq!(records.len(), SAMPLES * SETS);
-    let mut means = [[0.0; 3]; 2];
+    let mut means = [0.0; 3];
     for set in records.chunks_exact(SAMPLES) {
-        for (method, metrics) in means.iter_mut().enumerate() {
-            let points: Vec<Point> = set
-                .iter()
-                .map(|row| {
-                    assert!(row.iter().all(|v| (0.0..1.0).contains(v)));
-                    [row[2 * method].into(), row[2 * method + 1].into()]
-                })
-                .collect();
-            if method == 0 {
-                // 面积 1/64 的每个二进制基本矩形恰好包含一个点。
-                for x_bits in 0..=SAMPLES.ilog2() {
-                    let nx = 1 << x_bits;
-                    let ny = SAMPLES / nx;
-                    let mut occupied = [false; SAMPLES];
-                    for &[x, y] in &points {
-                        let cell = (y * ny as f64) as usize * nx + (x * nx as f64) as usize;
-                        assert!(
-                            !occupied[cell],
-                            "duplicate sample in {nx}x{ny} stratum {cell}"
-                        );
-                        occupied[cell] = true;
-                    }
-                }
+        let points: Vec<Point> = set
+            .iter()
+            .map(|&row| {
+                assert!(row.iter().all(|v| (0.0..1.0).contains(v)));
+                row.map(f64::from)
+            })
+            .collect();
+        // 面积 1/64 的每个二进制基本矩形恰好包含一个点。
+        for x_bits in 0..=SAMPLES.ilog2() {
+            let nx = 1 << x_bits;
+            let ny = SAMPLES / nx;
+            let mut occupied = [false; SAMPLES];
+            for &[x, y] in &points {
+                let cell = (y * ny as f64) as usize * nx + (x * nx as f64) as usize;
+                assert!(
+                    !occupied[cell],
+                    "duplicate sample in {nx}x{ny} stratum {cell}"
+                );
+                occupied[cell] = true;
             }
-            metrics[0] += discrepancy(&points) / SETS as f64;
-            metrics[1] += band_power(&points, 0, 4) / SETS as f64;
-            metrics[2] += band_power(&points, 4, 12) / SETS as f64;
         }
+        means[0] += discrepancy(&points) / SETS as f64;
+        means[1] += band_power(&points, 0, 4) / SETS as f64;
+        means[2] += band_power(&points, 4, 12) / SETS as f64;
     }
-    let [sobol, pcg] = means;
-    println!(
-        "mean L2 star discrepancy and band powers (0,4], (4,12]: Cycles Pure {sobol:.5?}, PCG4D {pcg:.5?}"
-    );
-    assert!(sobol[0] < pcg[0] * 0.5, "L2 star discrepancy: {means:?}");
-    assert!(
-        sobol[1] < 0.25 && sobol[1] < pcg[1] * 0.5,
-        "low-frequency power: {means:?}"
-    );
+    println!("Sobol L2 star discrepancy and band powers (0,4], (4,12]: {means:.5?}");
+    // 二维独立均匀点的期望平方偏差为 ∫xy(1−xy)/N = 5/(36N)。
+    assert!(means[0] < 0.5 * (5.0 / (36 * SAMPLES) as f64).sqrt());
+    assert!(means[1] < 0.25);
     Ok(())
 }

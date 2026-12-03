@@ -1,16 +1,17 @@
 //! 比较线性 HDR 渲染输出并运行 Cornell Box 等时间或等采样数基准。
 
-mod analysis;
+use render_analysis::{Image, Result, analysis, covariance, noise};
 mod bench;
-use laser_capture::Image;
 
 use clap::{Parser, Subcommand};
 use std::{fs::File, io::BufWriter, num::NonZeroUsize, path::PathBuf};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+fn field(x: Option<f64>) -> String {
+    x.map(|v| v.to_string()).unwrap_or_default()
+}
 
 #[derive(Parser)]
-#[command(about = "线性 HDR 图像误差分析")]
+#[command(about = "图像对比与帧序列噪声分析")]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -29,12 +30,82 @@ enum Action {
         #[arg(long)]
         tiles_csv: Option<PathBuf>,
     },
+    /// 用同一图像序列的两个独立重复实验估计逐像素时间协方差
+    Covariance { first: PathBuf, second: PathBuf },
+    /// 区分低频相关和高亮正残差的同像素复现、邻域传播。
+    Noise {
+        first: PathBuf,
+        second: PathBuf,
+        reference: PathBuf,
+        #[arg(long)]
+        threshold: f64,
+        #[arg(long, default_value_t = 32.0)]
+        wavelength: f64,
+        #[arg(long, default_value = "1,4,16,32", value_delimiter = ',')]
+        lags: Vec<usize>,
+    },
     /// 用独立种子的高 spp 参考图测量 Cornell Box 的渲染误差
     Bench(bench::Bench),
 }
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Action::Covariance { first, second } => {
+            let rows = covariance::analyze(covariance::paired_frames(&first, &second)?)?;
+            println!(
+                "frames,y_frame_variance,y_lag1_covariance,y_mean_pair_covariance,y_accum_variance"
+            );
+            for r in rows {
+                println!(
+                    "{},{},{},{},{}",
+                    r.frames,
+                    r.variance,
+                    field(r.adjacent),
+                    field(r.all_pairs),
+                    r.accumulated
+                );
+            }
+            Ok(())
+        }
+        Action::Noise {
+            first,
+            second,
+            reference,
+            threshold,
+            wavelength,
+            lags,
+        } => {
+            let report = noise::analyze(
+                &Image::read(&reference)?,
+                covariance::paired_frames(&first, &second)?,
+                &noise::NoiseOptions {
+                    threshold,
+                    wavelength,
+                    lags,
+                },
+            )?;
+            println!(
+                "lag,low_variance,low_accum_variance,low_rho,clipped_low_rho,event_count,event_ppm,event_mse_share,eligible_events,repeat_probability,independent_probability,neighbor_excess"
+            );
+            for l in report.lags {
+                println!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{}",
+                    l.lag,
+                    report.low_variance,
+                    report.low_accum_variance,
+                    field(l.low_rho),
+                    field(l.clipped_low_rho),
+                    report.event_count,
+                    report.event_ppm,
+                    field(report.event_mse_share),
+                    l.eligible_events,
+                    field(l.repeat_probability),
+                    field(l.independent_probability),
+                    field(l.neighbor_excess)
+                );
+            }
+            Ok(())
+        }
         Action::Bench(bench) => bench.run(),
         Action::Analyze {
             reference,

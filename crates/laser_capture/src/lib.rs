@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     path::Path,
 };
 
@@ -16,8 +16,11 @@ pub struct Image {
 }
 
 impl Image {
-    /// 按扩展名读取线性 RGB 图像，EXR 取首个 RGBA 图层。
+    /// 读取线性 EXR/PFM 或按 sRGB 解码的 PNG；忽略 alpha。
     pub fn read(path: &Path) -> Result<Self> {
+        if extension_is(path, "png") {
+            return Self::read_srgb_png(path);
+        }
         if extension_is(path, "exr") {
             let image = exr::prelude::read_first_rgba_layer_from_file(
                 path,
@@ -38,6 +41,41 @@ impl Image {
         }
         let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+
+    fn read_srgb_png(path: &Path) -> Result<Self> {
+        let file = BufReader::new(fs::File::open(path)?);
+        let mut decoder = png::Decoder::new(file);
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info()?;
+        let mut bytes = vec![0; reader.output_buffer_size().ok_or("PNG frame too large")?];
+        let info = reader.next_frame(&mut bytes)?;
+        let channels = info.color_type.samples();
+        let wide = info.bit_depth == png::BitDepth::Sixteen;
+        let stride = if wide { 2 } else { 1 };
+        let pixels = bytes[..info.buffer_size()]
+            .chunks_exact(channels * stride)
+            .map(|px| {
+                std::array::from_fn(|c| {
+                    let offset = if channels < 3 { 0 } else { c * stride };
+                    let encoded = if wide {
+                        f32::from(u16::from_be_bytes([px[offset], px[offset + 1]])) / 65535.0
+                    } else {
+                        f32::from(px[offset]) / 255.0
+                    };
+                    if encoded <= 0.04045 {
+                        encoded / 12.92
+                    } else {
+                        ((encoded + 0.055) / 1.055).powf(2.4)
+                    }
+                })
+            })
+            .collect();
+        Ok(Self {
+            width: info.width as usize,
+            height: info.height as usize,
+            pixels,
+        })
     }
 
     fn decode(mut bytes: &[u8]) -> Result<Self> {

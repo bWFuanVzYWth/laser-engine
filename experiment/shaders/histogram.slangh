@@ -1,0 +1,87 @@
+// 每个 8×8 工作组独占一个块。越界 lane 以最大键参加排序和全部屏障。
+struct SortKey {
+    uint group;
+    float value;
+    uint lane;
+};
+groupshared SortKey keys[64];
+bool precedes(SortKey a, SortKey b) {
+    if (a.group != b.group)
+        return a.group < b.group;
+    if (a.value != b.value)
+        return a.value < b.value;
+    return a.lane < b.lane;
+}
+uint2 tilePixel(uint2 origin, uint lane) {
+    return origin + uint2(lane % 8, lane / 8);
+}
+uint groupBound(uint group, bool upper) {
+    uint lo = 0, hi = 64;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2;
+        if (keys[mid].group < group || (upper && keys[mid].group == group))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+// 每槽对三个亮度层做一次对合；每层循环移位后，按局部序号配对。
+// 层内用相邻序号互配；两层大小不同或层内有落单项时，该槽为空。
+int pairedRank(uint rank, uint count, uint slot, uint groupSeed) {
+    uint layer = ((rank + 1) * 3 - 1) / count;
+    uint other = (slot + 3 - layer) % 3;
+    uint start = count * layer / 3, size = count * (layer + 1) / 3 - start;
+    uint dest = count * other / 3, destSize = count * (other + 1) / 3 - dest;
+    if (!destSize)
+        return -1;
+    uint rotate = seed(groupSeed, 3 * slot + layer) % size;
+    uint rotated = (rank - start + rotate) % size;
+    if (other == layer)
+        rotated ^= 1;
+    if (rotated >= destSize)
+        return -1;
+    uint destRotate = seed(groupSeed, 3 * slot + other) % destSize;
+    return int(dest + (rotated + destSize - destRotate) % destSize);
+}
+[numthreads(8, 8, 1)] void compute_main(uint3 tile : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint2 origin = tile.xy * 8;
+    uint2 p = tilePixel(origin, lane);
+    SortKey key = {0xffffffffu, 0, lane};
+    if (all(p < frameDim())) {
+        uint i = pixelIndex(p);
+        key.group = primary(i, false).data.x;
+        PathReservoir r = loadReservoir(reservoirAddr(i, false));
+        key.value = target(r.integrand) * r.weight;
+    }
+    keys[lane] = key;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint span = 2; span <= 64; span *= 2) {
+        for (uint step = span / 2; step > 0; step /= 2) {
+            uint partner = lane ^ step;
+            if (lane < partner) {
+                SortKey a = keys[lane], b = keys[partner];
+                if ((lane & span) ? precedes(a, b) : precedes(b, a)) {
+                    keys[lane] = b;
+                    keys[partner] = a;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    key = keys[lane];
+    if (key.group == 0xffffffffu || key.group == 0)
+        return;
+    p = tilePixel(origin, key.lane);
+    uint first = groupBound(key.group, false), count = groupBound(key.group, true) - first;
+    uint groupSeed = seed(seed(tileIndex(p), key.group), params.frame.w + params.frame.x);
+    uint3 ids;
+    for (uint slot = 0; slot < 3; slot++) {
+        int rank = pairedMode() ? pairedRank(lane - first, count, slot, groupSeed)
+                                : int(stratifiedRank(stratifiedPoint(p).x, count, slot));
+        ids[slot] = 0xffffffffu;
+        if (rank >= 0 && first + rank != lane)
+            ids[slot] = pixelIndex(tilePixel(origin, keys[first + rank].lane));
+    }
+    arena.Store3(neighborListAddr(pixelIndex(p)), ids);
+}

@@ -1,0 +1,15 @@
+[package]
+name = "cornell_box_restir"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+restir_experiment = { path = "../../experiment" }
+restir_pt = { path = "../../crates/restir_pt" }
+cornell_box_scene = { path = "../../scenes/cornell_box" }
+laser_vulkan = { path = "../../crates/laser_vulkan" }
+laser_window = { path = "../../crates/laser_window" }
+laser_capture = { path = "../../crates/laser_capture" }
+drt = { path = "../../crates/drt" }
+bytemuck.workspace = true
+clap.workspace = true

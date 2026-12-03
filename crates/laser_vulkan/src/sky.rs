@@ -1,7 +1,7 @@
-//! 用八阶静态散射场在光追设备上生成原始 RGBA32F SkyView。
+//! 启动时在光追设备求解完整四维散射场，再生成原始 RGBA32F SkyView。
 //! 同一队列按更新、光追的次序复用纹理和设备地址，方位或相机旋转不重建轴对称天空。
 use crate::{
-    Error, Result,
+    Result,
     compute::create_pipeline,
     gpu::{Buffer, Gpu, Image, image_barrier},
 };
@@ -25,14 +25,15 @@ const KINDS: [Kind; 10] = [
     Kind::STORAGE_BUFFER,
     Kind::STORAGE_IMAGE,
 ];
-struct Bindings {
+pub(crate) struct Bindings {
+    kinds: Vec<Kind>,
     device: ash::Device,
     layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) pipeline: vk::Pipeline,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    sampler: vk::Sampler,
+    pub(crate) set: vk::DescriptorSet,
+    pub(crate) sampler: vk::Sampler,
 }
 impl Drop for Bindings {
     fn drop(&mut self) {
@@ -48,8 +49,18 @@ impl Drop for Bindings {
 }
 impl Bindings {
     fn new(gpu: &Gpu) -> Result<Self> {
+        Self::create(gpu, &KINDS, atmosphere::BUILD_SKY, c"build_sky", 1)
+    }
+    pub(crate) fn create(
+        gpu: &Gpu,
+        kinds: &[Kind],
+        shader: &[u8],
+        entry: &std::ffi::CStr,
+        capacity: u32,
+    ) -> Result<Self> {
         let d = &gpu.device;
         let mut b = Self {
+            kinds: kinds.to_vec(),
             device: d.clone(),
             layout: Default::default(),
             pipeline_layout: Default::default(),
@@ -58,7 +69,7 @@ impl Bindings {
             set: Default::default(),
             sampler: Default::default(),
         };
-        let bindings: Vec<_> = KINDS
+        let bindings: Vec<_> = kinds
             .iter()
             .enumerate()
             .map(|(i, &kind)| {
@@ -79,22 +90,17 @@ impl Bindings {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
                 None,
             )?;
-            b.pipeline =
-                create_pipeline(d, b.pipeline_layout, atmosphere::BUILD_SKY, c"build_sky")?;
-            let sizes = [
-                (Kind::UNIFORM_BUFFER, 1),
-                (Kind::STORAGE_BUFFER, 2),
-                (Kind::SAMPLED_IMAGE, 5),
-                (Kind::SAMPLER, 1),
-                (Kind::STORAGE_IMAGE, 1),
-            ]
-            .map(|(ty, descriptor_count)| vk::DescriptorPoolSize {
-                ty,
-                descriptor_count,
-            });
+            b.pipeline = create_pipeline(d, b.pipeline_layout, shader, entry)?;
+            let sizes: Vec<_> = kinds
+                .iter()
+                .map(|&ty| vk::DescriptorPoolSize {
+                    ty,
+                    descriptor_count: capacity,
+                })
+                .collect();
             b.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(capacity)
                     .pool_sizes(&sizes),
                 None,
             )?;
@@ -115,29 +121,49 @@ impl Bindings {
         }
         Ok(b)
     }
-    fn buffer(&self, slot: usize, b: &Buffer) {
+    pub(crate) fn allocate_set(&self) -> Result<vk::DescriptorSet> {
+        Ok(unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(self.pool)
+                    .set_layouts(&[self.layout]),
+            )?
+        }[0])
+    }
+    pub(crate) fn buffer(&self, slot: usize, b: &Buffer) {
+        self.buffer_set(self.set, slot, b);
+    }
+    pub(crate) fn buffer_set(&self, set: vk::DescriptorSet, slot: usize, b: &Buffer) {
         let info = [vk::DescriptorBufferInfo::default()
             .buffer(b.raw)
             .range(b.size)];
         unsafe {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
+                    .dst_set(set)
                     .dst_binding(slot as u32)
-                    .descriptor_type(KINDS[slot])
+                    .descriptor_type(self.kinds[slot])
                     .buffer_info(&info)],
                 &[],
             )
         };
     }
-    fn image(&self, slot: usize, info: vk::DescriptorImageInfo) {
+    pub(crate) fn image(&self, slot: usize, info: vk::DescriptorImageInfo) {
+        self.image_set(self.set, slot, info);
+    }
+    pub(crate) fn image_set(
+        &self,
+        set: vk::DescriptorSet,
+        slot: usize,
+        info: vk::DescriptorImageInfo,
+    ) {
         let info = [info];
         unsafe {
             self.device.update_descriptor_sets(
                 &[vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
+                    .dst_set(set)
                     .dst_binding(slot as u32)
-                    .descriptor_type(KINDS[slot])
+                    .descriptor_type(self.kinds[slot])
                     .image_info(&info)],
                 &[],
             )
@@ -147,6 +173,8 @@ impl Bindings {
 pub(crate) struct Sky {
     bindings: Bindings,
     _fields: Vec<Image>,
+    tau_readback: Option<Buffer>,
+    pub(crate) tau: Vec<u8>,
     _medium: Buffer,
     params: Buffer,
     mapping: Buffer,
@@ -168,7 +196,7 @@ fn region(width: u32, height: u32) -> vk::BufferImageCopy {
         })
 }
 impl Sky {
-    pub(crate) fn new(gpu: &mut Gpu, data: [&[u8]; 5]) -> Result<Self> {
+    pub(crate) fn new(gpu: &mut Gpu) -> Result<Self> {
         let bindings = Bindings::new(gpu)?;
         let storage = Usage::TRANSFER_DST | Usage::SHADER_DEVICE_ADDRESS | Usage::STORAGE_BUFFER;
         let params = Buffer::new(gpu, 400, storage | Usage::UNIFORM_BUFFER, false)?;
@@ -197,81 +225,20 @@ impl Sky {
                 .image_view(image.view)
                 .image_layout(Layout::GENERAL),
         );
-        let mut fields = Vec::new();
-        // 输入表布局来自同版本 Parameters；纹素保持求解器原格式。
-        let p = atmosphere::Parameters::earth();
-        let w = p.words();
-        let [h, s, oh, oa] = [w[12], w[13], w[14], w[15]];
-        let low = w[21];
-        let shapes = [
-            (2, oa, oh, 8),
-            (3, s * w[49], low * w[50], 8),
-            (4, s, h, 16),
-            (5, s, 1, 16),
-            (7, s * 5, h - low + 1, 16),
-        ];
-        let mut copies = Vec::new();
-        for ((slot, width, height, bpp), bytes) in shapes.into_iter().zip(data) {
-            if bytes.len() as u64 != u64::from(width) * u64::from(height) * bpp {
-                return Err(Error::InvalidInput("invalid Earth scattering field"));
-            }
-            let format = if bpp == 8 {
-                vk::Format::R16G16B16A16_SFLOAT
-            } else {
-                vk::Format::R32G32B32A32_SFLOAT
-            };
-            let field = Image::new(
-                gpu,
-                vk::Extent2D { width, height },
-                format,
-                ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
-            )?;
-            let src = gpu.input(bytes, 16)?;
-            copies.push((
-                src.raw,
-                field.raw,
-                region(width, height).buffer_offset(src.offset),
-            ));
+        let (fields, tau_readback) = crate::sky_solve::initialize(gpu, &medium)?;
+        for (slot, field) in [2, 3, 4, 5, 7].into_iter().zip(&fields) {
             bindings.image(
                 slot,
                 vk::DescriptorImageInfo::default()
                     .image_view(field.view)
-                    .image_layout(Layout::SHADER_READ_ONLY_OPTIMAL),
+                    .image_layout(Layout::GENERAL),
             );
-            fields.push(field);
         }
-        gpu.record(|gpu, cmd| unsafe {
-            for (src, dst, copy) in copies {
-                image_barrier(
-                    gpu,
-                    cmd,
-                    dst,
-                    Layout::UNDEFINED,
-                    Layout::TRANSFER_DST_OPTIMAL,
-                    (Stage::TOP_OF_PIPE, Access::empty()),
-                    (Stage::TRANSFER, Access::TRANSFER_WRITE),
-                );
-                gpu.device.cmd_copy_buffer_to_image(
-                    cmd,
-                    src,
-                    dst,
-                    Layout::TRANSFER_DST_OPTIMAL,
-                    &[copy],
-                );
-                image_barrier(
-                    gpu,
-                    cmd,
-                    dst,
-                    Layout::TRANSFER_DST_OPTIMAL,
-                    Layout::SHADER_READ_ONLY_OPTIMAL,
-                    (Stage::TRANSFER, Access::TRANSFER_WRITE),
-                    (Stage::COMPUTE_SHADER, Access::SHADER_READ),
-                );
-            }
-        })?;
         Ok(Self {
             bindings,
             _fields: fields,
+            tau_readback: Some(tau_readback),
+            tau: Vec::new(),
             _medium: medium,
             params,
             mapping,
@@ -279,6 +246,50 @@ impl Sky {
             pixels,
             key: None,
         })
+    }
+    pub(crate) fn finish_initialization(&mut self) -> Result<()> {
+        if let Some(readback) = &self.tau_readback {
+            self.tau = readback.read()?;
+            self.tau_readback = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn sun_radiance(&self, h: f32, mu: f32, scale: f32) -> [f32; 3] {
+        let p = atmosphere::Parameters::earth();
+        let words = p.words();
+        let radius = f32::from_bits(words[11]);
+        let horizon = -(h * (2. * radius + h)).sqrt() / (radius + h);
+        let angle = p.sun_angular_radius();
+        let mut disk = [0.; 3];
+        let matrix = p.spectral_to_rgb();
+        let spectrum = p.solar_irradiance();
+        let projected_area = std::f32::consts::PI * angle.sin().powi(2);
+        // 与 atmosphere_sampling::sun_transmittance 的非线性节点和半纹素约定相同。
+        let segments = &words[64..88];
+        let seg = (0..5)
+            .take_while(|i| h.sqrt() > f32::from_bits(segments[4 * i]))
+            .count();
+        let height = (h.sqrt() * f32::from_bits(segments[4 * seg + 1])
+            + f32::from_bits(segments[4 * seg + 2]))
+        .clamp(0., 1.);
+        let width = words[15] as usize;
+        let x = ((mu - horizon) / (1. - horizon)).clamp(0., 1.).cbrt() * (width - 1) as f32;
+        let y = height * (words[14] - 1) as f32;
+        let ix = (x as usize).min(width - 2);
+        let iy = (y as usize).min(words[14] as usize - 2);
+        for k in 0..4 {
+            let tau = |i, j| {
+                let o: usize = 8 * (j * width + i) + 2 * k;
+                half::f16::from_le_bytes(self.tau[o..o + 2].try_into().unwrap()).to_f32()
+            };
+            let at = |j| tau(ix, j) + (x - ix as f32) * (tau(ix + 1, j) - tau(ix, j));
+            let optical = at(iy) + (y - iy as f32) * (at(iy + 1) - at(iy));
+            let radiance = scale * spectrum[k] * (-optical).exp() / projected_area;
+            for c in 0..3 {
+                disk[c] += radiance * matrix[k][c];
+            }
+        }
+        disk.map(|c| c.max(0.))
     }
     pub(crate) fn addresses(&self) -> (u64, u64, u64) {
         (

@@ -64,6 +64,8 @@ impl Analyzer {
         tile: NonZeroUsize,
         with_chroma: bool,
     ) -> Result<Report> {
+        crate::validate(reference)?;
+        crate::validate(candidate)?;
         let (w, h) = (reference.width, reference.height);
         if (w, h) != (candidate.width, candidate.height) {
             return Err("candidate and reference image dimensions differ".into());

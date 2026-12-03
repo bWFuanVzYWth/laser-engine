@@ -5,7 +5,7 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis"]
+members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "experiment"]
 
 [profile.release-lto]
 inherits = "release"
@@ -26,6 +26,7 @@ pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [dependencies]
+restir_pt = { path = "crates/restir_pt", optional = true }
 atmosphere = { path = "crates/atmosphere", features = ["vulkan"], optional = true }
 laser_compute = { path = "crates/laser_compute", optional = true }
 circular_bloom = { path = "crates/circular_bloom", optional = true }
@@ -50,6 +51,7 @@ laser_capture = { path = "crates/laser_capture", optional = true }
 shader_build = { path = "crates/shader_build", optional = true }
 
 [features]
+restir-pt = ["dep:restir_pt", "vulkan"]
 streamline = ["dep:streamline", "laser_vulkan?/streamline"]
 atmosphere = ["dep:atmosphere", "dep:laser_compute"]
 bloom = ["dep:laser_compute", "dep:circular_bloom", "dep:fft_bloom"]

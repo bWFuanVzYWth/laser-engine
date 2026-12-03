@@ -8,7 +8,13 @@ import metered_frame;
 #include "prime_sdr_defaults.slang"
 #endif
 
-[[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]]
+[[vk::binding(1, 0)]]
+#if RR_FILM
+[[vk::image_format("rgba16f")]]
+#else
+[[vk::image_format("rgba32f")]]
+#endif
+
 RWTexture2D<float4> hdr;
 [[vk::binding(2, 0)]] [[vk::image_format("rgba8")]]
 RWTexture2D<float4> display_image;
@@ -17,7 +23,11 @@ RWTexture2D<float4> display_image;
     uint w, h;
     hdr.GetDimensions(w, h);
     if (id.x < w && id.y < h) {
+#if RR_FILM
+        let input = hdr[uint2(id.x, h - 1 - id.y)].xyz;
+#else
         let input = hdr[id.xy].xyz;
+#endif
 #if METERED
         var parameters = frame.prime;
         if (frame.compensation > 0.0)

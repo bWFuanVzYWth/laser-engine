@@ -4,7 +4,13 @@
 import metered_frame;
 import drt_exposure;
 [[vk::push_constant]] ConstantBuffer<MeteredFrame> p;
-[[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> hdr;
+[[vk::binding(1, 0)]]
+#if RR_FILM
+[[vk::image_format("rgba16f")]]
+#else
+[[vk::image_format("rgba32f")]]
+#endif
+RWTexture2D<float4> hdr;
 
 // 每列由一个线程计量至多 64 个像素，计数适合放进一个字节。各线程独占一列，
 // 随后每个线程归并四个桶并写入本图块的直方图。组间无需原子更新或清零。

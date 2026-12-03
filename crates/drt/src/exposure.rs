@@ -12,6 +12,8 @@
 
 /// 64×64 图块的直方图入口。工作组为 64×1×1，绑定 1 读取未曝光 RGBA32F。
 pub const HISTOGRAM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/histogram_main.spv"));
+/// 读取 RGBA16F 重建结果的同一套直方图计算。
+pub const HISTOGRAM_RR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/histogram_rr.spv"));
 /// 以一个 64 线程工作组归并全部图块，更新 16 字节时域状态。
 pub const UPDATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update_main.spv"));
 

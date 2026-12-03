@@ -81,3 +81,37 @@ fn equal_rmse_different_frequencies_and_local_hotspot() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn alternating_noise_cancels_in_two_frame_mean() -> Result {
+    let temp = tempfile::tempdir()?;
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    fs::create_dir(&a)?;
+    fs::create_dir(&b)?;
+    for (i, d) in [(9, 2.0), (10, -2.0)] {
+        write_pfm(&a.join(format!("{i}.pfm")), 2, 1, |x, _| {
+            10.0 * x as f32 + d
+        })?;
+        write_pfm(&b.join(format!("{i}.pfm")), 2, 1, |x, _| 10.0 * x as f32)?;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_render_analysis"))
+        .arg("covariance")
+        .arg(a)
+        .arg(b)
+        .output()?;
+    assert!(output.status.success());
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let fields = stdout
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .map(str::parse::<f64>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(fields.len(), 5);
+    for (actual, expected) in fields.iter().zip([2., 2., -2., -2., 0.]) {
+        assert!((actual - expected).abs() < 1e-12);
+    }
+    Ok(())
+}

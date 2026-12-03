@@ -29,3 +29,6 @@ pub use {circular_bloom, fft_bloom};
 
 #[cfg(feature = "streamline")]
 pub use streamline;
+
+#[cfg(feature = "restir-pt")]
+pub use restir_pt;

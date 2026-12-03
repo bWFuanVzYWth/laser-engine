@@ -9,6 +9,7 @@ fn main() -> shader_build::Result<()> {
     let out = shader_build::output_dir(&imports)?;
     table_build::pack("medium", 12474, 1, 32, &out)?;
     pack_params(&out)?;
+    // 文件名保持简短；模块保留域前缀，避免与引擎 sampling 模块重名。
     for module in [
         "atmosphere_parameters",
         "atmosphere_sampling",
@@ -18,7 +19,22 @@ fn main() -> shader_build::Result<()> {
         "atmosphere_shadow_resolve",
         "atmosphere_terrain_composite",
     ] {
-        shader_build::compile_module(module, &imports)?;
+        let source = module.strip_prefix("atmosphere_").unwrap();
+        let mut compiler = shader_build::compiler(&out);
+        compiler
+            .arg(format!("shaders/{source}.slang"))
+            .args(["-I", "shaders", "-I"])
+            .arg(&out);
+        for (directory, _) in imports {
+            compiler.args(["-I", directory]);
+        }
+        let status = compiler
+            .arg("-o")
+            .arg(out.join(format!("{module}.slang-module")))
+            .status()?;
+        if !status.success() {
+            return Err(format!("failed to compile module {module} ({status})").into());
+        }
     }
     // 索引对应 compute.slang 的 B0..B23，顺序就是各入口的紧密 binding 编号。
     const COMPUTE: [(&str, &str, &[u32]); 11] = [
@@ -57,9 +73,6 @@ fn main() -> shader_build::Result<()> {
         color::SHADER_DIR,
     ];
     for (source, entry, resources) in COMPUTE {
-        if std::env::var_os("CARGO_FEATURE_VULKAN").is_none() && entry != "build_sky" {
-            continue;
-        }
         let directory = out.join(entry);
         fs::create_dir_all(&directory)?;
         let mut bindings = String::from("module atmosphere_bindings;\n");
@@ -72,10 +85,15 @@ fn main() -> shader_build::Result<()> {
         }
         fs::write(directory.join("atmosphere_bindings.slang"), bindings)?;
         let mut args = options.to_vec();
-        args.extend(["-I", directory.to_str().ok_or("invalid OUT_DIR")?]);
+        args.extend([
+            "-I",
+            directory.to_str().ok_or("invalid OUT_DIR")?,
+            "-I",
+            out.to_str().ok_or("invalid OUT_DIR")?,
+        ]);
         shader_build::compile_entry(
             &out,
-            &format!("shaders/atmosphere_{source}.slang"),
+            &format!("shaders/{source}.slang"),
             entry,
             "compute",
             "spirv_1_4",
@@ -86,6 +104,8 @@ fn main() -> shader_build::Result<()> {
     if std::env::var_os("CARGO_FEATURE_VULKAN").is_none() {
         return Ok(());
     }
+    let mut options = options.to_vec();
+    options.extend(["-I", out.to_str().ok_or("invalid OUT_DIR")?]);
     for (source, entry) in [
         ("shadow_prepare", "shadow_prepare"),
         ("shadow_demand", "shadow_segments"),
@@ -94,7 +114,7 @@ fn main() -> shader_build::Result<()> {
     ] {
         shader_build::compile_entry(
             &out,
-            &format!("shaders/atmosphere_{source}.slang"),
+            &format!("shaders/{source}.slang"),
             entry,
             "compute",
             "spirv_1_4",

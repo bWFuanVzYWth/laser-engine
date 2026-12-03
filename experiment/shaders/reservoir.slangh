@@ -1,0 +1,221 @@
+/***************************************************************************
+ # Copyright (c) 2015-26, NVIDIA CORPORATION. All rights reserved.
+ #
+ # Redistribution and use in source and binary forms, with or without
+ # modification, are permitted provided that the following conditions
+ # are met:
+ #  * Redistributions of source code must retain the above copyright
+ #    notice, this list of conditions and the following disclaimer.
+ #  * Redistributions in binary form must reproduce the above copyright
+ #    notice, this list of conditions and the following disclaimer in the
+ #    documentation and/or other materials provided with the distribution.
+ #  * Neither the name of NVIDIA CORPORATION nor the names of its
+ #    contributors may be used to endorse or promote products derived
+ #    from this software without specific prior written permission.
+ #
+ # THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS "AS IS" AND ANY
+ # EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ # IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ # PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+ # CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ # EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ # PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ # PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+ # OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ **************************************************************************/
+struct ReSTIRPathFlags {
+    // ---- Path-level fields ----
+    static const uint kPathLengthMask = 0xFF;
+    static const uint kPathLengthShift = 0;
+    static const uint kRcVertexLengthMask = 0xFF;
+    static const uint kRcVertexLengthShift = 8;
+    static const uint kLastVertexNEEShift = 16;
+    static const uint kIsVeryDirectLightShift = 17;
+    static const uint kLightTypeMask = 0x3;
+    static const uint kLightTypeShift = 18;
+
+    // ---- Before-rc-vertex sub-bits (bits 20..25, 6 bits) ----
+    static const uint kBouncePackedBeforeRcMask = 0x3f;
+    static const uint kBouncePackedBeforeRcShift = 20;
+    static const uint kIsDeltaBeforeRcShift = 20;
+    static const uint kIsTransmissionBeforeRcShift = 21;
+    static const uint kBSDFComponentBeforeRcShift = 22;
+    static const uint kSupportBSDFIndexingShift = 25;
+
+    // ---- After-rc-vertex sub-bits (bits 26..30, 5 bits, no BSDF-indexing) ----
+    static const uint kBouncePackedAfterRcMask = 0x1f;
+    static const uint kBouncePackedAfterRcShift = 26;
+    static const uint kIsDeltaAfterRcShift = 26;
+    static const uint kIsTransmissionAfterRcShift = 27;
+    static const uint kBSDFComponentAfterRcShift = 28;
+
+    static const uint kBSDFComponentMask = 0x7; // 3 bits, used by both before/after.
+
+    uint flags = 0;
+
+    [mutating] void tryInsertBounceTypesBeforeRcVertex(uint data, bool doInsert) {
+        flags &= doInsert ? ~(kBouncePackedBeforeRcMask << kBouncePackedBeforeRcShift) : 0xffffffff;
+        flags |= doInsert ? (data << kBouncePackedBeforeRcShift) : 0;
+    }
+
+        [mutating] void tryInsertBounceTypesAfterRcVertex(uint data, bool doInsert) {
+        flags &= doInsert ? ~(kBouncePackedAfterRcMask << kBouncePackedAfterRcShift) : 0xffffffff;
+        flags |= doInsert ? (data << kBouncePackedAfterRcShift) : 0;
+    }
+
+    [mutating] void insertIsDeltaEvent(bool isDeltaEvent, bool beforeRcVertex) {
+        const uint shift = beforeRcVertex ? kIsDeltaBeforeRcShift : kIsDeltaAfterRcShift;
+        flags &= ~(1 << shift);
+        flags |= uint(isDeltaEvent) << shift;
+    }
+
+        [mutating] void insertIsTransmissionEvent(bool isTransmissionEvent, bool beforeRcVertex) {
+        const uint shift =
+            beforeRcVertex ? kIsTransmissionBeforeRcShift : kIsTransmissionAfterRcShift;
+        flags &= ~(1 << shift);
+        flags |= uint(isTransmissionEvent) << shift;
+    }
+
+    // component uses 3 bits
+    [mutating] void insertBSDFComponentType(uint component, bool beforeRcVertex) {
+        const uint shift =
+            beforeRcVertex ? kBSDFComponentBeforeRcShift : kBSDFComponentAfterRcShift;
+        flags &= ~(kBSDFComponentMask << shift);
+        flags |= component << shift;
+    }
+
+        [mutating] void insertSupportBSDFIndexingBeforeRcVertex(bool enabled) {
+        flags &= ~(1 << kSupportBSDFIndexingShift);
+        flags |= uint(enabled) << kSupportBSDFIndexingShift;
+    }
+
+    bool decodeIsDeltaEvent(bool beforeRcVertex) {
+        return (flags >> (beforeRcVertex ? kIsDeltaBeforeRcShift : kIsDeltaAfterRcShift)) & 1;
+    }
+
+    bool decodeIsTransmissionEvent(bool beforeRcVertex) {
+        return (flags >>
+                (beforeRcVertex ? kIsTransmissionBeforeRcShift : kIsTransmissionAfterRcShift)) &
+               1;
+    }
+
+    uint decodeBSDFComponent(bool beforeRcVertex) {
+        return (flags >>
+                (beforeRcVertex ? kBSDFComponentBeforeRcShift : kBSDFComponentAfterRcShift)) &
+               kBSDFComponentMask;
+    }
+
+    bool decodeSupportBSDFIndexingBeforeRcVertex() {
+        return (flags >> kSupportBSDFIndexingShift) & 1;
+    }
+
+    // maximum length: 255
+    [mutating] void insertPathLength(int pathLength) {
+        flags &= ~kPathLengthMask;
+        flags |= pathLength & kPathLengthMask;
+    }
+
+        // maximum length: 255
+        [mutating] void insertRcVertexLength(int rcVertexLength) {
+        flags &= ~(kRcVertexLengthMask << kRcVertexLengthShift);
+        flags |= (rcVertexLength & kRcVertexLengthMask) << kRcVertexLengthShift;
+    }
+
+    [mutating] void resetRcVertexLength() { flags |= kRcVertexLengthMask << kRcVertexLengthShift; }
+
+    int pathLength() {
+        return flags & kPathLengthMask;
+    }
+
+    int rcVertexLength() {
+        return (flags >> kRcVertexLengthShift) & kRcVertexLengthMask;
+    }
+
+    [mutating] void insertLastVertexNEE(bool isNEE) {
+        flags &= ~(1 << kLastVertexNEEShift);
+        flags |= (int(isNEE) & 1) << kLastVertexNEEShift;
+    }
+
+    bool lastVertexNEE() {
+        return (flags >> kLastVertexNEEShift) & 1;
+    }
+
+    [mutating] void insertIsVeryDirectLight(bool isVeryDirectLight) {
+        flags &= ~(1 << kIsVeryDirectLightShift);
+        flags |= (int(isVeryDirectLight) & 1) << kIsVeryDirectLightShift;
+    }
+
+    bool isVeryDirectLight() {
+        return (flags >> kIsVeryDirectLightShift) & 1;
+    }
+
+    [mutating] void insertLightType(uint lightType) {
+        flags &= ~(kLightTypeMask << kLightTypeShift);
+        flags |= ((int(lightType) & kLightTypeMask) << kLightTypeShift);
+    }
+
+    uint lightType() {
+        return (flags >> kLightTypeShift) & kLightTypeMask;
+    }
+};
+
+float target(float3 c);
+struct HitInfo {
+    uint4 data;
+};
+struct PathReservoir {
+    float M, weight;
+    float3 integrand;
+    ReSTIRPathFlags pathFlags;
+    uint initRandomSeed, rcNextVertexBounceSeed;
+    float lightPdf;
+    HitInfo reconnectionHit;
+    float reconnectionJacobian;
+    float3 reconnectionIncidentRadiance, reconnectionWi;
+    [mutating] bool merge(float3 integrand, float in_Jacobian, PathReservoir inReservoir,
+                          float random, float misWeight) {
+        float w = target(integrand) * in_Jacobian * inReservoir.weight * misWeight;
+        w = (isnan(w) || isinf(w)) ? 0.0f : w;
+
+        this.M += inReservoir.M;
+        this.weight += w;
+
+        bool sampleSelected = (random * this.weight < w);
+
+        this.pathFlags.flags = sampleSelected ? inReservoir.pathFlags.flags : this.pathFlags.flags;
+        this.rcNextVertexBounceSeed =
+            sampleSelected ? inReservoir.rcNextVertexBounceSeed : this.rcNextVertexBounceSeed;
+        this.initRandomSeed = sampleSelected ? inReservoir.initRandomSeed : this.initRandomSeed;
+        this.lightPdf = sampleSelected ? inReservoir.lightPdf : this.lightPdf;
+
+        this.reconnectionHit.data =
+            sampleSelected ? inReservoir.reconnectionHit.data : this.reconnectionHit.data;
+        this.integrand = sampleSelected ? integrand : this.integrand;
+        this.reconnectionJacobian =
+            sampleSelected ? inReservoir.reconnectionJacobian : this.reconnectionJacobian;
+        this.reconnectionIncidentRadiance = sampleSelected
+                                                ? inReservoir.reconnectionIncidentRadiance
+                                                : this.reconnectionIncidentRadiance;
+        this.reconnectionWi = sampleSelected ? inReservoir.reconnectionWi : this.reconnectionWi;
+
+        return sampleSelected;
+    }
+
+        [mutating] void finalizeReservoirWeight() {
+        float p = target(integrand);
+        weight = p > 0 && isfinite(weight) ? weight / p : 0;
+    }
+};
+struct ReconnectionData {
+    HitInfo rcPrevHit;
+    float3 pathThroughput;
+    float3 rcPrevWo;
+    float rcFootprintFactor;
+};
+struct PrecomputedShiftData {
+    float3 pathThroughput;
+    float Jacobian;
+    float reconnectionJacobian;
+};

@@ -1,6 +1,6 @@
 # NVIDIA Streamline · DLSS Ray Reconstruction
 
-Windows x86-64，Vulkan 1.3。引擎通过 `--features streamline` 导出 `laser_engine::streamline`。SDK 锁定 Streamline 2.14.1 和 DLSS 310.9.1，RR 使用 preset F。
+Windows x86-64，Vulkan 1.3。引擎通过 `--features streamline` 导出 `laser_engine::streamline`。SDK 锁定 Streamline 2.14.16 和 DLSS 310.9.16，RR 使用 preset F。
 
 ## 构建和运行
 
@@ -25,5 +25,10 @@ cargo bench --locked -p streamline --features gpu-tests --bench reconstruction
 
 GPU 回归在一个进程中从 DLAA 切换到 Quality，覆盖有无显露掩码并逐像素检查 HDR 读回。用 `STREAMLINE_TEST_MANUAL=1` 在独立测试进程中复测 manual 模式。基准对 1080p Quality 的预热后录制、提交与队列等待计时。
 
-Vulkan 普通验证与同步验证可分别复测。开启 `VK_LAYER_VALIDATE_SYNC=1` 时，本机 RTX 4090 的同步验证报告 NGX 私有图像在 `Evaluate` 内发生 `WRITE_AFTER_WRITE`，测试会返回失败。[上游相关问题](https://github.com/NVIDIA-RTX/Streamline/issues/126)
+Vulkan 普通验证与同步验证可分别复测。开启 `VK_LAYER_VALIDATE_SYNC=1` 时，本机 RTX 4090 在 310.9.1 和 310.9.16 上均报告 NGX 私有图像的已知同步诊断。[上游相关问题](https://github.com/NVIDIA-RTX/Streamline/issues/126)
+
+渲染器与 GPU 测试共用 `is_ngx_clear_sync_diagnostic`：仅忽略同时包含
+`vkCmdClearColorImage(): WRITE_AFTER_WRITE`、`[nv.ngx.dlssd.resource]` 和
+`vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]` 的诊断，仍输出完整原消息。
+应用图像、其它访问冲突、布局及生命周期错误继续令验证失败。测试覆盖此例外的识别边界。
 

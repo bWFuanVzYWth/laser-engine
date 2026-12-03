@@ -1,7 +1,8 @@
 import math;
-#include "atmosphere_compute.slang"
+#include "compute.slang"
 import atmosphere_terrain_frame;
-#include "atmosphere_shadow_profile.inc.slang"
+import atmosphere_epipolar;
+#include "shadow_profile.inc.slang"
 [[vk::binding(8, 0)]]
 var frames : StructuredBuffer<TerrainFrame>;
 [[vk::binding(9, 0)]]
@@ -12,7 +13,7 @@ var previous_profiles : RWStructuredBuffer<uint>;
 [vk::image_format("rgba16f")] var terrain_light : RWTexture3D<float4>;
 [[vk::binding(12, 0)]]
 var first_hits : StructuredBuffer<uint>;
-#include "atmosphere_shadow_source.inc.slang"
+#include "shadow_source.inc.slang"
 groupshared var profile_changed : uint[128];
 groupshared var same_view : uint;
 func update_shadow_profile(slice : uint, lane : uint) -> bool {

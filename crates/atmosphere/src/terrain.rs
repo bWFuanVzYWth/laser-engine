@@ -234,9 +234,9 @@ impl TerrainLight {
                 Uniform(400),
                 Read,
                 Filtered,
+                Filtered3d,
+                Unfiltered,
                 Filtered,
-                Unfiltered,
-                Unfiltered,
                 Sampler,
                 Unfiltered,
                 Read,
@@ -325,7 +325,7 @@ impl TerrainLight {
     }
 
     /// 用场景的材质覆盖规则替换实心三角形查询。入口工作组为 8×8×1，调用 Slang
-    /// resolve_shadow_column<C>，set 0 的顺序与 atmosphere_terrain_resolve.slang 相同。
+    /// resolve_shadow_column<C>，set 0 的顺序与 terrain_resolve.slang 相同。
     /// set 1 包含调用方材质和覆盖资源。模块和绑定须来自本设备，失败时保留原管线。
     pub fn set_coverage(
         &mut self,

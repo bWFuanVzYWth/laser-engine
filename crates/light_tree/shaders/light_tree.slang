@@ -163,6 +163,33 @@ uint static_slots(float3 receiver, Tree fixedTree, Tree movingTree) {
     return split(float2(dot(da, da), dot(db, db)), float2(a.w, b.w) / max(a.w, b.w),
                  uint2(fixedTree.leaves(), movingTree.leaves()), SELECTORS);
 }
+LightSample decode_light(Placement placement, uint rank, float pmf) {
+    LightSample result = {};
+    let vertices = placement.local.vertices(rank);
+    let a = loadAligned<16>(vertices);
+    let b = loadAligned<16>(vertices + 1);
+    let c = loadAligned<16>(vertices + 2);
+    let d = loadAligned<16>(vertices + 3);
+    result.instance = placement.instanceID();
+    result.quad = asuint(a.w);
+    result.userData = asuint(b.w);
+    result.pmf = pmf;
+    // 正背面在 BLAS 坐标中判定；镜像仿射会翻转世界空间两条边的叉积。
+    result.winding = placement.winding;
+    if (placement.transformKind() == 0) {
+        let offset = placement.offset();
+        result.a = a.xyz + offset;
+        result.b = b.xyz + offset;
+        result.c = c.xyz + offset;
+        result.d = d.xyz + offset;
+    } else {
+        result.a = placement.apply(a.xyz);
+        result.b = placement.apply(b.xyz);
+        result.c = placement.apply(c.xyz);
+        result.d = placement.apply(d.xyz);
+    }
+    return result;
+}
 public LightSample select_light(float3 receiver, float u) {
     LightSample result = {};
     let fixedTree = world[0];
@@ -180,30 +207,7 @@ public LightSample select_light(float3 receiver, float u) {
                                           fixed ? slots : SELECTORS - slots);
     let placement = ((Placement *)top.records)[upper.rank];
     let lower = walk_local<false>(placement, receiver, 0, upper.selector, upper.count);
-    let vertices = placement.local.vertices(lower.rank);
-    let a = loadAligned<16>(vertices);
-    let b = loadAligned<16>(vertices + 1);
-    let c = loadAligned<16>(vertices + 2);
-    let d = loadAligned<16>(vertices + 3);
-    result.instance = placement.instanceID();
-    result.quad = asuint(a.w);
-    result.userData = asuint(b.w);
-    result.pmf = float(lower.count) / SELECTORS;
-    // 正背面在 BLAS 坐标中判定；镜像仿射会翻转世界空间两条边的叉积。
-    result.winding = placement.winding;
-    if (placement.transformKind() == 0) {
-        let offset = placement.offset();
-        result.a = a.xyz + offset;
-        result.b = b.xyz + offset;
-        result.c = c.xyz + offset;
-        result.d = d.xyz + offset;
-    } else {
-        result.a = placement.apply(a.xyz);
-        result.b = placement.apply(b.xyz);
-        result.c = placement.apply(c.xyz);
-        result.d = placement.apply(d.xyz);
-    }
-    return result;
+    return decode_light(placement, lower.rank, float(lower.count) / SELECTORS);
 }
 uint find_rank(Tree tree, uint id) {
     // 连续零基编号直接索引；带少量空洞的范围用零哨兵。稀疏目录按 ID 二分。
@@ -229,23 +233,36 @@ uint find_rank(Tree tree, uint id) {
     }
     return tree.count;
 }
-public float light_pmf(float3 receiver, uint instance, uint quad) {
+LightSample resolve<let with_vertices : bool>(float3 receiver, uint instance, uint quad) {
+    LightSample result = {};
     let fixedTree = world[0];
     let movingTree = world[1];
     let fixed = movingTree.count == 0 || instance < movingTree.firstID();
     let top = fixed ? fixedTree : movingTree;
+    if (top.count == 0)
+        return result;
     let region = find_rank(top, instance);
     if (region == top.count)
-        return 0;
+        return result;
     let placement = ((Placement *)top.records)[region];
     let tree = placement.local;
     let leaf = find_rank(tree, quad);
     if (leaf == tree.count)
-        return 0;
+        return result;
     let slots = static_slots(receiver, fixedTree, movingTree);
     let upper = walk<false, false, true>(top, placement, receiver, region, 0,
                                          fixed ? slots : SELECTORS - slots);
     let lower = walk_local<true>(placement, receiver, leaf, 0, upper.count);
-    return float(lower.count) / SELECTORS;
+    result.pmf = float(lower.count) / SELECTORS;
+    if (with_vertices && result.pmf > 0.)
+        return decode_light(placement, leaf, result.pmf);
+    return result;
+}
+public float light_pmf(float3 receiver, uint instance, uint quad) {
+    return resolve<false>(receiver, instance, quad).pmf;
+}
+/// 只从当前光树解析命中编号；实例或面已撤下时返回零概率。
+public LightSample resolve_light(float3 receiver, uint instance, uint quad) {
+    return resolve<true>(receiver, instance, quad);
 }
 } // namespace light_tree

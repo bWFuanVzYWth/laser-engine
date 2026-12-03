@@ -54,10 +54,16 @@ pub unsafe fn create_ray_pipeline(
                     Err(e) => break e,
                 }
             };
+        } else if status == vk::Result::OPERATION_NOT_DEFERRED_KHR {
+            // 此时 op 已完成。销毁前读取最终结果，让验证层完成输出句柄的登记。
+            status = api
+                .get_deferred_operation_result(op)
+                .err()
+                .unwrap_or(vk::Result::SUCCESS);
         }
         api.destroy_deferred_operation(op, None);
         match status {
-            vk::Result::SUCCESS | vk::Result::OPERATION_NOT_DEFERRED_KHR => Ok(pipeline),
+            vk::Result::SUCCESS => Ok(pipeline),
             error => {
                 if pipeline != vk::Pipeline::null() {
                     device.destroy_pipeline(pipeline, None);

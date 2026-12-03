@@ -1,6 +1,6 @@
 use crate::ZOrder20x3;
 
-use crate::hashdag::{Error, HashDag, RootId};
+use crate::hashdag::{DAG_DEPTH, Error, HashDag, RootId};
 use crate::node::{Child, NodeIdx};
 use vstd::prelude::*;
 
@@ -95,9 +95,10 @@ impl HashDag {
     /// root 失效或 DAG 内部 Ptr 指向缺失节点时返回错误。
     #[inline]
     pub fn value_at(&self, root: RootId, path: ZOrder20x3) -> Result<u32, Error> {
-        let mut value = [0];
-        self.values_at(root, std::slice::from_ref(&path), &mut value)?;
-        Ok(value[0])
+        match descend::to_lod(&self.pools, self.root_child(root)?, path, 0)? {
+            Child::Leaf(value) => Ok(value),
+            Child::Ptr(index) => Err(Error::NodeMissing(index)),
+        }
     }
 
     /// 按非降序 Morton 路径读取到等长输出；内核不分配、不调度。
@@ -114,23 +115,7 @@ impl HashDag {
     ) -> Result<(), Error> {
         let child = self.root_child(root)?;
         validate_batch(paths, output.len())?;
-        if paths.is_empty() {
-            return Ok(());
-        }
-        if let Child::Leaf(value) = child {
-            output.fill(value);
-            return Ok(());
-        }
-        if let [path] = paths {
-            output[0] = match descend::to_lod(&self.pools, child, *path, 0)? {
-                Child::Leaf(value) => Ok(value),
-                Child::Ptr(index) => Err(Error::NodeMissing(index)),
-            }?;
-            return Ok(());
-        }
-        descend::batch(&self.pools, child, paths, 0, output, |ordered, path| {
-            ordered.value(path)
-        })
+        descend::values(&self.pools, child, DAG_DEPTH, paths, output)
     }
 
     /// 分类同一空间 LOD 的有序区域，输出形状与失败语义同 [`Self::values_at`]。

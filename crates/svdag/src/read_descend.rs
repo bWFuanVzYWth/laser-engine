@@ -30,6 +30,86 @@ pub(super) fn to_lod(
     Ok(child)
 }
 
+#[inline]
+pub(super) fn point(
+    pools: &[Pool; DAG_DEPTH as usize],
+    mut child: Child,
+    depth: u8,
+    path: ZOrder20x3,
+) -> Result<u32, Error> {
+    for level in (0..depth).rev() {
+        match child {
+            Child::Leaf(value) => return Ok(value),
+            Child::Ptr(index) => child = node(pools, level, index)?.child_at(path, level),
+        }
+    }
+    match child {
+        Child::Leaf(value) => Ok(value),
+        Child::Ptr(index) => Err(Error::NodeMissing(index)),
+    }
+}
+
+/// 按有序 Morton 前缀把输出切为连续片段，同一空间节点每批只展开一次。
+/// 片段只剩单点时直接下钻，遇到均匀叶则整段填充。
+#[inline]
+pub(super) fn values(
+    pools: &[Pool; DAG_DEPTH as usize],
+    mut child: Child,
+    mut depth: u8,
+    mut paths: &[ZOrder20x3],
+    mut output: &mut [u32],
+) -> Result<(), Error> {
+    while let Some((&first, rest)) = paths.split_first() {
+        let index = match child {
+            Child::Leaf(value) => {
+                output.fill(value);
+                break;
+            }
+            Child::Ptr(index) => index,
+        };
+        let level = depth.checked_sub(1).ok_or(Error::NodeMissing(index))?;
+        if rest.is_empty() {
+            output[0] = point(pools, child, depth, first)?;
+            break;
+        }
+        let parent = node(pools, level, index)?;
+        let shift = 6 * level;
+        let first_prefix = first.value() >> shift;
+        if paths.last().unwrap().value() >> shift == first_prefix {
+            child = parent.child_at(first, level);
+            depth = level;
+            continue;
+        }
+        if level == 0 {
+            for (&path, value) in paths.iter().zip(output) {
+                match parent.child_at(path, 0) {
+                    Child::Leaf(v) => *value = v,
+                    Child::Ptr(p) => return Err(Error::NodeMissing(p)),
+                }
+            }
+            break;
+        }
+        while let Some((&path, rest)) = paths.split_first() {
+            let prefix = path.value() >> shift;
+            let len = 1 + rest
+                .iter()
+                .take_while(|p| p.value() >> shift == prefix)
+                .count();
+            let (group, tail) = output.split_at_mut(len);
+            values(
+                pools,
+                parent.child_at(path, level),
+                level,
+                &paths[..len],
+                group,
+            )?;
+            paths = &paths[len..];
+            output = tail;
+        }
+    }
+    Ok(())
+}
+
 /// 同一目标层的祖先只按空间前缀复用；相同 NodeIdx 不等于相同请求位置。
 pub(super) struct Ordered<'a> {
     pools: &'a [Pool; DAG_DEPTH as usize],
@@ -83,13 +163,6 @@ impl<'a> Ordered<'a> {
         self.previous = Some(path.value());
         self.reached = level;
         Ok(child)
-    }
-
-    pub(super) fn value(&mut self, path: ZOrder20x3) -> Result<u32, Error> {
-        match self.seek(path)? {
-            Child::Leaf(value) => Ok(value),
-            Child::Ptr(index) => Err(Error::NodeMissing(index)),
-        }
     }
 
     pub(super) fn state(&mut self, path: ZOrder20x3, lod: u8) -> Result<SubtreeState, Error> {

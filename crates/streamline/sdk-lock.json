@@ -1,24 +1,24 @@
 {
   "schema": 1,
-  "verified_utc": "2026-10-02",
+  "verified_utc": "2026-12-03",
   "sources": {
     "streamline": {
       "repository": "https://github.com/NVIDIA-RTX/Streamline",
-      "tag": "v2.14.1",
-      "tag_object": "ae6294f2a75dbd318765bd98e423f56627d347b3",
-      "commit": "2122257e0fce486f91b385aa63b9a09b0a34b363",
-      "archive": "streamline-sdk-v2.14.1.zip",
-      "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.1/streamline-sdk-v2.14.1.zip",
-      "sha256": "92c4d954631a1710da86ca3fa8d5034f2b9503838c95fc4ae977ae149319781b"
+      "tag": "v2.14.16",
+      "tag_object": "48bc490d53ca9b5a6cf421d9ce18e15e85fcd846",
+      "commit": "625db07d4bca5abc67d781c42af7e7fb0761f1b6",
+      "archive": "streamline-sdk-v2.14.16.zip",
+      "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+      "sha256": "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b"
     },
     "dlss": {
       "repository": "https://github.com/NVIDIA/DLSS",
-      "tag": "v310.9.1",
-      "tag_object": "d8339a290d42bd2a80445084309aa5345f61c66b",
-      "commit": "374959484e79a640feaba44c93ac8cfb0a03f5b5",
-      "archive": "dlss-v310.9.1.zip",
-      "url": "https://api.github.com/repos/NVIDIA/DLSS/zipball/v310.9.1",
-      "sha256": "589f30d7f7d6af76d335131f89a5b0c2c6511bc2e7ca424fa11bb5d642c0c983"
+      "tag": "v310.9.16",
+      "tag_object": "95f2f13bf45d5427f32266954647a090becaf4fa",
+      "commit": "9981c6350dc58c0ce21f024fd65e31e851c31689",
+      "archive": "dlss-v310.9.16.zip",
+      "url": "https://api.github.com/repos/NVIDIA/DLSS/zipball/v310.9.16",
+      "sha256": "4403c21e9861d859aac3f7f83954713bbfafee17a52f57a83b9996466b5e628a"
     },
     "vulkan_headers": {
       "repository": "https://github.com/KhronosGroup/Vulkan-Headers",
@@ -30,8 +30,8 @@
   },
   "dlss_runtime_cross_check": {
     "source": "dlss",
-    "entry": "NVIDIA-DLSS-d8339a2/lib/Windows_x86_64/rel/nvngx_dlssd.dll",
-    "sha256": "4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80",
+    "entry": "NVIDIA-DLSS-95f2f13/lib/Windows_x86_64/rel/nvngx_dlssd.dll",
+    "sha256": "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
     "matches": "bin/x64/nvngx_dlssd.dll"
   },
   "files": [
@@ -51,25 +51,25 @@
       "path": "bin/x64/nvngx_dlssd.dll",
       "source": "streamline",
       "entry": "bin/x64/nvngx_dlssd.dll",
-      "sha256": "4bc7ea5fcb2f32cf86bc2cb072e8d2860914a0be511cbdcb2fc206c1d9d83b80"
+      "sha256": "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee"
     },
     {
       "path": "bin/x64/sl.common.dll",
       "source": "streamline",
       "entry": "bin/x64/sl.common.dll",
-      "sha256": "82924a8954dd671e09351c5de0eb87ad0eb25b944cc9f9ab955ca1d9950de15d"
+      "sha256": "38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75"
     },
     {
       "path": "bin/x64/sl.dlss_d.dll",
       "source": "streamline",
       "entry": "bin/x64/sl.dlss_d.dll",
-      "sha256": "026b9f4f9ea848f2f5aa0e2024fc6b1c885f57eea5d41078124dba14f873b86b"
+      "sha256": "8dff36fd063094eb1f659e8d4dcd52c7423859a9c4a3df3796084c48412d60ac"
     },
     {
       "path": "bin/x64/sl.interposer.dll",
       "source": "streamline",
       "entry": "bin/x64/sl.interposer.dll",
-      "sha256": "8c87c9499461da561edd529aa9bf7831d67d7b94ebb1c1a5ed54ef4934e1ea4c"
+      "sha256": "b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf"
     },
     {
       "path": "include/sl_appidentity.h",
@@ -141,7 +141,7 @@
       "path": "include/sl_version.h",
       "source": "streamline",
       "entry": "include/sl_version.h",
-      "sha256": "48e9cb86f0ff6711304bdf3f7150f46466878bbefc21f648773267bc6a326285"
+      "sha256": "2a43f565b45a07d4a4259dc61038ec93a7fb8ce7cb3509ea1fbeeb217f9a1ce8"
     },
     {
       "path": "include/sl.h",

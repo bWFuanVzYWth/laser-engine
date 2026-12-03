@@ -34,6 +34,15 @@ struct Options {
     /// RGB 消融参数，旧参数、仅校准灯谱、场景灯联合校准或独立等能白光标定
     #[arg(long, value_enum, default_value = "calibrated")]
     rgb_parameters: RgbParameters,
+    /// 固定中心针孔，匹配 ReSTIR 的逐像素积分域以生成参考图。
+    #[arg(long)]
+    pixel_center: bool,
+    /// 使用 ReSTIR demo 的确定性行走轨迹上的第几个移动位置。
+    #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u32).range(0..=2))]
+    walk_pose: u32,
+    /// 冻结相机在连续运动测试中的精确姿态，以生成逐姿态参考图。
+    #[arg(long, conflicts_with = "walk_pose")]
+    walk_fraction: Option<f32>,
     /// 离屏渲染
     #[arg(long)]
     headless: bool,
@@ -58,6 +67,9 @@ struct Options {
     /// 保存显示图像（.png）或线性 HDR（.exr，兼容 .pfm）
     #[arg(long, value_name = "PATH")]
     output: Option<PathBuf>,
+    /// 将累积前的线性 RGB 帧写入新目录。
+    #[arg(long, requires = "headless", conflicts_with_all = ["output", "budget_ms"])]
+    frames_dir: Option<PathBuf>,
     /// 32 位十进制采样种子
     #[arg(long, default_value_t = 0xC6C9_DC26)]
     seed: u32,
@@ -188,6 +200,9 @@ impl ApplicationHandler for App {
 /// 按命令行选项运行 Cornell 示例的窗口渲染或离屏渲染。
 fn main() -> Result<()> {
     let options = Options::parse();
+    if let Some(dir) = &options.frames_dir {
+        std::fs::create_dir(dir)?;
+    }
     if options.headless {
         println!("renderer_kind rgb");
         let mut renderer = Renderer::new(
@@ -231,11 +246,37 @@ fn main() -> Result<()> {
                 }
             }
         } else {
-            for _ in 0..frames {
-                renderer.render()?;
+            let mut steady_start = None;
+            for n in 0..frames {
+                if n == 8 && options.frames_dir.is_none() {
+                    renderer.backend.wait_for_frame()?;
+                    steady_start = Some(Instant::now());
+                }
+                if !renderer.render()? {
+                    return Err("headless frame was skipped".into());
+                }
+                if let Some(dir) = &options.frames_dir {
+                    let (width, height) = renderer.backend.extent();
+                    laser_capture::Image::from_rgba32f(
+                        width,
+                        height,
+                        &renderer.backend.read_hdr()?,
+                    )?
+                    .write(&dir.join(format!("{n:06}.pfm")))?;
+                }
+            }
+            if let Some(start) = steady_start {
+                renderer.backend.wait_for_frame()?;
+                println!(
+                    "steady frame mean {:.6} ms ({} frames)",
+                    start.elapsed().as_secs_f64() * 1000. / (frames - 8) as f64,
+                    frames - 8
+                );
             }
         }
-        options.finish(&mut renderer)?;
+        if options.frames_dir.is_none() {
+            options.finish(&mut renderer)?;
+        }
         renderer.backend.close()?;
     } else {
         let mut app = App {

@@ -8,3 +8,63 @@
 | params.txt | 400 B，Earth/balanced v63 参数，含四波长至线性 Rec.2020 的标定列 | fa3defbf0e576edac74525f286e787b418ddefbce42718ee2299feaf834e763b |
 
 模型半径 6360 km，大气厚度 120 km，波长依次为 450、510、580、650 nm。输入长度以 km 计，地形接口以米计。四波长用于输运，太阳谱加权的 RGB 透射用于合成。辐亮度在送入项目的线性 BT.709 渲染目标时通过 color 模块转换。
+
+## 启动时求解
+
+生产路径不加载预烘焙的散射或光学厚度表。`Parameters::earth()` 使用上述物理标定，
+将 `low_height_count` 设置为全部 40 层，等价于 Sky Tracer 的
+`Config { compact_rayleigh: false, ..Config::balanced() }`。
+其余网格、求积节点、四波长和八轮输运保持原标定。
+
+完整源项为 RGBA16F 三维 atlas `20 × 48 × 1600`，含 160 个
+`20 × 12 × 40`（相位、锥面、高度）太阳子体积，按 4 列排列，存储仍为 12,288,000 B。
+mean 为 RGBA32F `160 × 40`，
+ground 为 RGBA32F `160 × 1`，tau 为 RGBA16F `512 × 128`。
+保留的 `800 × 1` high 纹理仅兼容既有 shader binding，运行时不使用高空矩压缩分支。
+
+原生 Vulkan 路径由 `laser_vulkan::sky_solve` 在渲染设备和同一队列初始化，
+每轮以四个高度层分批，依次执行方向生成、入射积分、角度矩、源项和地面更新，
+使用两套场交替读写。首次 SkyView 生成前等待初始化完成，释放临时场和求解资源；
+后续太阳与相机变化仅更新 SkyView。太阳盘也使用这次求解产生的 tau。
+
+## 与原始实现对照
+
+可复现命令（`--original` 指向 Sky Tracer 仓库）：
+
+```powershell
+python crates/atmosphere/tools/compare_original.py --original C:/WorkSpace/sky_tracer --target-dir target/atmosphere-compare
+cargo test --release -p atmosphere --features gpu-tests --test sky -- --ignored --nocapture
+```
+
+2026-12-03，RTX 4090，原始提交 `9e9430d52c50aa3df97fdf0fb6515abc67f44bef`，
+原始 WGSL 与引擎 Slang 均关闭高空压缩、执行八轮输运。完整源项逐元素比较
+6,144,000 个半精度通道，其中 41,102 个不同，相对 L2 误差 0.00425488%；
+光学厚度比较 262,144 个通道，其中 23 个不同，相对 L2 误差 0.00101524%。
+对照先将三维布局重排回原始顺序。差异包含硬件过滤权重与半精度舍入；
+比较工具检查有限性、尺寸及误差阈值。
+
+该逐值对照使用引擎的 wgpu/Slang 求解路径，覆盖与原生 Vulkan 共用的计算入口。
+原生 Vulkan 另通过 prime_pt 的三个渲染回归测试（开启 Vulkan validation）；
+太阳附近三个方向相对原始 SkyView 参考的最大 RGB 相对误差为 0.00720%。
+引擎的独立参考测试覆盖低空白昼、暮光、40 km 高空、400 km 太空及缓存复用。
+
+## 插值与局部性
+
+- tau：保持二维硬件双线性插值光学厚度，然后取 `exp(-tau)`。
+- ground：从两个 `Load` 加手动 lerp 改为一次硬件线性采样，保留 RGBA32F 精度。
+  Vulkan 检查该格式的线性过滤能力；wgpu 宿主须启用 `FLOAT32_FILTERABLE`。
+- source：每个太阳节点独占 phase/cone/height 子体积，三线性过滤只发生在子体积内部。
+  `x=phase`，`y=(sun%4)*12+cone`，`z=(sun/4)*40+height`。
+  太阳高度角维度手动插值，不在太阳轴上进行硬件过滤。
+- 相邻高度使用不同的太阳坐标映射。同一太阳区间内，将原四个权重按太阳节点合并，
+  每组重新计算高度比例，使用两次三线性采样；太阳区间不同时保持四次采样。
+  因球面几何下局部太阳高度沿光线变化，不承诺整帧永远只访问同两个太阳块。
+- mean：保持原四次读取和对数域插值，随后 exp；不预乘到 source，避免改变插值结果。
+- SkyView：仍为 log RGB 手动采样，保留 chart 边界和太空薄弧的特殊处理。
+
+原生 Vulkan 初始化的八个求解入口各创建一次 pipeline/sampler，并为各批次分配独立
+描述符集合，替代每个 dispatch 都创建管线；临时资源仍在初始化 fence 完成后释放。
+
+性能采用现有 Criterion 初始化、投影更新和海拔更新基准做二维/三维 A/B 对照。
+本机短时测量受波动影响，尚未证明初始化或完整视图更新有稳定提速；
+减少 texture 指令不等于减少底层纹素访问，不能据此宣称帧耗时下降。

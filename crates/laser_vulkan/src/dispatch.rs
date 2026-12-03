@@ -32,11 +32,17 @@ impl Film {
         format: vk::Format,
         use_display: bool,
     ) -> Result<Self> {
+        let sampled = if format == vk::Format::R16G16B16A16_SFLOAT {
+            vk::ImageUsageFlags::SAMPLED
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
         let color = Image::new(
             gpu,
             extent,
             format,
-            vk::ImageUsageFlags::STORAGE
+            sampled
+                | vk::ImageUsageFlags::STORAGE
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
@@ -606,7 +612,10 @@ impl RayDispatch {
             validate,
             shader_debug_info
                 || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info)
-                || matches!(output, crate::RayOutput::AutoExposure(_)) && drt::DISPLAY_DEBUG_INFO,
+                || matches!(
+                    output,
+                    crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
+                ) && drt::DISPLAY_DEBUG_INFO,
             requested,
         )?;
         let (program, any_hit) = select(crate::RayFeatures {
@@ -667,12 +676,31 @@ impl RayDispatch {
         if uniform_bytes == 0 {
             return Err(Error::InvalidInput("empty uniform block"));
         }
+        let rr = matches!(output, crate::RayOutput::Reconstruction(_));
+        if rr
+            && (program.guides.is_none()
+                || gpu.window.is_some()
+                || !cfg!(all(windows, feature = "streamline")))
+        {
+            return Err(Error::InvalidInput(
+                "RR requires offscreen guide stages and Streamline",
+            ));
+        }
         let (format, display_program) = match output {
             crate::RayOutput::Rgba8 => (vk::Format::R8G8B8A8_UNORM, None),
-            crate::RayOutput::AutoExposure(transform) => (
-                vk::Format::R32G32B32A32_SFLOAT,
+            crate::RayOutput::AutoExposure(transform)
+            | crate::RayOutput::Reconstruction(transform) => (
+                if rr {
+                    vk::Format::R16G16B16A16_SFLOAT
+                } else {
+                    vk::Format::R32G32B32A32_SFLOAT
+                },
                 Some(crate::DisplayProgram {
-                    spirv: transform.metered_spirv(),
+                    spirv: if rr {
+                        transform.reconstruction_spirv()
+                    } else {
+                        transform.metered_spirv()
+                    },
                     entry: c"display_main",
                     workgroup: [std::num::NonZeroU32::new(8).unwrap(); 2],
                     debug_info: drt::DISPLAY_DEBUG_INFO,
@@ -712,10 +740,13 @@ impl RayDispatch {
         let windowed = gpu.window.is_some();
         let (film, swapchain) =
             create_render_targets(&mut gpu, size, windowed, format, use_display)?;
-        let metered = matches!(output, crate::RayOutput::AutoExposure(_));
-        let pipeline = RtPipeline::new(&mut gpu, &program, any_hit, display_program, metered)?;
+        let metered = matches!(
+            output,
+            crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
+        );
+        let pipeline = RtPipeline::new(&mut gpu, &program, any_hit, display_program, metered, rr)?;
         let meter = metered
-            .then(|| crate::metering::Meter::new(&gpu, pipeline.layout))
+            .then(|| crate::metering::Meter::new(&gpu, pipeline.layout, rr))
             .transpose()?;
         let empty_lights = Buffer::upload(
             &mut gpu,
@@ -1400,7 +1431,7 @@ impl RayDispatch {
         Ok(())
     }
 
-    /// 按当前 HDR 输出尺寸和选定档位配置 RR，返回引导缓冲地址及 SDK 输入尺寸。
+    /// 按当前 HDR 输出尺寸和选定档位配置 RR，返回 SDK 输入尺寸。
     /// # Safety
     /// 调用方独占进程 Streamline 生命周期；借入的设备必须启用 DEVICE_EXTENSIONS 及对应特性。
     #[cfg(all(windows, feature = "streamline"))]
@@ -1408,11 +1439,9 @@ impl RayDispatch {
         &mut self,
         app: streamline::Application<'_>,
         quality: streamline::Quality,
-    ) -> Result<(u64, [u32; 2])> {
-        if self.film.format != vk::Format::R32G32B32A32_SFLOAT || self.swapchain.is_some() {
-            return Err(Error::InvalidInput(
-                "RR requires offscreen or borrowed HDR film",
-            ));
+    ) -> Result<[u32; 2]> {
+        if self.film.format != vk::Format::R16G16B16A16_SFLOAT {
+            return Err(Error::InvalidInput("RR requires reconstruction output"));
         }
         let extent = self.film.extent;
         if self
@@ -1425,13 +1454,16 @@ impl RayDispatch {
                 self.reconstruction =
                     Some(unsafe { crate::reconstruction::Reconstruction::new(&self.gpu, app)? });
             }
-            self.reconstruction
-                .as_mut()
-                .unwrap()
-                .configure(&mut self.gpu, extent, quality)?;
+            self.reconstruction.as_mut().unwrap().configure(
+                &self.gpu,
+                self.pipeline.set,
+                extent,
+                quality,
+            )?;
         }
         let rr = self.reconstruction.as_ref().unwrap();
-        Ok((rr.address(), [rr.input().width, rr.input().height]))
+        let input = rr.input()?;
+        Ok([input.width, input.height])
     }
     /// 诊断读回当前 RR 输入分辨率的主运动与镜面运动，两个连续的 RG32F 平面。
     #[cfg(all(windows, feature = "streamline"))]
@@ -1441,7 +1473,7 @@ impl RayDispatch {
             .reconstruction
             .as_ref()
             .ok_or(Error::InvalidInput("missing RR session"))?;
-        let size = rr.input();
+        let size = rr.input()?;
         let readback = Buffer::new(
             &self.gpu,
             u64::from(size.width) * u64::from(size.height) * 16,
@@ -1470,14 +1502,9 @@ impl RayDispatch {
     }
 
     /// 在本队列生成当前观察高度和太阳仰角的 SkyView。返回参数、映射及 log RGB 像素的设备地址。
-    /// fields 依次是同版本的 optical depth、source、mean、ground 和 high 原生纹素。
+    /// 首次调用在本设备求解完整四维多重散射并等待完成；后续仅更新观察者缓存。
     #[cfg(feature = "atmosphere")]
-    pub fn sky_view(
-        &mut self,
-        height_km: f32,
-        elevation: f32,
-        fields: [&[u8]; 5],
-    ) -> Result<(u64, u64, u64)> {
+    pub fn sky_view(&mut self, height_km: f32, elevation: f32) -> Result<(u64, u64, u64)> {
         if !height_km.is_finite()
             || !(0.0..=36000.).contains(&height_km)
             || !(-std::f32::consts::FRAC_PI_2..=std::f32::consts::FRAC_PI_2).contains(&elevation)
@@ -1491,18 +1518,45 @@ impl RayDispatch {
         {
             return Ok(sky.addresses());
         }
+        self.initialize_atmosphere()?;
         self.prepare(|this| {
-            if let Some(sky) = &mut this.sky {
-                sky.update(&mut this.gpu, height_km, elevation)?;
-                Ok(sky.addresses())
-            } else {
-                let mut sky = crate::sky::Sky::new(&mut this.gpu, fields)?;
-                sky.update(&mut this.gpu, height_km, elevation)?;
-                let addresses = sky.addresses();
-                this.sky = Some(sky);
-                Ok(addresses)
-            }
+            let sky = this.sky.as_mut().unwrap();
+            sky.update(&mut this.gpu, height_km, elevation)?;
+            Ok(sky.addresses())
         })
+    }
+
+    /// 在当前设备与队列启动八轮完整大气求解，等待完成并释放初始化资源。
+    /// 可在渲染会话准备阶段调用；重复调用复用已有解，不受相机或太阳变化影响。
+    #[cfg(feature = "atmosphere")]
+    pub fn initialize_atmosphere(&mut self) -> Result<()> {
+        if self.sky.as_ref().is_none_or(|s| s.tau.is_empty()) {
+            self.complete_frame()?;
+            self.prepare(|this| {
+                if this.sky.is_none() {
+                    this.sky = Some(crate::sky::Sky::new(&mut this.gpu)?);
+                }
+                Ok(())
+            })?;
+            self.gpu
+                .submit_commands(&mut self.previous, None, self.fence, None)?;
+            self.in_flight = true;
+            self.complete_frame()?;
+            self.sky.as_mut().unwrap().finish_initialization()?;
+        }
+        Ok(())
+    }
+
+    /// 使用启动时求得的光学厚度计算太阳盘线性 Rec.2020 辐亮度。
+    /// 须先调用 sky_view；height_km、mu、scale 与当前观察者一致。
+    #[cfg(feature = "atmosphere")]
+    pub fn sky_sun_radiance(&self, height_km: f32, mu: f32, scale: f32) -> Result<[f32; 3]> {
+        let sky = self
+            .sky
+            .as_ref()
+            .filter(|s| !s.tau.is_empty())
+            .ok_or(Error::InvalidInput("sky is not initialized"))?;
+        Ok(sky.sun_radiance(height_km, mu, scale))
     }
 
     /// 调整渲染目标尺寸，零尺寸时暂停绘制。
@@ -1819,23 +1873,33 @@ impl RayDispatch {
                     &[],
                 );
             }
+            #[cfg(all(windows, feature = "streamline"))]
+            if self.film.format == vk::Format::R16G16B16A16_SFLOAT {
+                let rr = self
+                    .reconstruction
+                    .as_ref()
+                    .ok_or(Error::InvalidInput("missing RR configuration"))?;
+                rr.begin(gpu, cmd, self.film.extent)?;
+            }
             // 等待上一帧光追写入和显示转换读取 HDR 后再累积。
-            image_barrier(
-                gpu,
-                cmd,
-                self.film.color.raw,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::GENERAL,
-                (
-                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
-                        | vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ,
-                ),
-                (
-                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                ),
-            );
+            if self.film.format != vk::Format::R16G16B16A16_SFLOAT {
+                image_barrier(
+                    gpu,
+                    cmd,
+                    self.film.color.raw,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                    (
+                        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ,
+                    ),
+                    (
+                        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                    ),
+                );
+            }
             gpu.device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::RAY_TRACING_KHR,
@@ -1849,16 +1913,58 @@ impl RayDispatch {
             let trace_extent = self
                 .reconstruction
                 .as_ref()
-                .map_or(trace_extent, |rr| rr.input());
+                .map(|rr| rr.input())
+                .transpose()?
+                .unwrap_or(trace_extent);
+            #[cfg(all(windows, feature = "streamline"))]
+            if self.reconstruction.is_some() {
+                if let Some(guides) = &self.pipeline.guides {
+                    guides.trace(gpu, cmd, trace_extent);
+                }
+            }
             self.pipeline.main.trace(gpu, cmd, trace_extent);
-            for pass in &self.pipeline.following {
+            for (index, pass) in self.pipeline.following.iter().enumerate() {
                 let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
                 let dependency = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                let mut source = stage;
+                if let Some((_, pipeline, group)) = self
+                    .pipeline
+                    .compute_before
+                    .filter(|(before, _, _)| *before == index)
+                {
+                    let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        stage,
+                        compute,
+                        vk::DependencyFlags::empty(),
+                        &[dependency],
+                        &[],
+                        &[],
+                    );
+                    gpu.device
+                        .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                    gpu.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipeline.layout,
+                        0,
+                        &[self.pipeline.set],
+                        &[],
+                    );
+                    gpu.device.cmd_dispatch(
+                        cmd,
+                        trace_extent.width.div_ceil(group[0]),
+                        trace_extent.height.div_ceil(group[1]),
+                        1,
+                    );
+                    source |= compute;
+                }
                 gpu.device.cmd_pipeline_barrier(
                     cmd,
-                    stage,
+                    source,
                     stage,
                     vk::DependencyFlags::empty(),
                     &[dependency],
@@ -1869,10 +1975,7 @@ impl RayDispatch {
             }
             #[cfg(all(windows, feature = "streamline"))]
             if let Some(rr) = self.reconstruction.as_mut() {
-                if let Some(guides) = &self.pipeline.guides {
-                    guides.trace(gpu, cmd, trace_extent);
-                }
-                rr.record(gpu, cmd, self.film.color.raw)?;
+                rr.record(gpu, cmd, &self.film.color)?;
             }
 
             if let Some(push) = metered {
@@ -2087,6 +2190,10 @@ impl RayDispatch {
                 image_index.map(|(swapchain, index)| (self.acquired, swapchain.finished[index])),
             )?;
             self.in_flight = true;
+            #[cfg(all(windows, feature = "streamline"))]
+            if let Some(rr) = &mut self.reconstruction {
+                rr.submitted();
+            }
             if let Some(meter) = &mut self.meter {
                 meter.timeline.submitted();
             }
@@ -2150,8 +2257,12 @@ impl RayDispatch {
             vk::ImageLayout::GENERAL,
             vk::ImageLayout::GENERAL,
             (
-                vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-                vk::AccessFlags::SHADER_WRITE,
+                if self.film.format == vk::Format::R16G16B16A16_SFLOAT {
+                    vk::PipelineStageFlags::ALL_COMMANDS
+                } else {
+                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
+                },
+                vk::AccessFlags::MEMORY_WRITE,
             ),
             (compute, vk::AccessFlags::SHADER_READ),
         );
@@ -2308,6 +2419,20 @@ impl RayDispatch {
 
     /// 按 RGBA32F 格式读回线性 HDR 图像。
     pub fn read_hdr(&mut self) -> Result<Vec<u8>> {
+        if self.film.format == vk::Format::R16G16B16A16_SFLOAT {
+            let packed = self.read_image(false, 8)?;
+            let mut rgba = Vec::with_capacity(packed.len() * 2);
+            for row in packed
+                .chunks_exact(self.film.extent.width as usize * 8)
+                .rev()
+            {
+                for component in row.chunks_exact(2) {
+                    let value = half::f16::from_le_bytes([component[0], component[1]]);
+                    rgba.extend_from_slice(&value.to_f32().to_le_bytes());
+                }
+            }
+            return Ok(rgba);
+        }
         if self.film.format != vk::Format::R32G32B32A32_SFLOAT {
             return Err(Error::InvalidInput("film is not HDR"));
         }

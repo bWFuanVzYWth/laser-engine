@@ -199,6 +199,13 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler) -> float3 {
     let jitter = sampler.sample_2d(CAMERA_JITTER, 0u);
     let direction = offline_pt::pinhole_direction(pixel, size, jitter, params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);
-    let radiance = trace_path(direction, sampler);
-    offline_pt::accumulate(accumulation, pixel, index, radiance);
+    float3 ray = direction;
+    if (params.camera_forward.w != 0) {
+        float2 ndc = (float2(pixel) + 0.5) / float2(size) * 2 - 1;
+        float3 right = params.camera_right.xyz * (float(size.x) / size.y);
+        ray = normalize(params.camera_forward.xyz + ndc.x * right - ndc.y * params.camera_up.xyz);
+    }
+    let radiance = trace_path(ray, sampler);
+    let previous_count = params.camera_origin.w != 0.0 ? uint2(0u) : index;
+    offline_pt::accumulate(accumulation, pixel, previous_count, radiance);
 }

@@ -11,12 +11,12 @@ unsafe extern "system" fn validation_message(
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     user: *mut std::ffi::c_void,
 ) -> vk::Bool32 {
-    let errors = unsafe { &*user.cast::<std::sync::mpsc::Sender<()>>() };
-    let _ = errors.send(());
-    eprintln!(
-        "Vulkan validation: {}",
-        unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy()
-    );
+    let message = unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy();
+    if !streamline::is_ngx_clear_sync_diagnostic(&message) {
+        let errors = unsafe { &*user.cast::<std::sync::mpsc::Sender<()>>() };
+        let _ = errors.send(());
+    }
+    eprintln!("Vulkan validation: {message}");
     vk::FALSE
 }
 

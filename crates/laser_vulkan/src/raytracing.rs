@@ -653,6 +653,7 @@ pub struct RtPipeline {
     device: ash::Device,
     pub(crate) main: RayPass,
     pub(crate) following: Vec<RayPass>,
+    pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) guides: Option<RayPass>,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
@@ -676,6 +677,7 @@ impl RtPipeline {
         any_hit: Option<&[u8]>,
         display_program: Option<crate::DisplayProgram<'_>>,
         metered: bool,
+        reconstruction: bool,
     ) -> Result<Self> {
         let program = &variants.program;
         let hit_count = variants.hit_constants.len().max(1);
@@ -700,7 +702,14 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
             let multipass = !variants.following.is_empty();
-            let bindings: Vec<_> = types
+            if let Some((index, _, group)) = variants.compute_before {
+                if index >= variants.following.len() || group.contains(&0) {
+                    return Err(Error::InvalidInput(
+                        "invalid compute pass placement or group size",
+                    ));
+                }
+            }
+            let mut bindings: Vec<_> = types
                 .iter()
                 .chain(multipass.then_some(&vk::DescriptorType::STORAGE_BUFFER))
                 .enumerate()
@@ -710,24 +719,43 @@ impl RtPipeline {
                         .binding(binding as u32)
                         .descriptor_type(ty)
                         .descriptor_count(1)
-                        .stage_flags(match binding {
-                            1 if use_display => {
-                                vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
-                            }
-                            3..=8 => {
-                                vk::ShaderStageFlags::RAYGEN_KHR
-                                    | vk::ShaderStageFlags::CLOSEST_HIT_KHR
-                                    | vk::ShaderStageFlags::ANY_HIT_KHR
-                            }
-                            9 => {
-                                vk::ShaderStageFlags::RAYGEN_KHR
-                                    | vk::ShaderStageFlags::CLOSEST_HIT_KHR
-                            }
-                            2 => vk::ShaderStageFlags::COMPUTE,
-                            _ => vk::ShaderStageFlags::RAYGEN_KHR,
-                        })
+                        .stage_flags(
+                            (if variants.compute_before.is_some() && matches!(binding, 5 | 10) {
+                                vk::ShaderStageFlags::COMPUTE
+                            } else {
+                                vk::ShaderStageFlags::empty()
+                            }) | (if binding == 5 {
+                                vk::ShaderStageFlags::MISS_KHR
+                            } else {
+                                vk::ShaderStageFlags::empty()
+                            }) | match binding {
+                                1 if use_display => {
+                                    vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
+                                }
+                                3..=8 => {
+                                    vk::ShaderStageFlags::RAYGEN_KHR
+                                        | vk::ShaderStageFlags::CLOSEST_HIT_KHR
+                                        | vk::ShaderStageFlags::ANY_HIT_KHR
+                                }
+                                9 => {
+                                    vk::ShaderStageFlags::RAYGEN_KHR
+                                        | vk::ShaderStageFlags::CLOSEST_HIT_KHR
+                                }
+                                2 => vk::ShaderStageFlags::COMPUTE,
+                                _ => vk::ShaderStageFlags::RAYGEN_KHR,
+                            },
+                        )
                 })
                 .collect();
+            if reconstruction {
+                bindings.extend((11..18).map(|binding| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
+                }));
+            }
             let device = gpu.device.clone();
             let descriptor_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -743,7 +771,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[1],
-                    descriptor_count: 1 + u32::from(use_display),
+                    descriptor_count: 1 + u32::from(use_display) + 7 * u32::from(reconstruction),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
@@ -788,20 +816,37 @@ impl RtPipeline {
                 *layout,
                 variants,
                 any_hit,
-                program.raygen,
-                program.closest_hit,
+                [program.raygen, program.miss, program.closest_hit],
             )?;
             let following = variants
                 .following
                 .iter()
                 .map(|raygen| {
-                    RayPass::new(gpu, *layout, variants, any_hit, raygen, program.closest_hit)
+                    RayPass::new(
+                        gpu,
+                        *layout,
+                        variants,
+                        any_hit,
+                        [raygen, program.miss, program.closest_hit],
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let guides = variants
                 .guides
-                .map(|(raygen, closest)| {
-                    RayPass::new(gpu, *layout, variants, any_hit, raygen, closest)
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages))
+                .transpose()?;
+            let compute = variants
+                .compute_before
+                .map(|(index, shader, group)| {
+                    crate::compute::create_pipeline(&device, *layout, shader, c"compute_main").map(
+                        |pipeline| {
+                            (
+                                index,
+                                scopeguard::guard(pipeline, |p| device.destroy_pipeline(p, None)),
+                                group,
+                            )
+                        },
+                    )
                 })
                 .transpose()?;
             let display = if let Some(shader) = display_program {
@@ -813,6 +858,8 @@ impl RtPipeline {
                 device: gpu.device.clone(),
                 main,
                 following,
+                compute_before: compute
+                    .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
                 guides,
                 display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
@@ -907,6 +954,9 @@ impl RtPipeline {
 impl Drop for RtPipeline {
     fn drop(&mut self) {
         unsafe {
+            if let Some((_, pipeline, _)) = self.compute_before {
+                self.device.destroy_pipeline(pipeline, None);
+            }
             self.device.destroy_pipeline(self.display, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device
@@ -923,8 +973,7 @@ impl RayPass {
         layout: vk::PipelineLayout,
         variants: &RayProgramVariants<'_>,
         any_hit: Option<&[u8]>,
-        raygen: &[u8],
-        closest_hit: &[u8],
+        [raygen, miss, closest_hit]: [&[u8]; 3],
     ) -> Result<Self> {
         let device = gpu.device.clone();
         let program = &variants.program;
@@ -933,7 +982,7 @@ impl RayPass {
         unsafe {
             let mut shaders = vec![
                 (raygen, c"raygen_main", vk::ShaderStageFlags::RAYGEN_KHR),
-                (program.miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
+                (miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
             ];
             if let Some(bytes) = any_hit {
                 shaders.push((bytes, c"any_hit_main", vk::ShaderStageFlags::ANY_HIT_KHR));

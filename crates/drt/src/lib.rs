@@ -44,6 +44,19 @@ impl DisplayTransform {
             Self::Aces2 => include_bytes!(concat!(env!("OUT_DIR"), "/display_metered.spv")),
         }
     }
+    /// 使用左上原点 RGBA16F 重建结果的自动曝光显示入口。
+    pub const fn reconstruction_spirv(self) -> &'static [u8] {
+        match self {
+            Self::PrimeDrt => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/display_prime_rr.spv"))
+            }
+            Self::Reinhard => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/display_reinhard_rr.spv"))
+            }
+            Self::Clamp => include_bytes!(concat!(env!("OUT_DIR"), "/display_clamp_rr.spv")),
+            Self::Aces2 => include_bytes!(concat!(env!("OUT_DIR"), "/display_rr.spv")),
+        }
+    }
 }
 
 /// 显示着色器是否包含非语义调试指令。

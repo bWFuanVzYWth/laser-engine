@@ -18,13 +18,13 @@ unsafe extern "system" fn debug_callback(
         // SAFETY: messenger 独占持有发送端的固定堆地址，注销回调后才释放。
         let events = unsafe { &*user.cast::<mpsc::Sender<()>>() };
         // NGX 在清理自身的私有工作图时触发已知同步诊断。仍输出完整消息。
-        let ngx_clear =
-            cfg!(feature = "streamline") && !data.is_null() && !(*data).p_message.is_null() && {
-                let msg = CStr::from_ptr((*data).p_message).to_string_lossy();
-                msg.contains("vkCmdClearColorImage(): WRITE_AFTER_WRITE")
-                    && msg.contains("[nv.ngx.dlssd.resource]")
-                    && msg.contains("vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]")
-            };
+        #[cfg(feature = "streamline")]
+        let ngx_clear = !data.is_null() && !(*data).p_message.is_null() && {
+            let msg = CStr::from_ptr((*data).p_message).to_string_lossy();
+            streamline::is_ngx_clear_sync_diagnostic(&msg)
+        };
+        #[cfg(not(feature = "streamline"))]
+        let ngx_clear = false;
         if !ngx_clear {
             let _ = events.send(());
         }
@@ -647,16 +647,36 @@ impl Image {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
+        Self::new_volume(
+            gpu,
+            vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            },
+            format,
+            usage,
+        )
+    }
+
+    /// 分配二维或三维图像；depth > 1 时建立三维视图，所有权与二维版本相同。
+    pub(crate) fn new_volume(
+        gpu: &Gpu,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        let volume = extent.depth > 1;
         unsafe {
             let raw = gpu.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width: extent.width,
-                        height: extent.height,
-                        depth: 1,
+                    .image_type(if volume {
+                        vk::ImageType::TYPE_3D
+                    } else {
+                        vk::ImageType::TYPE_2D
                     })
+                    .format(format)
+                    .extent(extent)
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
@@ -685,7 +705,11 @@ impl Image {
             image.view = gpu.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(raw)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(if volume {
+                        vk::ImageViewType::TYPE_3D
+                    } else {
+                        vk::ImageViewType::TYPE_2D
+                    })
                     .format(format)
                     .subresource_range(color_range()),
                 None,

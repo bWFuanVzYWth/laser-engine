@@ -50,6 +50,40 @@ pub mod terrain;
 pub const SKY_SIZE: u32 = 256;
 /// 原生 Vulkan 使用的同一 SkyView 计算入口。
 pub const BUILD_SKY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/build_sky.spv"));
+/// 原生 Vulkan 启动求解入口，资源槽按列表顺序紧密编号。
+pub struct SolveStage {
+    /// SPIR-V 字节。
+    pub spirv: &'static [u8],
+    /// 入口名称。
+    pub entry: &'static std::ffi::CStr,
+    /// compute.slang 的原始资源槽。
+    pub resources: &'static [u32],
+}
+macro_rules! solve_stage {
+    ($entry:literal, $slots:expr) => {
+        SolveStage {
+            spirv: include_bytes!(concat!(env!("OUT_DIR"), "/", $entry, ".spv")),
+            entry: match std::ffi::CStr::from_bytes_with_nul(concat!($entry, "\0").as_bytes()) {
+                Ok(entry) => entry,
+                Err(_) => panic!("invalid solver entry"),
+            },
+            resources: $slots,
+        }
+    };
+}
+/// 光学厚度、方向、首轮入射、后续入射、角度矩、源项、地面直射、地面累计。
+pub const SOLVE_STAGES: [SolveStage; 8] = [
+    solve_stage!("optical_depth", &[0, 1, 11]),
+    solve_stage!("prepare_directions", &[0, 1, 16]),
+    solve_stage!("trace_incident_first", &[0, 1, 2, 5, 6, 16, 7]),
+    solve_stage!("trace_incident_multiple", &[0, 1, 2, 3, 4, 5, 6, 16, 7, 18]),
+    solve_stage!("incident_moments", &[0, 16, 7, 17, 19, 9]),
+    solve_stage!("scattering_source", &[0, 1, 8, 4, 16, 7, 17]),
+    solve_stage!("ground_direct", &[0, 1, 2, 6, 10]),
+    solve_stage!("ground_multiple", &[0, 1, 2, 6, 16, 7, 10]),
+];
+/// 三维源项 atlas 每行的太阳子体积数；与 compute.slang 的 SOURCE_SUN_COLUMNS 一致。
+pub const SOURCE_SUN_COLUMNS: u32 = 4;
 /// Aerial 各轴 texel 数；距离轴采用 texel 中心的平方分布。
 pub const AERIAL_SIZE: u32 = 32;
 /// SkyView 的十二个 chart 系数与每行逆映射。
@@ -332,12 +366,14 @@ impl Parameters {
         p.output_height = SKY_SIZE;
         (p, map)
     }
-    /// 从固定的小端物理数据还原 Slang 参数块。每个 word 保留原始位布局。
+    /// 从固定物理标定还原参数，关闭高空压缩，完整保存所有高度层的四维源项。
     pub fn earth() -> Self {
         let bytes: &[u8; 400] = include_bytes!(concat!(env!("OUT_DIR"), "/params.le"));
         let words: [u32; 100] =
             std::array::from_fn(|i| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
-        bytemuck::cast(words)
+        let mut p: Self = bytemuck::cast(words);
+        p.low_height_count = p.source_height_count;
+        p
     }
 }
 

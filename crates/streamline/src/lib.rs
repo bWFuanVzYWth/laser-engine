@@ -203,9 +203,33 @@ pub const DEVICE_EXTENSIONS: [&CStr; 4] = [
     c"VK_KHR_buffer_device_address",
 ];
 
+/// 仅识别 NGX 私有图像清除的已知同步诊断（NVIDIA-RTX/Streamline#126）。
+/// 调用者仍须输出原消息；应用图像及其它同步、布局或生命周期错误不得忽略。
+pub fn is_ngx_clear_sync_diagnostic(message: &str) -> bool {
+    message.contains("vkCmdClearColorImage(): WRITE_AFTER_WRITE")
+        && message.contains("[nv.ngx.dlssd.resource]")
+        && message.contains("vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ngx_exception_does_not_hide_application_or_other_sync_errors() {
+        let known = "vkCmdClearColorImage(): WRITE_AFTER_WRITE hazard detected on \
+            VkImage 0x92[nv.ngx.dlssd.resource] after \
+            vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]";
+        assert!(is_ngx_clear_sync_diagnostic(known));
+        for message in [
+            known.replace("[nv.ngx.dlssd.resource]", "[app.rr.motion]"),
+            known.replace("WRITE_AFTER_WRITE", "READ_AFTER_WRITE"),
+            known.replace("nv.ngx.dlssd.Evaluate", "app.render"),
+        ] {
+            assert!(!is_ngx_clear_sync_diagnostic(&message));
+        }
+    }
+
     #[test]
     fn frame_abi_and_quality_modes() {
         assert_eq!(size_of::<Init>(), 32);

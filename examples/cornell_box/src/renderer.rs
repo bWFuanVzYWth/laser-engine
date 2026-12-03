@@ -24,6 +24,10 @@ pub(super) struct Renderer {
     light_emission: [f32; 4],
     seed: u32,
     max_bounces: u32,
+    raw_frames: bool,
+    pixel_center: bool,
+    walk_pose: u32,
+    walk_fraction: Option<f32>,
 }
 impl Renderer {
     /// 按示例材质和着色器创建 Cornell 场景及渲染后端。
@@ -82,6 +86,10 @@ impl Renderer {
             light_emission: materials[scene::LIGHT as usize][1],
             seed: options.seed,
             max_bounces: options.bounces,
+            raw_frames: options.frames_dir.is_some(),
+            pixel_center: options.pixel_center,
+            walk_pose: options.walk_pose,
+            walk_fraction: options.walk_fraction,
         })
     }
     /// 调整渲染尺寸；创建新图像后从首个样本开始累积。
@@ -104,12 +112,28 @@ impl Renderer {
             .ok_or("64-bit sample counter exhausted")?;
         let [low, high] = self.samples.words();
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+        let mut origin = v4(scene::CAMERA_ORIGIN);
+        origin[3] = f32::from(self.raw_frames);
+        let mut yaw = 0f32;
+        let t = self.walk_fraction.unwrap_or(1.);
+        let steps = if self.walk_fraction.is_some() {
+            2
+        } else {
+            self.walk_pose
+        };
+        for _ in 0..steps {
+            let (s, c) = yaw.sin_cos();
+            origin[0] += -s * (40. * t) - c * (25. * t);
+            origin[2] += c * (40. * t) - s * (25. * t);
+            yaw += 0.04;
+        }
+        let (s, c) = (yaw * t).sin_cos();
         let params = Params {
             frame: [low, self.max_bounces, high, self.seed],
             light_emission: self.light_emission,
-            camera_origin: v4(scene::CAMERA_ORIGIN),
-            camera_forward: v4(scene::CAMERA_FORWARD),
-            camera_right: v4(scene::CAMERA_RIGHT),
+            camera_origin: origin,
+            camera_forward: [-s, 0., c, f32::from(self.pixel_center)],
+            camera_right: [-c * scene::CAMERA_UP[1], 0., -s * scene::CAMERA_UP[1], 0.],
             camera_up: v4(scene::CAMERA_UP),
             light_corner: v4(scene::LIGHT_CORNER),
             light_u: v4(scene::LIGHT_EDGE_U),

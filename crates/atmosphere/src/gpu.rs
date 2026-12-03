@@ -9,12 +9,12 @@
 //! caller 可在同一 encoder 后续 pass 采样，或按同一队列提交顺序接入其他后端。
 //! 丢弃视图更新后调用 invalidate_view。若丢弃初始化命令，请重新创建此资源。
 //!
-//! 管线直接使用本 crate 编译的 Slang SPIR-V。RGBA32F 使用手动双线性采样。
+//! 管线使用本 crate 编译的 Slang SPIR-V；ground 使用 RGBA32F 硬件过滤，SkyView 手动采样。
 
 use crate::shaders::{SHADERS, ShaderBinary, Stage};
 use crate::{
-    AERIAL_SIZE, Error, FrameState, MAPPING_ROWS, MEDIUM, Memory, Parameters, SKY_SIZE, Update,
-    View,
+    AERIAL_SIZE, Error, FrameState, MAPPING_ROWS, MEDIUM, Memory, Parameters, SKY_SIZE,
+    SOURCE_SUN_COLUMNS, Update, View,
 };
 pub use laser_compute::Context;
 use laser_compute::wgpu;
@@ -114,7 +114,11 @@ impl Bank {
         [
             (
                 "atmosphere source",
-                [s * p.phase_node_count, low * p.cone_node_count, 1],
+                [
+                    p.phase_node_count,
+                    SOURCE_SUN_COLUMNS * p.cone_node_count,
+                    s.div_ceil(SOURCE_SUN_COLUMNS) * h,
+                ],
                 wgpu::TextureFormat::Rgba16Float,
             ),
             (
@@ -195,6 +199,7 @@ pub(crate) enum Kind {
     Read,
     Write,
     Filtered,
+    Filtered3d,
     Unfiltered,
     Sampler,
     Store16,
@@ -211,7 +216,7 @@ const LAYOUTS: [&[Kind]; SHADERS.len()] = {
             Uniform(400),
             Read,
             Filtered,
-            Unfiltered,
+            Filtered,
             Sampler,
             Write,
             Write,
@@ -220,25 +225,25 @@ const LAYOUTS: [&[Kind]; SHADERS.len()] = {
             Uniform(400),
             Read,
             Filtered,
+            Filtered3d,
+            Unfiltered,
             Filtered,
-            Unfiltered,
-            Unfiltered,
             Sampler,
             Write,
             Write,
             Unfiltered,
         ],
         &[Uniform(400), Write, Write, Write, Store32, Store32],
-        &[Uniform(400), Read, Store16, Unfiltered, Write, Write, Write],
+        &[Uniform(400), Read, Store3d, Unfiltered, Write, Write, Write],
         &[Uniform(400), Read, Filtered, Sampler, Store32],
         &[Uniform(400), Read, Filtered, Sampler, Write, Write, Store32],
         &[
             Uniform(400),
             Read,
             Filtered,
+            Filtered3d,
+            Unfiltered,
             Filtered,
-            Unfiltered,
-            Unfiltered,
             Sampler,
             Unfiltered,
             Read,
@@ -248,9 +253,9 @@ const LAYOUTS: [&[Kind]; SHADERS.len()] = {
             Uniform(400),
             Read,
             Filtered,
+            Filtered3d,
+            Unfiltered,
             Filtered,
-            Unfiltered,
-            Unfiltered,
             Sampler,
             Unfiltered,
             Uniform(80),
@@ -281,13 +286,19 @@ pub(crate) fn layout(device: &wgpu::Device, kinds: &[Kind]) -> wgpu::BindGroupLa
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
-                Kind::Filtered | Kind::Unfiltered => wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float {
-                        filterable: matches!(kind, Kind::Filtered),
-                    },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
+                Kind::Filtered | Kind::Filtered3d | Kind::Unfiltered => {
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float {
+                            filterable: matches!(kind, Kind::Filtered | Kind::Filtered3d),
+                        },
+                        view_dimension: if matches!(kind, Kind::Filtered3d) {
+                            wgpu::TextureViewDimension::D3
+                        } else {
+                            wgpu::TextureViewDimension::D2
+                        },
+                        multisampled: false,
+                    }
+                }
                 Kind::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 Kind::Store16 | Kind::Store32 | Kind::Store3d => {
                     wgpu::BindingType::StorageTexture {
@@ -538,7 +549,8 @@ pub struct Atmosphere {
 }
 
 impl Atmosphere {
-    /// 在宿主 Vulkan 设备上建立管线与输出。首次使用须录制并提交 initialize。
+    /// 在宿主 Vulkan 设备上建立管线与输出。设备须启用 FLOAT32_FILTERABLE 和 Context::FEATURES。
+    /// 首次使用须录制并提交 initialize。
     pub fn new(ctx: &Context) -> Result<Self, Error> {
         Self::create(ctx, None)
     }
@@ -550,6 +562,12 @@ impl Atmosphere {
 
     fn create(ctx: &Context, outputs: Option<Outputs>) -> Result<Self, Error> {
         let device = &ctx.device;
+        if !device
+            .features()
+            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        {
+            return Err(Error::Limit("atmosphere requires FLOAT32_FILTERABLE"));
+        }
         if device.adapter_info().backend != wgpu::Backend::Vulkan
             || !device
                 .features()
@@ -567,8 +585,16 @@ impl Atmosphere {
         let limits = device.limits();
         let incident_bytes =
             4 * u64::from(p.sun_state_count) * u64::from(p.incident_direction_count) * 16;
-        if limits.max_texture_dimension_2d < p.sun_state_count * p.phase_node_count
-            || limits.max_texture_dimension_3d < AERIAL_SIZE
+        if limits.max_texture_dimension_2d
+            < SKY_SIZE
+                .max(p.optical_angle_count)
+                .max(p.optical_height_count)
+                .max(p.sun_state_count * 5)
+            || limits.max_texture_dimension_3d
+                < AERIAL_SIZE
+                    .max(SOURCE_SUN_COLUMNS * p.cone_node_count)
+                    .max(p.sun_state_count.div_ceil(SOURCE_SUN_COLUMNS) * p.source_height_count)
+                    .max(p.phase_node_count)
         {
             return Err(Error::Limit("texture dimension"));
         }
@@ -1023,7 +1049,7 @@ impl Atmosphere {
     pub const fn parameters(&self) -> &Parameters {
         &self.frame.parameters
     }
-    /// 初始化完成后的八阶散射场，按低空方向、平均源、地面、高空矩的顺序导出给原生消费者。
+    /// 初始化后的完整四维源项、入射光均值、地面辐亮度和兼容矩纹理。
     pub fn scattering_fields(&self) -> [&wgpu::Texture; 4] {
         [
             &self.field.source.texture,

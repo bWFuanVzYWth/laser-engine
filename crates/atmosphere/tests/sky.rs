@@ -7,12 +7,23 @@ use laser_compute::Image;
 #[test]
 #[ignore = "requires an idle Vulkan compute GPU"]
 fn observer_changes_match_independent_sky_reference() -> Result<(), Box<dyn std::error::Error>> {
-    let (ctx, _) = pollster::block_on(Context::headless(Default::default()))?;
+    let (ctx, _) = pollster::block_on(Context::headless(
+        laser_compute::wgpu::Features::FLOAT32_FILTERABLE,
+    ))?;
     let mut sky = Atmosphere::new(&ctx)?;
     let mut init = ctx.encoder();
     sky.initialize(&mut init)?;
     ctx.submit_and_wait(init)?;
     sky.release_initialization();
+    let source = sky.scattering_fields()[0];
+    assert_eq!(
+        [
+            source.width(),
+            source.height(),
+            source.depth_or_array_layers()
+        ],
+        [20, 48, 1600]
+    );
     // simple_engine 的 Sky Tracer WGSL/DX12 独立参考，涵盖低空白昼、日落、高层和太空。
     // 三个 texel 采自不同的 elevation 行，原始值为 log Rec.2020。
     let cases = [

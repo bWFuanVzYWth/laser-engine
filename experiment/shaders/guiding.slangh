@@ -1,0 +1,121 @@
+// 每个 8x8 块在帧末由一个线程拟合四分量球面 vMF；下一帧初采只读。
+struct GuideLobe {
+    float3 axis;
+    float k, mass;
+};
+uint guideAddress(uint2 p, uint j) {
+    return 448 * params.layoutInfo.x + 80 * tileIndex(p) + 20 * j;
+}
+GuideLobe readLobe(uint2 p, uint j) {
+    GuideLobe l;
+    if (params.frame.y != 0) {
+        uint addr = guideAddress(p, j);
+        float4 v = asfloat(arena.Load4(addr));
+        l.axis = v.xyz;
+        l.k = v.w;
+        l.mass = asfloat(arena.Load(addr + 16));
+    } else {
+        l.axis = normalize(float3((j & 1) ? 1 : -1, (j & 2) ? 1 : -1, (j == 0 || j == 3) ? 1 : -1));
+        l.k = 2;
+        l.mass = 0.25;
+    }
+    return l;
+}
+float density(GuideLobe l, float3 d) {
+    return l.k * exp(l.k * (clamp(dot(l.axis, d), -1., 1.) - 1)) /
+           (6.2831853 * (1 - exp(-2 * l.k)));
+}
+float3 guideTangent(float3 n) {
+    return normalize(cross(abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0), n));
+}
+float2 guidedUV(Surface s, uint pathSeed, out float correction) {
+    uint base = seed(pathSeed, 0);
+    float2 uv = uniform2(base);
+    correction = 1;
+    if (!params.frame.y || !params.tuning.y)
+        return uv;
+    GuideLobe lobes[4];
+    uint2 p = DispatchRaysIndex().xy;
+    for (uint j = 0; j < 4; j++)
+        lobes[j] = readLobe(p, j);
+    float alpha = params.tuning.y * 0.01;
+    uint rng = seed(pathSeed, 0xab29);
+    float3 d = brdf::lambertian_sample(s.n, uv);
+    if (uniform(rng) < alpha) {
+        float v = uniform(rng);
+        uint idx = 0;
+        while (idx < 3 && v >= lobes[idx].mass) {
+            v -= lobes[idx].mass;
+            idx++;
+        }
+        GuideLobe l = lobes[idx];
+        float z = 1 + log(max(1e-30, lerp(exp(-2 * l.k), 1., uv.x))) / l.k;
+        float3 t = guideTangent(l.axis);
+        float phi = 6.2831853 * uv.y;
+        d = normalize(l.axis * z +
+                      sqrt(saturate(1 - z * z)) * (t * cos(phi) + cross(l.axis, t) * sin(phi)));
+        float h = dot(s.n, d);
+        if (h <= 0) {
+            correction = 0;
+            return 0;
+        }
+        t = guideTangent(s.n);
+        uv = float2(saturate(1 - h * h), frac(atan2(dot(cross(s.n, t), d), dot(t, d)) / 6.2831853));
+    }
+    float pg = 0;
+    for (uint j = 0; j < 4; j++)
+        pg += lobes[j].mass * density(lobes[j], d);
+    float pb = cosinePdf(s, d);
+    correction = pb / max(1e-20, lerp(pb, pg, alpha));
+    return uv;
+}
+void fitGuide(uint2 p) {
+    if (any((p % 8) != 0))
+        return;
+    GuideLobe lobes[4];
+    float4 stats[4];
+    for (uint j = 0; j < 4; j++) {
+        lobes[j] = readLobe(p, j);
+        stats[j] = 0;
+    }
+    for (uint k = 0; k < 64; k++) {
+        uint2 xy = p + uint2(k % 8, k / 8);
+        if (any(xy >= frameDim()))
+            continue;
+        uint i = pixelIndex(xy);
+        HitInfo h = primary(i, false);
+        PathReservoir r = loadReservoir(reservoirAddr(i, true));
+        if (!h.data.x || !(r.weight > 0) ||
+            (r.pathFlags.lastVertexNEE() && r.pathFlags.pathLength() == 0))
+            continue;
+        Surface s = surface(h, params.camera.origin.xyz);
+        float3 d = r.pathFlags.rcVertexLength() == 1
+                       ? normalize(surface(r.reconnectionHit, s.point.position).point.position -
+                                   s.point.position)
+                       : brdf::lambertian_sample(s.n, asfloat(uint2(r.rcNextVertexBounceSeed,
+                                                                    r.reconnectionHit.data.w)));
+        float4 resp;
+        for (uint j = 0; j < 4; j++)
+            resp[j] = lobes[j].mass * density(lobes[j], d);
+        resp /= max(1e-30, dot(resp, float4(1)));
+        for (uint j = 0; j < 4; j++)
+            stats[j] += resp[j] * float4(d, 1);
+    }
+    float sum = 0;
+    for (uint j = 0; j < 4; j++) {
+        GuideLobe l = lobes[j];
+        // 上帧的一阶矩作为 32 个伪观测，避免空分量和单个方向造成的奇异拟合。
+        float mean = l.k < 0.1 ? l.k / 3 : (1 + exp(-2 * l.k)) / (1 - exp(-2 * l.k)) - 1 / l.k;
+        stats[j] += max(0.05, 32 * l.mass) * float4(l.axis * mean, 1);
+        sum += stats[j].w;
+    }
+    for (uint j = 0; j < 4; j++) {
+        float len = length(stats[j].xyz);
+        float m = min(0.99, len / stats[j].w);
+        float3 axis = len > 1e-8 ? stats[j].xyz / len : lobes[j].axis;
+        float kappa = clamp(m * (3 - m * m) / (1 - m * m), 0.02, 40.);
+        uint addr = guideAddress(p, j);
+        arena.Store4(addr, asuint(float4(axis, kappa)));
+        arena.Store(addr + 16, asuint(stats[j].w / sum));
+    }
+}

@@ -643,6 +643,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cornell_box_restir"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "clap",
+ "cornell_box_scene",
+ "drt",
+ "laser_capture",
+ "laser_vulkan",
+ "laser_window",
+ "restir_experiment",
+ "restir_pt",
+]
+
+[[package]]
 name = "cornell_box_scene"
 version = "0.1.0"
 dependencies = [
@@ -1336,6 +1351,7 @@ dependencies = [
  "openpbr",
  "pt",
  "rectangle_decomposition",
+ "restir_pt",
  "sampling",
  "shader_build",
  "shader_math",
@@ -1351,6 +1367,7 @@ dependencies = [
  "bytemuck",
  "criterion",
  "drt",
+ "half",
  "light_tree",
  "pipeline_build",
  "scopeguard",
@@ -2440,6 +2457,36 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "restir_experiment"
+version = "0.1.0"
+dependencies = [
+ "brdf",
+ "bytemuck",
+ "clap",
+ "cornell_box_scene",
+ "laser_capture",
+ "laser_vulkan",
+ "laser_window",
+ "pt",
+ "sampling",
+ "shader_build",
+ "shader_math",
+]
+
+[[package]]
+name = "restir_pt"
+version = "0.1.0"
+dependencies = [
+ "brdf",
+ "bytemuck",
+ "laser_vulkan",
+ "pt",
+ "sampling",
+ "shader_build",
+ "shader_math",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2780,6 +2827,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 name = "svdag"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "hashbrown 0.17.1",
  "proptest",
  "serde_json",

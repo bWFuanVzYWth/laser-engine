@@ -1,0 +1,15 @@
+[package]
+name = "restir_pt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+laser_vulkan = { path = "../laser_vulkan" }
+bytemuck.workspace = true
+
+[build-dependencies]
+shader_build = { path = "../shader_build" }
+pt = { path = "../pt" }
+brdf = { path = "../brdf" }
+shader_math = { path = "../shader_math" }
+sampling = { path = "../sampling" }

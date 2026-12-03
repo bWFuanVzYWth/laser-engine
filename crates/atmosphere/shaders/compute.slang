@@ -3,6 +3,7 @@ import math;
 import atmosphere_parameters;
 import atmosphere_sampling;
 using namespace atmosphere;
+static const let SOURCE_SUN_COLUMNS : uint = 4;
 struct AerialView {
     column_major var matrix : float4x4;
     var settings : float4;
@@ -15,7 +16,7 @@ var data : StructuredBuffer<float4>;
 [[vk::binding(B2, 0)]]
 var tau_read : Texture2D<float4>;
 [[vk::binding(B3, 0)]]
-var source_read : Texture2D<float4>;
+var source_read : Texture3D<float4>;
 [[vk::binding(B4, 0)]]
 var mean_read : Texture2D<float4>;
 [[vk::binding(B5, 0)]]
@@ -25,7 +26,7 @@ var linear_sampler : SamplerState;
 [[vk::binding(B7, 0)]]
 var incoming : RWStructuredBuffer<float4>;
 [vk::image_format("rgba16f")] [[vk::binding(B8, 0)]]
-var source_write : RWTexture2D<float4>;
+var source_write : RWTexture3D<float4>;
 [vk::image_format("rgba32f")] [[vk::binding(B9, 0)]]
 var mean_write : RWTexture2D<float4>;
 [vk::image_format("rgba32f")] [[vk::binding(B10, 0)]]
@@ -83,11 +84,20 @@ func phase_coord(cosine : float, power : float) -> float {
     let phase_blend = p.phase_blend_weight;
     return phase_blend * acos(cosine) * math::FRAC_1_PI + (1.0 - phase_blend) * power;
 }
-func shape(height_index : uint, sun_index : uint, uv : float2) -> float4 {
-    let pixel =
-        float2(float(sun_index * p.phase_node_count), float(height_index * p.cone_node_count)) +
-        uv * float2(float(p.phase_node_count - 1u), float(p.cone_node_count - 1u)) + 0.5;
-    return source_read.SampleLevel(linear_sampler, pixel / float2(dimensions(source_read)), 0.0);
+// 每个太阳节点独占一个 phase × cone × height 子体积，太阳轴不参与硬件过滤。
+func shape(height_coordinate : float, sun_index : uint, uv : float2) -> float4 {
+    let pixel = float3(uv.x * float(p.phase_node_count - 1u),
+                       float((sun_index % SOURCE_SUN_COLUMNS) * p.cone_node_count) +
+                           uv.y * float(p.cone_node_count - 1u),
+                       float((sun_index / SOURCE_SUN_COLUMNS) * p.source_height_count) +
+                           height_coordinate) +
+                0.5;
+    return source_read.SampleLevel(
+        linear_sampler,
+        pixel / float3(p.phase_node_count, SOURCE_SUN_COLUMNS * p.cone_node_count,
+                       ((p.sun_state_count + SOURCE_SUN_COLUMNS - 1u) / SOURCE_SUN_COLUMNS) *
+                           p.source_height_count),
+        0.0);
 }
 func log_mean(height_index : uint, sun_index : uint) -> float4 {
     return mean_read.Load(int3(int2(int(sun_index), int(height_index)), 0));
@@ -171,23 +181,37 @@ func indirect(height_km : float, radial_cosine : float, sun_radial_cosine : floa
     let warped = cone_coordinate + p.cone_warp * cone_coordinate * (1.0 - cone_coordinate) *
                                        (2.0 * cone_coordinate - 1.0);
     let angular_coordinate = float2(angle.phase_coordinate, warped);
-    let source_shape =
-        lerp(lerp(shape(lower_height_index, lower_sun_index, angular_coordinate),
-                  shape(lower_height_index, lower_sun_index + 1u, angular_coordinate),
-                  lower_sun_fraction),
-             lerp(shape(upper_height_index, upper_sun_index, angular_coordinate),
-                  shape(upper_height_index, upper_sun_index + 1u, angular_coordinate),
-                  upper_sun_fraction),
-             height_fraction);
+    var source_shape : float4;
+    if (lower_sun_index == upper_sun_index) {
+        // 两层的太阳映射不同。按太阳权重重新分配高度权重，保持原四维插值等价。
+        let lower_weight = (1.0 - height_fraction) * (1.0 - lower_sun_fraction);
+        let upper_weight = height_fraction * (1.0 - upper_sun_fraction);
+        let first_weight = lower_weight + upper_weight;
+        let second_weight =
+            (1.0 - height_fraction) * lower_sun_fraction + height_fraction * upper_sun_fraction;
+        let first_height = float(lower_height_index) + upper_weight / max(first_weight, 1e-20);
+        let second_height = float(lower_height_index) +
+                            height_fraction * upper_sun_fraction / max(second_weight, 1e-20);
+        source_shape =
+            first_weight * shape(first_height, lower_sun_index, angular_coordinate) +
+            second_weight * shape(second_height, lower_sun_index + 1u, angular_coordinate);
+    } else {
+        source_shape =
+            lerp(lerp(shape(float(lower_height_index), lower_sun_index, angular_coordinate),
+                      shape(float(lower_height_index), lower_sun_index + 1u, angular_coordinate),
+                      lower_sun_fraction),
+                 lerp(shape(float(upper_height_index), upper_sun_index, angular_coordinate),
+                      shape(float(upper_height_index), upper_sun_index + 1u, angular_coordinate),
+                      upper_sun_fraction),
+                 height_fraction);
+    }
     return max(source_shape * brightness * normalization_scattering, float4(0.0));
 }
 func ground_light(sun_radial_cosine : float) -> float4 {
     let sun_coordinate =
         solar_layer(0u, asin(clamp(sun_radial_cosine, -1.0, 1.0))) * float(p.sun_state_count - 1u);
-    let sun_index = min(uint(sun_coordinate), p.sun_state_count - 2u);
-    return lerp(ground_read.Load(int3(int2(int(sun_index), 0), 0)),
-                ground_read.Load(int3(int2(int(sun_index + 1u), 0), 0)),
-                sun_coordinate - float(sun_index));
+    return ground_read.SampleLevel(
+        linear_sampler, float2((sun_coordinate + 0.5) / float(p.sun_state_count), 0.5), 0.0);
 }
 func write_optical_depth(id : uint3) -> void {
     if (id.x >= p.optical_angle_count || id.y >= p.optical_height_count) {
@@ -333,7 +357,8 @@ func write_optical_depth(id : uint3) -> void {
     }[shader("compute")][numthreads(8, 8, 1)] func scattering_source(uint3 id : SV_DispatchThreadID)
            ->void {
     let pixel = id.xy + uint2(0u, p.batch_height_start * p.cone_node_count);
-    if (any(pixel >= dimensions(source_write)) ||
+    if (id.x >= p.sun_state_count * p.phase_node_count ||
+        pixel.y >= p.source_height_count * p.cone_node_count ||
         id.y >= p.batch_height_count * p.cone_node_count) {
         return;
     }
@@ -395,7 +420,10 @@ func write_optical_depth(id : uint3) -> void {
     }
     let sigma = data[coeff + 5u];
     let mean = exp(log_mean(hi, si));
-    source_write[int2(pixel)] = max(source / max(mean * sigma, float4(1e-30)), float4(0.0));
+    source_write[int3(int(id.x % p.phase_node_count),
+                      int((si % SOURCE_SUN_COLUMNS) * p.cone_node_count + id.y % p.cone_node_count),
+                      int((si / SOURCE_SUN_COLUMNS) * p.source_height_count + hi))] =
+        max(source / max(mean * sigma, float4(1e-30)), float4(0.0));
 }
 func ground_irradiance_core<let include_incoming : bool>(id : uint3) -> void {
     if (id.x >= p.sun_state_count || p.batch_height_start != 0u) {

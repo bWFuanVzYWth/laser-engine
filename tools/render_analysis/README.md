@@ -8,6 +8,46 @@ target/release/render_analysis analyze reference.exr candidate.exr --tile 32 --t
 target/release/render_analysis bench target/release/cornell_box.exe > runs.csv
 ```
 
+## Rust 集成
+
+依赖 workspace 内的 `tools/render_analysis` 后，可直接传入 `render_analysis::Image`。空间误差使用 `analysis::Analyzer::compare`，连续帧使用 `covariance::analyze`。低频与正残差统计使用 `noise::analyze(&reference, frames, &options)`，其中 frames 为已知长度、逐帧返回 `Result<(Image, Image)>` 的迭代器。图像所有权随每次迭代交给库，返回结构体独立持有结果。输入或读回出错时返回 Err。磁盘序列可由 `covariance::paired_frames` 提供。
+
+```powershell
+target/release/render_analysis noise run_a run_b reference.pfm --threshold 0.25 --wavelength 32 --lags 1,4,16,32
+```
+
+阈值以线性 BT.709 正亮度残差计量。低频排除 DC，按给定波长截取 FFT 径向频段，报告累积方差及各时间间隔的归一化交叉功率。截断对照先裁剪每次运行的正残差，再做频域统计。事件率以每百万像素帧计，复现率以符合时间间隔的起点事件数归一。对侧独立运行提供位置基线，八邻域超额按有效邻居计数。无事件或无频段能量时相应比例返回 None，CSV 留空。参考图须与测试图匹配曝光、像素滤波和几何。
+
+## 通用图像与序列输入
+
+`analyze` 与 `covariance` 可用于任意来源的 EXR、PFM 和 PNG。PNG 按 sRGB 转线性，忽略 alpha 和嵌入的色彩配置。渲染辐射量分析使用显示变换前的 EXR/PFM。
+
+`render_analysis covariance run_a run_b` 从两个目录读取同一渲染配置、不同随机种子的重复实验。文件名主体使用连续整数，起点任意，按数值对齐。每行 CSV 对应从首帧至第 n 帧的前缀。两个实验应使用相同时间线、曝光和像素配准。
+
+令 d_t 为同一像素在两次运行中第 t 帧的 BT.709 亮度差。两次运行独立同分布时，d_s d_t / 2 的期望等于该像素第 s、t 帧间的噪声协方差。工具先在同一像素计算乘积，再对全图取平均。CSV 依次给出帧数、平均单帧方差 V、相邻帧平均协方差、所有不同帧对的平均协方差 C，以及前 n 帧算术平均的方差 A。A 由每个像素的平均差平方除以 2 直接计算，满足 A = V/n + (n−1)C/n。单帧行的协方差留空。
+
+### Cornell Box 连续 256 帧实测
+
+在仓库根目录运行以下 PowerShell 命令。每个采集目录须为新目录。两个渲染器从冷启动开始，ReSTIR 保留 reservoir 历史，常规路径追踪器保留完整的采样索引。
+
+```powershell
+cargo build --release -p cornell_box -p cornell_box_restir -p render_analysis
+foreach ($name in 'cornell_box_restir', 'cornell_box') {
+    foreach ($seed in 10101, 707070) {
+        & "target/release/$name.exe" --headless --width 128 --height 128 --bounces 10 --frames 256 --seed $seed --frames-dir "target/$name-256-$seed"
+        if ($LASTEXITCODE) { throw "capture failed" }
+    }
+    target/release/render_analysis.exe covariance "target/$name-256-10101" "target/$name-256-707070" > "target/$name-covariance.csv"
+}
+```
+
+| RTX 4090，128×128，静止相机 | 平均单帧方差 | 相邻帧协方差 | 所有不同帧对平均协方差 | 256 帧均值方差 |
+| --- | ---: | ---: | ---: | ---: |
+| cornell_box_restir | 3.89072e−4 | 3.32322e−4 | 2.33302e−5 | 2.47589e−5 |
+| cornell_box | 8.18534e−2 | −1.82610e−2 | −3.07013e−4 | 1.39258e−5 |
+
+两次重复实验给出方差的点估计。ReSTIR 使用像素中心主射线，常规示例使用亚像素抖动，两者的边缘采样会影响全图统计。指标只测跨种子的随机误差，固定偏差需要参考图衡量。
+
 ## 两张图像的空间误差
 
 输入为尺寸相同、采用相同曝光的线性 RGB 图像。示例通过 `--output frame.exr` 导出 OpenEXR，保留三个通道的 32 位浮点线性值，包括负值和高亮。分析工具也可读取原有的 PFM，两种格式可混合比较。所有差值均为候选图减参考图。全图给出 RGB RMSE 和有符号 RGB 均值。亮度使用线性 BT.709 权重。

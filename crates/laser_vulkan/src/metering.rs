@@ -33,7 +33,7 @@ pub(crate) struct Meter {
     pub(crate) prime: PrimeDrtParameters,
 }
 impl Meter {
-    pub(crate) fn new(gpu: &Gpu, layout: vk::PipelineLayout) -> Result<Self> {
+    pub(crate) fn new(gpu: &Gpu, layout: vk::PipelineLayout, rr: bool) -> Result<Self> {
         let prime = PrimeDrtSettings::DEFAULT
             .prepare(1.)
             .expect("valid SDR calibration");
@@ -43,7 +43,11 @@ impl Meter {
         let measure = create_pipeline(
             &gpu.device,
             layout,
-            exposure::HISTOGRAM_SPV,
+            if rr {
+                exposure::HISTOGRAM_RR_SPV
+            } else {
+                exposure::HISTOGRAM_SPV
+            },
             c"histogram_main",
         )?;
         let measure =
