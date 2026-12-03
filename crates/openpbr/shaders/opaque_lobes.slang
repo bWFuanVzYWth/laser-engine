@@ -72,14 +72,6 @@ public func layer_eval(base : Response, specular : Response, layer : LayerState)
     return add_response(result, specular);
 }
 
-public func eon_basis(wi : float3) -> float3x3 {
-    let length_squared : float = dot(wi.xy, wi.xy);
-    let x : float3 = length_squared > 0.0 ? float3(wi.x, wi.y, 0.0) * rsqrt(length_squared)
-                                          : float3(1.0, 0.0, 0.0);
-    let y = float3(-x.y, x.x, 0.0);
-    return float3x3(x, y, float3(0.0, 0.0, 1.0));
-}
-
 public func lambert_eval(wi : float3, wo : float3, state : OpaqueState, sampling_flags : uint)
     -> Response {
     if (wi.z < 0.0 || wo.z < 0.0 || (sampling_flags & LOBE_DIFFUSE_REFLECTION) == 0u) {
@@ -110,36 +102,6 @@ public func lambert_sample(wi : float3, random_value : float3, state : OpaqueSta
     result.pdf = math::FRAC_1_PI * result.wo.z;
     result.response.value = state.base_color * result.pdf;
     result.response.flags = LOBE_DIFFUSE_REFLECTION;
-    return result;
-}
-
-// The generic OpenPBR diffuse closure uses EON even at diffuse roughness zero.
-// Its value, PDF and energy reduce to Lambert, but its cLTC sampler rotates the
-// cosine sample into the incident-direction basis. Preserve that exact mapping
-// for fractional diffuse/subsurface mixtures without retaining general EON state.
-public func zero_roughness_eon_sample(wi : float3, random_value : float3, state : OpaqueState,
-                                      sampling_flags : uint) -> Proposal {
-    var result : Proposal = empty_proposal();
-    if (wi.z < 0.0 || (sampling_flags & LOBE_DIFFUSE_REFLECTION) == 0u) {
-        return result;
-    }
-    if (random_value.z <= 0.0) {
-        // EON uses <= for its zero-probability uniform branch. Although this has
-        // zero measure, preserving it keeps boundary random inputs deterministic.
-        result.wo = uniform_sample_hemisphere(random_value.xy);
-        result.pdf = result.wo.z * math::FRAC_1_PI;
-        result.response = lambert_eval(wi, result.wo, state, sampling_flags);
-        return result;
-    }
-    let radius : float = sqrt(random_value.x);
-    let phi : float = (2.0 * math::PI) * random_value.y;
-    let x : float = -radius * cos(phi);
-    let y : float = radius * sin(phi);
-    var wo = float3(x, y, sqrt(max(1.0 - (x * x + y * y), 0.0)));
-    let wo_length : float = length(wo);
-    result.pdf = wo.z * math::FRAC_1_PI * wo_length * wo_length * wo_length;
-    result.wo = normalize(mul(wo, eon_basis(wi)));
-    result.response = lambert_eval(wi, result.wo, state, sampling_flags);
     return result;
 }
 
@@ -296,7 +258,7 @@ public func mixed_diffuse_sample<let fixed_subsurface : bool = false,
         return result;
     }
     var result
-        : Proposal = zero_roughness_eon_sample(
+        : Proposal = lambert_sample(
               wi,
               float3(random_value.xy, (random_value.z - state.diffuse_mix.second_sample_weight) /
                                           state.diffuse_mix.first_sample_weight),
@@ -317,7 +279,7 @@ public func dielectric_eval(wi : float3, wo : float3, state : OpaqueState, sampl
 public func dielectric_eval_impl<let continuous : bool>(wi : float3, wo : float3,
                                                         state : OpaqueState, sampling_flags : uint)
     -> Response {
-    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous>(
+    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous, true>(
                    wi, wo, state.microfacet, sampling_flags, LOBE_REFLECTION);
     return dielectric_eval_from_base<continuous>(base, state);
 }
@@ -345,8 +307,8 @@ public func dielectric_pdf(wi : float3, wo : float3, state : OpaqueState, sampli
 public func dielectric_pdf_impl<let continuous : bool>(wi : float3, wo : float3,
                                                        state : OpaqueState, sampling_flags : uint)
     -> float {
-    return reflection_pdf_impl<continuous>(wi, wo, state.microfacet, sampling_flags,
-                                           LOBE_REFLECTION);
+    return reflection_pdf_impl<continuous, true>(wi, wo, state.microfacet, sampling_flags,
+                                                 LOBE_REFLECTION);
 }
 
 public func opaque_dielectric_energy(wi : float3, state : OpaqueState, sampling_flags : uint)
@@ -382,7 +344,7 @@ public func dielectric_sample_impl<let continuous : bool>(wi : float3, random_va
                                                           state : OpaqueState,
                                                           sampling_flags : uint) -> Proposal {
     var result : Proposal = empty_proposal();
-    let base : ReflectionProposal = sample_reflection_impl<continuous>(
+    let base : ReflectionProposal = sample_reflection_impl<continuous, true>(
                    wi, random_value, state.microfacet, sampling_flags, LOBE_REFLECTION);
     result = base.proposal;
     result.response.value *= specular_reflectance(state.dielectric_fresnel, base.micro_cosine);
@@ -400,12 +362,12 @@ public func conductor_eval(wi : float3, wo : float3, state : OpaqueState, sampli
 public func conductor_eval_impl<let continuous : bool>(wi : float3, wo : float3,
                                                        state : OpaqueState, sampling_flags : uint)
     -> Response {
-    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous>(
+    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous, true>(
                    wi, wo, state.microfacet, sampling_flags, LOBE_REFLECTION);
     return conductor_eval_from_base<continuous>(base, state);
 }
 
-/// 金属端复用反射几何；不改变原 Fresnel 与多散射补偿算序。
+/// 金属端复用反射几何及准备阶段缓存的多次散射补偿比例。
 public func conductor_eval_from_base<let continuous : bool>(base : ReflectionEvaluation,
                                                             state : OpaqueState) -> Response {
     if (base.flags == LOBE_NONE) {
@@ -415,8 +377,7 @@ public func conductor_eval_from_base<let continuous : bool>(base : ReflectionEva
     result.value = conductor_reflectance(state.conductor_fresnel, base.micro_cosine) * base.factor;
     result.flags = base.flags;
     if (continuous || is_non_delta(result.flags)) {
-        result.value *= float3(1.0) + state.conductor_fresnel.f0 * (1.0 - state.conductor_ess) /
-                                          state.conductor_ess;
+        result.value *= float3(1.0) + state.conductor_fresnel.f0 * state.conductor_ratio;
     }
     return result;
 }
@@ -426,7 +387,7 @@ public func conductor_evaluate_impl<let continuous : bool>(wi : float3, wo : flo
                                                            state : OpaqueState,
                                                            sampling_flags : uint)
     -> LocalEvaluation {
-    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous>(
+    let base : ReflectionEvaluation = evaluate_reflection_impl<continuous, true>(
                    wi, wo, state.microfacet, sampling_flags, LOBE_REFLECTION);
     return {conductor_eval_from_base<continuous>(base, state), base.pdf};
 }
@@ -438,8 +399,8 @@ public func conductor_pdf(wi : float3, wo : float3, state : OpaqueState, samplin
 
 public func conductor_pdf_impl<let continuous : bool>(wi : float3, wo : float3, state : OpaqueState,
                                                       sampling_flags : uint) -> float {
-    return reflection_pdf_impl<continuous>(wi, wo, state.microfacet, sampling_flags,
-                                           LOBE_REFLECTION);
+    return reflection_pdf_impl<continuous, true>(wi, wo, state.microfacet, sampling_flags,
+                                                 LOBE_REFLECTION);
 }
 
 public func conductor_energy(wi : float3, state : OpaqueState, sampling_flags : uint) -> float3 {
@@ -454,10 +415,10 @@ public func conductor_energy(wi : float3, state : OpaqueState, sampling_flags : 
         return float3(0.0);
     }
     let f0 : float3 = state.conductor_fresnel.energy_f0;
-    return microfacet_directional_albedo_reflection(
+    return microfacet_directional_albedo_reflection<true>(
                state.microfacet, wi.z, f0,
                clamp(float3(state.conductor_fresnel.weight), float3(0.0), float3(1.0))) *
-           (float3(1.0) + f0 * (1.0 - state.conductor_ess) / state.conductor_ess);
+           (float3(1.0) + f0 * state.conductor_ratio);
 }
 
 public func conductor_sample(wi : float3, random_value : float3, state : OpaqueState,
@@ -472,14 +433,12 @@ public func conductor_sample_impl<let continuous : bool>(wi : float3, random_val
         return conductor_discrete_sample(wi, opaque_discrete_state(state), sampling_flags);
     }
     var result : Proposal = empty_proposal();
-    let base : ReflectionProposal = sample_reflection_impl<continuous>(
+    let base : ReflectionProposal = sample_reflection_impl<continuous, true>(
                    wi, random_value, state.microfacet, sampling_flags, LOBE_REFLECTION);
     result = base.proposal;
     result.response.value *= conductor_reflectance(state.conductor_fresnel, base.micro_cosine);
     if (continuous || is_non_delta(result.response.flags)) {
-        result.response.value *= float3(1.0) + state.conductor_fresnel.f0 *
-                                                   (1.0 - state.conductor_ess) /
-                                                   state.conductor_ess;
+        result.response.value *= float3(1.0) + state.conductor_fresnel.f0 * state.conductor_ratio;
     }
     return result;
 }
@@ -505,7 +464,7 @@ public func opaque_layer_eval_impl<let continuous : bool>(wi : float3, wo : floa
 public func opaque_layer_evaluate_impl<let continuous : bool>(wi : float3, wo : float3,
                                                               state : OpaqueState)
     -> LocalEvaluation {
-    let reflection : ReflectionEvaluation = evaluate_reflection_impl<continuous>(
+    let reflection : ReflectionEvaluation = evaluate_reflection_impl<continuous, true>(
                          wi, wo, state.microfacet, LOBE_ALL, LOBE_REFLECTION);
     return opaque_layer_evaluate_from_base<continuous>(wi, wo, state, reflection);
 }
@@ -549,15 +508,13 @@ public func opaque_layer_pdf_impl<let continuous : bool>(wi : float3, wo : float
                 state.layer.specular_sample_weight);
 }
 
-public func opaque_layer_sample(wi : float3, random_value : float3, state : OpaqueState,
-                                use_eon_diffuse_mapping : bool) -> Proposal {
-    return opaque_layer_sample_impl<false>(wi, random_value, state, use_eon_diffuse_mapping);
+public func opaque_layer_sample(wi : float3, random_value : float3, state : OpaqueState)
+    -> Proposal {
+    return opaque_layer_sample_impl<false>(wi, random_value, state);
 }
 
 public func opaque_layer_sample_impl<let continuous : bool>(wi : float3, random_value : float3,
-                                                            state : OpaqueState,
-                                                            use_eon_diffuse_mapping : bool)
-    -> Proposal {
+                                                            state : OpaqueState) -> Proposal {
     if (state.layer.base_sample_weight + state.layer.specular_sample_weight <= 0.0) {
         return empty_proposal();
     }
@@ -585,13 +542,6 @@ public func opaque_layer_sample_impl<let continuous : bool>(wi : float3, random_
                                              (random_value.z - state.layer.specular_sample_weight) /
                                                  state.layer.base_sample_weight),
                                       state, LOBE_ALL)
-              : use_eon_diffuse_mapping
-                  ? zero_roughness_eon_sample(
-                        wi,
-                        float3(random_value.xy,
-                               (random_value.z - state.layer.specular_sample_weight) /
-                                   state.layer.base_sample_weight),
-                        state, LOBE_ALL)
                   : lambert_sample(wi,
                                    float3(random_value.xy,
                                           (random_value.z - state.layer.specular_sample_weight) /

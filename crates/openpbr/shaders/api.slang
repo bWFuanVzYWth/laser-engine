@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only AND Apache-2.0
 // 内核与能量表来源见 crates/openpbr/assets/NOTICE.md。
 
-/// OpenPBR 能力子集，不支持 coat/fuzz/thin-film/dispersion 或厚体 SSS。
+/// 刚好覆盖 MERS 所需的 OpenPBR 子集：各向同性 GGX、Lambert/薄层 SSS 和介电界面。
+/// 不支持粗糙漫反射、可调各向异性、coat/fuzz/thin-film/dispersion 或厚体 SSS。
 /// 不绑定场景或设备；输入为同一线性工作空间、有限单位法线／方向，随机数属于 [0,1)^3。
 /// 材料／介质须遵循 Rust openpbr crate 的有效范围；调用方维护相机初值、边界两侧和几何支持。
 /// 光学深度、eta 运算和响应的中间量须可由 f32 表示；不支持任意有限极端输入。

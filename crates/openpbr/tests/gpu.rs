@@ -4,14 +4,23 @@ use openpbr::{Material, Medium};
 
 #[test]
 #[ignore = "requires Vulkan compute: compact states, independent oracle and per-case LUT reads"]
-fn compact_state_preserves_observables_and_reads_energy_once() -> Result {
+fn mers_compact_state_preserves_observables_and_reads_energy_once() -> Result {
     let mut cases = Vec::new();
-    for base in [[0.; 3], [0.3, 0.6, 0.8]] {
+    for base in [[0.; 3], [0.3, 0.6, 0.8], [0.5, 0.25, 0.125], [1., 0.2, 0.]] {
         for roughness in [0., 1. / 255., 2. / 255., 3. / 255., 0.4, 1.] {
             for metal in [0., 0.3, 1.] {
                 for sss in [0., 0.4, 1.] {
-                    for ior in [1., 1.5, 2.5] {
-                        let material = Material::opaque(base, roughness, ior, metal, sss)?;
+                    for ior in [1., f32::from_bits(1_f32.to_bits() + 1), 1.0001, 1.5, 2.5] {
+                        // CPU 独立重建 MERS 的薄层反照率；GPU 紧凑入口只接收底色。
+                        let peak = base.into_iter().fold(0.0_f32, f32::max);
+                        let scale = if sss > 0. {
+                            1.5 / (1.5 * peak).max(1.)
+                        } else {
+                            1.
+                        };
+                        let albedo = base.map(|v| (v * scale).clamp(0., 1.));
+                        let material = Material::opaque(base, roughness, ior, metal, sss)?
+                            .with_subsurface_color(albedo)?;
                         for view in [
                             [0., 0., 1., 0.],
                             [0.8, 0., 0.6, 0.],
@@ -42,7 +51,7 @@ fn compact_state_preserves_observables_and_reads_energy_once() -> Result {
     let rows = Kernel::new(&cases, false)?.run()?;
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row[2][0].to_bits(), row[2][1].to_bits(), "case={i}: flags");
-        assert_eq!(row[2][3].to_bits() >> 16, 76, "compact state ABI");
+        assert_eq!(row[2][3].to_bits() >> 16, 68, "compact state ABI");
         let words = cases[i].material.to_words();
         let ior = f32::from_bits(words[4]);
         let metal = f32::from_bits(words[5]);
@@ -59,6 +68,68 @@ fn compact_state_preserves_observables_and_reads_energy_once() -> Result {
                     b[c]
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan compute: MERS cosine mapping and analytic marginal PDF"]
+fn mers_diffuse_uses_cosine_mapping_and_analytic_marginal_pdf() -> Result {
+    let base = [0.5, 0.25, 0.125];
+    let mut cases = Vec::new();
+    for sss in [0., 0.4, 1.] {
+        let material = Material::opaque(base, 0.4, 1., 0., sss)?
+            .with_subsurface_color(base.map(|v| v * 1.5))?;
+        for view in [[0., 0., 1., 0.], [0.8, 0., 0.6, 0.]] {
+            for x in [0., 0.2, 0.8, 0.9999] {
+                for y in [0., 0.3, 0.7] {
+                    for z in [0., 0.1, 0.4, 0.9, 1.] {
+                        cases.push(Case {
+                            material,
+                            view,
+                            u: [x, y, z, 9.],
+                            incident: Medium::VACUUM,
+                            transmitted: Medium::VACUUM,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for (i, (case, row)) in cases
+        .iter()
+        .zip(Kernel::new(&cases, false)?.run()?)
+        .enumerate()
+    {
+        let sss = f32::from_bits(case.material.to_words()[6]);
+        let probability = (sss * 1.5) / ((1. - sss) + sss * 1.5);
+        let transmission =
+            probability > 0. && case.u[2] <= probability && case.u[2] / probability <= 0.333_333_3;
+        let radius = case.u[0].sqrt();
+        let phi = std::f32::consts::TAU * case.u[1];
+        let cosine = (1. - case.u[0]).sqrt();
+        let direction = [
+            radius * phi.cos(),
+            radius * phi.sin(),
+            if transmission { -cosine } else { cosine },
+        ];
+        for (c, expected) in direction.into_iter().enumerate() {
+            assert!((row[0][c] - expected).abs() < 3e-5, "case={i}: direction");
+        }
+        let side = if transmission { 1. / 3. } else { 2. / 3. };
+        let density = cosine / std::f32::consts::PI;
+        let expected_pdf = density
+            * if transmission {
+                probability * side
+            } else {
+                1. - probability + probability * side
+            };
+        assert!((row[3][3] - expected_pdf).abs() < 3e-5, "case={i}: PDF");
+        for (c, color) in base.into_iter().enumerate() {
+            let expected = density
+                * (if transmission { 0. } else { color * (1. - sss) } + color * 1.5 * sss * side);
+            assert!((row[3][c] - expected).abs() < 3e-5, "case={i}: response");
         }
     }
     Ok(())

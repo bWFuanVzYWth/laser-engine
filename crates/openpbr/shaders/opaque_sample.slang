@@ -14,14 +14,8 @@ import service_conversion;
 
 namespace openpbr {
 namespace kernel {
-func metallic_sample(wi : float3, random_value : float3, state : OpaqueState,
-                     use_eon_diffuse_mapping : bool) -> Proposal {
-    return metallic_sample_impl<false>(wi, random_value, state, use_eon_diffuse_mapping);
-}
-
 func metallic_sample_impl<let continuous : bool>(wi : float3, random_value : float3,
-                                                 state : OpaqueState,
-                                                 use_eon_diffuse_mapping : bool) -> Proposal {
+                                                 state : OpaqueState) -> Proposal {
     let m : float = state.metalness;
     let pm = state.metal_proposal.second_sample_weight;
     let pd = state.metal_proposal.first_sample_weight;
@@ -32,8 +26,7 @@ func metallic_sample_impl<let continuous : bool>(wi : float3, random_value : flo
                          ? conductor_sample_impl<continuous>(
                                wi, float3(random_value.xy, random_value.z / pm), state, LOBE_ALL)
                          : opaque_layer_sample_impl<continuous>(
-                               wi, float3(random_value.xy, (random_value.z - pm) / pd), state,
-                               use_eon_diffuse_mapping);
+                               wi, float3(random_value.xy, (random_value.z - pm) / pd), state);
     if (!has_sample(result))
         return result;
     if (is_delta(result.response.flags)) {
@@ -59,19 +52,11 @@ public func opaque_sample(wi : float3, random_value : float3, state : OpaqueStat
 public func opaque_sample_impl<let continuous : bool, let mixed_metal : bool = true>(
     wi : float3, random_value : float3, state : OpaqueState) -> Proposal {
     if (mixed_metal && state.metalness > 0.0 && state.metalness < 1.0)
-        return metallic_sample_impl<continuous>(wi, random_value, state, false);
+        return metallic_sample_impl<continuous>(wi, random_value, state);
     return state.kind == FULL_COMPACT_OPAQUE_CONDUCTOR
                ? conductor_sample_impl<continuous>(wi, random_value, state, LOBE_ALL)
-               : opaque_layer_sample_impl<continuous>(wi, random_value, state, false);
+               : opaque_layer_sample_impl<continuous>(wi, random_value, state);
 }
 
-public func opaque_sample_with_eon_diffuse(wi : float3, random_value : float3, state : OpaqueState)
-    -> Proposal {
-    if (state.metalness > 0.0 && state.metalness < 1.0)
-        return metallic_sample(wi, random_value, state, true);
-    return state.kind == FULL_COMPACT_OPAQUE_CONDUCTOR
-               ? conductor_sample(wi, random_value, state, LOBE_ALL)
-               : opaque_layer_sample(wi, random_value, state, true);
-}
 } // namespace kernel
 } // namespace openpbr

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 linlin
 // SPDX-License-Identifier: GPL-3.0-only AND Apache-2.0
-/// 吸收、Lambert与薄层SSS底层；切换与混合保留各自原有随机映射。
+/// 吸收、Lambert与薄层SSS底层；统一使用余弦半球采样。
 module closure_base;
 import closure_contracts;
 import contract_flags;
@@ -177,26 +177,7 @@ public struct SubsurfaceBlend : IBase {
             proposal.pdf *= state.proposal.second_sample_weight;
             return proposal;
         }
-        // Fractional SSS 保留参考 EON 的随机映射，包括零概率端点。
-        let z : float = (random.z - state.proposal.second_sample_weight) /
-                        state.proposal.first_sample_weight;
-        var proposal : Proposal = kernel::empty_proposal();
-        if (wi.z < 0)
-            return proposal;
-        if (z <= 0) {
-            proposal.wo = kernel::uniform_sample_hemisphere(random.xy);
-            proposal.pdf = proposal.wo.z * math::FRAC_1_PI;
-        } else {
-            let radius : float = sqrt(random.x);
-            let phi : float = (2.0 * math::PI) * random.y;
-            let x : float = -radius * cos(phi);
-            let y : float = radius * sin(phi);
-            var wo = float3(x, y, sqrt(max(1 - (x * x + y * y), 0)));
-            let n : float = length(wo);
-            proposal.pdf = wo.z * math::FRAC_1_PI * n * n * n;
-            proposal.wo = normalize(mul(wo, kernel::eon_basis(wi)));
-        }
-        proposal.response = Lambert.evaluate(wi, proposal.wo, state.diffuse).response;
+        var proposal : Proposal = Lambert.sample(wi, random, state.diffuse);
         proposal.response.value *= 1 - state.weight;
         proposal.pdf *= state.proposal.first_sample_weight;
         return proposal;

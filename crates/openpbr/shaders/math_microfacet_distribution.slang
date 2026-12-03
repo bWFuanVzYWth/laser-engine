@@ -237,11 +237,11 @@ public func reflection_pdf(wi : float3, wo : float3, microfacet : Microfacet, sa
     return reflection_pdf_impl<false>(wi, wo, microfacet, sampling_flags, check_flags);
 }
 
-public func reflection_pdf_impl<let continuous : bool>(wi : float3, wo : float3,
-                                                       microfacet : Microfacet,
-                                                       sampling_flags : uint, check_flags : uint)
+public func reflection_pdf_impl<let continuous : bool, let isotropic : bool = false>(
+    wi : float3, wo : float3, microfacet : Microfacet, sampling_flags : uint, check_flags : uint)
     -> float {
-    return evaluate_reflection_impl<continuous>(wi, wo, microfacet, sampling_flags, check_flags)
+    return evaluate_reflection_impl<continuous, isotropic>(wi, wo, microfacet, sampling_flags,
+                                                           check_flags)
         .pdf;
 }
 } // namespace kernel

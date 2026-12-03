@@ -28,9 +28,9 @@ public struct CountedEnergy : openpbr::IEnergyLut {
         store_status(id.x);
         CountedEnergy counted = {energy, id.x};
         let compact = openpbr::kernel::prepare_compact_opaque(
-            counted, c.material.base_roughness.xyz, c.material.subsurface_albedo(),
-            c.material.base_roughness.w, c.material.surface.x / c.incident.x, c.material.surface.z,
-            c.material.surface.y, c.view.xyz);
+            counted, c.material.base_roughness.xyz, c.material.base_roughness.w,
+            c.material.surface.x / c.incident.x, c.material.surface.z, c.material.surface.y,
+            c.view.xyz);
         let reference = openpbr::kernel::metallic_state(
             energy, c.material.base_roughness.xyz, c.material.subsurface_albedo(),
             c.material.base_roughness.w, c.material.surface.x / c.incident.x, c.material.surface.z,

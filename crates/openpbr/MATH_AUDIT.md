@@ -1,5 +1,11 @@
 # OpenPBR 数学审查
 
+2026-12-04：子集范围以 MERS 表面着色需求为准。零漫反射粗糙度统一采用余弦半球采样，
+替代旧 EON 的旋转/归一化映射；响应与完整边缘 PDF 保持 Lambert/薄层 SSS 模型，随机方向不再逐值对齐上游。
+不透明核使用各向同性 GGX、只解码反射能量，准备时缓存有效 IOR 与 `(1-Ess)/Ess`。
+MERS 紧凑状态用一个缩放量重建薄层颜色，17 个 FP32 标量/68 B；权重及零总能量状态完整保存。
+能量表的尺寸、通道、过滤方式和原始字节均保持不变。
+
 2026-11-30 对照 RoboCute 的公开 `dev`（`61047fb1`）和默认分支 `master`（`5985e989`）。移植基线是 `dev` 的厚玻璃修复 `0d982c77` 加作者提供的介电高光补丁。基线到当前 `dev` 在 BSDF 目录里增加了可选自由空间衍射，本文涉及的基础和单叶 BSDF 公式保持相同。[厚玻璃修复](https://github.com/RoboCute/RoboCute/commit/0d982c77b3fd26c2c5a3c0852be3bd05e5860bd8) · [公开版本差异](https://github.com/RoboCute/RoboCute/compare/0d982c77...61047fb1) · [作者补丁来源与哈希](assets/reference/README.md)
 
 能量表文件的 SHA-256 与锁定值一致。六个作者文件按原始字节核对均通过；Git 对四个头文件做了换行归一化，因此对仓库 blob 复核这四项时应先统一两侧换行。表的哈希可直接用二进制文件复核。[锁定清单](assets/robocute.lock.json)

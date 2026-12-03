@@ -37,9 +37,10 @@ func denoise_albedos_impl<let flow : uint, let specialized : bool, Energy>(
     if (dielectric) {
         let ior : float = (exiting ? incident.x : transmitted.x) /
                           (exiting ? transmitted.x : incident.x);
-        let reflected
-            : float =
-                  kernel::dielectric_energy(energy, microfacet, thin ? abs(cosine) : cosine, ior).z;
+        let reflected : float = kernel::dielectric_energy<false, false, false, true>(
+                                    energy, microfacet, thin ? abs(cosine) : cosine, ior,
+                                    material.base_roughness.w)
+                                    .z;
         result.diffuse = float3(1.0 - reflected);
         result.specular = float3(reflected);
     } else {
@@ -52,8 +53,9 @@ func denoise_albedos_impl<let flow : uint, let specialized : bool, Energy>(
             var reflected : float = 0;
             if (!specialized || (flow & FLOW_DIELECTRIC_REFLECTION) != 0) {
                 let ior : float = material.surface.x / incident.x;
-                reflected = kernel::dielectric_energy(energy, microfacet, cosine,
-                                                      kernel::ior_adjustment(ior, 1.0))
+                reflected = kernel::dielectric_energy<false, false, false, true>(
+                                energy, microfacet, cosine, kernel::ior_adjustment(ior, 1.0),
+                                material.base_roughness.w)
                                 .z;
             }
             var base : float3 = 0;
@@ -74,12 +76,12 @@ func denoise_albedos_impl<let flow : uint, let specialized : bool, Energy>(
             let f0 : float3 = saturate(material.base_roughness.xyz);
             let ess : float = kernel::microfacet_effectively_smooth(microfacet)
                                   ? 1.0
-                                  : kernel::microfacet_directional_albedo_reflection(
+                                  : kernel::microfacet_directional_albedo_reflection<true>(
                                         microfacet, cosine, float3(1), float3(1))
                                         .x;
             result.specular += metalness *
-                               kernel::microfacet_directional_albedo_reflection(microfacet, cosine,
-                                                                                f0, float3(1)) *
+                               kernel::microfacet_directional_albedo_reflection<true>(
+                                   microfacet, cosine, f0, float3(1)) *
                                (float3(1) + f0 * (1.0 - ess) / ess);
         }
     }

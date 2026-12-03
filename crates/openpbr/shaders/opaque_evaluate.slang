@@ -18,8 +18,8 @@ public func opaque_evaluate(wi : float3, wo : float3, state : OpaqueState) -> Lo
 public func opaque_evaluate_impl<let continuous : bool, let mixed_metal : bool = true>(
     wi : float3, wo : float3, state : OpaqueState) -> LocalEvaluation {
     // 响应、PDF 及金属混合共享同一半向量、GGX 分布和遮蔽几何。
-    let reflection =
-        evaluate_reflection_impl<continuous>(wi, wo, state.microfacet, LOBE_ALL, LOBE_REFLECTION);
+    let reflection = evaluate_reflection_impl<continuous, true>(wi, wo, state.microfacet, LOBE_ALL,
+                                                                LOBE_REFLECTION);
     if (mixed_metal && state.metalness > 0.0 && state.metalness < 1.0) {
         let layer = opaque_layer_evaluate_from_base<continuous>(wi, wo, state, reflection);
         let metal = conductor_eval_from_base<continuous>(reflection, state);

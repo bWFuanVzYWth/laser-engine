@@ -80,13 +80,14 @@ internal func flow_opaque<let flow : uint, EnergyLut>(energy : EnergyLut, materi
             state.conductor_fresnel.f90 = 1;
             state.conductor_fresnel.weight = 1;
             state.conductor_fresnel.energy_f0 = saturate(color);
-            state.conductor_ess = !FlowMask<flow, FLOW_CONTINUOUS_REFLECTION>.has ||
-                                          (FlowMask<flow, FLOW_DELTA_REFLECTION>.has &&
-                                           kernel::microfacet_effectively_smooth(state.microfacet))
-                                      ? 1.0
-                                      : kernel::microfacet_directional_albedo_reflection(
-                                            state.microfacet, wi.z, float3(1), float3(1))
-                                            .x;
+            let ess = !FlowMask<flow, FLOW_CONTINUOUS_REFLECTION>.has ||
+                              (FlowMask<flow, FLOW_DELTA_REFLECTION>.has &&
+                               kernel::microfacet_effectively_smooth(state.microfacet))
+                          ? 1.0
+                          : kernel::microfacet_directional_albedo_reflection<true>(
+                                state.microfacet, wi.z, float3(1), float3(1))
+                                .x;
+            state.conductor_ratio = (1. - ess) / ess;
         }
         if (!FlowProperties<flow>.layer || (binary_metal && state.metalness == 1.0)) {
             state.kind = kernel::FULL_COMPACT_OPAQUE_CONDUCTOR;
@@ -126,8 +127,10 @@ internal func flow_opaque<let flow : uint, EnergyLut>(energy : EnergyLut, materi
             kernel::ior_adjustment(state.dielectric_fresnel.ior, 1.0);
         state.dielectric_fresnel.color = 1;
         state.dielectric_multiple_scattering =
-            kernel::dielectric_energy<!FlowMask<flow, FLOW_CONTINUOUS_REFLECTION>.has>(
-                energy, state.microfacet, wi.z, state.dielectric_fresnel.energy_ior);
+            kernel::dielectric_energy<!FlowMask<flow, FLOW_CONTINUOUS_REFLECTION>.has, true, false,
+                                      true>(energy, state.microfacet, wi.z,
+                                            state.dielectric_fresnel.energy_ior,
+                                            material.base_roughness.w);
         if (FlowProperties<flow>.base)
             state.layer = kernel::make_layer_state(
                 base_energy, float3(1.0 - state.dielectric_multiple_scattering.z),
@@ -270,8 +273,8 @@ internal func flow_layer_sample<let flow : uint>(wi : float3, u : float3,
     }
     if (FlowMask<flow, FLOW_DIELECTRIC_REFLECTION>.has &&
         flow_has<flow, FLOW_CONTINUOUS_REFLECTION>() && !flow_has<flow, FLOW_SUBSURFACE>())
-        return kernel::opaque_layer_sample_impl<!FlowMask<flow, FLOW_DELTA_REFLECTION>.has>(
-            wi, u, state, false);
+        return kernel::opaque_layer_sample_impl<!FlowMask<flow, FLOW_DELTA_REFLECTION>.has>(wi, u,
+                                                                                            state);
     if (state.layer.base_sample_weight + state.layer.specular_sample_weight <= 0.0)
         return kernel::empty_proposal();
     if (FlowMask<flow, FLOW_DIELECTRIC_REFLECTION>.has &&

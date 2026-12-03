@@ -37,7 +37,8 @@ public struct OpaqueState {
     public var dielectric_fresnel : SpecularFresnel;
     public var dielectric_multiple_scattering : float3;
     public var conductor_fresnel : ConductorFresnel;
-    public var conductor_ess : float;
+    /// (1-Ess)/Ess，由准备阶段计算一次，供两次直接光和下一跳复用。
+    public var conductor_ratio : float;
     public var diffuse_mix : MixState;
     public var layer : LayerState;
 };

@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 linlin
 // SPDX-License-Identifier: GPL-3.0-only AND Apache-2.0
-//! OpenPBR 能力子集：opaque／metallic、solid／thin dielectric 和薄层 SSS。
+//! 刚好覆盖 MERS 表面着色需求的 OpenPBR 子集：各向同性 GGX、连续金属度、
+//! Lambert／薄层 SSS、介电界面和完整多次散射补偿；场景负责发光、法线和边界适配。
 //!
 //! 这不是完整 [OpenPBR 标准](https://academysoftwarefoundation.github.io/OpenPBR/)实现；
 //! 没有 coat、fuzz、thin-film、dispersion、衍射或厚体 SSS。
+//! 不包含粗糙漫反射或可调各向异性；漫反射统一用余弦半球采样。
 //! 数学内核位于引擎 Slang `api`，使用 GGX、Fresnel、完整边缘 PDF
 //! 与多次散射能量补偿。数学差异见 `MATH_AUDIT.md`，来源及许可见 `assets/NOTICE.md`。
 //!

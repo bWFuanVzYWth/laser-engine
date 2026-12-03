@@ -120,8 +120,7 @@ public func specialized_opaque_sample<let capability : uint, let continuous : bo
     wi : float3, u : float3, state : kernel::OpaqueState) -> kernel::Proposal {
     if (capability == CAP_CONDUCTOR)
         return kernel::conductor_sample_impl<continuous>(wi, u, state, kernel::LOBE_ALL);
-    var sampled : kernel::Proposal =
-                      kernel::opaque_layer_sample_impl<continuous>(wi, u, state, false);
+    var sampled : kernel::Proposal = kernel::opaque_layer_sample_impl<continuous>(wi, u, state);
     if (kernel::has_sample(sampled) && (continuous || !kernel::is_delta(sampled.response.flags))) {
         let evaluated
             : kernel::LocalEvaluation =

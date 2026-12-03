@@ -20,9 +20,8 @@ import math_microfacet_energy;
 import math_microfacet_measure;
 import subsurface;
 
-// The legacy exact OpenPBR supported-domain kernels remain unchanged. PT supplies
-// only their source-reachable parameters, after a visibility query; no generic
-// material/default graph or closure survives a query.
+// 覆盖 MERS 的各向同性不透明核；场景只传入可达的标量参数。
+// 完整多次散射及边缘 PDF 保留，不携带通用材料图或零粗糙度 EON 采样状态。
 namespace openpbr {
 namespace kernel {
 public func opaque_state<EnergyLut>(energy : EnergyLut, base_color : float3, sss_color : float3,
@@ -52,11 +51,12 @@ public func opaque_state_impl<let continuous : bool, let smooth : bool = false, 
         state.conductor_fresnel.f90 = float3(1.0);
         state.conductor_fresnel.weight = 1.0;
         state.conductor_fresnel.energy_f0 = clamp(f0, float3(0.0), float3(1.0));
-        state.conductor_ess = (!continuous && microfacet_effectively_smooth(state.microfacet))
-                                  ? 1.0
-                                  : microfacet_directional_albedo_reflection(
-                                        state.microfacet, wi.z, float3(1.0), float3(1.0))
-                                        .x;
+        let ess = (!continuous && microfacet_effectively_smooth(state.microfacet))
+                      ? 1.0
+                      : microfacet_directional_albedo_reflection<true>(state.microfacet, wi.z,
+                                                                       float3(1.0), float3(1.0))
+                            .x;
+        state.conductor_ratio = (1. - ess) / ess;
         return state;
     }
     state.base_color = base_color;
@@ -66,8 +66,8 @@ public func opaque_state_impl<let continuous : bool, let smooth : bool = false, 
     state.dielectric_fresnel.ior = interface_ior;
     state.dielectric_fresnel.energy_ior = ior_adjustment(interface_ior, 1.0);
     state.dielectric_fresnel.color = float3(1.0);
-    state.dielectric_multiple_scattering = dielectric_energy<smooth>(
-        energy, state.microfacet, wi.z, state.dielectric_fresnel.energy_ior);
+    state.dielectric_multiple_scattering = dielectric_energy<smooth, true, false, true>(
+        energy, state.microfacet, wi.z, state.dielectric_fresnel.energy_ior, roughness);
     let diffuse_energy
         : float3 = state.kind == FULL_COMPACT_OPAQUE_MIXED_SUBSURFACE && subsurface_weight < 1.0
                        ? base_color
@@ -112,11 +112,12 @@ public func metallic_state_impl<let continuous : bool, let smooth : bool = false
     state.conductor_fresnel.f90 = float3(1.0);
     state.conductor_fresnel.weight = 1.0;
     state.conductor_fresnel.energy_f0 = saturate(color);
-    state.conductor_ess = (!continuous && microfacet_effectively_smooth(state.microfacet))
-                              ? 1.0
-                              : microfacet_directional_albedo_reflection(state.microfacet, wi.z,
-                                                                         float3(1.0), float3(1.0))
-                                    .x;
+    let ess = (!continuous && microfacet_effectively_smooth(state.microfacet))
+                  ? 1.0
+                  : microfacet_directional_albedo_reflection<true>(state.microfacet, wi.z,
+                                                                   float3(1.0), float3(1.0))
+                        .x;
+    state.conductor_ratio = (1. - ess) / ess;
     let R = state.dielectric_multiple_scattering.z;
     let base = lerp(color, sss_color, subsurface);
     state.metal_proposal =
@@ -143,14 +144,13 @@ public func transmission_state<EnergyLut>(energy : EnergyLut, roughness : float,
             state.specular_microfacet.alpha * thin_dielectric_roughness_scaler2(interface_ior),
             float2(0.0), float2(1.0));
     } else {
-        state.transmission_multiple_scattering =
-            dielectric_energy(energy, state.specular_microfacet, wi.z, interface_ior);
+        state.transmission_multiple_scattering = dielectric_energy<false, true, true, true>(
+            energy, state.specular_microfacet, wi.z, interface_ior, roughness);
     }
     return state;
 }
 
-// MIS consumes the full closure response and its marginal proposal density,
-// retaining the legacy sampler's exact selected direction and random mapping.
+// MIS 消费完整响应和边缘 PDF；MERS 漫反射统一使用余弦半球映射。
 public func sample_opaque_marginal(wi : float3, random_value : float3, state : OpaqueState)
     -> Proposal {
     return sample_opaque_marginal_impl<false>(wi, random_value, state);
