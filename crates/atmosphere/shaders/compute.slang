@@ -691,7 +691,8 @@ func world_sun() -> float3 {
             rows = p.sky_rows - lower_rows;
         }
         if (chart == 1u && p.observer_height_km >= p.atmosphere_height_km) {
-            sky_write[int2(id.xy)] = float4(log(float3(1e-30)), 0.0);
+            sky_write[int2(id.xy)] =
+                p.sky_spectral > 0.5 ? log(float4(1e-30)) : float4(log(float3(1e-30)), 0.0);
             return;
         }
         let hit = chart == 2u;
@@ -711,6 +712,10 @@ func world_sun() -> float3 {
         let ray = float3(r * 2.0 * sqrt(max(a * (1.0 - a), 0.0)), mu, r * cp);
         let sun = float3(0.0, sin(p.sun_elevation), cos(p.sun_elevation));
         let result = integrate(ray, sun);
+        if (p.sky_spectral > 0.5) {
+            sky_write[int2(id.xy)] = log(max(result.light, float4(1e-30)));
+            return;
+        }
         var rgb = float3(0.0);
         for (var k = 0u; k < 4u; k++) {
             rgb += result.light[k] * p.spectral_to_rec2020[k].xyz;

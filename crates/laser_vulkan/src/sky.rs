@@ -180,7 +180,7 @@ pub(crate) struct Sky {
     mapping: Buffer,
     image: Image,
     pixels: Buffer,
-    pub(crate) key: Option<(f32, f32)>,
+    pub(crate) key: Option<(f32, f32, bool)>,
 }
 fn region(width: u32, height: u32) -> vk::BufferImageCopy {
     vk::BufferImageCopy::default()
@@ -254,14 +254,13 @@ impl Sky {
         }
         Ok(())
     }
-    pub(crate) fn sun_radiance(&self, h: f32, mu: f32, scale: f32) -> [f32; 3] {
+    pub(crate) fn sun_spectrum(&self, h: f32, mu: f32, scale: f32) -> [f32; 4] {
         let p = atmosphere::Parameters::earth();
         let words = p.words();
         let radius = f32::from_bits(words[11]);
         let horizon = -(h * (2. * radius + h)).sqrt() / (radius + h);
         let angle = p.sun_angular_radius();
-        let mut disk = [0.; 3];
-        let matrix = p.spectral_to_rgb();
+        let mut disk = [0.; 4];
         let spectrum = p.solar_irradiance();
         let projected_area = std::f32::consts::PI * angle.sin().powi(2);
         // 与 atmosphere_sampling::sun_transmittance 的非线性节点和半纹素约定相同。
@@ -285,11 +284,19 @@ impl Sky {
             let at = |j| tau(ix, j) + (x - ix as f32) * (tau(ix + 1, j) - tau(ix, j));
             let optical = at(iy) + (y - iy as f32) * (at(iy + 1) - at(iy));
             let radiance = scale * spectrum[k] * (-optical).exp() / projected_area;
-            for c in 0..3 {
-                disk[c] += radiance * matrix[k][c];
-            }
+            disk[k] = radiance;
         }
         disk.map(|c| c.max(0.))
+    }
+    pub(crate) fn sun_radiance(&self, h: f32, mu: f32, scale: f32) -> [f32; 3] {
+        let spectrum = self.sun_spectrum(h, mu, scale);
+        let matrix = atmosphere::Parameters::earth().spectral_to_rgb();
+        std::array::from_fn(|c| {
+            (0..4)
+                .map(|k| spectrum[k] * matrix[k][c])
+                .sum::<f32>()
+                .max(0.)
+        })
     }
     pub(crate) fn addresses(&self) -> (u64, u64, u64) {
         (
@@ -298,8 +305,15 @@ impl Sky {
             self.pixels.address(),
         )
     }
-    pub(crate) fn update(&mut self, gpu: &mut Gpu, height: f32, elevation: f32) -> Result<()> {
-        let (params, map) = atmosphere::Parameters::sky_view(height, elevation);
+    pub(crate) fn update(
+        &mut self,
+        gpu: &mut Gpu,
+        height: f32,
+        elevation: f32,
+        spectral: bool,
+    ) -> Result<()> {
+        let (mut params, map) = atmosphere::Parameters::sky_view(height, elevation);
+        params.set_spectral_sky(spectral);
         let all = Stage::ALL_COMMANDS;
         let rw = Access::MEMORY_READ | Access::MEMORY_WRITE;
         gpu.record(|gpu, cmd| unsafe {
@@ -373,7 +387,7 @@ impl Sky {
                 Access::SHADER_READ,
             );
         })?;
-        self.key = Some((height, elevation));
+        self.key = Some((height, elevation, spectral));
         Ok(())
     }
 }

@@ -47,6 +47,58 @@ pub const fn xyz_to_linear_srgb([x, y, z]: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Bradford 色适应矩阵，按行保存，作用于列向量 XYZ；白点先归一化到 Y=1。
+/// 只改变观看白点，不做曝光、裁剪或传递函数编码。源/目标白点及 LMS 须有限且为正。
+/// # Errors
+/// 白点无效或转换不可表示时返回 [`Error::WhitePoint`]。
+pub fn bradford_adaptation(source: [f64; 3], target: [f64; 3]) -> Result<[[f64; 3]; 3], Error> {
+    // 与 Sky Tracer 的 Bradford solar-white-to-D65 使用同一 LMS 定义。
+    const LMS: [[f64; 3]; 3] = [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ];
+    // 上述矩阵的逆，保留f64精度以便主机组合最终传感器矩阵。
+    const XYZ: [[f64; 3]; 3] = [
+        [
+            0.986_992_905_466_712_3,
+            -0.147_054_256_420_990_13,
+            0.159_962_651_663_731_25,
+        ],
+        [
+            0.432_305_269_723_394_5,
+            0.518_360_271_536_777_6,
+            0.049_291_228_212_855_6,
+        ],
+        [
+            -0.008_528_664_575_177_328,
+            0.040_042_821_654_084_87,
+            0.968_486_695_787_55,
+        ],
+    ];
+    let cones = |white: [f64; 3]| -> Result<[f64; 3], Error> {
+        if !white.iter().all(|x| x.is_finite() && *x > 0.) {
+            return Err(Error::WhitePoint);
+        }
+        let normalized = white.map(|x| x / white[1]);
+        let value = LMS.map(|row| row.into_iter().zip(normalized).map(|(a, b)| a * b).sum());
+        if !value.iter().all(|x: &f64| x.is_finite() && *x > 0.) {
+            return Err(Error::WhitePoint);
+        }
+        Ok(value)
+    };
+    let from = cones(source)?;
+    let to = cones(target)?;
+    let ratio: [f64; 3] = std::array::from_fn(|i| to[i] / from[i]);
+    let matrix = std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..3).map(|k| XYZ[i][k] * ratio[k] * LMS[k][j]).sum())
+    });
+    if !matrix.iter().flatten().all(|x: &f64| x.is_finite()) {
+        return Err(Error::WhitePoint);
+    }
+    Ok(matrix)
+}
+
 /// 一个波段内的响应积分。用中点波长求值波动光学模型，再乘三分量的积分权重。
 #[derive(Debug, Clone, Copy)]
 pub struct SpectralSample {
@@ -59,6 +111,9 @@ pub struct SpectralSample {
 /// 光谱求积的输入或分配失败。
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// 白点或其 Bradford LMS 不为有限正数。
+    #[error("invalid chromatic adaptation white point")]
+    WhitePoint,
     /// 区间须位于可见数据域内，严格递增且至少分成一个区间。
     #[error("波段须在 360–830 nm 内递增，取样数须大于零")]
     Domain,
@@ -124,6 +179,37 @@ pub fn weighted_bins(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bradford_preserves_identity_and_maps_the_reference_white() -> Result<(), Error> {
+        let source = [0.977_460_53, 1., 1.086_376_85];
+        let target = [0.3127 / 0.329, 1., (1. - 0.3127 - 0.329) / 0.329];
+        for (from, to) in [(source, source), (source, target), (target, source)] {
+            let matrix = bradford_adaptation(from.map(|v| v * 37.), to.map(|v| v * 2.))?;
+            let white =
+                matrix.map(|row| row.into_iter().zip(from).map(|(a, b)| a * b).sum::<f64>());
+            for i in 0..3 {
+                assert!((white[i] - to[i]).abs() < 1e-12);
+                if from == to {
+                    for (j, v) in matrix[i].iter().enumerate() {
+                        assert!((v - f64::from(i == j)).abs() < 1e-12);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn bradford_rejects_invalid_white_points() {
+        for bad in [
+            [0.; 3],
+            [1., -1., 1.],
+            [f64::NAN, 1., 1.],
+            [1., 1., f64::INFINITY],
+        ] {
+            assert!(bradford_adaptation(bad, [1.; 3]).is_err());
+            assert!(bradford_adaptation([1.; 3], bad).is_err());
+        }
+    }
     #[test]
     fn measured_d65_is_neutral_on_an_srgb_display() -> Result<(), Error> {
         for n in [1, 37, 96] {

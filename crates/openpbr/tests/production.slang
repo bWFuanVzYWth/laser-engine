@@ -9,6 +9,9 @@ import math_microfacet_energy;
 import compact_lobes;
 import contract_sample;
 import compact_opaque;
+import mers_hwss;
+import contract_flags;
+import math_fresnel;
 
 public struct CountedEnergy : openpbr::IEnergyLut {
     public openpbr::Energy energy;
@@ -24,6 +27,56 @@ public struct CountedEnergy : openpbr::IEnergyLut {
     if (!read_case(id.x, c))
         return;
     let energy = energy_lut();
+    if (c.u.w == 14. || c.u.w == 15. || c.u.w == 16.) {
+        store_status(id.x);
+        let color = float4(c.material.base_roughness.xyz, 0.17);
+        let sss = float4(c.material.subsurface_albedo(), 0.73);
+        CountedEnergy counted = {energy, id.x};
+        let state = openpbr::hwss::prepare(counted, color, sss, c.material.base_roughness.w,
+                                           c.material.surface.x, c.material.surface.y,
+                                           c.material.surface.z, c.view.xyz);
+        let sampled = openpbr::hwss::sample(c.view.xyz, c.u.xyz, state);
+        let wo = c.u.w == 14. ? c.u.xyz : sampled.direction;
+        let actual = c.u.w == 14. ? openpbr::hwss::evaluate(c.view.xyz, wo, state) : sampled.value;
+        float4 response = 0., density = 0.;
+        openpbr::kernel::Proposal hero = {};
+        for (uint k = 0; k < 4; ++k) {
+            let mono = openpbr::kernel::metallic_state(
+                energy, float3(color[k]), float3(sss[k]), c.material.base_roughness.w,
+                c.material.surface.x, c.material.surface.z, c.material.surface.y, c.view.xyz);
+            let e = openpbr::reference::evaluate(c.view.xyz, wo, mono);
+            response[k] = e.response.value.x;
+            density[k] = e.pdf;
+            if (c.u.w != 14. && c.material.surface.y == 1.) {
+                let metal_sample = openpbr::reference::sample(c.view.xyz, c.u.xyz, mono);
+                response[k] = metal_sample.response.value.x;
+                density[k] = metal_sample.pdf;
+            }
+            if (c.u.w != 14. && openpbr::kernel::is_delta(actual.flags)) {
+                response[k] =
+                    lerp(openpbr::kernel::specular_reflectance(mono.dielectric_fresnel, c.view.z).x,
+                         openpbr::kernel::conductor_reflectance(mono.conductor_fresnel, c.view.z).x,
+                         c.material.surface.y);
+                density[k] = c.material.surface.y == 1. ? 1.
+                             : c.material.surface.y == 0.
+                                 ? mono.layer.specular_sample_weight
+                                 : mono.metal_proposal.second_sample_weight +
+                                       mono.metal_proposal.first_sample_weight *
+                                           mono.layer.specular_sample_weight;
+            }
+            if (k == 0)
+                hero = openpbr::reference::sample(c.view.xyz, c.u.xyz, mono);
+        }
+        store(id.x, 0, c.u.w == 15. ? float4(sampled.direction, actual.pdf.x) : actual.response);
+        store(id.x, 1, c.u.w == 15. ? float4(hero.wo, hero.pdf) : response);
+        store(
+            id.x, 2,
+            asfloat(uint4(actual.flags, c.u.w == 14. ? actual.flags : hero.response.flags, id.x + 1,
+                          (uint(sizeof(openpbr::hwss::State)) << 16) | uint(lookup_count(id.x)))));
+        store(id.x, 3, c.u.w == 15. ? float4(actual.response.xxx, actual.pdf.x) : actual.pdf);
+        store(id.x, 4, c.u.w == 15. ? float4(hero.response.value.xxx, hero.pdf) : density);
+        return;
+    }
     if (c.u.w == 9. || c.u.w == 10. || c.u.w == 11.) {
         store_status(id.x);
         CountedEnergy counted = {energy, id.x};

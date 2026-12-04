@@ -8,7 +8,7 @@ fn texel(i: usize, second: bool) -> [f32; 4] {
     a.map(|v| if second { -v * 0.0625 } else { v * 0.0625 })
 }
 
-fn check(bytes: &[u8], second: bool) {
+fn check(bytes: &[u8], second: bool, offset: f32) {
     for (i, pixel) in bytes.as_chunks::<16>().0.iter().enumerate() {
         let p = if i < 60 {
             [(i % 3) as f32, ((i / 3) % 4) as f32, (i / 12) as f32]
@@ -47,7 +47,7 @@ fn check(bytes: &[u8], second: bool) {
                 6. / (16. * 256.) + 2e-6
             };
             assert!(
-                (value - expected[c]).abs() <= bound,
+                (value - expected[c] - offset).abs() <= bound,
                 "pixel={i} channel={c}: {value} != {}",
                 expected[c]
             );
@@ -107,6 +107,13 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
             .collect::<Vec<_>>()
     };
     gpu.set_shader_tables(&scalars, [3, 4, 5], &table(false))?;
+    let spectral = |second| {
+        (0..60)
+            .flat_map(|i| texel(i, second))
+            .flat_map(|v| (v + 0.000013_f32).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    gpu.set_spectrum_tables(&scalars, [3, 4, 5], &spectral(false))?;
     gpu.submit(&0u32.to_le_bytes())?;
     for (i, p) in gpu.read_hdr()?.as_chunks::<16>().0.iter().enumerate() {
         assert_eq!(
@@ -116,12 +123,30 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
     }
     gpu.submit(&1u32.to_le_bytes())?;
     gpu.set_shader_tables(&scalars, [3, 4, 5], &table(true))?;
-    check(&gpu.read_hdr()?, false);
+    check(&gpu.read_hdr()?, false, 0.);
     gpu.submit(&1u32.to_le_bytes())?;
-    check(&gpu.read_hdr()?, true);
+    check(&gpu.read_hdr()?, true, 0.);
     assert!(gpu.set_shader_tables(&scalars, [3, 4, 5], &[0; 8]).is_err());
     gpu.submit(&1u32.to_le_bytes())?;
-    check(&gpu.read_hdr()?, true);
+    check(&gpu.read_hdr()?, true, 0.);
+    gpu.submit(&2u32.to_le_bytes())?;
+    for (i, p) in gpu.read_hdr()?.as_chunks::<16>().0.iter().enumerate() {
+        assert_eq!(
+            f32::from_le_bytes(p[..4].try_into().unwrap()),
+            scalars[i & 255]
+        );
+    }
+    gpu.submit(&3u32.to_le_bytes())?;
+    gpu.set_spectrum_tables(&scalars, [3, 4, 5], &spectral(true))?;
+    check(&gpu.read_hdr()?, false, 0.000013);
+    gpu.submit(&3u32.to_le_bytes())?;
+    check(&gpu.read_hdr()?, true, 0.000013);
+    assert!(
+        gpu.set_spectrum_tables(&scalars, [3, 4, 5], &[0; 16])
+            .is_err()
+    );
+    gpu.submit(&3u32.to_le_bytes())?;
+    check(&gpu.read_hdr()?, true, 0.000013);
     gpu.close()?;
     Ok(())
 }

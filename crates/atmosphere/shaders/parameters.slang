@@ -72,7 +72,8 @@ public struct Params {
     /// 拟合相位混合权重与cone扭曲，其余保留。
     public var phase_blend_weight : float;
     public var cone_warp : float;
-    public var reserved_angular_0 : float;
+    /// SkyView 输出为原生 log 四波长时为1，RGB兼容输出为0。
+    public var sky_spectral : float;
     public var reserved_angular_1 : float;
     /// 太阳重要性宽度、路径高度尺度km、高太阳权重与保留位。
     public var solar_importance_width : float;

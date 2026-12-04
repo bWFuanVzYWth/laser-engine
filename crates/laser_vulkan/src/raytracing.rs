@@ -762,6 +762,9 @@ impl RtPipeline {
                     (18, vk::DescriptorType::STORAGE_BUFFER),
                     (19, vk::DescriptorType::SAMPLED_IMAGE),
                     (20, vk::DescriptorType::SAMPLER),
+                    (21, vk::DescriptorType::SAMPLED_IMAGE),
+                    (22, vk::DescriptorType::STORAGE_BUFFER),
+                    (23, vk::DescriptorType::SAMPLER),
                 ]
                 .map(|(binding, ty)| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -795,11 +798,11 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
-                    descriptor_count: 4 + u32::from(multipass),
+                    descriptor_count: 5 + u32::from(multipass),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
-                    descriptor_count: 4,
+                    descriptor_count: 5,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],
@@ -807,7 +810,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLER,
-                    descriptor_count: 1,
+                    descriptor_count: 2,
                 },
             ];
             let descriptor_pool = gpu.device.create_descriptor_pool(

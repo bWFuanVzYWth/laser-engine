@@ -460,6 +460,7 @@ pub struct RayDispatch {
     atlas: Option<Image>,
     shader_resources: Option<Buffer>,
     shader_tables: Option<crate::shader_tables::ShaderTables>,
+    spectrum_tables: Option<crate::spectrum_tables::SpectrumTables>,
     shader_history: Option<Buffer>,
     swapchain: Option<Swapchain>,
     bindings_dirty: bool,
@@ -782,6 +783,7 @@ impl RayDispatch {
             atlas: None,
             shader_resources: None,
             shader_tables: None,
+            spectrum_tables: None,
             shader_history: None,
             swapchain,
             previous: Default::default(),
@@ -900,6 +902,9 @@ impl RayDispatch {
                 .map_or(self.empty_lights.raw, |w| w.binding.raw);
             self.pipeline.bind_lights(binding);
             if let Some(tables) = &self.shader_tables {
+                tables.bind(self.pipeline.set);
+            }
+            if let Some(tables) = &self.spectrum_tables {
                 tables.bind(self.pipeline.set);
             }
             self.bindings_dirty = false;
@@ -1379,6 +1384,25 @@ impl RayDispatch {
         })
     }
 
+    /// 安装会话独占的 RGB 光谱系数与观察者表；绑定 21/22/23 为 RGBA32F D3、f32 表、线性 sampler。
+    /// 资源更新在在途帧完成后发布；替换失败保留旧资源，不影响绑定 18..20 的能量表。
+    pub fn set_spectrum_tables(
+        &mut self,
+        observer: &[f32],
+        size: [u32; 3],
+        rgba32: &[u8],
+    ) -> Result<()> {
+        self.prepare(|this| {
+            let tables =
+                crate::spectrum_tables::SpectrumTables::new(&mut this.gpu, observer, size, rgba32)?;
+            if let Some(old) = this.spectrum_tables.replace(tables) {
+                this.gpu.retire(old);
+            }
+            this.bindings_dirty = true;
+            Ok(())
+        })
+    }
+
     /// 分配由本会话独占的跨帧读写区。地址有效至下一次成功分配或会话销毁。
     /// 调用者按自己的分辨率分配并初始化；每次光追提交前同步上一帧的读写。
     pub fn allocate_shader_history(&mut self, bytes: u64) -> Result<u64> {
@@ -1530,6 +1554,23 @@ impl RayDispatch {
     /// 首次调用在本设备求解完整四维多重散射并等待完成；后续仅更新观察者缓存。
     #[cfg(feature = "atmosphere")]
     pub fn sky_view(&mut self, height_km: f32, elevation: f32) -> Result<(u64, u64, u64)> {
+        self.sky_view_impl(height_km, elevation, false)
+    }
+
+    /// 生成450/510/580/650 nm的原生log四通道SkyView，返回参数、映射和像素地址。
+    /// 与RGB接口共享物理场；模式切换会重建观察者缓存，不重做散射求解。
+    #[cfg(feature = "atmosphere")]
+    pub fn sky_view_spectrum(&mut self, height_km: f32, elevation: f32) -> Result<(u64, u64, u64)> {
+        self.sky_view_impl(height_km, elevation, true)
+    }
+
+    #[cfg(feature = "atmosphere")]
+    fn sky_view_impl(
+        &mut self,
+        height_km: f32,
+        elevation: f32,
+        spectral: bool,
+    ) -> Result<(u64, u64, u64)> {
         if !height_km.is_finite()
             || !(0.0..=36000.).contains(&height_km)
             || !(-std::f32::consts::FRAC_PI_2..=std::f32::consts::FRAC_PI_2).contains(&elevation)
@@ -1539,14 +1580,14 @@ impl RayDispatch {
         if let Some(sky) = self
             .sky
             .as_ref()
-            .filter(|s| s.key == Some((height_km, elevation)))
+            .filter(|s| s.key == Some((height_km, elevation, spectral)))
         {
             return Ok(sky.addresses());
         }
         self.initialize_atmosphere()?;
         self.prepare(|this| {
             let sky = this.sky.as_mut().unwrap();
-            sky.update(&mut this.gpu, height_km, elevation)?;
+            sky.update(&mut this.gpu, height_km, elevation, spectral)?;
             Ok(sky.addresses())
         })
     }
@@ -1582,6 +1623,17 @@ impl RayDispatch {
             .filter(|s| !s.tau.is_empty())
             .ok_or(Error::InvalidInput("sky is not initialized"))?;
         Ok(sky.sun_radiance(height_km, mu, scale))
+    }
+
+    /// 当前大气的四波长太阳盘辐亮度；保留原生谱，不经过颜色矩阵。
+    #[cfg(feature = "atmosphere")]
+    pub fn sky_sun_spectrum(&self, height_km: f32, mu: f32, scale: f32) -> Result<[f32; 4]> {
+        let sky = self
+            .sky
+            .as_ref()
+            .filter(|s| !s.tau.is_empty())
+            .ok_or(Error::InvalidInput("sky is not initialized"))?;
+        Ok(sky.sun_spectrum(height_km, mu, scale))
     }
 
     /// 调整渲染目标尺寸，零尺寸时暂停绘制。

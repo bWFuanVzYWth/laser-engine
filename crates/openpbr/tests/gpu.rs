@@ -3,6 +3,81 @@ use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
 
 #[test]
+#[ignore = "requires Vulkan: four-lane HWSS versus independent monochromatic closures"]
+fn hwss_four_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result {
+    let mut cases = Vec::new();
+    for base in [[0.; 3], [0.3, 0.6, 0.8]] {
+        for roughness in [0., 0.003, 0.01, 0.4, 1.] {
+            for metal in [0., 0.3, 1.] {
+                for sss in [0., 0.4, 1.] {
+                    for ior in [1., 1.5, 2.5] {
+                        for view in [[0., 0., 1., 0.], [0.8, 0., 0.6, 0.]] {
+                            for u in [[0., 0., 0.], [0.1, 0.3, 0.1], [0.3, 0.8, 0.9]] {
+                                for mode in [14., 15., 16.] {
+                                    cases.push(Case {
+                                        material: Material::opaque(
+                                            base, roughness, ior, metal, sss,
+                                        )?,
+                                        view,
+                                        u: [u[0], u[1], u[2], mode],
+                                        incident: Medium::VACUUM,
+                                        transmitted: Medium::VACUUM,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (i, (case, row)) in cases
+        .iter()
+        .zip(Kernel::new(&cases, false)?.run()?)
+        .enumerate()
+    {
+        assert_eq!(row[2][3].to_bits() >> 16, 68, "HWSS state ABI");
+        let words = case.material.to_words();
+        let expected = u32::from(f32::from_bits(words[5]) < 1. && f32::from_bits(words[4]) != 1.);
+        assert_eq!(
+            row[2][3].to_bits() & 65535,
+            expected,
+            "case={i}: LUT queries"
+        );
+        if case.u[3] != 14. {
+            // 多波长响应的diffuse/glossy并集可以不同；传播半球和离散测度必须与hero一致。
+            let measure = |flags: u32| {
+                u32::from(flags & (1 | 4 | 16) != 0)
+                    | (u32::from(flags & (2 | 8 | 32) != 0) << 1)
+                    | (u32::from(flags & (16 | 32) != 0) << 2)
+            };
+            assert_eq!(
+                measure(row[2][0].to_bits()),
+                measure(row[2][1].to_bits()),
+                "case={i}: hero measure"
+            );
+            if row[2][0].to_bits() == 0 {
+                continue;
+            }
+        }
+        for (a, b) in [(row[0], row[1]), (row[3], row[4])] {
+            for c in 0..4 {
+                assert!(
+                    a[c].is_finite()
+                        && b[c].is_finite()
+                        && (a[c] - b[c]).abs() <= 5e-5 * b[c].abs().max(1.),
+                    "case={i} lane={c} {:?}: {} != {}",
+                    case,
+                    a[c],
+                    b[c]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Vulkan compute: compact states, independent oracle and per-case LUT reads"]
 fn mers_compact_state_preserves_observables_and_reads_energy_once() -> Result {
     let mut cases = Vec::new();

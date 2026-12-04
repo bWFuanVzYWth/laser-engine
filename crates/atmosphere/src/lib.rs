@@ -297,7 +297,7 @@ pub struct Parameters {
     optical_height_segments: [[f32; 4]; 6],
     phase_blend_weight: f32,
     cone_warp: f32,
-    reserved_angular_0: f32,
+    sky_spectral: f32,
     reserved_angular_1: f32,
     solar_importance_width: f32,
     path_height_scale_km: f32,
@@ -310,6 +310,11 @@ pub struct Parameters {
 }
 
 impl Parameters {
+    /// 选择 SkyView 的原生四波长输出；物理场和多次散射解不变。
+    pub fn set_spectral_sky(&mut self, enabled: bool) {
+        self.sky_spectral = if enabled { 1. } else { 0. };
+    }
+
     /// 借用 100 个原始 32-bit words；owner 更新前有效，不分配或复制。
     pub fn words(&self) -> &[u32; 100] {
         bytemuck::cast_ref(self)
@@ -323,10 +328,11 @@ impl Parameters {
         self.sun_angular_radius
     }
     /// 四波长到线性 Rec.2020 的转换列，第四分量为零。
+    /// 已含太空太阳参考白点到D65的Bradford适应，不能当作未适应的CIE原色转换。
     pub const fn spectral_to_rgb(&self) -> [[f32; 4]; 4] {
         self.spectral_to_rec2020
     }
-    /// 大气外太阳的线性 Rec.2020 法向辐照度，单位 W m⁻²。
+    /// 大气外太阳的线性 Rec.2020 法向辐照度，单位 W m⁻²；已应用太阳白点到D65适应。
     pub const fn solar_irradiance_rgb(&self) -> [f32; 3] {
         let mut rgb = [0.0; 3];
         let mut wavelength = 0;
@@ -462,6 +468,23 @@ impl FrameState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spectral_sky_only_changes_the_output_mode_word() {
+        let mut p = super::Parameters::earth();
+        let before = *p.words();
+        p.set_spectral_sky(true);
+        let after = *p.words();
+        let changes: Vec<_> = before
+            .iter()
+            .zip(after)
+            .enumerate()
+            .filter_map(|(i, (a, b))| (*a != b).then_some(i))
+            .collect();
+        assert_eq!(changes, vec![90]);
+        assert_eq!(after[90], 1_f32.to_bits());
+        p.set_spectral_sky(false);
+        assert_eq!(*p.words(), before);
+    }
     use super::*;
 
     #[test]

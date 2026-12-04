@@ -178,6 +178,66 @@ public func mapped_sky<M : ISkyMapping, S : ISkyPixels>(p : Params, sky_mapping 
     }
     return max(exp(lerp(a, b, row - float(iy))) - float3(1e-30), float3(0.0));
 }
+/// 原生450/510/580/650 nm的四通道辐亮度；须配套 spectral SkyView，不做RGB投影。
+public func mapped_sky_spectrum<M : ISkyMapping, S : ISkyPixels>(p : Params, sky_mapping : M,
+                                                                 sky_read : S, ray : float3)
+    -> float4 {
+    if (p.observer_height_km >= p.atmosphere_height_km) {
+        let radius = p.planet_radius_km + p.observer_height_km;
+        let b = radius * ray.y;
+        let c = (p.observer_height_km - p.atmosphere_height_km) *
+                (radius + p.planet_radius_km + p.atmosphere_height_km);
+        if (b >= 0.0 || b * b <= c) {
+            return float4(0.0);
+        }
+    }
+    let cp = clamp((sin(p.sun_azimuth) * ray.x + cos(p.sun_azimuth) * ray.z) /
+                       max(length(ray.xz), 1e-10),
+                   -1.0, 1.0);
+    let u = sqrt(sqrt(max((1.0 - cp) * 0.5, 0.0)));
+    let hit = ground(p, p.observer_height_km, ray.y);
+    let lower_rows = p.lower_sky_rows;
+    var chart = 0u;
+    var start = 0u;
+    var rows = lower_rows;
+    if (hit) {
+        chart = 2u;
+        start = p.sky_rows;
+        rows = p.sky_height - p.sky_rows;
+    } else if (ray.y >= 0.0) {
+        chart = 1u;
+        start = lower_rows;
+        rows = p.sky_rows - lower_rows;
+    }
+    let y = mapped_elevation(sky_mapping, asin(clamp(ray.y, -1.0, 1.0)), chart);
+    let row = float(start) + y * float(rows - 1u);
+    let end = start + rows - 1u;
+    let x = u * float(p.sky_width - 1u);
+    let ix = min(uint(x), p.sky_width - 2u);
+    let iy = clamp(uint(row), start, end - 1u);
+    let a = lerp(sky_read.pixel(int3(int2(int(ix), int(iy)), 0)),
+                 sky_read.pixel(int3(int2(int(ix + 1u), int(iy)), 0)), x - float(ix));
+    let b = lerp(sky_read.pixel(int3(int2(int(ix), int(iy + 1u)), 0)),
+                 sky_read.pixel(int3(int2(int(ix + 1u), int(iy + 1u)), 0)), x - float(ix));
+    if (p.observer_height_km >= p.atmosphere_height_km && !hit && iy == lower_rows - 2u) {
+        let previous = sky_mapping.row(12u + lower_rows - 2u).x;
+        let previous2 = sky_mapping.row(12u + lower_rows - 3u).x;
+        let radius = p.planet_radius_km + p.observer_height_km;
+        let c = (p.observer_height_km - p.atmosphere_height_km) *
+                (radius + p.planet_radius_km + p.atmosphere_height_km);
+        let d = max((radius * ray.y) * (radius * ray.y) - c, 0.0);
+        let d0 = max((radius * previous) * (radius * previous) - c, 1e-20);
+        let d1 = max((radius * previous2) * (radius * previous2) - c, d0 + 1e-10);
+        let earlier =
+            lerp(sky_read.pixel(int3(int2(int(ix), int(iy - 1u)), 0)),
+                 sky_read.pixel(int3(int2(int(ix + 1u), int(iy - 1u)), 0)), x - float(ix));
+        let normalized_change = exp(earlier - a) * sqrt(d0 / d1) - float4(1.0);
+        return max(exp(a) * sqrt(clamp(d / d0, 0.0, 1.0)) *
+                       (float4(1.0) + normalized_change * ((d - d0) / (d1 - d0))),
+                   float4(0.0));
+    }
+    return max(exp(lerp(a, b, row - float(iy))) - float4(1e-30), float4(0.0));
+}
 /// 从当前观察者的参数和纹理采样天空。
 public func sky_radiance(p : Params, mapping : StructuredBuffer<float4>, sky : Texture2D<float4>,
                          ray : float3) -> float3 {

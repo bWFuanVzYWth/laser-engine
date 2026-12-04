@@ -17,6 +17,11 @@ International Commission on Illumination（CIE），维也纳，2019。两张原
 
 ## RGB 光谱重建
 
+`spectrum::bradford_adaptation` 提供显式的观看白点转换，按行返回作用于列向量 XYZ 的矩阵。
+调用方选择参考照明体，先做光谱 CIE 积分，再做白点适应和显示原色转换；函数不改变光谱、不做曝光。
+大气原有四波长到 RGB 的拟合矩阵已包含原 Sky Tracer 的 `Bradford solar-white-to-D65`。
+直接消费原生谱时，调用方也须显式选择观看条件，不能把未适应的 XYZ 当作已使用该太阳白点的场景颜色。
+
 CPU `rgb_spectrum`（`spectrum` feature）及 Slang `rgb_spectrum` 实现
 [Jakob / Hanika 2019](https://rgl.epfl.ch/publications/Jakob2019Spectral) 的 sigmoid 二次多项式。
 最大通道分区、双 inverse-smoothstep 亮度映射、三线性系数查找、HDR 两倍最大值归一化及 D65 发光重建移植自

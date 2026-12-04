@@ -17,6 +17,7 @@ mod shader_tables;
 mod sky;
 #[cfg(feature = "atmosphere")]
 mod sky_solve;
+mod spectrum_tables;
 mod submission;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
