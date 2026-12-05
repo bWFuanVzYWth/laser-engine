@@ -55,7 +55,7 @@ public struct ViewTransport {
     public float4 light, tau;
 };
 /// 资源均由同一组物理求解持有；只读借用，不拥有设备或纹理。
-/// 所有散射阶均保留；调用者只对太阳直接源项乘场景可见性。
+/// 所有散射阶均保留；视线雾对直接与多重散射源项使用同一场景可见性。
 public struct VolumeField {
     public Params p;
     public StructuredBuffer<float4> data;

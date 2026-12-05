@@ -236,7 +236,9 @@ public func mapped_sky_spectrum<M : ISkyMapping, S : ISkyPixels>(p : Params, sky
                        (float4(1.0) + normalized_change * ((d - d0) / (d1 - d0))),
                    float4(0.0));
     }
-    return max(exp(lerp(a, b, row - float(iy))) - float4(1e-30), float4(0.0));
+    // 编码是 log(max(L, 1e-30))，反解应取 exp，不能再减去 1e-30。
+    // 午夜节点贴近编码下限；相减会把 FP32 舍入残差变成假的谱比值并在红端外推放大。
+    return exp(lerp(a, b, row - float(iy)));
 }
 /// 从当前观察者的参数和纹理采样天空。
 public func sky_radiance(p : Params, mapping : StructuredBuffer<float4>, sky : Texture2D<float4>,
