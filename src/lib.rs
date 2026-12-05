@@ -22,10 +22,12 @@ pub use shader_build;
 
 #[cfg(feature = "atmosphere")]
 pub use atmosphere;
-#[cfg(any(feature = "bloom", feature = "atmosphere"))]
-pub use laser_compute as compute;
+#[cfg(any(feature = "bloom", feature = "circular-bloom"))]
+pub use circular_bloom;
 #[cfg(feature = "bloom")]
-pub use {circular_bloom, fft_bloom};
+pub use fft_bloom;
+#[cfg(any(feature = "bloom", feature = "circular-bloom", feature = "atmosphere"))]
+pub use laser_compute as compute;
 
 #[cfg(feature = "streamline")]
 pub use streamline;

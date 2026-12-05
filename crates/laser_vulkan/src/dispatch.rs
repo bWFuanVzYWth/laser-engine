@@ -32,11 +32,12 @@ impl Film {
         format: vk::Format,
         use_display: bool,
     ) -> Result<Self> {
-        let sampled = if format == vk::Format::R16G16B16A16_SFLOAT {
-            vk::ImageUsageFlags::SAMPLED
-        } else {
-            vk::ImageUsageFlags::empty()
-        };
+        let sampled =
+            if format == vk::Format::R16G16B16A16_SFLOAT || cfg!(feature = "circular-bloom") {
+                vk::ImageUsageFlags::SAMPLED
+            } else {
+                vk::ImageUsageFlags::empty()
+            };
         let color = Image::new(
             gpu,
             extent,
@@ -445,6 +446,10 @@ pub struct RayDispatch {
     #[cfg(all(windows, feature = "streamline"))]
     reconstruction: Option<crate::reconstruction::Reconstruction>,
     meter: Option<crate::metering::Meter>,
+    #[cfg(feature = "circular-bloom")]
+    bloom: Option<crate::bloom::Bloom>,
+    #[cfg(feature = "circular-bloom")]
+    bloom_enabled: bool,
     light_builder: Option<crate::lights::Builder>,
     static_lights: Option<crate::lights::World>,
     dynamic_lights: Option<crate::lights::World>,
@@ -765,6 +770,10 @@ impl RayDispatch {
             #[cfg(all(windows, feature = "streamline"))]
             reconstruction: None,
             meter,
+            #[cfg(feature = "circular-bloom")]
+            bloom: None,
+            #[cfg(feature = "circular-bloom")]
+            bloom_enabled: false,
             light_builder: None,
             static_lights: None,
             dynamic_lights: None,
@@ -899,6 +908,33 @@ impl RayDispatch {
                 self.film.color.view,
                 self.film.display.as_ref().map(|d| d.view),
             );
+            #[cfg(feature = "circular-bloom")]
+            if let Some(display) = &self.film.display {
+                let input = if self.bloom_enabled {
+                    self.bloom.as_ref().expect("enabled bloom").output()
+                } else {
+                    self.film.color.view
+                };
+                let infos = [input, display.view].map(|view| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                });
+                let writes: Vec<_> = infos
+                    .iter()
+                    .enumerate()
+                    .map(|(i, info)| {
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.pipeline.display_set)
+                            .dst_binding(1 + i as u32)
+                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                            .image_info(std::slice::from_ref(info))
+                    })
+                    .collect();
+                unsafe {
+                    self.gpu.device.update_descriptor_sets(&writes, &[]);
+                }
+            }
             let binding = self
                 .dynamic_lights
                 .as_ref()
@@ -1772,6 +1808,47 @@ impl RayDispatch {
         Ok(())
     }
 
+    /// 启停显示前的快速圆孔泛光。默认关闭，适用于带显示转换的 RGBA32F／RR RGBA16F 输出。
+    /// 不改变原始 HDR、时序历史及测光适应；工作纹理仅在首次使用或尺寸变化时分配。
+    /// 创建失败保留原状态，关闭后保留工作区供再次启用；会话释放前须完成 GPU 提交。
+    #[cfg(feature = "circular-bloom")]
+    pub fn set_circular_bloom(&mut self, enabled: bool) -> Result<()> {
+        if enabled == self.bloom_enabled {
+            return Ok(());
+        }
+        if enabled {
+            if self.film.display.is_none()
+                || !matches!(
+                    self.film.format,
+                    vk::Format::R32G32B32A32_SFLOAT | vk::Format::R16G16B16A16_SFLOAT
+                )
+            {
+                return Err(Error::InvalidInput(
+                    "circular bloom requires an HDR display output",
+                ));
+            }
+            if self.bloom.is_none() {
+                self.bloom = Some(crate::bloom::Bloom::new(&self.gpu, self.film.format)?);
+            }
+        }
+        self.bloom_enabled = enabled;
+        self.bindings_dirty = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "circular-bloom")]
+    fn prepare_bloom(&mut self) -> Result<()> {
+        if self.bloom_enabled {
+            self.bindings_dirty |= self.bloom.as_mut().expect("enabled bloom").prepare(
+                &mut self.gpu,
+                self.film.extent,
+                self.film.color.view,
+                self.film.format,
+            )?;
+        }
+        Ok(())
+    }
+
     /// 使用宿主图集采样，在同一队列上把显示结果复制到宿主 RGBA8 颜色附件。
     /// # Safety
     /// 颜色附件须支持 TRANSFER_DST 且尺寸与 film 一致。图集视图须支持 sampled image。
@@ -1951,6 +2028,8 @@ impl RayDispatch {
             if uniforms.len() as u64 != self.params.size {
                 return Err(Error::InvalidInput("uniform block size changed"));
             }
+            #[cfg(feature = "circular-bloom")]
+            self.prepare_bloom()?;
             self.update_bindings(host);
             let metered = self
                 .meter
@@ -2438,12 +2517,20 @@ impl RayDispatch {
             ),
             (compute, vk::AccessFlags::SHADER_WRITE),
         );
+        #[cfg(feature = "circular-bloom")]
+        if self.bloom_enabled {
+            self.bloom.as_ref().expect("enabled bloom").record(cmd);
+        }
+        #[cfg(not(feature = "circular-bloom"))]
+        let set = self.pipeline.set;
+        #[cfg(feature = "circular-bloom")]
+        let set = self.pipeline.display_set;
         gpu.device.cmd_bind_descriptor_sets(
             cmd,
             vk::PipelineBindPoint::COMPUTE,
             self.pipeline.layout,
             0,
-            &[self.pipeline.set],
+            &[set],
             &[],
         );
         if let Some(push) = push {
@@ -2467,6 +2554,8 @@ impl RayDispatch {
 
     fn read_image(&mut self, display: bool, bytes_per_pixel: u64) -> Result<Vec<u8>> {
         self.complete_frame()?;
+        #[cfg(feature = "circular-bloom")]
+        self.prepare_bloom()?;
         self.update_bindings(None);
         let gpu = &self.gpu;
         let image = if display {

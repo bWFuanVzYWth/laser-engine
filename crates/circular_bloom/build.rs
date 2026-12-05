@@ -76,5 +76,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
         )?;
     }
+    shader_build::compile_entry(
+        &out,
+        "shaders/circular.slang",
+        "circular_composite",
+        "compute",
+        "spirv_1_4",
+        &["-I", &include, "-DCOMPOSITE_FP16=1"],
+        "circular_composite16.spv",
+    )?;
     Ok(())
 }

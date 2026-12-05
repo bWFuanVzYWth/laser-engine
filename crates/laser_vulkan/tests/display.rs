@@ -4,6 +4,65 @@ use drt::{DisplayTransform, PrimeDrtSettings};
 use std::time::Duration;
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(feature = "circular-bloom")]
+#[test]
+#[ignore = "requires an idle Vulkan RT GPU"]
+fn circular_bloom_matches_reference_and_preserves_raw_film_across_resize() -> Result {
+    use laser_compute::{Context, Image, ImageFormat};
+    let (ctx, _) = pollster::block_on(Context::headless(wgpu::Features::empty()))?;
+    let reference = circular_bloom::Filter::new(&ctx)?;
+    let mut gpu = fixture::renderer([257, 129], DisplayTransform::Clamp, true, true)?;
+    gpu.set_exposure(PrimeDrtSettings::DEFAULT, 0.0)?;
+    for size in [[257, 129], [1, 1], [65, 67]] {
+        gpu.resize(winit::dpi::PhysicalSize::new(size[0], size[1]))?;
+        gpu.set_circular_bloom(false)?;
+        let frame = fixture::frame(3, 1.0);
+        gpu.submit(bytemuck::cast_slice(&frame))?;
+        let raw = gpu.read_hdr()?;
+        let baseline = gpu.read_display()?;
+        let input = Image::new(&ctx, [size[0], size[1], 1], ImageFormat::Rgba32Float)?;
+        input.upload(&ctx, &raw)?;
+        let expected = reference.bind(&ctx, &input)?;
+        let mut commands = ctx.encoder();
+        expected.record_into(&mut commands);
+        ctx.submit_and_wait(commands)?;
+        let expected = expected.output().download(&ctx)?;
+        gpu.set_circular_bloom(true)?;
+        // 连续两帧也覆盖工作金字塔的复用与跨帧依赖。
+        for _ in 0..2 {
+            gpu.submit(bytemuck::cast_slice(&frame))?;
+            assert_eq!(
+                gpu.read_hdr()?,
+                raw,
+                "bloom must preserve raw HDR and accumulation input"
+            );
+            let actual = gpu.read_display()?;
+            assert_ne!(actual, baseline);
+            for (i, pixel) in actual.chunks_exact(4).enumerate() {
+                let rgba: [f32; 4] = bytemuck::pod_read_unaligned(&expected[i * 16..i * 16 + 16]);
+                for c in 0..3 {
+                    let target = srgb(f64::from(rgba[c]));
+                    assert!(
+                        pixel[c].abs_diff(target) <= 1,
+                        "size={size:?} pixel={i} channel={c}: {} vs {target}",
+                        pixel[c]
+                    );
+                }
+                assert_eq!(pixel[3], 255);
+            }
+        }
+        gpu.set_circular_bloom(false)?;
+        gpu.submit(bytemuck::cast_slice(&frame))?;
+        assert_eq!(
+            gpu.read_display()?,
+            baseline,
+            "disabling bloom must restore the direct display path"
+        );
+    }
+    gpu.close()?;
+    Ok(())
+}
+
 fn srgb(linear: f64) -> u8 {
     let x = linear.clamp(0., 1.);
     let s = if x <= 0.0031308 {

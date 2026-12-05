@@ -659,6 +659,8 @@ pub struct RtPipeline {
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
     pub set: vk::DescriptorSet,
+    #[cfg(feature = "circular-bloom")]
+    pub(crate) display_set: vk::DescriptorSet,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     hit_count: u32,
@@ -788,6 +790,11 @@ impl RtPipeline {
             let descriptor_layout = scopeguard::guard(descriptor_layout, |v| {
                 device.destroy_descriptor_set_layout(v, None)
             });
+            let set_count = if cfg!(feature = "circular-bloom") && use_display {
+                2
+            } else {
+                1
+            };
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: types[0],
@@ -813,21 +820,26 @@ impl RtPipeline {
                     ty: vk::DescriptorType::SAMPLER,
                     descriptor_count: 2,
                 },
-            ];
+            ]
+            .map(|mut size| {
+                size.descriptor_count *= set_count;
+                size
+            });
             let descriptor_pool = gpu.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(set_count)
                     .pool_sizes(&sizes),
                 None,
             )?;
             let descriptor_pool =
                 scopeguard::guard(descriptor_pool, |v| device.destroy_descriptor_pool(v, None));
             let layouts = [*descriptor_layout];
-            let set = gpu.device.allocate_descriptor_sets(
+            let sets = gpu.device.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(*descriptor_pool)
-                    .set_layouts(&layouts),
-            )?[0];
+                    .set_layouts(&vec![*descriptor_layout; set_count as usize]),
+            )?;
+            let set = sets[0];
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .size(crate::metering::PUSH_SIZE)];
@@ -904,6 +916,8 @@ impl RtPipeline {
                 display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
                 set,
+                #[cfg(feature = "circular-bloom")]
+                display_set: *sets.last().expect("allocated descriptor sets"),
                 descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
                 descriptor_pool: scopeguard::ScopeGuard::into_inner(descriptor_pool),
                 hit_count,

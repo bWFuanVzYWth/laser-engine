@@ -32,6 +32,14 @@ fn bindings(
 }
 
 impl Filter {
+    /// 远翼标定的尺度数量，原生后端应保持相同的金字塔调度。
+    pub const LEVEL_COUNT: usize = LEVELS;
+    /// RR 的 RGBA16F 输出入口；工作金字塔仍使用 RGBA32F，核与 RGBA32F 入口相同。
+    pub const COMPOSITE_FP16: Shader<'static> = Shader {
+        spirv: include_bytes!(concat!(env!("OUT_DIR"), "/circular_composite16.spv")),
+        entry: c"circular_composite",
+    };
+
     /// 缩小、重建与全分辨率合成的生产 Slang 程序，按录制阶段排列。
     pub const SHADERS: [Shader<'static>; 5] = [
         Shader {

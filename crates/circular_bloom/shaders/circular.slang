@@ -5,7 +5,12 @@ import circular_weights;
 
 [[vk::binding(0, 0)]]
 var source : Texture2D<float4>;
-[[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]]
+[[vk::binding(1, 0)]]
+#if COMPOSITE_FP16
+[[vk::image_format("rgba16f")]]
+#else
+[[vk::image_format("rgba32f")]]
+#endif
 var output : RWTexture2D<float4>;
 [[vk::binding(2, 0)]]
 var detail : Texture2D<float4>;

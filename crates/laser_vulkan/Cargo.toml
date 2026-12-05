@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+circular_bloom = { path = "../circular_bloom", optional = true }
 atmosphere = {path="../atmosphere", optional=true}
 streamline = { path = "../streamline", features = ["dlss-rr"], optional = true }
 drt = { path = "../drt" }
@@ -23,12 +24,15 @@ shader_build = { path = "../shader_build" }
 
 [dev-dependencies]
 criterion.workspace = true
+laser_compute = { path = "../laser_compute" }
+pollster.workspace = true
 
 [[bench]]
 name = "light_tree"
 harness = false
 
 [features]
+circular-bloom = ["dep:circular_bloom"]
 frame-timing = []
 display-tests = []
 

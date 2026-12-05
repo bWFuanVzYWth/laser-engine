@@ -1,6 +1,8 @@
 //! 封装 Vulkan 设备、光追提交、同步、交换链和图像回读。
 //! [Vulkan 光追规范](https://docs.vulkan.org/spec/latest/chapters/raytracing.html) ·
 //! [同步规范](https://docs.vulkan.org/spec/latest/chapters/synchronization.html)
+#[cfg(feature = "circular-bloom")]
+mod bloom;
 mod borrowed;
 mod compute;
 mod lights;

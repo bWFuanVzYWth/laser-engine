@@ -1,14 +1,15 @@
 //! 地球太阳的视赤纬与当地时角变换。
+//! 移植自 simple_engine/crates/atmosphere/src/solar.rs；按黄经计算赤纬，再由当地时角旋转到地平坐标。
 //! 原算法版权 © 2026 linlin，GPL-3.0-only。
 
 /// 无法建立太阳轨迹或求取方向的输入错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SolarOrbitError {
     /// 纬度或太阳黄经超出支持的整数度范围。
-    #[error("纬度须在 −90..=90°，太阳黄经须在 0..=359°")]
+    #[error("latitude must be in -90..=90 degrees and ecliptic longitude in 0..=359 degrees")]
     Observer,
     /// 太阳时角不是有限值。
-    #[error("太阳时角须为有限弧度")]
+    #[error("hour angle must be finite radians")]
     HourAngle,
 }
 
@@ -27,7 +28,7 @@ pub struct SolarOrbit {
 impl Default for SolarOrbit {
     /// 北纬 30° 的春分轨迹。
     fn default() -> Self {
-        Self::from_degrees(30, 0).expect("默认观测点在有效范围内")
+        Self::from_degrees(30, 0).expect("valid default observer")
     }
 }
 

@@ -20,6 +20,12 @@ struct Frame {
                                    float3(-0.3, 0.2, 0.7),
                                    float3(0, 1, 0)};
         hdr[pixel] = float4(patches[i % 8], 1);
+    } else if (frame.pattern == 3) {
+        let center = DispatchRaysDimensions().xy / 2;
+        hdr[pixel] =
+            float4(all(pixel == center) ? float3(frame.gray, 0.5 * frame.gray, 0.2 * frame.gray)
+                                        : float3(0),
+                   1);
     } else {
         var value = frame.gray;
         var alpha = 1.;
