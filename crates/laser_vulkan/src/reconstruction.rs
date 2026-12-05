@@ -1,11 +1,11 @@
-//! 光追直接写七张 RR 输入图；Streamline 直接写测光和显示使用的 film。
+//! 光追直接写九张 RR 输入图；Streamline 直接写测光和显示使用的 film。
 use crate::{
     Error, Result,
     gpu::{Buffer, Gpu, Image, color_range, image_barrier},
 };
 use ash::{vk, vk::Handle};
 use streamline::{Frame, FrameImages, Resource, Runtime};
-const FORMATS: [vk::Format; 7] = [
+const FORMATS: [vk::Format; 9] = [
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R32_SFLOAT,
     vk::Format::R32G32_SFLOAT,
@@ -13,7 +13,10 @@ const FORMATS: [vk::Format; 7] = [
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R32G32_SFLOAT,
+    vk::Format::R32G32B32A32_SFLOAT,
+    vk::Format::R8_UNORM,
 ];
+const BINDINGS: [u32; 9] = [11, 12, 13, 14, 15, 16, 17, 32, 33];
 pub(crate) struct Reconstruction {
     runtime: Runtime<'static>,
     targets: Option<Targets>,
@@ -23,7 +26,11 @@ struct Targets {
     extent: vk::Extent2D,
     quality: streamline::Quality,
     input: vk::Extent2D,
-    images: [Image; 7],
+    images: [Image; 9],
+    // 两条光路各占 uint4；首个 uint4 保存 jitter 和有效位。提交成功后才交换。
+    history: [Buffer; 2],
+    write: usize,
+    set: vk::DescriptorSet,
     tags: FrameImages,
     initialized: bool,
 }
@@ -62,16 +69,24 @@ impl Reconstruction {
         Ok(self.targets()?.input)
     }
     pub(crate) fn copy_motion(&self, gpu: &mut Gpu, dst: &Buffer) -> Result<()> {
+        let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
+        self.copy_images(gpu, dst, [(0, 2), (n * 8, 6)])
+    }
+    pub(crate) fn copy_auxiliary(&self, gpu: &mut Gpu, dst: &Buffer) -> Result<()> {
+        let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
+        self.copy_images(gpu, dst, [(0, 7), (n * 16, 8)])
+    }
+    fn copy_images(&self, gpu: &mut Gpu, dst: &Buffer, planes: [(u64, usize); 2]) -> Result<()> {
         let t = self.targets()?;
         if !t.initialized {
             return Err(Error::InvalidInput("no submitted RR guides"));
         }
-        let bytes = u64::from(t.input.width) * u64::from(t.input.height) * 8;
         let transfer = vk::PipelineStageFlags::TRANSFER;
         let all = vk::PipelineStageFlags::ALL_COMMANDS;
         let rw = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         gpu.record(|gpu, cmd| unsafe {
-            for (offset, image) in [(0, &t.images[2]), (bytes, &t.images[6])] {
+            for (offset, index) in planes {
+                let image = &t.images[index];
                 image_barrier(
                     gpu,
                     cmd,
@@ -141,27 +156,27 @@ impl Reconstruction {
             "DLSS RR {quality:?}: {width}x{height} -> {}x{}",
             extent.width, extent.height
         );
-        let mut images = Vec::with_capacity(7);
-        let mut tags = [Resource::default(); 7];
+        let mut images = Vec::with_capacity(9);
+        let mut tags = [Resource::default(); 9];
         for (i, format) in FORMATS.into_iter().enumerate() {
             let mut usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            if matches!(i, 2 | 6) {
+            if matches!(i, 2 | 6 | 7 | 8) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
             let image = Image::new(gpu, input, format, usage)?;
             tags[i] = resource(&image, input, format, usage);
             images.push(image);
         }
-        let images: [Image; 7] = images.try_into().unwrap_or_else(|_| unreachable!());
+        let images: [Image; 9] = images.try_into().unwrap_or_else(|_| unreachable!());
         let infos = images.each_ref().map(|image| {
             vk::DescriptorImageInfo::default()
                 .image_view(image.view)
                 .image_layout(vk::ImageLayout::GENERAL)
         });
-        let writes: [_; 7] = std::array::from_fn(|i| {
+        let writes: [_; 9] = std::array::from_fn(|i| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
-                .dst_binding(11 + i as u32)
+                .dst_binding(BINDINGS[i])
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(std::slice::from_ref(&infos[i]))
         });
@@ -174,12 +189,23 @@ impl Reconstruction {
             diffuse_albedo,
             specular_albedo,
             specular_motion,
+            reflected_albedo,
+            _,
         ] = tags;
+        let history_bytes = 16 + u64::from(width) * u64::from(height) * 32;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let history = [
+            Buffer::new(gpu, history_bytes, usage, false)?,
+            Buffer::new(gpu, history_bytes, usage, false)?,
+        ];
         self.targets = Some(Targets {
             extent,
             quality,
             input,
             images,
+            history,
+            write: 0,
+            set,
             initialized: false,
             tags: FrameImages {
                 noisy,
@@ -189,6 +215,7 @@ impl Reconstruction {
                 diffuse_albedo,
                 specular_albedo,
                 specular_motion,
+                reflected_albedo,
                 ..Default::default()
             },
         });
@@ -205,8 +232,40 @@ impl Reconstruction {
         if t.extent != extent || self.frame.is_none() {
             return Err(Error::InvalidInput("missing RR frame or stale extent"));
         }
+        let infos = [&t.history[1 - t.write], &t.history[t.write]].map(|buffer| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(buffer.raw)
+                .range(vk::WHOLE_SIZE)
+        });
+        let writes: [_; 2] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(t.set)
+                .dst_binding(34 + i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&infos[i]))
+        });
+        unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
         // 首次成功提交才接管布局；录制失败后可重新从 UNDEFINED 开始。
         if !t.initialized {
+            unsafe {
+                for buffer in &t.history {
+                    gpu.device
+                        .cmd_fill_buffer(cmd, buffer.raw, 0, vk::WHOLE_SIZE, 0);
+                }
+                gpu.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        )],
+                    &[],
+                    &[],
+                );
+            }
             let barriers = t.images.each_ref().map(|image| {
                 vk::ImageMemoryBarrier::default()
                     .image(image.raw)
@@ -236,6 +295,7 @@ impl Reconstruction {
     pub(crate) fn submitted(&mut self) {
         if let Some(t) = &mut self.targets {
             t.initialized = true;
+            t.write = 1 - t.write;
         }
     }
 
@@ -273,7 +333,17 @@ impl Reconstruction {
                 &[],
                 &[],
             );
-            if let Err(err) = self.runtime.evaluate(&frame, None) {
+            if let Err(err) = self.runtime.evaluate(
+                &frame,
+                Some(&resource(
+                    &t.images[8],
+                    t.input,
+                    FORMATS[8],
+                    vk::ImageUsageFlags::STORAGE
+                        | vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::TRANSFER_SRC,
+                )),
+            ) {
                 self.targets = None;
                 return Err(err.source.into());
             }

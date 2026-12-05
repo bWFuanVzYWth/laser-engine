@@ -17,7 +17,7 @@
 
 static_assert(sizeof(SeSlInit) == 32);
 static_assert(sizeof(SeSlImage) == 48);
-static_assert(sizeof(SeSlFrame) == 904);
+static_assert(sizeof(SeSlFrame) == 952);
 static_assert(offsetof(SeSlFrame, images) == 472);
 
 extern "C" void *rr_bind_logger(RrContext *const *owner, sl::PFun_LogMessageCallback **);
@@ -230,21 +230,25 @@ bool valid_frame(const RrContext &ctx, const SeSlFrame &frame) {
     if (frame.near_plane <= 0 || frame.far_plane <= frame.near_plane || frame.fov <= 0 ||
         frame.fov >= 3.141593f || frame.aspect <= 0)
         return false;
-    constexpr uint32_t formats[] = {
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16_SFLOAT,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16_SFLOAT};
+    constexpr uint32_t formats[] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
+                                    VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT,
+                                    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
+                                    VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT};
     for (uint32_t index = 0; index < SE_SL_IMAGE_COUNT; ++index) {
-        if (index == SE_SL_SPECULAR_HIT_DISTANCE && absent(frame.images[index]))
+        if ((index == SE_SL_SPECULAR_HIT_DISTANCE || index == SE_SL_REFLECTED_ALBEDO) &&
+            absent(frame.images[index]))
             continue;
         const auto &image = frame.images[index];
         const auto size = index == SE_SL_OUTPUT ? ctx.output : ctx.input;
+        const bool fullPrecisionAlbedo =
+            index == SE_SL_REFLECTED_ALBEDO && image.format == VK_FORMAT_R32G32B32A32_SFLOAT;
         const bool fullPrecisionMotion =
             (index == SE_SL_MOTION || index == SE_SL_SPECULAR_MOTION) &&
             image.format == VK_FORMAT_R32G32_SFLOAT;
         if (!image.image || !image.view || image.width != size.width ||
             image.height != size.height ||
-            (image.format != formats[index] && !fullPrecisionMotion) ||
+            (image.format != formats[index] && !fullPrecisionMotion && !fullPrecisionAlbedo) ||
             image.layout != VK_IMAGE_LAYOUT_GENERAL || image.reserved ||
             !(image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
             !(image.usage & VK_IMAGE_USAGE_STORAGE_BIT))
@@ -417,7 +421,8 @@ extern "C" int32_t rr_evaluate(RrContext *context, const SeSlFrame *frame,
                                         sl::kBufferTypeSpecularAlbedo,
                                         sl::kBufferTypeScalingOutputColor,
                                         sl::kBufferTypeSpecularHitDistance,
-                                        sl::kBufferTypeSpecularMotionVectors};
+                                        sl::kBufferTypeSpecularMotionVectors,
+                                        sl::kBufferTypeReflectedAlbedo};
     std::array<sl::Resource, SE_SL_IMAGE_COUNT> resources;
     std::array<sl::ResourceTag, SE_SL_IMAGE_COUNT> tags;
     std::array<const sl::BaseStructure *, SE_SL_IMAGE_COUNT + 2> inputs{};
@@ -425,6 +430,8 @@ extern "C" int32_t rr_evaluate(RrContext *context, const SeSlFrame *frame,
     uint32_t count = 1;
     for (uint32_t index = 0; index < SE_SL_IMAGE_COUNT; ++index) {
         if (index == SE_SL_SPECULAR_HIT_DISTANCE)
+            continue;
+        if (index == SE_SL_REFLECTED_ALBEDO && absent(frame->images[index]))
             continue;
         resources[index] = make_resource(frame->images[index]);
         const sl::Extent extent{0, 0, frame->images[index].width, frame->images[index].height};

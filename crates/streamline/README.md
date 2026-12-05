@@ -20,7 +20,7 @@ cargo bench --locked -p streamline --features gpu-tests --bench reconstruction
 1. 宿主提供项目 UUID 和引擎版本，在一个线程上独占进程的 Streamline 生命周期。early 模式先创建 `Process`，再从 `interposer_path()` 加载 Vulkan。manual 模式使用宿主的 Vulkan loader。
 2. 按 `DEVICE_EXTENSIONS` 及其文档创建逻辑设备，选择同时支持 graphics 和 compute 的队列。`BorrowedDevice::streamline_init(queue_index)` 可把现有的设备描述传给 `Process::attach`。
 3. 向 `Runtime::configure` 传入输出尺寸和质量档，按返回尺寸分配输入图。将线性 HDR、正视图深度、两路运动、法线和粗糙度、两路反照率填入 `FrameImages`。RR 写入独立的 RGBA16F 输出，供后续曝光和显示转换读取。
-4. 按 `Frame` 契约提供无 jitter 矩阵和以输入像素计的运动。宿主负责图像的 GENERAL 布局和前后访问依赖。调用 `evaluate` 可附带输入尺寸的 R8_UNORM 显露掩码。命令和图像须保活至提交完成。
+4. 按 `Frame` 契约提供无 jitter 矩阵和以输入像素计的运动。宿主负责图像的 GENERAL 布局和前后访问依赖。`FrameImages::reflected_albedo` 可附带反射光路首个非镜面交点的反照率（RGBA16F／RGBA32F）；调用 `evaluate` 可附带输入尺寸的 R8_UNORM 显露掩码（1 表示历史失效）。命令和图像须保活至提交完成。
 5. 切换档位、取消录制或求值失败后，等待已提交工作，重配并在下一帧重置历史。`unsafe_recording()` 表示必须丢弃整个命令缓冲。退出时依次等待 GPU、关闭 Runtime、关闭 Process、销毁设备。
 
 GPU 回归在一个进程中从 DLAA 切换到 Quality，覆盖有无显露掩码并逐像素检查 HDR 读回。用 `STREAMLINE_TEST_MANUAL=1` 在独立测试进程中复测 manual 模式。基准对 1080p Quality 的预热后录制、提交与队列等待计时。

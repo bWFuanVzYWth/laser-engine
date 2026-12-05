@@ -1574,6 +1574,15 @@ impl RayDispatch {
     /// 诊断读回当前 RR 输入分辨率的主运动与镜面运动，两个连续的 RG32F 平面。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn read_reconstruction_motion(&mut self) -> Result<Vec<u8>> {
+        self.read_reconstruction_planes(false)
+    }
+    /// 诊断读回反射终点反照率 RGBA32F，随后为 R8_UNORM 历史失效掩码；均为左上原点。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub fn read_reconstruction_auxiliary(&mut self) -> Result<Vec<u8>> {
+        self.read_reconstruction_planes(true)
+    }
+    #[cfg(all(windows, feature = "streamline"))]
+    fn read_reconstruction_planes(&mut self, auxiliary: bool) -> Result<Vec<u8>> {
         self.complete_frame()?;
         let rr = self
             .reconstruction
@@ -1582,11 +1591,15 @@ impl RayDispatch {
         let size = rr.input()?;
         let readback = Buffer::new(
             &self.gpu,
-            u64::from(size.width) * u64::from(size.height) * 16,
+            u64::from(size.width) * u64::from(size.height) * if auxiliary { 17 } else { 16 },
             vk::BufferUsageFlags::TRANSFER_DST,
             true,
         )?;
-        rr.copy_motion(&mut self.gpu, &readback)?;
+        if auxiliary {
+            rr.copy_auxiliary(&mut self.gpu, &readback)?;
+        } else {
+            rr.copy_motion(&mut self.gpu, &readback)?;
+        }
         self.gpu
             .submit_commands(&mut self.previous, None, self.fence, None)?;
         self.in_flight = true;

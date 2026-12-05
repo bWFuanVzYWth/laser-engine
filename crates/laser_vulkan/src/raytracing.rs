@@ -760,6 +760,23 @@ impl RtPipeline {
                         .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
                 }));
             }
+            if reconstruction {
+                bindings.extend(
+                    [
+                        (32, vk::DescriptorType::STORAGE_IMAGE),
+                        (33, vk::DescriptorType::STORAGE_IMAGE),
+                        (34, vk::DescriptorType::STORAGE_BUFFER),
+                        (35, vk::DescriptorType::STORAGE_BUFFER),
+                    ]
+                    .map(|(binding, ty)| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(binding)
+                            .descriptor_type(ty)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
+                    }),
+                );
+            }
             bindings.extend(
                 [
                     (18, vk::DescriptorType::STORAGE_BUFFER),
@@ -822,11 +839,12 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[1],
-                    descriptor_count: 1 + u32::from(use_display) + 7 * u32::from(reconstruction),
+                    descriptor_count: 1 + u32::from(use_display) + 9 * u32::from(reconstruction),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
                     descriptor_count: 5
+                        + 2 * u32::from(reconstruction)
                         + u32::from(multipass)
                         + 2 * u32::from(cfg!(feature = "atmosphere")),
                 },

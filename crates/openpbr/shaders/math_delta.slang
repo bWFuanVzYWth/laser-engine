@@ -7,7 +7,7 @@ import contract_sample;
 import contract_flags;
 import math_fresnel;
 import math_spectrum;
-import primary_policy;
+import delta_policy;
 
 namespace openpbr {
 namespace kernel {
@@ -56,13 +56,11 @@ public func refractive_delta_sample<let balanced : bool = false>(wi : float3, ra
         transmission_probability = 0.0;
         reflection = float3(1.0);
     }
-    if (balanced) {
-        let reflection_weight : float = openpbr::primary::reflection_probability(
-                                    reflection_probability, transmission_probability);
-        let available : bool = reflection_probability + transmission_probability > 0;
-        reflection_probability = available ? reflection_weight : 0;
-        transmission_probability = available ? 1 - reflection_weight : 0;
-    }
+    // 所有 delta T/R 共用平方根提案，包括深层界面；balanced 只再影响连续闭包。
+    let probabilities =
+        openpbr::sampling::delta_probabilities(reflection_probability, transmission_probability);
+    reflection_probability = probabilities.x;
+    transmission_probability = probabilities.y;
     let probability_sum : float = reflection_probability + transmission_probability;
     if (probability_sum == 0.0) {
         return empty_proposal();
@@ -110,13 +108,11 @@ public func thin_wall_delta_sample<let balanced : bool = false>(wi : float3, ran
     if (!is_transmissive(sampling_flags)) {
         transmission_probability = 0.0;
     }
-    if (balanced) {
-        let reflection_weight : float = openpbr::primary::reflection_probability(
-                                    reflection_probability, transmission_probability);
-        let available : bool = reflection_probability + transmission_probability > 0;
-        reflection_probability = available ? reflection_weight : 0;
-        transmission_probability = available ? 1 - reflection_weight : 0;
-    }
+    // 所有 delta T/R 共用平方根提案，包括深层界面；balanced 只再影响连续闭包。
+    let probabilities =
+        openpbr::sampling::delta_probabilities(reflection_probability, transmission_probability);
+    reflection_probability = probabilities.x;
+    transmission_probability = probabilities.y;
     let probability_sum : float = reflection_probability + transmission_probability;
     if (probability_sum == 0.0) {
         return result;

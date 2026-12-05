@@ -14,6 +14,8 @@ import spectrum_packet;
 #include "spectrum_config.slangh"
 import contract_flags;
 import math_fresnel;
+import delta_policy;
+import transmission_composition;
 
 public struct CountedEnergy : openpbr::IEnergyLut {
     public openpbr::Energy energy;
@@ -29,6 +31,27 @@ public struct CountedEnergy : openpbr::IEnergyLut {
     if (!read_case(id.x, c))
         return;
     let energy = energy_lut();
+    if (c.u.w == 17.) {
+        let p = openpbr::sampling::delta_probabilities(c.view.x, c.view.y);
+        store(id.x, 0, float4(p, 0., 0.));
+        store_status(id.x);
+        return;
+    }
+    if (c.u.w == 18. || c.u.w == 19.) {
+        let eta = c.transmitted.x / c.incident.x;
+        let proposal =
+            c.u.w == 18.
+                ? openpbr::closure::SolidDelta.sample<true>(c.view.xyz, c.u.xyz, eta)
+                : openpbr::closure::ThinDelta.sample<true>(
+                      c.view.xyz, c.u.xyz, openpbr::closure::ThinDeltaState(eta, float3(0.)));
+        store(id.x, 0, float4(proposal.wo, proposal.eta));
+        store(id.x, 1, float4(proposal.response.value, proposal.pdf));
+        let events = proposal.response.flags == openpbr::kernel::LOBE_DELTA_REFLECTION     ? 17u
+                     : proposal.response.flags == openpbr::kernel::LOBE_DELTA_TRANSMISSION ? 18u
+                                                                                           : 0u;
+        store_status(id.x, events);
+        return;
+    }
     if (c.u.w == 14. || c.u.w == 15. || c.u.w == 16.) {
         store_status(id.x);
         SpectralPacket color = SpectralPacket(0.), sss = SpectralPacket(0.);

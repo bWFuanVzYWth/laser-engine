@@ -90,10 +90,11 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
     std::memcpy(&projection, frame.view_to_clip, sizeof(projection));
     sl::matrixFullInvert(inverse, projection);
     std::memcpy(frame.clip_to_view, &inverse, 64);
-    const VkFormat formats[] = {
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16_SFLOAT,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,          VK_FORMAT_R16G16_SFLOAT};
+    const VkFormat formats[] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
+                                VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT,
+                                VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
+                                VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT};
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     for (uint32_t i = 0; i < SE_SL_IMAGE_COUNT; ++i) {
         auto &desc = frame.images[i];
@@ -173,7 +174,8 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
         {{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
           std::numeric_limits<float>::quiet_NaN(), 0}},
         {{0, 0, 0, 0}},
-        {{0, 0, 0, 0}}}; // 静态场景，两种稠密运动均为零像素。
+        {{0, 0, 0, 0}},
+        {{.5f, .5f, .5f, 1}}}; // 静态场景，两种稠密运动均为零像素。
     for (uint32_t i = 0; i < SE_SL_IMAGE_COUNT; ++i) {
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;

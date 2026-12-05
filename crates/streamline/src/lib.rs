@@ -141,13 +141,15 @@ pub struct FrameImages {
     pub specular_hit_distance: Resource,
     /// 显式镜面运动，单位同 motion，RG16F 或 RG32F。
     pub specular_motion: Resource,
+    /// 反射光路第一个非镜面交点的线性反照率，RGBA16F 或 RGBA32F；默认零资源表示未提供。
+    pub reflected_albedo: Resource,
 }
 
 /// 一次 RR 录制；无 jitter 行主序矩阵乘行向量。
 ///
-/// 图像顺序：noisy/depth/motion/normal+roughness/diffuse/specular/output/distance/specularMotion。
+/// 图像顺序：noisy/depth/motion/normal+roughness/diffuse/specular/output/distance/specularMotion/reflectedAlbedo。
 /// output 使用输出尺寸，其余使用 SDK optimal 输入尺寸。颜色、albedo、normal+roughness
-/// 为 RGBA16F，depth/distance 为 R32F，两路 motion 各支持 RG16F 和 RG32F；depth 是正 view-Z。
+/// 为 RGBA16F；可选 reflectedAlbedo 另支持 RGBA32F。depth/distance 为 R32F，两路 motion 各支持 RG16F 和 RG32F；depth 是正 view-Z。
 /// 运动为左上原点、输入像素 previous-current，不含 jitter；显式 specular motion 必需，
 /// distance 可全零，当前 bridge 永不同时 tag distance 与 specular motion。
 #[repr(C)]
@@ -234,7 +236,7 @@ mod tests {
     fn frame_abi_and_quality_modes() {
         assert_eq!(size_of::<Init>(), 32);
         assert_eq!(size_of::<Resource>(), 48);
-        assert_eq!(size_of::<Frame>(), 904);
+        assert_eq!(size_of::<Frame>(), 952);
         assert_eq!(std::mem::offset_of!(Frame, images), 472);
         for i in 0..5 {
             assert_eq!(Quality::try_from(i).unwrap() as u32, i);

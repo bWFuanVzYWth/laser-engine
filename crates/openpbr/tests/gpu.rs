@@ -3,6 +3,161 @@ use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
 
 #[test]
+#[ignore = "requires Vulkan compute: delta branch frequencies and independent weighted-energy oracle"]
+fn delta_sqrt_proposals_preserve_energy_and_cover_all_discrete_entries() -> Result {
+    const N: usize = 16384;
+    let mut cases = Vec::new();
+    let mut expected = Vec::new();
+    for eta in [1_f64, 1.000001, 1.333, 1.5, 2.5] {
+        for kind in 0..4 {
+            let thin = kind == 1 || kind == 3;
+            let f = ((eta - 1.) / (eta + 1.)).powi(2);
+            let (r, t) = if thin {
+                let t = (1. - f) / (1. + f);
+                ([f * (1. + t); 3], [t; 3])
+            } else {
+                ([f; 3], [(1. - f) / (eta * eta); 3])
+            };
+            let probability = if thin {
+                (r[0] / (r[0] + t[0])).sqrt()
+            } else {
+                f.sqrt()
+            };
+            expected.push((probability, r, t));
+            for i in 0..N {
+                cases.push(Case {
+                    material: Material::dielectric(0., thin.then_some(1.))?,
+                    view: [0., 0., 1., 0.],
+                    u: [
+                        0.5,
+                        0.5,
+                        (i as f32 + 0.5) / N as f32,
+                        if kind >= 2 {
+                            if thin { 19. } else { 18. }
+                        } else {
+                            0.
+                        },
+                    ],
+                    incident: Medium::VACUUM,
+                    transmitted: Medium::new(eta as f32, [0.; 3])?,
+                });
+            }
+        }
+    }
+    // 吸收薄片的反射与透射均是带颜色的完整多次内反射级数，概率先归一化再开方。
+    let f = 0.04_f64;
+    let a = [0.2_f64, 0.7, 2.].map(|sigma| (-sigma).exp());
+    let t = a.map(|a| (1. - f).powi(2) * a / (1. - (f * a).powi(2)));
+    let r = std::array::from_fn(|i| f * (1. + t[i] * a[i]));
+    let rmean = r.iter().sum::<f64>() / 3.;
+    let tmean = t.iter().sum::<f64>() / 3.;
+    expected.push(((rmean / (rmean + tmean)).sqrt(), r, t));
+    for i in 0..N {
+        cases.push(Case {
+            material: Material::dielectric(0., Some(1.))?,
+            view: [0., 0., 1., 0.],
+            u: [0.5, 0.5, (i as f32 + 0.5) / N as f32, 0.],
+            incident: Medium::VACUUM,
+            transmitted: Medium::new(1.5, [0.2, 0.7, 2.])?,
+        });
+    }
+    let rows = Kernel::new(&cases, false)?.run()?;
+    for (group, ((probability, r, t), rows)) in
+        expected.iter().zip(rows.chunks_exact(N)).enumerate()
+    {
+        let mut count = 0;
+        let mut reflected = [0_f64; 3];
+        let mut transmitted = [0_f64; 3];
+        for row in rows {
+            let flags = row[2][0].to_bits();
+            assert!(
+                flags == 17 || flags == 18,
+                "group={group} rejected delta sample {flags}"
+            );
+            let reflect = flags == 17;
+            count += usize::from(reflect);
+            let p = f64::from(row[1][3]);
+            let target = if reflect {
+                *probability
+            } else {
+                1. - probability
+            };
+            assert!(
+                p > 0. && (p - target).abs() < 2e-6,
+                "group={group} pdf={p} expected={target}"
+            );
+            let accumulator = if reflect {
+                &mut reflected
+            } else {
+                &mut transmitted
+            };
+            for c in 0..3 {
+                accumulator[c] += f64::from(row[1][c]) / p / N as f64;
+            }
+        }
+        assert!(
+            (count as f64 / N as f64 - probability).abs() < 2. / N as f64,
+            "group={group} count={count} q={probability}"
+        );
+        for c in 0..3 {
+            assert!(
+                (reflected[c] - r[c]).abs() < 8. / N as f64,
+                "group={group} R {reflected:?} vs {r:?}"
+            );
+            assert!(
+                (transmitted[c] - t[c]).abs() < 8. / N as f64,
+                "group={group} T {transmitted:?} vs {t:?}"
+            );
+        }
+        eprintln!(
+            "delta group={group} reflection={:.6} expected={probability:.6} R={reflected:?} T={transmitted:?}",
+            count as f64 / N as f64
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan compute: zero lobes and near-TIR probability precision"]
+fn delta_probability_endpoints_do_not_lose_small_transmission() -> Result {
+    let inputs = [
+        (0., 0.),
+        (0., 1.),
+        (1., 0.),
+        (0.02, 0.98),
+        (0.04, 0.96),
+        (1., 1e-12),
+        (1e-20, 1.),
+    ];
+    let cases = inputs.map(|(r, t)| Case {
+        material: Material::dielectric(0., None).unwrap(),
+        view: [r, t, 0., 0.],
+        u: [0., 0., 0., 17.],
+        incident: Medium::VACUUM,
+        transmitted: Medium::VACUUM,
+    });
+    for ((r, t), row) in inputs.into_iter().zip(Kernel::new(&cases, false)?.run()?) {
+        let [pr, pt, ..] = row[0];
+        assert!(pr.is_finite() && pt.is_finite());
+        if r + t == 0. {
+            assert_eq!([pr, pt], [0., 0.]);
+            continue;
+        }
+        assert!((pr + pt - 1.).abs() < 2e-7);
+        if t > 0. {
+            assert!(pt > 0., "positive transmission disappeared at ({r},{t})");
+        }
+        if r == 0. {
+            assert_eq!([pr, pt], [0., 1.]);
+        }
+        if t == 0. {
+            assert_eq!([pr, pt], [1., 0.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Vulkan: six-lane HWSS versus independent monochromatic closures"]
 fn hwss_six_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result {
     let mut cases = Vec::new();
@@ -712,11 +867,11 @@ fn ideal_dielectric_follows_fresnel_eta_and_medium_transition() -> Result {
     assert_eq!(rows[0][2][0].to_bits(), 2 | 16);
     close(rows[0][0][3], 1.5);
     close(rows[0][0][2], -1.0);
-    close(rows[0][1][3], 0.96);
-    close(rows[0][1][0] / rows[0][1][3], 1.0 / 2.25);
+    close(rows[0][1][3], 0.8);
+    close(rows[0][1][0] / rows[0][1][3], 1.2 / 2.25);
     assert_eq!(rows[0][4], glass.to_array());
     assert_eq!(rows[1][2][0].to_bits(), 1 | 16);
-    close(rows[1][1][3], 0.04);
+    close(rows[1][1][3], 0.2);
     assert_eq!(rows[1][4], air.to_array());
     assert_eq!(rows[2][2][0].to_bits(), 1 | 16);
     close(rows[2][1][3], 1.0);

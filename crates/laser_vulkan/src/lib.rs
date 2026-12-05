@@ -124,12 +124,17 @@ impl<'a> RayProgramVariants<'a> {
     }
 
     /// 可选的 RR 光追管线。两阶段入口名与主管线相同，共用材质键、miss 和覆盖判定。
+    /// 图像和身份缓冲的写入契约见 [`Self::with_guide_stages`]。
     pub fn with_reconstruction_guides(mut self, guides: Option<(&'a [u8], &'a [u8])>) -> Self {
         self.guides = guides.map(|(raygen, closest)| [raygen, self.program.miss, closest]);
         self
     }
 
     /// 为具有独立载荷的 RR 管线指定 raygen、miss、closest-hit。覆盖判定沿用主管线。
+    /// Guide 必须写绑定 12..=17 的几何／反照率／两路运动，以及绑定 32 的 RGBA32F
+    /// 反射终点反照率和绑定 33 的 R8_UNORM 历史失效掩码；绑定 11 由主 PT 写入颜色。
+    /// 绑定 34/35 为只读／可写 uint4 身份记录；首项存 jitter.xy 的浮点位模式和有效位 z，
+    /// 随后每像素两项，由应用解释 T/R 身份。提交成功后引擎交换，应用不得跨帧保留裸引用。
     pub fn with_guide_stages(mut self, guides: Option<[&'a [u8]; 3]>) -> Self {
         self.guides = guides;
         self
