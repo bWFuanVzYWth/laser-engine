@@ -1537,7 +1537,7 @@ impl RayDispatch {
         Ok(())
     }
 
-    /// 按当前 HDR 输出尺寸和选定档位配置 RR，返回 SDK 输入尺寸。
+    /// 按当前 HDR 输出尺寸和选定档位配置七输入 RR，返回 SDK 输入尺寸；不分配或提交辅助导引。
     /// # Safety
     /// 调用方独占进程 Streamline 生命周期；借入的设备必须启用 DEVICE_EXTENSIONS 及对应特性。
     #[cfg(all(windows, feature = "streamline"))]
@@ -1546,6 +1546,27 @@ impl RayDispatch {
         app: streamline::Application<'_>,
         quality: streamline::Quality,
     ) -> Result<[u32; 2]> {
+        unsafe { self.prepare_reconstruction_mode(app, quality, false) }
+    }
+    /// 显式启用反射终点反照率与历史失效掩码，分配额外两张输入图和双份身份缓冲。
+    /// Guide 须完整写入绑定 32..=35，契约见 [`crate::RayProgramVariants::with_guide_stages`]。
+    /// # Safety
+    /// 同 [`Self::prepare_reconstruction`]，且应用保证辅助 Guide 与本次选择匹配。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub unsafe fn prepare_reconstruction_with_auxiliary(
+        &mut self,
+        app: streamline::Application<'_>,
+        quality: streamline::Quality,
+    ) -> Result<[u32; 2]> {
+        unsafe { self.prepare_reconstruction_mode(app, quality, true) }
+    }
+    #[cfg(all(windows, feature = "streamline"))]
+    unsafe fn prepare_reconstruction_mode(
+        &mut self,
+        app: streamline::Application<'_>,
+        quality: streamline::Quality,
+        auxiliary: bool,
+    ) -> Result<[u32; 2]> {
         if self.film.format != vk::Format::R16G16B16A16_SFLOAT {
             return Err(Error::InvalidInput("RR requires reconstruction output"));
         }
@@ -1553,7 +1574,7 @@ impl RayDispatch {
         if self
             .reconstruction
             .as_ref()
-            .is_none_or(|rr| !rr.matches(extent, quality))
+            .is_none_or(|rr| !rr.matches(extent, quality, auxiliary))
         {
             self.complete_frame()?;
             if self.reconstruction.is_none() {
@@ -1565,6 +1586,7 @@ impl RayDispatch {
                 self.pipeline.set,
                 extent,
                 quality,
+                auxiliary,
             )?;
         }
         let rr = self.reconstruction.as_ref().unwrap();
