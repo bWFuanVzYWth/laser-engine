@@ -765,6 +765,7 @@ impl RtPipeline {
                     (21, vk::DescriptorType::SAMPLED_IMAGE),
                     (22, vk::DescriptorType::STORAGE_BUFFER),
                     (23, vk::DescriptorType::SAMPLER),
+                    (24, vk::DescriptorType::SAMPLED_IMAGE),
                 ]
                 .map(|(binding, ty)| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -802,7 +803,7 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
-                    descriptor_count: 5,
+                    descriptor_count: 6,
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],

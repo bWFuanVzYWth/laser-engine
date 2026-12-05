@@ -54,3 +54,31 @@ D65 为 48×1 R32F，360–830 nm 每 10 nm 一点，归一化因子 `98.8900116
 两张纹理使用 normalized linear clamp、LOD 0，保留完整 f32，`GpuRgbSpectrum` 要求 `FLOAT32_FILTERABLE`。
 GPU 过滤权重存在有限子纹素精度，nm 多项式的相消会放大差异；GPU 测试以每轴 1/256 texel 的包络及 f32 舍入界检查，
 当前 RTX 4090 样例中对 CPU 全精度插值的最大归一化差为 0.00615，不能要求逐位一致。
+
+## 可见光采样出处
+
+`shaders/visible_wavelengths.slang` 移植自 PBRT-v4 `5f7a606`：
+[`src/pbrt/util/sampling.h`](https://github.com/mmp/pbrt-v4/blob/5f7a606/src/pbrt/util/sampling.h)
+的 `SampleVisibleWavelengths` / `VisibleWavelengthsPDF`，以及
+[`src/pbrt/util/spectrum.h`](https://github.com/mmp/pbrt-v4/blob/5f7a606/src/pbrt/util/spectrum.h)
+的 `SampledWavelengths::SampleVisible`。
+源码采用 Apache-2.0，许可副本为本目录的 `pbrt-Apache-2.0.txt`。
+官方说明见 [PBRT 4e §4.5](https://pbr-book.org/4ed/Radiometry,_Spectra,_and_Color/Representing_Spectral_Distributions)，
+[§5 Further Reading](https://pbr-book.org/4ed/Cameras_and_Film/Further_Reading) 明确给出该分布的论文出处。
+
+原始论文：Michał Radziszewski、Krzysztof Boryczko、Witold Alda，
+**An Improved Technique for Full Spectral Rendering**，*Journal of WSCG* 17(1–3)，9–16，2009。
+[出版记录](https://dspace.zcu.cz/items/6efd89cd-ef13-4b52-8d86-d4957a4417d0)；
+[原文 PDF](https://naos-be.zcu.cz/server/api/core/bitstreams/b12b72e6-23d2-402c-878f-237b2ec458c3/content)。
+§5.4 式 (8) 用 `1/cosh²(A*(λ-B))` 近似覆盖 XYZ 响应，`A=0.0072 nm⁻¹`、`B=538 nm`。
+PBRT 在 360–830 nm 使用归一化密度：
+
+```text
+p(λ) = 0.0039398042 / cosh²(0.0072 * (λ - 538))
+F⁻¹(u) = 538 - 138.888889 * atanh(0.85691062 - 1.82750197 * u)
+λᵢ = F⁻¹(frac(u + i/N)), i = 0..N-1
+```
+
+每个 lane 的边缘 PDF 仍为 `p(λᵢ)`；相关分层不改变 `1/N * Σ f(λᵢ)/p(λᵢ)` 的积分期望。
+这是一种固定的传感器响应近似分布，不保证任意场景、Oklab 彩噪或相关波长包的总方差最优。
+本引擎 HWSS 默认 `N=6`，PBRT 原版默认 `N=4`；六通道是 Prime PT 的实测折中。

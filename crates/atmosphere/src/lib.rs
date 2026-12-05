@@ -32,6 +32,7 @@
 pub const SHADER_DIR: &str = env!("OUT_DIR");
 /// 物理表四个通道的中心波长，单位 nm，按 GPU float4 的通道顺序。
 pub const WAVELENGTHS_NM: [u16; 4] = [450, 510, 580, 650];
+include!(concat!(env!("OUT_DIR"), "/solar_d65.rs"));
 
 use bytemuck::{Pod, Zeroable};
 
@@ -328,11 +329,11 @@ impl Parameters {
         self.sun_angular_radius
     }
     /// 四波长到线性 Rec.2020 的转换列，第四分量为零。
-    /// 已含太空太阳参考白点到D65的Bradford适应，不能当作未适应的CIE原色转换。
+    /// 旧RGB接口的拟合列，已补偿旧太阳谱到D65源谱的节点比例；不能当作原生谱的CIE转换。
     pub const fn spectral_to_rgb(&self) -> [[f32; 4]; 4] {
         self.spectral_to_rec2020
     }
-    /// 大气外太阳的线性 Rec.2020 法向辐照度，单位 W m⁻²；已应用太阳白点到D65适应。
+    /// 大气外太阳的旧线性 Rec.2020 法向辐照度标定，单位 W m⁻²；原生D65谱不使用此拟合。
     pub const fn solar_irradiance_rgb(&self) -> [f32; 3] {
         let mut rgb = [0.0; 3];
         let mut wavelength = 0;
@@ -372,9 +373,10 @@ impl Parameters {
         p.output_height = SKY_SIZE;
         (p, map)
     }
-    /// 从固定物理标定还原参数，关闭高空压缩，完整保存所有高度层的四维源项。
+    /// 从固定物理标定还原参数，以D65替换太空太阳源谱；关闭高空压缩，完整保存四维源项。
+    /// D65保留原太阳的CIE Y积分，介质、四节点和完整八轮散射保持原标定。
     pub fn earth() -> Self {
-        let bytes: &[u8; 400] = include_bytes!(concat!(env!("OUT_DIR"), "/params.le"));
+        let bytes: &[u8; 400] = include_bytes!(concat!(env!("OUT_DIR"), "/d65_params.le"));
         let words: [u32; 100] =
             std::array::from_fn(|i| u32::from_le_bytes(bytes.as_chunks::<4>().0[i]));
         let mut p: Self = bytemuck::cast(words);

@@ -1384,17 +1384,24 @@ impl RayDispatch {
         })
     }
 
-    /// 安装会话独占的 RGB 光谱系数与观察者表；绑定 21/22/23 为 RGBA32F D3、f32 表、线性 sampler。
+    /// 安装会话独占的光谱资源；绑定21/22/23/24为RGBA32F D3、常量表、线性sampler、RGBA32F D2。
+    /// lookup按行保存只读采样表，x连续；调用方以texel中心隔离各行，避免跨表插值。
     /// 资源更新在在途帧完成后发布；替换失败保留旧资源，不影响绑定 18..20 的能量表。
     pub fn set_spectrum_tables(
         &mut self,
         observer: &[f32],
         size: [u32; 3],
         rgba32: &[u8],
+        lookup: ([u32; 2], &[u8]),
     ) -> Result<()> {
         self.prepare(|this| {
-            let tables =
-                crate::spectrum_tables::SpectrumTables::new(&mut this.gpu, observer, size, rgba32)?;
+            let tables = crate::spectrum_tables::SpectrumTables::new(
+                &mut this.gpu,
+                observer,
+                size,
+                rgba32,
+                lookup,
+            )?;
             if let Some(old) = this.spectrum_tables.replace(tables) {
                 this.gpu.retire(old);
             }

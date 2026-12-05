@@ -13,6 +13,7 @@ fn main() -> shader_build::Result<()> {
     for module in [
         "atmosphere_parameters",
         "atmosphere_sampling",
+        "atmosphere_spectrum",
         "atmosphere_epipolar",
         "atmosphere_shadow_math",
         "atmosphere_terrain_frame",
@@ -161,5 +162,56 @@ fn pack_params(out: &std::path::Path) -> shader_build::Result<()> {
         return Err("data/params.txt: unexpected row".into());
     }
     fs::write(out.join("params.le"), bytes)?;
+    pack_d65_params(out)?;
+    Ok(())
+}
+
+// 原始标定另存不改；生产解使用D65节点，并保留原太阳的CIE Y积分和旧RGB接口的标定。
+fn pack_d65_params(out: &std::path::Path) -> shader_build::Result<()> {
+    let mut bytes = fs::read(out.join("params.le"))?;
+    let read = |i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+    let source: [f32; 4] = std::array::from_fn(|i| read(28 + i));
+    let columns: [f32; 16] = std::array::from_fn(|i| read(32 + i));
+    let nodes = [450_f64, 510., 580., 650.];
+    let mut source_y = 0.;
+    let mut d65_y = 0.;
+    for nm in 360..=830 {
+        let wavelength = f64::from(nm);
+        let k = if nm < 510 {
+            0
+        } else if nm < 580 {
+            1
+        } else {
+            2
+        };
+        let t = (wavelength / nodes[k]).ln() / (nodes[k + 1] / nodes[k]).ln();
+        let power =
+            (f64::from(source[k]).ln() * (1. - t) + f64::from(source[k + 1]).ln() * t).exp();
+        let weight = color::spectrum::cie_sample(wavelength)[1]
+            * if nm == 360 || nm == 830 { 0.5 } else { 1. };
+        source_y += power * weight;
+        d65_y += f64::from(color::rgb_spectrum::d65_normalized(nm as f32)) * weight;
+    }
+    let d65_scale = source_y / d65_y;
+    let solar = nodes
+        .map(|nm| (f64::from(color::rgb_spectrum::d65_normalized(nm as f32)) * d65_scale) as f32);
+    for k in 0..4 {
+        bytes[4 * (28 + k)..4 * (29 + k)].copy_from_slice(&solar[k].to_le_bytes());
+        // 旧四节点RGB接口沿用拟合结果；逐波长输运线性，源谱比例并入对应转换列。
+        // 原生光谱消费者不读取这些列，须用传输系数乘完整D65重建。
+        for c in 0..4 {
+            let v = columns[4 * k + c] * source[k] / solar[k];
+            let i = 32 + 4 * k + c;
+            bytes[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    fs::write(out.join("d65_params.le"), bytes)?;
+    fs::write(
+        out.join("solar_d65.rs"),
+        format!(
+            "/// D65太空太阳的谱尺度：完整归一化D65乘此值，保留原太阳的CIE Y积分（非683 lm/W照度）。\npub const SOLAR_D65_SCALE: f32 = {:.9e}_f32;\n",
+            d65_scale as f32
+        ),
+    )?;
     Ok(())
 }

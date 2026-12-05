@@ -17,7 +17,7 @@ laser_compute = { path = "../laser_compute", optional = true }
 half = "2"
 shader_build = { path = "../shader_build" }
 shader_math = { path = "../shader_math" }
-color = { path = "../color" }
+color = { path = "../color", features = ["spectrum"] }
 
 [dev-dependencies]
 pollster.workspace = true

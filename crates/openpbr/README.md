@@ -15,6 +15,24 @@ RGB MERS 实时入口 `compact_opaque` 只接收底色和标量参数，薄层�
 
 ## 光谱
 
+### HWSS 共路径入口
+
+`mers_hwss` 使用 `spectrum_packet` 的编译期波长包，默认由 `spectrum_config.slangh`
+选择 **PBRT SampleVisible、6 通道**（`SPECTRAL_STRATEGY=1`、`SPECTRAL_CHANNELS=6`）。
+离屏实验可用 `-D` 显式覆盖；下文三波长 Rust 材料 ABI 是独立入口，不控制该默认值。
+状态为 `2*N+9` 个 FP32 标量，默认 84 B；所有 lane 共享几何、能量查询及 lane0 提案方向，
+各 lane 返回自身的响应和方向边缘 PDF。调用方维护整条路径的混合密度，并在传感器补偿波长 PDF。
+
+波长分布及 PBRT 实现出处见 [color 数据说明](../color/data/README.md#可见光采样出处)。
+共享路径的相关理论为 Alexander Wilkie、Shaba Nawaz、Marc Droske、Andrea Weidlich、Johannes Hanika，
+**Hero Wavelength Spectral Sampling**，*Computer Graphics Forum* 33(4)，2014，
+[DOI: 10.1111/cgf.12419](https://doi.org/10.1111/cgf.12419)，[原文 PDF](https://jo.dreggn.org/home/2014_herowavelength.pdf)。
+该论文说明 hero 决定方向、伴随波长沿同一路径估计及组合采样密度的依据。
+本项目采用 PBRT 的 **CDF 空间**等距循环移位，而原 HWSS 的基本构造在波长空间等距移位；
+不能直接把两者的采样密度互换，也不声称完整移植 PBRT 或论文中的积分器。
+
+### 三波长材料转换接口
+
 开启 `spectrum` feature 后，`openpbr::spectral` 将线性 Rec.2020 / D65 的材料重建为三个波长的反射率。
 基色和独立薄层 SSS 颜色分别重建，roughness、metalness、权重、厚度与非色散 IOR 保持不变。
 介质的 RGB extinction 采用无界系数重建，不乘照明体；发光谱由 `color::rgb_spectrum::emission` 提供。

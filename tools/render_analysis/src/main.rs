@@ -1,6 +1,6 @@
 //! 比较线性 HDR 渲染输出并运行 Cornell Box 等时间或等采样数基准。
 
-use render_analysis::{Image, Result, analysis, covariance, noise};
+use render_analysis::{Image, Result, analysis, covariance, noise, oklab};
 mod bench;
 
 use clap::{Parser, Subcommand};
@@ -19,6 +19,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// 同一spp独立种子图像的逐像素RGB/Oklab样本方差。
+    OklabNoise {
+        reference: PathBuf,
+        #[arg(num_args=2..)]
+        candidates: Vec<PathBuf>,
+        #[arg(long, default_value_t = 1.0)]
+        exposure: f64,
+        #[arg(long, default_value_t = 0.001)]
+        dark_min: f64,
+        #[arg(long, default_value_t = 0.1)]
+        dark_max: f64,
+    },
+    /// 比较原始浮点图像的 Oklab 明度/色度误差；曝光固定，不裁剪负 RGB。
+    Oklab {
+        reference: PathBuf,
+        candidate: PathBuf,
+        #[arg(long, default_value_t = 1.0)]
+        exposure: f64,
+        #[arg(long, default_value_t = 0.001)]
+        dark_min: f64,
+        #[arg(long, default_value_t = 0.1)]
+        dark_max: f64,
+    },
     /// 分析候选图减参考图的线性 RGB 误差与 BT.709 亮度误差
     Analyze {
         reference: PathBuf,
@@ -50,6 +73,65 @@ enum Action {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Action::OklabNoise {
+            reference,
+            candidates,
+            exposure,
+            dark_min,
+            dark_max,
+        } => {
+            let images = candidates
+                .iter()
+                .map(|p| Image::read(p))
+                .collect::<Result<Vec<_>>>()?;
+            let r = oklab::noise(
+                &Image::read(&reference)?,
+                &images,
+                exposure,
+                [dark_min, dark_max],
+            )?;
+            println!("frames,rgb_sigma,ok_l_sigma,ok_ab_sigma,dark_ok_ab_sigma");
+            println!(
+                "{},{},{},{},{}",
+                r.frames,
+                r.rgb_sigma,
+                r.lightness_sigma,
+                r.chroma_sigma,
+                field(r.dark_chroma_sigma)
+            );
+            Ok(())
+        }
+        Action::Oklab {
+            reference,
+            candidate,
+            exposure,
+            dark_min,
+            dark_max,
+        } => {
+            let r = oklab::compare(
+                &Image::read(&reference)?,
+                &Image::read(&candidate)?,
+                exposure,
+                [dark_min, dark_max],
+            )?;
+            println!(
+                "rgb_rmse,ok_l_rmse,ok_ab_rmse,ok_a_bias,ok_b_bias,ok_ab_p95,ok_ab_p99,dark_pixels,dark_rgb_rmse,dark_ok_ab_rmse"
+            );
+            println!(
+                "{},{},{},{},{},{},{},{},{},{}",
+                r.rgb_rmse,
+                r.lightness_rmse,
+                r.chroma_rmse,
+                r.chroma_bias[0],
+                r.chroma_bias[1],
+                r.chroma_p95,
+                r.chroma_p99,
+                r.dark_pixels,
+                field(r.dark_rgb_rmse),
+                field(r.dark_chroma_rmse)
+            );
+            Ok(())
+        }
         Action::Covariance { first, second } => {
             let rows = covariance::analyze(covariance::paired_frames(&first, &second)?)?;
             println!(

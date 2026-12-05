@@ -2,6 +2,7 @@
 pub mod analysis;
 pub mod covariance;
 pub mod noise;
+pub mod oklab;
 pub use laser_capture::{Image, Result};
 
 /// 验证来自应用程序的图像尺寸、存储长度和有限像素值。

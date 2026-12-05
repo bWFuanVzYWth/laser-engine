@@ -50,6 +50,11 @@ public func evaluate_reflectance(coefficients : float3, nm : float3) -> float3 {
     let x : float3 = fma(fma(coefficients.x, nm, coefficients.y), nm, coefficients.z);
     return fma(0.5 * x, rsqrt(fma(x, x, 1.0)), 0.5);
 }
+/// 在单个波长评估共享系数；返回有界反射率。
+public func evaluate_reflectance(coefficients : float3, nm : float) -> float {
+    let x = fma(fma(coefficients.x, nm, coefficients.y), nm, coefficients.z);
+    return saturate(fma(0.5 * x, rsqrt(fma(x, x, 1.0)), 0.5));
+}
 /// 同一路径四个波长共享一次系数查询；返回有界反射率。
 public func evaluate_reflectance(coefficients : float3, nm : float4) -> float4 {
     let x = fma(fma(coefficients.x, nm, coefficients.y), nm, coefficients.z);

@@ -50,6 +50,17 @@ foreach ($name in 'cornell_box_restir', 'cornell_box') {
 
 ## 两张图像的空间误差
 
+### Oklab 彩色噪声
+
+```powershell
+target/release/render_analysis oklab reference.exr candidate.exr --exposure 2.0
+target/release/render_analysis oklab-noise reference.exr seed101.exr seed313.exr seed577.exr seed853.exr --exposure 2.0
+```
+
+输入须为线性 BT.709/D65；PNG 会先解码 sRGB。同一组图像共用固定正曝光，不执行色调映射或负值裁剪，Oklab 使用有符号立方根。`ok_ab_rmse = sqrt(mean(Δa²+Δb²))` 同时包含噪声与偏差，另给出 L RMSE、a/b 均值偏差及逐像素色度误差 P95/P99。RGB RMSE 保持原始未曝光的线性单位。Oklab 输出不乘 100，比较报告可统一乘 100 展示。
+
+`oklab-noise` 接收至少两张同场景、同 spp、不同独立种子的图像，逐像素计算 K−1 样本方差，再输出 `sqrt(mean(Var(a)+Var(b)))`；共同的纹理与固定色偏不计为随机彩噪。参考图只用于验证尺寸和选取暗部。`--dark-min`、`--dark-max` 默认 0.001、0.1，暗部由参考图曝光后的 BT.709 亮度半开区间确定；没有暗部像素时相应 CSV 字段留空。参考残余噪声、曝光和白点必须随实验记录。
+
 输入为尺寸相同、采用相同曝光的线性 RGB 图像。示例通过 `--output frame.exr` 导出 OpenEXR，保留三个通道的 32 位浮点线性值，包括负值和高亮。所有差值均为候选图减参考图。全图给出 RGB RMSE 和有符号 RGB 均值。亮度使用线性 BT.709 权重。
 
 对亮度差减去整图均值后做全帧二维 FFT。频率单位为周期/像素，按径向倍频程统计，包含上界。每个频段的功率为其中所有系数模平方之和除以像素数的平方。各频段功率之和等于亮度差的空间方差，加上单列的 DC 功率即为亮度 MSE。`y_low_power` 汇总波长至少 32 像素的非零频率。比较宽条纹或大块亮暗斑时可同时观察该值和各频段分布。同一张误差图的频谱包含稳定偏差和随机噪声，也包含有限 spp 参考图的误差。径向汇总会丢失纹理方向。

@@ -55,6 +55,40 @@ fn check(bytes: &[u8], second: bool, offset: f32) {
     }
 }
 
+fn check_lookup(bytes: &[u8], second: bool) {
+    for (i, pixel) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        let p = if i < 60 {
+            [(i % 3) as f32, (i / 3) as f32]
+        } else {
+            let uv = [i % 17, (i * 7) % 17].map(|v| v as f32 * (1.3 / 16.) - 0.15);
+            [
+                (uv[0] * 3. - 0.5).clamp(0., 2.),
+                (uv[1] * 20. - 0.5).clamp(0., 19.),
+            ]
+        };
+        let lo = p.map(|v| v as usize);
+        let f = [p[0] - lo[0] as f32, p[1] - lo[1] as f32];
+        let mut expected = [0.; 4];
+        for corner in 0..4 {
+            let x = (lo[0] + (corner & 1)).min(2);
+            let y = (lo[1] + (corner >> 1)).min(19);
+            let weight = (if corner & 1 == 0 { 1. - f[0] } else { f[0] })
+                * (if corner & 2 == 0 { 1. - f[1] } else { f[1] });
+            for (c, v) in texel(x + 3 * y, second).into_iter().enumerate() {
+                expected[c] += weight * (v + 0.000013);
+            }
+        }
+        for c in 0..4 {
+            let value = f32::from_le_bytes(pixel[4 * c..4 * c + 4].try_into().unwrap());
+            assert!(
+                (value - expected[c]).abs() < 0.004,
+                "lookup pixel={i} channel={c}: {value} != {}",
+                expected[c]
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires Vulkan RT, validation layers and slangc"]
 fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
@@ -113,7 +147,14 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
             .flat_map(|v| (v + 0.000013_f32).to_le_bytes())
             .collect::<Vec<_>>()
     };
-    gpu.set_spectrum_tables(&scalars, [3, 4, 5], &spectral(false))?;
+    gpu.set_spectrum_tables(
+        &scalars,
+        [3, 4, 5],
+        &spectral(false),
+        ([3, 20], &spectral(false)),
+    )?;
+    gpu.submit(&4u32.to_le_bytes())?;
+    check_lookup(&gpu.read_hdr()?, false);
     gpu.submit(&0u32.to_le_bytes())?;
     for (i, p) in gpu.read_hdr()?.as_chunks::<16>().0.iter().enumerate() {
         assert_eq!(
@@ -137,16 +178,29 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
         );
     }
     gpu.submit(&3u32.to_le_bytes())?;
-    gpu.set_spectrum_tables(&scalars, [3, 4, 5], &spectral(true))?;
+    gpu.set_spectrum_tables(
+        &scalars,
+        [3, 4, 5],
+        &spectral(true),
+        ([3, 20], &spectral(true)),
+    )?;
     check(&gpu.read_hdr()?, false, 0.000013);
     gpu.submit(&3u32.to_le_bytes())?;
     check(&gpu.read_hdr()?, true, 0.000013);
     assert!(
-        gpu.set_spectrum_tables(&scalars, [3, 4, 5], &[0; 16])
+        gpu.set_spectrum_tables(&scalars, [3, 4, 5], &[0; 16], ([3, 20], &spectral(true)))
             .is_err()
     );
     gpu.submit(&3u32.to_le_bytes())?;
     check(&gpu.read_hdr()?, true, 0.000013);
+    gpu.submit(&4u32.to_le_bytes())?;
+    check_lookup(&gpu.read_hdr()?, true);
+    assert!(
+        gpu.set_spectrum_tables(&scalars, [3, 4, 5], &spectral(true), ([3, 20], &[0; 16]))
+            .is_err()
+    );
+    gpu.submit(&4u32.to_le_bytes())?;
+    check_lookup(&gpu.read_hdr()?, true);
     gpu.close()?;
     Ok(())
 }

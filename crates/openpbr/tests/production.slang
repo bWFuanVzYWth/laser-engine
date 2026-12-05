@@ -10,6 +10,8 @@ import compact_lobes;
 import contract_sample;
 import compact_opaque;
 import mers_hwss;
+import spectrum_packet;
+#include "spectrum_config.slangh"
 import contract_flags;
 import math_fresnel;
 
@@ -29,8 +31,12 @@ public struct CountedEnergy : openpbr::IEnergyLut {
     let energy = energy_lut();
     if (c.u.w == 14. || c.u.w == 15. || c.u.w == 16.) {
         store_status(id.x);
-        let color = float4(c.material.base_roughness.xyz, 0.17);
-        let sss = float4(c.material.subsurface_albedo(), 0.73);
+        SpectralPacket color = SpectralPacket(0.), sss = SpectralPacket(0.);
+#define INPUT(k)                                                                                   \
+    packet_set(color, k, k < 3 ? c.material.base_roughness[k % 3] : 0.17 + 0.21 * float(k - 3));   \
+    packet_set(sss, k, k < 3 ? c.material.subsurface_albedo()[k % 3] : 0.73 - 0.19 * float(k - 3));
+        PACKET_EACH(INPUT)
+#undef INPUT
         CountedEnergy counted = {energy, id.x};
         let state = openpbr::hwss::prepare(counted, color, sss, c.material.base_roughness.w,
                                            c.material.surface.x, c.material.surface.y,
@@ -39,11 +45,21 @@ public struct CountedEnergy : openpbr::IEnergyLut {
         let wo = c.u.w == 14. ? c.u.xyz : sampled.direction;
         let actual = c.u.w == 14. ? openpbr::hwss::evaluate(c.view.xyz, wo, state) : sampled.value;
         float4 response = 0., density = 0.;
-        openpbr::kernel::Proposal hero = {};
+        let hero_state = openpbr::kernel::metallic_state(
+            energy, float3(packet_lane(color, 0)), float3(packet_lane(sss, 0)),
+            c.material.base_roughness.w, c.material.surface.x, c.material.surface.z,
+            c.material.surface.y, c.view.xyz);
+        let hero = openpbr::reference::sample(c.view.xyz, c.u.xyz, hero_state);
+        float4 actual_response, actual_pdf;
+        // 两组读回覆盖六个 lane；view.w 仅选择输出，始终由 lane0 决定共享方向。
         for (uint k = 0; k < 4; ++k) {
+            let lane = min(uint(c.view.w) + k, uint(SPECTRAL_CHANNELS - 1));
+            actual_response[k] = packet_lane(actual.response, lane);
+            actual_pdf[k] = packet_lane(actual.pdf, lane);
             let mono = openpbr::kernel::metallic_state(
-                energy, float3(color[k]), float3(sss[k]), c.material.base_roughness.w,
-                c.material.surface.x, c.material.surface.z, c.material.surface.y, c.view.xyz);
+                energy, float3(packet_lane(color, lane)), float3(packet_lane(sss, lane)),
+                c.material.base_roughness.w, c.material.surface.x, c.material.surface.z,
+                c.material.surface.y, c.view.xyz);
             let e = openpbr::reference::evaluate(c.view.xyz, wo, mono);
             response[k] = e.response.value.x;
             density[k] = e.pdf;
@@ -64,16 +80,19 @@ public struct CountedEnergy : openpbr::IEnergyLut {
                                        mono.metal_proposal.first_sample_weight *
                                            mono.layer.specular_sample_weight;
             }
-            if (k == 0)
-                hero = openpbr::reference::sample(c.view.xyz, c.u.xyz, mono);
         }
-        store(id.x, 0, c.u.w == 15. ? float4(sampled.direction, actual.pdf.x) : actual.response);
+        store(id.x, 0,
+              c.u.w == 15. ? float4(sampled.direction, packet_lane(actual.pdf, 0))
+                           : actual_response);
         store(id.x, 1, c.u.w == 15. ? float4(hero.wo, hero.pdf) : response);
         store(
             id.x, 2,
             asfloat(uint4(actual.flags, c.u.w == 14. ? actual.flags : hero.response.flags, id.x + 1,
                           (uint(sizeof(openpbr::hwss::State)) << 16) | uint(lookup_count(id.x)))));
-        store(id.x, 3, c.u.w == 15. ? float4(actual.response.xxx, actual.pdf.x) : actual.pdf);
+        store(id.x, 3,
+              c.u.w == 15.
+                  ? float4(float3(packet_lane(actual.response, 0)), packet_lane(actual.pdf, 0))
+                  : actual_pdf);
         store(id.x, 4, c.u.w == 15. ? float4(hero.response.value.xxx, hero.pdf) : density);
         return;
     }

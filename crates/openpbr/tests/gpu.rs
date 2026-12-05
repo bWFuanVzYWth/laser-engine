@@ -3,8 +3,8 @@ use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
 
 #[test]
-#[ignore = "requires Vulkan: four-lane HWSS versus independent monochromatic closures"]
-fn hwss_four_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result {
+#[ignore = "requires Vulkan: six-lane HWSS versus independent monochromatic closures"]
+fn hwss_six_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result {
     let mut cases = Vec::new();
     for base in [[0.; 3], [0.3, 0.6, 0.8]] {
         for roughness in [0., 0.003, 0.01, 0.4, 1.] {
@@ -31,12 +31,17 @@ fn hwss_four_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result
             }
         }
     }
+    let first_group = cases.clone();
+    cases.extend(first_group.into_iter().map(|mut case| {
+        case.view[3] = 3.;
+        case
+    }));
     for (i, (case, row)) in cases
         .iter()
         .zip(Kernel::new(&cases, false)?.run()?)
         .enumerate()
     {
-        assert_eq!(row[2][3].to_bits() >> 16, 68, "HWSS state ABI");
+        assert_eq!(row[2][3].to_bits() >> 16, 84, "HWSS state ABI");
         let words = case.material.to_words();
         let expected = u32::from(f32::from_bits(words[5]) < 1. && f32::from_bits(words[4]) != 1.);
         assert_eq!(
