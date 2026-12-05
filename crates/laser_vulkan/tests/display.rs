@@ -35,9 +35,9 @@ fn display_curves_match_reference_patches() -> Result {
         [170; 3],
         [218; 3],
         [255; 3],
-        [250, 108, 57],
-        [0, 117, 204],
-        [4, 220, 4],
+        [250, 125, 66],
+        [5, 121, 204],
+        [14, 220, 14],
     ];
     for transform in [Clamp, Reinhard, PrimeDrt] {
         let mut gpu = fixture::renderer([9, 3], transform, false, true)?;
@@ -60,6 +60,49 @@ fn display_curves_match_reference_patches() -> Result {
         }
         gpu.close()?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an idle Vulkan RT GPU"]
+fn prime_compensation_updates_on_the_existing_meter() -> Result {
+    let mut gpu = fixture::renderer([8, 1], DisplayTransform::PrimeDrt, true, true)?;
+    gpu.set_exposure(PrimeDrtSettings::DEFAULT, 0.0)?;
+    // 独立 Python f64 曲线和标准 colorsys HSV 计算的后三个色卡参考值。
+    // 在同一会话中往返调整，覆盖负补偿、灰度端点及色相独立生效。
+    for (hue, saturation, colors) in [
+        (0.0, 0.0, [[250, 145, 66], [5, 124, 204], [14, 220, 14]]),
+        (1.0, 0.5, [[250, 52, 0], [0, 116, 204], [0, 220, 0]]),
+        (
+            0.75,
+            -0.5,
+            [[250, 183, 158], [105, 162, 204], [117, 220, 117]],
+        ),
+        (
+            0.75,
+            -1.0,
+            [[250, 250, 250], [204, 204, 204], [220, 220, 220]],
+        ),
+        (0.75, 0.0, [[250, 115, 66], [5, 120, 204], [14, 220, 14]]),
+    ] {
+        gpu.set_display_settings(PrimeDrtSettings::new(1.0, hue, saturation, 0.4)?)?;
+        gpu.submit(bytemuck::cast_slice(&fixture::frame(0, 0.)))?;
+        let image = gpu.read_display()?;
+        for (i, pixel) in image.chunks_exact(4).enumerate() {
+            let expected = if i < 5 {
+                [[0; 3], [118; 3], [170; 3], [218; 3], [255; 3]][i]
+            } else {
+                colors[i - 5]
+            };
+            for c in 0..3 {
+                assert!(
+                    pixel[c].abs_diff(expected[c]) <= 1,
+                    "hue={hue} saturation={saturation} patch={i}: {pixel:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+    gpu.close()?;
     Ok(())
 }
 

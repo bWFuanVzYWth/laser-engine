@@ -19,7 +19,7 @@ public struct PrimeDrtParameters {
     public var encoded_output_peak : float;
     /// 编码域内向原色相恢复的比例，范围 0..1。
     public var hue_compensation : float;
-    /// 编码域内附加饱和倍率的增量，范围 0..0.5。
+    /// 编码域内附加饱和倍率的增量，范围 -1..0.5，-1 为灰度。
     public var saturation_compensation : float;
     /// 与恒等映射相切的场景线性压缩起点，范围 0..0.99。
     public var compression_start : float;

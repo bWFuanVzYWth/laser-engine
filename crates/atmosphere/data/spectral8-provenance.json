@@ -1,0 +1,350 @@
+{
+  "original_commit": "9e9430d52c50aa3df97fdf0fb6515abc67f44bef",
+  "wavelengths_nm": [
+    430,
+    450,
+    490,
+    550,
+    570,
+    610,
+    650,
+    670
+  ],
+  "model": "18e1e068af347c04",
+  "source_band_checksums": [
+    "046485e8caa877d1",
+    "95ee835c65f9a4c5",
+    "7cbcf44ed8367514",
+    "1e2c7834b459b1bb",
+    "21210c7181c22285",
+    "3de46207233516d4",
+    "3f134639680df5a0",
+    "12895b505787330c",
+    "d95cbe7baa5def82",
+    "611f0e3181dbfc88",
+    "6608814a3882f8ef",
+    "f278242db419cdc6",
+    "03d6347bbb5c660a",
+    "c453f52b33a03507",
+    "ce8f73d16c2c4dd7",
+    "5c4ec5f263b525b9",
+    "c520643945f85b78",
+    "098962982ec1c580",
+    "7d532ad1c6ea6ae2",
+    "2f8b575784bc1454",
+    "222edeb18a5aaa12",
+    "62e9c1237bf8ca10",
+    "51094d6b8aaa9d45",
+    "6f26d67b52e2958c",
+    "073c739ed69facfc",
+    "74a173862816e440",
+    "9ecf8efed3213d2a",
+    "19709581413c3004",
+    "50794cacf0f75c01",
+    "ae2822ffdf8a4c2b",
+    "9e65cd4c70115d97",
+    "eae5380bd13d8a4d",
+    "dc3143d64e02cd57",
+    "be5934bdc73eb065",
+    "700b3fa0b6675463",
+    "48cf2c58dfa7ca3d",
+    "f7bd84e1c38a3787",
+    "cef32930ad4f40fe",
+    "427cc69885c9cad3",
+    "cc1572b5e409b27a",
+    "33f4982ab3486f3c"
+  ],
+  "original_lib_sha256": "b19a43091e306415d6b8b15df2a2519a704538fd02b62dfca499e8aa20e602ce",
+  "node_source": "C:\\repositories\\laser-engine\\crates\\atmosphere\\data\\spectral8-fit.json",
+  "node_source_sha256": "e13b12eae9173a400f702faae3622f073bf8abf1e2fce9ebc7c282b91a9d890f",
+  "documented_fitted_eight": {
+    "wavelengths_nm": [
+      420,
+      450,
+      480,
+      520,
+      530,
+      580,
+      630,
+      690
+    ],
+    "historical_p95_percent": 0.155,
+    "historical_p99_percent": 0.221,
+    "scope": "Fitted RGB quadrature of single scattering plus ground boundary; not continuous spectral reconstruction."
+  },
+  "experiment": "C:\\WorkSpace\\sky_tracer\\out\\teacher_realtime_refit_v7\\counts\\search.json",
+  "experiment_sha256": "19fa9f45633fc37e13bd789fa0289090b28e3036255136a8630e5084a9d3568c",
+  "old_study_baselines": {},
+  "old_study_scope": "RGB projection of direct single scattering and ground boundary; indirect held fixed. Not a full eight-band transport measurement.",
+  "transport": "Two native float4 groups; each solves all eight scattering iterations at startup. D65 source is installed during engine build; no radiance tables are imported.",
+  "tables": {
+    "medium8-0.txt": "8ecf045da07d66590198f45310b145edfddc2ebdb06c04b7e1bb806a34b53019",
+    "params8-0.txt": "5eb1e48f7b9080d47323813771b67a5a9a3604dcfde5f672e2e7d7f6b86f2e95",
+    "medium8-1.txt": "eea13eadf211c946ee2ab7c2cf1657cd5c2919a23de3e561b3c4c6570d62ec76",
+    "params8-1.txt": "9b94f5816b6db444623c36b882cf18186e79324b216afb987485600b76d49f50"
+  },
+  "fitting": {
+    "report": "C:\\repositories\\laser-engine\\crates\\atmosphere\\data\\spectral8-fit.json",
+    "sha256": "e13b12eae9173a400f702faae3622f073bf8abf1e2fce9ebc7c282b91a9d890f",
+    "objective": "Equal region mean of relative squared linear-BT709 error + 0.25 * relative squared CIE-response-weighted spectral error, under D65 and current log-log transfer reconstruction. Sample brightness invariant; RGB cancellation regularized by full spectral response.",
+    "selected": {
+      "indices": [
+        5,
+        7,
+        11,
+        17,
+        19,
+        23,
+        27,
+        29
+      ],
+      "nodes_nm": [
+        430.0,
+        450.0,
+        490.0,
+        550.0,
+        570.0,
+        610.0,
+        650.0,
+        670.0
+      ],
+      "selection": {
+        "samples": 1652,
+        "objective": 6.423018008577152e-05,
+        "relative_rgb_mse": 1.713479787123797e-05,
+        "relative_spectral_mse": 0.0001883815288581342,
+        "rgb_percent": {
+          "p50": 0.24870836277659852,
+          "p95": 0.7514523317433397,
+          "p99": 1.3634159489043067,
+          "max": 2.0178279599024225
+        },
+        "spectral_percent": {
+          "p50": 0.7415929883899022,
+          "p95": 2.5755304250540423,
+          "p99": 4.012237460939926,
+          "max": 6.240128421383086
+        },
+        "regions": {
+          "aureole": {
+            "rgb_percent": {
+              "p50": 0.17141346040559086,
+              "p95": 0.5736350425644833,
+              "p99": 0.6951012265838977,
+              "max": 0.7311236962340312
+            },
+            "spectral_percent": {
+              "p50": 0.22879022331873905,
+              "p95": 0.8401858704238333,
+              "p99": 1.0008032613082738,
+              "max": 1.0342579015224074
+            }
+          },
+          "daylight": {
+            "rgb_percent": {
+              "p50": 0.12123311455641003,
+              "p95": 0.4008783984388692,
+              "p99": 0.4792108290039411,
+              "max": 0.5909366386784923
+            },
+            "spectral_percent": {
+              "p50": 0.2139016336824659,
+              "p95": 0.6458109392805285,
+              "p99": 0.750489046947598,
+              "max": 0.9111667989756399
+            }
+          },
+          "ground_day": {
+            "rgb_percent": {
+              "p50": 0.07622448592919223,
+              "p95": 0.13960316591233987,
+              "p99": 0.24550213351304903,
+              "max": 0.5157729754579292
+            },
+            "spectral_percent": {
+              "p50": 0.17138196796910382,
+              "p95": 0.3823340504654653,
+              "p99": 0.48330152229650436,
+              "max": 0.7269803465822188
+            }
+          },
+          "high_shadow": {
+            "rgb_percent": {
+              "p50": 0.5110523085336618,
+              "p95": 1.0176760150140307,
+              "p99": 1.4843162851939844,
+              "max": 1.798226667749662
+            },
+            "spectral_percent": {
+              "p50": 1.7981677650388432,
+              "p95": 4.150571147213287,
+              "p99": 5.857267005646202,
+              "max": 6.137707102502383
+            }
+          },
+          "sunset": {
+            "rgb_percent": {
+              "p50": 0.35363136938040846,
+              "p95": 0.8203531408689064,
+              "p99": 1.1425044204971,
+              "max": 1.15190043727596
+            },
+            "spectral_percent": {
+              "p50": 1.2985422898923948,
+              "p95": 1.9707836130393293,
+              "p99": 2.251579941275583,
+              "max": 2.6915837861129344
+            }
+          },
+          "twilight": {
+            "rgb_percent": {
+              "p50": 0.5220538481922702,
+              "p95": 1.2708693187200486,
+              "p99": 1.5492926358552426,
+              "max": 2.0178279599024225
+            },
+            "spectral_percent": {
+              "p50": 1.9781638097412475,
+              "p95": 3.0466965755246735,
+              "p99": 4.01013735643694,
+              "max": 6.240128421383086
+            }
+          },
+          "upper_space": {
+            "rgb_percent": {
+              "p50": 0.24165039549371753,
+              "p95": 0.592589508499689,
+              "p99": 0.7014469140947095,
+              "max": 0.7584105447028845
+            },
+            "spectral_percent": {
+              "p50": 0.8313337246150497,
+              "p95": 1.7968009748190825,
+              "p99": 1.9671697354870572,
+              "max": 5.685206278152844
+            }
+          }
+        }
+      },
+      "blind": {
+        "samples": 3322,
+        "objective": 6.901082272499825e-05,
+        "relative_rgb_mse": 1.882232444616891e-05,
+        "relative_spectral_mse": 0.00020075399311531743,
+        "rgb_percent": {
+          "p50": 0.24816213490881814,
+          "p95": 0.7944685627026676,
+          "p99": 1.4023859856638745,
+          "max": 2.605333689141077
+        },
+        "spectral_percent": {
+          "p50": 0.7518846668202658,
+          "p95": 2.7446596614928844,
+          "p99": 4.5136668026931615,
+          "max": 6.307589279145759
+        },
+        "regions": {
+          "aureole": {
+            "rgb_percent": {
+              "p50": 0.16476374718701478,
+              "p95": 0.49749042575245833,
+              "p99": 0.6496783232710905,
+              "max": 0.7701601985915105
+            },
+            "spectral_percent": {
+              "p50": 0.21987577468679245,
+              "p95": 0.7027623007659454,
+              "p99": 0.9326969955719647,
+              "max": 1.1088807502269677
+            }
+          },
+          "daylight": {
+            "rgb_percent": {
+              "p50": 0.10588510424784958,
+              "p95": 0.38793262890702224,
+              "p99": 0.5374953391919693,
+              "max": 0.7694291639580462
+            },
+            "spectral_percent": {
+              "p50": 0.20224378844196286,
+              "p95": 0.6819154772376536,
+              "p99": 0.8506385773170018,
+              "max": 0.9900334485823163
+            }
+          },
+          "ground_day": {
+            "rgb_percent": {
+              "p50": 0.07113825445481747,
+              "p95": 0.13680918812569243,
+              "p99": 0.19840743644971234,
+              "max": 0.402661201307661
+            },
+            "spectral_percent": {
+              "p50": 0.1581053555139349,
+              "p95": 0.36080862820690107,
+              "p99": 0.48007200351508034,
+              "max": 0.5888963324507246
+            }
+          },
+          "high_shadow": {
+            "rgb_percent": {
+              "p50": 0.5284573374880001,
+              "p95": 1.1392123282304414,
+              "p99": 2.0405348277952005,
+              "max": 2.605333689141077
+            },
+            "spectral_percent": {
+              "p50": 1.7819676374627105,
+              "p95": 4.751597608701264,
+              "p99": 5.837742158989253,
+              "max": 6.307589279145759
+            }
+          },
+          "sunset": {
+            "rgb_percent": {
+              "p50": 0.37688775258604923,
+              "p95": 0.8642748448137261,
+              "p99": 1.1654524665384418,
+              "max": 1.4358544563616256
+            },
+            "spectral_percent": {
+              "p50": 1.2972642828110599,
+              "p95": 1.9094678076958453,
+              "p99": 2.0807274234614317,
+              "max": 2.6248821363662236
+            }
+          },
+          "twilight": {
+            "rgb_percent": {
+              "p50": 0.5263853634816404,
+              "p95": 1.0978507001984061,
+              "p99": 1.613253714665076,
+              "max": 1.9851707455428267
+            },
+            "spectral_percent": {
+              "p50": 2.084160065800434,
+              "p95": 3.5250318797185938,
+              "p99": 4.428773196264784,
+              "max": 5.963994099357005
+            }
+          },
+          "upper_space": {
+            "rgb_percent": {
+              "p50": 0.26786394911712186,
+              "p95": 0.6308962737188444,
+              "p99": 0.9964146952858249,
+              "max": 1.6466217570832706
+            },
+            "spectral_percent": {
+              "p50": 0.8563272981324888,
+              "p95": 1.8151782144139241,
+              "p99": 2.866434045671939,
+              "max": 4.86706322761211
+            }
+          }
+        }
+      }
+    }
+  },
+  "historical_node_source": "C:\\WorkSpace\\sky_tracer\\docs\\numerics.md"
+}

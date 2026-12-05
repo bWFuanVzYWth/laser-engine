@@ -9,7 +9,7 @@ pub enum Error {
     Exposure,
     /// 色相补偿不在有限范围 `0..=1`。
     HueCompensation,
-    /// 饱和补偿不在有限范围 `0..=0.5`。
+    /// 饱和补偿不在有限范围 `-1..=0.5`。
     SaturationCompensation,
     /// 压缩起点不在有限范围 `0..=0.99`。
     CompressionStart,
@@ -22,7 +22,7 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::Exposure => "exposure must be finite and positive",
             Self::HueCompensation => "hue compensation must be in 0..=1",
-            Self::SaturationCompensation => "saturation compensation must be in 0..=0.5",
+            Self::SaturationCompensation => "saturation compensation must be in -1..=0.5",
             Self::CompressionStart => "compression start must be in 0..=0.99",
             Self::Headroom => "headroom must be in 1..=10000",
         })
@@ -41,17 +41,18 @@ pub struct PrimeDrtSettings {
 }
 
 impl PrimeDrtSettings {
-    /// 曝光 1、色相补偿 75%、饱和补偿 5%、压缩起点 0.4。
+    /// 曝光 1、色相补偿 50%、饱和补偿 0%、压缩起点 0.4。
     pub const DEFAULT: Self = Self {
         exposure_multiplier: 1.0,
-        hue_compensation: 0.75,
-        saturation_compensation: 0.05,
+        hue_compensation: 0.5,
+        saturation_compensation: 0.0,
         compression_start: 0.4,
     };
 
     /// 校验并保存曝光倍率、色相补偿、饱和补偿与压缩起点；不裁剪输入。
     ///
-    /// 曝光须有限且为正，其余三项分别限定在 `0..=1`、`0..=0.5`、`0..=0.99`。
+    /// 曝光须有限且为正，其余三项分别限定在 `0..=1`、`-1..=0.5`、`0..=0.99`。
+    /// 饱和补偿为 HSV 饱和倍率的增量，-1 对应灰度，0 保持曲线输出的饱和度。
     /// # Errors
     /// 返回首个无效参数对应的 [`Error`]。
     pub const fn new(
@@ -67,7 +68,7 @@ impl PrimeDrtSettings {
             return Err(Error::HueCompensation);
         }
         if !saturation_compensation.is_finite()
-            || saturation_compensation < 0.0
+            || saturation_compensation < -1.0
             || saturation_compensation > 0.5
         {
             return Err(Error::SaturationCompensation);
@@ -278,6 +279,9 @@ mod tests {
 
     #[test]
     fn construction_reports_the_invalid_control() {
+        assert_eq!(PrimeDrtSettings::DEFAULT.to_array(), [1.0, 0.5, 0.0, 0.4]);
+        assert!(PrimeDrtSettings::new(1.0, 0.75, -1.0, 0.4).is_ok());
+        assert!(PrimeDrtSettings::new(1.0, 0.75, -0.5, 0.4).is_ok());
         for exposure in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert_eq!(
                 PrimeDrtSettings::new(exposure, 0.75, 0.04, 0.5),
@@ -289,7 +293,7 @@ mod tests {
             Err(Error::HueCompensation)
         );
         assert_eq!(
-            PrimeDrtSettings::new(1.0, 0.75, -0.01, 0.5),
+            PrimeDrtSettings::new(1.0, 0.75, -1.01, 0.5),
             Err(Error::SaturationCompensation)
         );
         assert_eq!(

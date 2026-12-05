@@ -171,6 +171,7 @@ impl Bindings {
     }
 }
 pub(crate) struct Sky {
+    model: atmosphere::Parameters,
     bindings: Bindings,
     _fields: Vec<Image>,
     tau_readback: Option<Buffer>,
@@ -197,11 +198,24 @@ fn region(width: u32, height: u32) -> vk::BufferImageCopy {
 }
 impl Sky {
     pub(crate) fn new(gpu: &mut Gpu) -> Result<Self> {
+        Self::with_model(gpu, atmosphere::Parameters::earth(), atmosphere::MEDIUM)
+    }
+    pub(crate) fn new_spectral(gpu: &mut Gpu, group: usize) -> Result<Self> {
+        let model = atmosphere::Parameters::spectral_group(group).ok_or(
+            crate::Error::InvalidInput("invalid atmosphere spectral group"),
+        )?;
+        Self::with_model(gpu, model, atmosphere::SPECTRAL_MEDIA[group])
+    }
+    fn with_model(
+        gpu: &mut Gpu,
+        model: atmosphere::Parameters,
+        medium_data: &[u8],
+    ) -> Result<Self> {
         let bindings = Bindings::new(gpu)?;
         let storage = Usage::TRANSFER_DST | Usage::SHADER_DEVICE_ADDRESS | Usage::STORAGE_BUFFER;
         let params = Buffer::new(gpu, 400, storage | Usage::UNIFORM_BUFFER, false)?;
         let mapping = Buffer::new(gpu, (MAPPING_ROWS * 16) as u64, storage, false)?;
-        let medium = Buffer::upload(gpu, atmosphere::MEDIUM, Usage::STORAGE_BUFFER)?;
+        let medium = Buffer::upload(gpu, medium_data, Usage::STORAGE_BUFFER)?;
         let pixels = Buffer::new(gpu, u64::from(SKY_SIZE).pow(2) * 16, storage, false)?;
         let image = Image::new(
             gpu,
@@ -225,7 +239,7 @@ impl Sky {
                 .image_view(image.view)
                 .image_layout(Layout::GENERAL),
         );
-        let (fields, tau_readback) = crate::sky_solve::initialize(gpu, &medium)?;
+        let (fields, tau_readback) = crate::sky_solve::initialize(gpu, &medium, &model)?;
         for (slot, field) in [2, 3, 4, 5, 7].into_iter().zip(&fields) {
             bindings.image(
                 slot,
@@ -235,6 +249,7 @@ impl Sky {
             );
         }
         Ok(Self {
+            model,
             bindings,
             _fields: fields,
             tau_readback: Some(tau_readback),
@@ -255,7 +270,7 @@ impl Sky {
         Ok(())
     }
     pub(crate) fn sun_spectrum(&self, h: f32, mu: f32, scale: f32) -> [f32; 4] {
-        let p = atmosphere::Parameters::earth();
+        let p = self.model;
         let words = p.words();
         let radius = f32::from_bits(words[11]);
         let horizon = -(h * (2. * radius + h)).sqrt() / (radius + h);
@@ -290,7 +305,7 @@ impl Sky {
     }
     pub(crate) fn sun_radiance(&self, h: f32, mu: f32, scale: f32) -> [f32; 3] {
         let spectrum = self.sun_spectrum(h, mu, scale);
-        let matrix = atmosphere::Parameters::earth().spectral_to_rgb();
+        let matrix = self.model.spectral_to_rgb();
         std::array::from_fn(|c| {
             (0..4)
                 .map(|k| spectrum[k] * matrix[k][c])
@@ -312,7 +327,7 @@ impl Sky {
         elevation: f32,
         spectral: bool,
     ) -> Result<()> {
-        let (mut params, map) = atmosphere::Parameters::sky_view(height, elevation);
+        let (mut params, map) = self.model.at_view(height, elevation);
         params.set_spectral_sky(spectral);
         let all = Stage::ALL_COMMANDS;
         let rw = Access::MEMORY_READ | Access::MEMORY_WRITE;

@@ -146,7 +146,11 @@ fn dispatch(
     }
 }
 
-pub(crate) fn initialize(gpu: &mut Gpu, medium: &Buffer) -> Result<(Vec<Image>, Buffer)> {
+pub(crate) fn initialize(
+    gpu: &mut Gpu,
+    medium: &Buffer,
+    p: &atmosphere::Parameters,
+) -> Result<(Vec<Image>, Buffer)> {
     let format = unsafe {
         gpu.instance
             .get_physical_device_format_properties(gpu.physical, vk::Format::R32G32B32A32_SFLOAT)
@@ -159,7 +163,6 @@ pub(crate) fn initialize(gpu: &mut Gpu, medium: &Buffer) -> Result<(Vec<Image>, 
             "atmosphere requires RGBA32F linear filtering",
         ));
     }
-    let p = atmosphere::Parameters::earth();
     let w = *p.words();
     let tau = field(gpu, w[15], w[14], true)?;
     let banks = [bank(gpu, &w)?, bank(gpu, &w)?];

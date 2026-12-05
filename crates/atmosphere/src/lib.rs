@@ -32,6 +32,12 @@
 pub const SHADER_DIR: &str = env!("OUT_DIR");
 /// 物理表四个通道的中心波长，单位 nm，按 GPU float4 的通道顺序。
 pub const WAVELENGTHS_NM: [u16; 4] = [450, 510, 580, 650];
+include!(concat!(env!("OUT_DIR"), "/spectral8_nodes.rs"));
+/// 八波段物理介质表；仅静态系数，完整辐亮度仍在GPU启动时求解。
+pub const SPECTRAL_MEDIA: [&[u8]; 2] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/medium8-0.le")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/medium8-1.le")),
+];
 include!(concat!(env!("OUT_DIR"), "/solar_d65.rs"));
 
 use bytemuck::{Pod, Zeroable};
@@ -363,7 +369,11 @@ pub const MEDIUM: &[u8; 12_474 * 16] = include_bytes!(concat!(env!("OUT_DIR"), "
 impl Parameters {
     /// 生成与 build_sky 共用的标定参数和逐行逆映射。方位旋转由消费者处理。
     pub fn sky_view(height_km: f32, elevation: f32) -> (Self, [[f32; 4]; MAPPING_ROWS]) {
-        let mut p = Self::earth();
+        Self::earth().at_view(height_km, elevation)
+    }
+    /// 保留此波段组物理标定，生成当前观察者参数与共享几何映射。
+    pub fn at_view(mut self, height_km: f32, elevation: f32) -> (Self, [[f32; 4]; MAPPING_ROWS]) {
+        let p = &mut self;
         p.observer_height_km = height_km;
         p.sun_elevation = elevation;
         p.sun_azimuth = 0.;
@@ -371,7 +381,20 @@ impl Parameters {
         [p.sky_width, p.sky_height, p.lower_sky_rows, p.sky_rows] = layout;
         p.output_width = SKY_SIZE;
         p.output_height = SKY_SIZE;
-        (p, map)
+        (self, map)
+    }
+    /// 八波段的连续四通道组（0或1）；每组保留完整高度和全部散射阶数。
+    /// 仅供原生谱输出，RGB拟合列为零；非法组返回None。
+    pub fn spectral_group(group: usize) -> Option<Self> {
+        let tables: [&[u8; 400]; 2] = [
+            include_bytes!(concat!(env!("OUT_DIR"), "/params8-0.le")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/params8-1.le")),
+        ];
+        let bytes = tables.get(group)?;
+        let words: [u32; 100] = std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        Some(bytemuck::cast(words))
     }
     /// 从固定物理标定还原参数，以D65替换太空太阳源谱；关闭高空压缩，完整保存四维源项。
     /// D65保留原太阳的CIE Y积分，介质、四节点和完整八轮散射保持原标定。
@@ -488,6 +511,41 @@ mod tests {
         assert_eq!(*p.words(), before);
     }
     use super::*;
+
+    #[test]
+    fn eight_band_groups_keep_full_grid_and_distinct_physical_coefficients() {
+        let mut surface_rayleigh = [0.; 8];
+        for group in 0..2 {
+            let p = Parameters::spectral_group(group).unwrap();
+            assert_eq!(p.source_height_count, 40);
+            assert_eq!(p.low_height_count, p.source_height_count);
+            assert_eq!(p.sun_state_count, 160);
+            assert_eq!((p.phase_node_count, p.cone_node_count), (20, 12));
+            let data = SPECTRAL_MEDIA[group];
+            let read = |row: u32, lane: usize| {
+                let offset = 16 * row as usize + 4 * lane;
+                f32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+            };
+            assert_eq!(data.len() % 16, 0);
+            for lane in 0..4 {
+                surface_rayleigh[4 * group + lane] = read(p.profile_offset + 2, lane);
+                assert!(p.solar_irradiance()[lane] > 0.);
+                assert!(surface_rayleigh[4 * group + lane] > 0.);
+                for node in 0..4096 {
+                    let phase = read(p.phase_offset + node, lane);
+                    assert!(phase.is_finite() && phase >= 0.);
+                }
+            }
+        }
+        assert!(surface_rayleigh.windows(2).all(|v| v[0] > v[1]));
+        assert!(
+            surface_rayleigh[0]
+                > (f32::from(SPECTRAL_WAVELENGTHS_NM[7]) / f32::from(SPECTRAL_WAVELENGTHS_NM[0]))
+                    .powi(3)
+                    * surface_rayleigh[7]
+        );
+        assert!(Parameters::spectral_group(2).is_none());
+    }
 
     #[test]
     fn uniform_solar_disk_integrates_to_normal_irradiance() {

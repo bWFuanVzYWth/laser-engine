@@ -440,6 +440,8 @@ impl Drop for TemplateBuilder<'_> {
 pub struct RayDispatch {
     #[cfg(feature = "atmosphere")]
     sky: Option<crate::sky::Sky>,
+    #[cfg(feature = "atmosphere")]
+    spectral_sky: Option<[crate::sky::Sky; 2]>,
     #[cfg(all(windows, feature = "streamline"))]
     reconstruction: Option<crate::reconstruction::Reconstruction>,
     meter: Option<crate::metering::Meter>,
@@ -758,6 +760,8 @@ impl RayDispatch {
         let mut renderer = Self {
             #[cfg(feature = "atmosphere")]
             sky: None,
+            #[cfg(feature = "atmosphere")]
+            spectral_sky: None,
             #[cfg(all(windows, feature = "streamline"))]
             reconstruction: None,
             meter,
@@ -1564,11 +1568,38 @@ impl RayDispatch {
         self.sky_view_impl(height_km, elevation, false)
     }
 
-    /// 生成450/510/580/650 nm的原生log四通道SkyView，返回参数、映射和像素地址。
-    /// 与RGB接口共享物理场；模式切换会重建观察者缓存，不重做散射求解。
+    /// 生成SPECTRAL_WAVELENGTHS_NM标定的原生八波段SkyView；返回参数、共享映射与两个连续float4组地址。
+    /// 两组独立求解全部多重散射，不从旧四波段扩展；地址由本会话独占，下一次更新前有效。
     #[cfg(feature = "atmosphere")]
-    pub fn sky_view_spectrum(&mut self, height_km: f32, elevation: f32) -> Result<(u64, u64, u64)> {
-        self.sky_view_impl(height_km, elevation, true)
+    pub fn sky_view_spectrum(
+        &mut self,
+        height_km: f32,
+        elevation: f32,
+    ) -> Result<(u64, u64, [u64; 2])> {
+        if !height_km.is_finite()
+            || !(0.0..=36000.).contains(&height_km)
+            || !(-std::f32::consts::FRAC_PI_2..=std::f32::consts::FRAC_PI_2).contains(&elevation)
+        {
+            return Err(Error::InvalidInput("invalid SkyView observer"));
+        }
+        if let Some(groups) = self.spectral_sky.as_ref().filter(|s| {
+            s.iter()
+                .all(|g| g.key == Some((height_km, elevation, true)))
+        }) {
+            let (params, mapping, low) = groups[0].addresses();
+            return Ok((params, mapping, [low, groups[1].addresses().2]));
+        }
+        self.initialize_atmosphere()?;
+        self.prepare(|this| {
+            let groups = this.spectral_sky.as_mut().unwrap();
+            for sky in groups.iter_mut() {
+                if sky.key != Some((height_km, elevation, true)) {
+                    sky.update(&mut this.gpu, height_km, elevation, true)?;
+                }
+            }
+            let (params, mapping, low) = groups[0].addresses();
+            Ok((params, mapping, [low, groups[1].addresses().2]))
+        })
     }
 
     #[cfg(feature = "atmosphere")]
@@ -1591,7 +1622,7 @@ impl RayDispatch {
         {
             return Ok(sky.addresses());
         }
-        self.initialize_atmosphere()?;
+        self.initialize_legacy_atmosphere()?;
         self.prepare(|this| {
             let sky = this.sky.as_mut().unwrap();
             sky.update(&mut this.gpu, height_km, elevation, spectral)?;
@@ -1599,10 +1630,38 @@ impl RayDispatch {
         })
     }
 
-    /// 在当前设备与队列启动八轮完整大气求解，等待完成并释放初始化资源。
-    /// 可在渲染会话准备阶段调用；重复调用复用已有解，不受相机或太阳变化影响。
+    /// 在当前设备对八个波段分别完成八轮完整大气求解，等待完成并释放初始化临时资源。
+    /// 两个float4组由会话独占，后续相机/太阳变化只更新SkyView；设备初始化失败后须结束会话。
     #[cfg(feature = "atmosphere")]
     pub fn initialize_atmosphere(&mut self) -> Result<()> {
+        if self
+            .spectral_sky
+            .as_ref()
+            .is_none_or(|s| s.iter().any(|g| g.tau.is_empty()))
+        {
+            self.complete_frame()?;
+            self.prepare(|this| {
+                if this.spectral_sky.is_none() {
+                    let low = crate::sky::Sky::new_spectral(&mut this.gpu, 0)?;
+                    let high = crate::sky::Sky::new_spectral(&mut this.gpu, 1)?;
+                    this.spectral_sky = Some([low, high]);
+                }
+                Ok(())
+            })?;
+            self.gpu
+                .submit_commands(&mut self.previous, None, self.fence, None)?;
+            self.in_flight = true;
+            self.complete_frame()?;
+            for group in self.spectral_sky.as_mut().unwrap() {
+                group.finish_initialization()?;
+            }
+        }
+        Ok(())
+    }
+
+    // 旧RGB参考接口独立持有原四节点标定；原生八波段路径不创建这一组资源。
+    #[cfg(feature = "atmosphere")]
+    fn initialize_legacy_atmosphere(&mut self) -> Result<()> {
         if self.sky.as_ref().is_none_or(|s| s.tau.is_empty()) {
             self.complete_frame()?;
             self.prepare(|this| {
@@ -1632,15 +1691,18 @@ impl RayDispatch {
         Ok(sky.sun_radiance(height_km, mu, scale))
     }
 
-    /// 当前大气的四波长太阳盘辐亮度；保留原生谱，不经过颜色矩阵。
+    /// 当前八波段太阳盘辐亮度，返回两个连续四通道组；与原生SkyView使用同一物理源和tau。
+    /// 须先初始化大气；保留完整原生谱，不经过颜色矩阵。
     #[cfg(feature = "atmosphere")]
-    pub fn sky_sun_spectrum(&self, height_km: f32, mu: f32, scale: f32) -> Result<[f32; 4]> {
-        let sky = self
-            .sky
+    pub fn sky_sun_spectrum(&self, height_km: f32, mu: f32, scale: f32) -> Result<[[f32; 4]; 2]> {
+        let groups = self
+            .spectral_sky
             .as_ref()
-            .filter(|s| !s.tau.is_empty())
-            .ok_or(Error::InvalidInput("sky is not initialized"))?;
-        Ok(sky.sun_spectrum(height_km, mu, scale))
+            .filter(|s| s.iter().all(|g| !g.tau.is_empty()))
+            .ok_or(Error::InvalidInput("spectral sky is not initialized"))?;
+        Ok(std::array::from_fn(|g| {
+            groups[g].sun_spectrum(height_km, mu, scale)
+        }))
     }
 
     /// 调整渲染目标尺寸，零尺寸时暂停绘制。
@@ -1684,7 +1746,7 @@ impl RayDispatch {
     }
 
     /// 修改自动曝光强度与 SDR 显示设置。0 关闭自动测光，手动倍率继续作用于显示。
-    /// 仅适用于用 RayOutput::AutoExposure 创建的会话。失败保留先前设置。
+    /// 适用于 RayOutput::AutoExposure 或 Reconstruction 会话。失败保留先前设置。
     pub fn set_exposure(
         &mut self,
         settings: drt::PrimeDrtSettings,
@@ -1695,6 +1757,17 @@ impl RayDispatch {
             .as_mut()
             .ok_or(Error::InvalidInput("output has no exposure meter"))?;
         meter.timeline.set_compensation(compensation)?;
+        meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
+        Ok(())
+    }
+
+    /// 更新自动曝光／RR 会话的 SDR 显示参数，保留测光强度及适应历史。
+    /// 不重建管线或重置渲染历史；无测光器时返回错误且不修改状态。
+    pub fn set_display_settings(&mut self, settings: drt::PrimeDrtSettings) -> Result<()> {
+        let meter = self
+            .meter
+            .as_mut()
+            .ok_or(Error::InvalidInput("output has no exposure meter"))?;
         meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
         Ok(())
     }

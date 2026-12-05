@@ -7,16 +7,61 @@
 | medium.txt | 12,474 行 float4，包括消光、散射、相函数和求积节点 | be1ae66c600c6df21ea730cd24b10bb88b9f6dfa00200539a4cc65420c7aefb5 |
 | params.txt | 400 B，Earth/balanced v63 参数，含四波长至线性 Rec.2020 的标定列 | fa3defbf0e576edac74525f286e787b418ddefbce42718ee2299feaf834e763b |
 
-模型半径 6360 km，大气厚度 120 km，波长依次为 450、510、580、650 nm。输入长度以 km 计，地形接口以米计。四波长用于输运，太阳谱加权的 RGB 透射用于合成。辐亮度在送入项目的线性 BT.709 渲染目标时通过 color 模块转换。
+模型半径 6360 km，大气厚度 120 km。上述原始参考表的波长依次为 450、510、580、650 nm，保留供旧 RGB 接口回归；当前原生光谱入口使用下述八波段。输入长度以 km 计，地形接口以米计。
+
+## 原生八波段与重新拟合（2026-12-05）
+
+当前节点为 **430、450、490、550、570、610、650、670 nm**。
+`medium8-0/1.txt` 和 `params8-0/1.txt` 从 Sky Tracer 原始 41 波段物理模型直接导入，
+包含选定波段各自的消光、散射、4096 项相函数及求积数据，不从旧四节点补值。
+[spectral8-provenance.json](spectral8-provenance.json) 是节点与物理表的共同标定，
+构建时核对表的 SHA-256（文本统一 LF），并由它同时生成 Rust/Slang 节点常量和 D65 源谱。
+
+`Parameters::spectral_group(0/1)` 提供连续两个 float4 组，`SPECTRAL_MEDIA` 提供对应物理表。
+`laser_vulkan::RayDispatch::initialize_atmosphere` 在同一设备为两组各求解完整八轮散射，
+均保留全部 40 高度层、160 太阳节点和 phase/cone 网格。
+`sky_view_spectrum` 返回两组原生 log-float4 缓冲，`sky_sun_spectrum` 返回八个原生太阳分量。
+两份最终源项各为 `20×48×1600 RGBA16F`，合计 **24,576,000 B**；启动时临时场在 fence 后释放。
+仅查询太阳或观察者变化时更新 SkyView，不重新求解散射。旧 `sky_view`/wgpu RGB 参考接口单独保留四节点标定。
+
+节点优化用的是仍完整存在的 `C:/WorkSpace/sky_tracer/out/teacher_reference_safetensors_v7`：
+41 个逐带 safetensors 共 19,000,163,584 B，逐带读取时核对原 checksum。
+新生成 3584 个训练、1792 个选择和 3584 个盲测查询，太阳/海拔姿态互斥，七区域均衡。
+按当前 D65/log-log 传输重建拟合，目标为区域均衡的相对 RGB 平方误差，加 0.25 倍
+CIE 响应加权的相对光谱平方误差，避免仅靠 RGB 抵消掩盖谱形失真。
+GPU 代价使用 FP32 重建、FP64 归并且无原子操作；动态规划提供种子，多起点坐标搜索细化复合目标。
+只对动态规划的可加子目标保证给定网格上的最优，不声称复合目标全局最优。
+
+独立盲测有效 3322 个点（过滤参考 RGB 范数≤1e-8）：
+
+| 节点 | RGB 相对差 P95 | P99 | 加权光谱相对差 P95 |
+| --- | ---: | ---: | ---: |
+| 原四节点 | 11.867% | 15.060% | 12.530% |
+| 等距八节点 400..680/40 nm | 3.181% | 3.724% | 4.525% |
+| 旧拟合八节点 420/450/480/520/530/580/630/690 | 4.490% | 5.608% | 6.276% |
+| 当前重拟合八节点 | **0.794%** | **1.402%** | **2.745%** |
+
+这是完整冻结教师辐亮度的**光谱重建误差**，不等于实时求解器总误差或物理真值。
+参考仅覆盖 380–780 nm 的 41 个原始波段，不声称带内或范围外精度。
+Sky Tracer `docs/numerics.md` 中旧八节点的 0.155% 针对直接散射与地面边界的拟合 RGB 求积，不能混用。
+完整拟合轨迹、区域数据和来源见 [spectral8-fit.json](spectral8-fit.json)。
+
+复现时使用新的输出目录：
+
+```powershell
+python crates/atmosphere/tools/prepare_spectral_fit.py --original C:/WorkSpace/sky_tracer --out C:/path/to/new-fit
+python crates/atmosphere/tools/optimize_spectral_nodes.py --dataset C:/path/to/new-fit/spectra --out C:/path/to/new-fit/fit
+python crates/atmosphere/tools/import_eight_bands.py --original C:/WorkSpace/sky_tracer --nodes 430,450,490,550,570,610,650,670 --fit-record C:/path/to/new-fit/fit/report.json
+```
 
 ## 启动时求解
 
-生产路径不加载预烘焙的散射或光学厚度表。`Parameters::earth()` 使用上述物理标定，
+生产路径不加载预烘焙的散射或光学厚度表。旧四节点参考 `Parameters::earth()` 使用上述物理标定，
 将 `low_height_count` 设置为全部 40 层，等价于 Sky Tracer 的
 `Config { compact_rayleigh: false, ..Config::balanced() }`。
 其余网格、求积节点、四波长和八轮输运保持原标定。
 
-2026-12-05 起，生产 `Parameters::earth()` 的太空太阳源谱统一为 **D65**。
+2026-12-05 起，太空太阳源谱统一为 **D65**。四节点参考 `Parameters::earth()` 也保留同一源谱约定。
 `params.txt` 与 `params.le` 仍保存原始标定以便追溯；构建脚本另生成 `d65_params.le`，
 使用与 RGB 发光重建相同的归一化 D65 表在 450/510/580/650 nm 取样，
 公共尺度 `SOLAR_D65_SCALE` 保持旧太阳在 360–830 nm 的 CIE Y 积分。
@@ -29,7 +74,7 @@
 RGB 接口的历史拟合列按旧源/新源节点比例变换，保留旧接口标定；原生谱不使用这些列。
 旧参考 GPU 测试继续检查该 RGB 接口，原生 D65 的传感器中性和日落消光另在 Prime PT 验证。
 
-完整源项为 RGBA16F 三维 atlas `20 × 48 × 1600`，含 160 个
+每个四通道组的完整源项为 RGBA16F 三维 atlas `20 × 48 × 1600`，含 160 个
 `20 × 12 × 40`（相位、锥面、高度）太阳子体积，按 4 列排列，存储仍为 12,288,000 B。
 mean 为 RGBA32F `160 × 40`，
 ground 为 RGBA32F `160 × 1`，tau 为 RGBA16F `512 × 128`。

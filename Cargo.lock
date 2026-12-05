@@ -194,6 +194,8 @@ dependencies = [
  "half",
  "laser_compute",
  "pollster",
+ "serde_json",
+ "sha2",
  "shader_build",
  "shader_math",
  "thiserror 2.0.21",
