@@ -83,6 +83,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) following: &'a [&'a [u8]],
     pub(crate) guides: Option<[&'a [u8]; 3]>,
+    pub(crate) pre_trace: Option<[&'a [u8]; 3]>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
@@ -100,6 +101,7 @@ impl<'a> RayProgram<'a> {
             following: &[],
             compute_before: None,
             guides: None,
+            pre_trace: None,
             any_hit_constants: 0,
             hit_constants: rows.as_flattened().chunks_exact(N),
         }
@@ -130,6 +132,13 @@ impl<'a> RayProgramVariants<'a> {
     /// 为具有独立载荷的 RR 管线指定 raygen、miss、closest-hit。覆盖判定沿用主管线。
     pub fn with_guide_stages(mut self, guides: Option<[&'a [u8]; 3]>) -> Self {
         self.guides = guides;
+        self
+    }
+
+    /// 附加独立 raygen/miss/closest-hit 通道，顺序固定为 Guide → 本通道 → 主 PT。
+    /// 共享材质记录、any-hit 和绑定布局；阶段间发布写入，调用方约定私有工作缓冲的记录格式。
+    pub fn with_pre_trace_pass(mut self, stages: Option<[&'a [u8]; 3]>) -> Self {
+        self.pre_trace = stages;
         self
     }
 

@@ -463,6 +463,8 @@ pub struct RayDispatch {
     templates: Option<crate::raytracing::TemplateCatalog>,
     pipeline: RtPipeline,
     params: Buffer,
+    pre_trace_storage: Option<Buffer>,
+    pre_trace_enabled: bool,
     film: Film,
     atlas: Option<Image>,
     shader_resources: Option<Buffer>,
@@ -792,6 +794,8 @@ impl RayDispatch {
             scene_uses_templates: false,
             pipeline,
             params,
+            pre_trace_storage: None,
+            pre_trace_enabled: true,
             film,
             atlas: None,
             shader_resources: None,
@@ -946,6 +950,12 @@ impl RayDispatch {
             }
             if let Some(tables) = &self.spectrum_tables {
                 tables.bind(self.pipeline.set);
+            }
+            #[cfg(feature = "atmosphere")]
+            if let Some(groups) = &self.spectral_sky {
+                for (i, group) in groups.iter().enumerate() {
+                    group.bind_volume(self.pipeline.set, i as u32);
+                }
             }
             self.bindings_dirty = false;
         }
@@ -1681,6 +1691,7 @@ impl RayDispatch {
                     let low = crate::sky::Sky::new_spectral(&mut this.gpu, 0)?;
                     let high = crate::sky::Sky::new_spectral(&mut this.gpu, 1)?;
                     this.spectral_sky = Some([low, high]);
+                    this.bindings_dirty = true;
                 }
                 Ok(())
             })?;
@@ -1806,6 +1817,54 @@ impl RayDispatch {
             .ok_or(Error::InvalidInput("output has no exposure meter"))?;
         meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
         Ok(())
+    }
+
+    /// 启停 Guide 后的独立光追通道，不清空应用的累积或 RR 历史。
+    pub fn set_pre_trace_enabled(&mut self, enabled: bool) {
+        self.pre_trace_enabled = enabled;
+    }
+
+    /// 准备本通道逐像素的独占 BDA 工作区并返回地址。RR 按输入尺寸分配；仅在容量不足时增长。
+    /// 调用方在本帧 uniform 中传递地址，按相同的像素步长访问；新帧须覆写使用的全部记录。
+    /// 无通道或关闭时返回零。旧分配随前次提交保活；地址不能跨重新准备或会话释放保存。
+    pub fn prepare_pre_trace_storage(&mut self, bytes_per_pixel: u32) -> Result<u64> {
+        if self.pipeline.pre_trace.is_none() || !self.pre_trace_enabled {
+            return Ok(0);
+        }
+        if bytes_per_pixel == 0 {
+            return Err(Error::InvalidInput("zero pre-trace record size"));
+        }
+        let extent = self.film.extent;
+        #[cfg(all(windows, feature = "streamline"))]
+        let extent = self
+            .reconstruction
+            .as_ref()
+            .map(|rr| rr.input())
+            .transpose()?
+            .unwrap_or(extent);
+        let bytes = u64::from(extent.width)
+            .checked_mul(u64::from(extent.height))
+            .and_then(|n| n.checked_mul(u64::from(bytes_per_pixel)))
+            .ok_or(Error::InvalidInput("pre-trace storage size overflow"))?;
+        if self
+            .pre_trace_storage
+            .as_ref()
+            .is_none_or(|b| b.size < bytes)
+        {
+            let buffer = Buffer::resident(
+                &self.gpu,
+                bytes,
+                vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            )?;
+            if let Some(old) = self.pre_trace_storage.replace(buffer) {
+                self.gpu.retire(old);
+            }
+        }
+        Ok(self
+            .pre_trace_storage
+            .as_ref()
+            .expect("prepared pre-trace storage")
+            .address())
     }
 
     /// 启停显示前的快速圆孔泛光。默认关闭，适用于带显示转换的 RGBA32F／RR RGBA16F 输出。
@@ -2156,6 +2215,35 @@ impl RayDispatch {
             if self.reconstruction.is_some() {
                 if let Some(guides) = &self.pipeline.guides {
                     guides.trace(gpu, cmd, trace_extent);
+                }
+            }
+            if self.pre_trace_enabled {
+                if let Some(pass) = &self.pipeline.pre_trace {
+                    let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
+                    let dependency = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        );
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        stage,
+                        stage,
+                        vk::DependencyFlags::empty(),
+                        &[dependency],
+                        &[],
+                        &[],
+                    );
+                    pass.trace(gpu, cmd, trace_extent);
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        stage,
+                        stage,
+                        vk::DependencyFlags::empty(),
+                        &[dependency],
+                        &[],
+                        &[],
+                    );
                 }
             }
             self.pipeline.main.trace(gpu, cmd, trace_extent);

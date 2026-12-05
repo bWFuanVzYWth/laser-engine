@@ -656,6 +656,7 @@ pub struct RtPipeline {
     pub(crate) following: Vec<RayPass>,
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) guides: Option<RayPass>,
+    pub(crate) pre_trace: Option<RayPass>,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
     pub set: vk::DescriptorSet,
@@ -783,6 +784,25 @@ impl RtPipeline {
                 }),
             );
             let device = gpu.device.clone();
+            #[cfg(feature = "atmosphere")]
+            bindings.extend(
+                [
+                    (25, vk::DescriptorType::UNIFORM_BUFFER, 2),
+                    (26, vk::DescriptorType::STORAGE_BUFFER, 2),
+                    (27, vk::DescriptorType::SAMPLED_IMAGE, 2),
+                    (28, vk::DescriptorType::SAMPLED_IMAGE, 2),
+                    (29, vk::DescriptorType::SAMPLED_IMAGE, 2),
+                    (30, vk::DescriptorType::SAMPLED_IMAGE, 2),
+                    (31, vk::DescriptorType::SAMPLER, 1),
+                ]
+                .map(|(binding, ty, count)| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(ty)
+                        .descriptor_count(count)
+                        .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
+                }),
+            );
             let descriptor_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -806,19 +826,21 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
-                    descriptor_count: 5 + u32::from(multipass),
+                    descriptor_count: 5
+                        + u32::from(multipass)
+                        + 2 * u32::from(cfg!(feature = "atmosphere")),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[6],
-                    descriptor_count: 6,
+                    descriptor_count: 6 + 8 * u32::from(cfg!(feature = "atmosphere")),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[5],
-                    descriptor_count: 1,
+                    descriptor_count: 1 + 2 * u32::from(cfg!(feature = "atmosphere")),
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::SAMPLER,
-                    descriptor_count: 2,
+                    descriptor_count: 2 + u32::from(cfg!(feature = "atmosphere")),
                 },
             ]
             .map(|mut size| {
@@ -875,6 +897,10 @@ impl RtPipeline {
                 .guides
                 .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages))
                 .transpose()?;
+            let pre_trace = variants
+                .pre_trace
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages))
+                .transpose()?;
             let compute = variants
                 .compute_before
                 .map(|(index, shader, group)| {
@@ -898,6 +924,7 @@ impl RtPipeline {
                     "main":format!("0x{:x}", main.raw.as_raw()),
                     "following":following.iter().map(|p|format!("0x{:x}",p.raw.as_raw())).collect::<Vec<_>>(),
                     "guides":guides.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
+                    "pre_trace":pre_trace.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                 }),
             )?;
             let display = if let Some(shader) = display_program {
@@ -913,6 +940,7 @@ impl RtPipeline {
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
                 guides,
+                pre_trace,
                 display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
                 set,

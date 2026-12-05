@@ -197,6 +197,60 @@ fn region(width: u32, height: u32) -> vk::BufferImageCopy {
         })
 }
 impl Sky {
+    /// 只读借出同一求解的物理表与完整多重散射场；由 Sky 保活至 RT 会话结束。
+    pub(crate) fn bind_volume(&self, set: vk::DescriptorSet, group: u32) {
+        let buffers = [
+            vk::DescriptorBufferInfo::default()
+                .buffer(self.params.raw)
+                .range(self.params.size),
+            vk::DescriptorBufferInfo::default()
+                .buffer(self._medium.raw)
+                .range(self._medium.size),
+        ];
+        let images = [0, 1, 2, 4].map(|i| {
+            vk::DescriptorImageInfo::default()
+                .image_view(self._fields[i].view)
+                .image_layout(Layout::GENERAL)
+        });
+        let mut writes: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(25 + i as u32)
+                    .dst_array_element(group)
+                    .descriptor_type(if i == 0 {
+                        Kind::UNIFORM_BUFFER
+                    } else {
+                        Kind::STORAGE_BUFFER
+                    })
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .collect();
+        writes.extend(images.iter().enumerate().map(|(i, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(27 + i as u32)
+                .dst_array_element(group)
+                .descriptor_type(Kind::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(info))
+        }));
+        let sampler = [vk::DescriptorImageInfo::default().sampler(self.bindings.sampler)];
+        if group == 0 {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(31)
+                    .descriptor_type(Kind::SAMPLER)
+                    .image_info(&sampler),
+            );
+        }
+        unsafe {
+            self.bindings.device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+
     pub(crate) fn new(gpu: &mut Gpu) -> Result<Self> {
         Self::with_model(gpu, atmosphere::Parameters::earth(), atmosphere::MEDIUM)
     }

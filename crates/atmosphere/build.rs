@@ -21,7 +21,9 @@ fn main() -> shader_build::Result<()> {
     for module in [
         "atmosphere_parameters",
         "atmosphere_sampling",
+        "atmosphere_volume",
         "atmosphere_spectrum",
+        "atmosphere_view_fog",
         "atmosphere_epipolar",
         "atmosphere_shadow_math",
         "atmosphere_terrain_frame",
