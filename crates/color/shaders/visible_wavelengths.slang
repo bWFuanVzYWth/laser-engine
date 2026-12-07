@@ -5,6 +5,9 @@
 module visible_wavelengths;
 
 namespace color::spectrum {
+func visible_sample_t(float u) -> float {
+    return 0.85691062 - 1.82750197 * u;
+}
 /// PBRT 可见光逆 CDF；u 属于 [0,1)，夹取仅防止 FP32 舍入越出 360..830 nm。
 /// 原始分布：Radziszewski/Boryczko/Alda, An Improved Technique for Full Spectral Rendering,
 /// Journal of WSCG 17(1–3), 2009, §5.4 Eq.(8)：p(λ) ∝ sech²(0.0072*(λ−538))。
@@ -12,7 +15,7 @@ namespace color::spectrum {
 /// 逆 CDF 常数移植自 PBRT-v4 5f7a606 的 SampleVisibleWavelengths：
 /// https://github.com/mmp/pbrt-v4/blob/5f7a606/src/pbrt/util/sampling.h
 public func sample_visible_wavelength(float u) -> float {
-    return clamp(538. - 138.888889 * atanh(0.85691062 - 1.82750197 * u), 360., 830.);
+    return clamp(538. - 138.888889 * atanh(visible_sample_t(u)), 360., 830.);
 }
 /// 单波长的边缘 PDF，以 nm 为测度，区间外为零；调用方负责 1/N 与 1/p 积分权重。
 /// 同上 RBA 2009 §5.4 Eq.(8)，0.0039398042 是 PBRT 对 360–830 nm 使用的归一化常数；
@@ -20,6 +23,13 @@ public func sample_visible_wavelength(float u) -> float {
 public func visible_wavelength_pdf(float nm) -> float {
     let c = cosh(0.0072 * (nm - 538.));
     return nm >= 360. && nm <= 830. ? 0.0039398042 / (c * c) : 0.;
+}
+/// 仅用于 sample_visible_wavelength(u) 的同一个 u，不能用于任意波长。
+/// 由 RBA 2009/PBRT 的逆 CDF 复用 t：sech²(atanh(t))=1-t²，避免反算 cosh。
+/// 采样分布与归一化常数不变；FP32 逆变换/端点夹取带来的舍入差异由 GPU 对照验证。
+public func visible_sample_pdf(float u) -> float {
+    let t = visible_sample_t(u);
+    return 0.0039398042 * (1. - t * t);
 }
 /// PBRT 的四波长可见光采样：在 CDF 空间循环移位，整个路径固定波长包。
 /// u 属于 [0,1)，FP32 端点夹取仅防止逆 CDF 舍入越出 360..830 nm。

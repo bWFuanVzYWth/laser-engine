@@ -35,10 +35,6 @@ public struct Sample {
 struct Pair {
     SpectralPacket first, second;
 };
-struct Weights {
-    // 源码上6*N个FP32标量（N=4时96 B），仅在一次评估/选样内存在，不跨阴影查询。
-    Pair metal, diffuse, layer;
-};
 func normalize_pair(SpectralPacket a, SpectralPacket b) -> Pair {
     let sum = a + b;
     let divisor = max(sum, SpectralPacket(1e-30));
@@ -52,14 +48,51 @@ func mix_pair(float weight, SpectralPacket a, SpectralPacket b) -> Pair {
         return {SpectralPacket(0), SpectralPacket(1)};
     return normalize_pair((1. - weight) * a, weight * b);
 }
-func weights(State s) -> Weights {
+func metal_weights(State s) -> Pair {
+    if (s.metalness == 0.)
+        return {SpectralPacket(1.), SpectralPacket(0.)};
+    if (s.metalness == 1.)
+        return {SpectralPacket(0.), SpectralPacket(1.)};
     let base = lerp(s.color, s.subsurface_color, s.subsurface);
     let R = s.dielectric_energy.y;
     let metal =
         (s.color * s.conductor_ab.x + s.conductor_ab.y) * (1. + s.color * s.conductor_ratio);
-    return {mix_pair(s.metalness, R + (1. - R) * base, metal),
-            mix_pair(s.subsurface, s.color, s.subsurface_color),
-            normalize_pair((1. - R) * base, SpectralPacket(R))};
+    return mix_pair(s.metalness, R + (1. - R) * base, metal);
+}
+func layer_weights(State s) -> Pair {
+    let base = lerp(s.color, s.subsurface_color, s.subsurface);
+    return normalize_pair((1. - s.dielectric_energy.y) * base,
+                          SpectralPacket(s.dielectric_energy.y));
+}
+// 方向选择只读 hero，不构造 6*N 个全包权重；零和及极小和的规则与 normalize_pair 相同。
+func hero_normalize(float a, float b) -> float2 {
+    let sum = a + b;
+    return sum > 0. ? float2(a, b) / max(sum, 1e-30) : float2(0.);
+}
+func hero_mix(float weight, float a, float b) -> float2 {
+    if (weight == 0.)
+        return float2(1., 0.);
+    if (weight == 1.)
+        return float2(0., 1.);
+    return hero_normalize((1. - weight) * a, weight * b);
+}
+func hero_metal_weights(State s) -> float2 {
+    let color = packet_lane(s.color, 0);
+    let base = lerp(color, packet_lane(s.subsurface_color, 0), s.subsurface);
+    let R = s.dielectric_energy.y;
+    let metal = (color * s.conductor_ab.x + s.conductor_ab.y) * (1. + color * s.conductor_ratio);
+    return hero_mix(s.metalness, R + (1. - R) * base, metal);
+}
+func hero_layer_weights(State s) -> float2 {
+    let base = lerp(packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0), s.subsurface);
+    return hero_normalize((1. - s.dielectric_energy.y) * base, s.dielectric_energy.y);
+}
+func delta_mass(State s) -> SpectralPacket {
+    if (s.metalness == 1.)
+        return SpectralPacket(1.);
+    let metal = metal_weights(s);
+    let layer = layer_weights(s);
+    return metal.second + metal.first * layer.second;
 }
 /// 全部波长共享一次能量表查询；导体与匹配IOR零查询。提案概率只在消费阶段重建。
 public func prepare<Energy : openpbr::IEnergyLut>(Energy energy, SpectralPacket color,
@@ -98,28 +131,37 @@ public func evaluate(float3 wi, float3 wo, State s) -> Evaluation {
     kernel::Microfacet distribution = {float2(s.alpha)};
     let r = kernel::evaluate_reflection_impl<false, true>(wi, wo, distribution, kernel::LOBE_ALL,
                                                           kernel::LOBE_REFLECTION);
-    let metal =
-        conductor_fresnel(s, r.micro_cosine) * r.factor * (1. + s.color * s.conductor_ratio);
-    if (s.metalness == 1.)
-        return {metal, SpectralPacket(r.pdf), r.flags};
-    let w = weights(s);
-    let reflected = wi.z * wo.z > 0.;
-    let cosine = abs(wo.z) * math::FRAC_1_PI;
-    let lambert = wi.z >= 0. && wo.z > 0. ? cosine : 0.;
-    let side = reflected ? 0.6666666865348816 : 0.3333333134651184;
-    let base = (1. - s.subsurface) * s.color * lambert +
-               s.subsurface * s.subsurface_color * (cosine * side);
-    let base_pdf = w.diffuse.first * lambert + w.diffuse.second * (cosine * side);
-    let specular =
-        kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor * s.dielectric_energy.x;
-    let layer = (1. - s.dielectric_energy.y) * base + specular;
-    let layer_pdf = w.layer.first * base_pdf + w.layer.second * r.pdf;
-    let flags = r.flags | (any((1. - s.dielectric_energy.y) * base > 0.)
-                               ? (reflected ? kernel::LOBE_DIFFUSE_REFLECTION
-                                            : kernel::LOBE_DIFFUSE_TRANSMISSION)
-                               : 0u);
-    return {lerp(layer, metal, s.metalness), w.metal.first * layer_pdf + w.metal.second * r.pdf,
-            flags};
+    Evaluation result = {};
+    if (s.metalness < 1.) {
+        let reflected = wi.z * wo.z > 0.;
+        let cosine = abs(wo.z) * math::FRAC_1_PI;
+        let lambert = wi.z >= 0. && wo.z > 0. ? cosine : 0.;
+        let side = reflected ? 0.6666666865348816 : 0.3333333134651184;
+        let base = (1. - s.subsurface) * s.color * lambert +
+                   s.subsurface * s.subsurface_color * (cosine * side);
+        let diffuse = mix_pair(s.subsurface, s.color, s.subsurface_color);
+        let base_pdf = diffuse.first * lambert + diffuse.second * (cosine * side);
+        let specular = kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor *
+                       s.dielectric_energy.x;
+        result.response = (1. - s.dielectric_energy.y) * base + specular;
+        let layer = layer_weights(s);
+        result.pdf = layer.first * base_pdf + layer.second * r.pdf;
+        result.flags = r.flags | (any((1. - s.dielectric_energy.y) * base > 0.)
+                                      ? (reflected ? kernel::LOBE_DIFFUSE_REFLECTION
+                                                   : kernel::LOBE_DIFFUSE_TRANSMISSION)
+                                      : 0u);
+    }
+    // 导体只在需要时求值，不能让六通道 metal 响应跨整个介电层计算存活。
+    if (s.metalness > 0.) {
+        let metal =
+            conductor_fresnel(s, r.micro_cosine) * r.factor * (1. + s.color * s.conductor_ratio);
+        if (s.metalness == 1.)
+            return {metal, SpectralPacket(r.pdf), r.flags};
+        let mix = metal_weights(s);
+        result.response = lerp(result.response, metal, s.metalness);
+        result.pdf = mix.first * result.pdf + mix.second * r.pdf;
+    }
+    return result;
 }
 /// 只有hero lane0决定分支和方向；不逐波长追踪射线，不用RGB或lane平均决定分支。
 /// 理论：Wilkie/Nawaz/Droske/Weidlich/Hanika, Hero Wavelength Spectral Sampling,
@@ -141,31 +183,31 @@ public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
         result.valid = true;
         return result;
     }
-    let w = weights(s);
     var z = u.z;
     var specular = s.metalness == 1.;
     if (s.metalness > 0. && s.metalness < 1.) {
-        if (packet_lane(w.metal.first, 0) + packet_lane(w.metal.second, 0) == 0.)
+        let metal = hero_metal_weights(s);
+        if (metal.x + metal.y == 0.)
             return result;
-        specular = packet_lane(w.metal.second, 0) > 0. &&
-                   (z <= packet_lane(w.metal.second, 0) || packet_lane(w.metal.first, 0) == 0.);
-        z = specular ? z / packet_lane(w.metal.second, 0)
-                     : (z - packet_lane(w.metal.second, 0)) / packet_lane(w.metal.first, 0);
+        specular = metal.y > 0. && (z <= metal.y || metal.x == 0.);
+        z = specular ? z / metal.y : (z - metal.y) / metal.x;
     }
     if (!specular) {
-        if (packet_lane(w.layer.first, 0) + packet_lane(w.layer.second, 0) == 0.)
+        let layer = hero_layer_weights(s);
+        if (layer.x + layer.y == 0.)
             return result;
-        specular = z <= packet_lane(w.layer.second, 0) && packet_lane(w.layer.second, 0) > 0.;
+        specular = z <= layer.y && layer.y > 0.;
         if (!specular) {
-            z = (z - packet_lane(w.layer.second, 0)) / packet_lane(w.layer.first, 0);
+            z = (z - layer.y) / layer.x;
             var sss = s.subsurface == 1.;
             if (s.subsurface > 0. && s.subsurface < 1.) {
-                if (packet_lane(w.diffuse.first, 0) + packet_lane(w.diffuse.second, 0) == 0.)
+                let diffuse = hero_mix(s.subsurface, packet_lane(s.color, 0),
+                                       packet_lane(s.subsurface_color, 0));
+                if (diffuse.x + diffuse.y == 0.)
                     return result;
-                sss =
-                    z <= packet_lane(w.diffuse.second, 0) && packet_lane(w.diffuse.second, 0) > 0.;
+                sss = z <= diffuse.y && diffuse.y > 0.;
                 if (sss)
-                    z /= packet_lane(w.diffuse.second, 0);
+                    z /= diffuse.y;
             }
             result.direction = kernel::cosine_sample_hemisphere(u.xy);
             if (sss && z <= 0.3333333134651184)
@@ -185,8 +227,7 @@ public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
         result.evaluated = true;
         result.value = {lerp(SpectralPacket(kernel::dielectric_reflectance(s.ior, wi.z)),
                              conductor_fresnel(s, wi.z), s.metalness),
-                        w.metal.second + w.metal.first * w.layer.second,
-                        kernel::LOBE_DELTA_REFLECTION};
+                        delta_mass(s), kernel::LOBE_DELTA_REFLECTION};
     } else if (s.metalness == 1.) {
         result.evaluated = true;
         // 保留VNDF采样时的半向量，窄高光不能经wi+wo重建后再计算另一份PDF。

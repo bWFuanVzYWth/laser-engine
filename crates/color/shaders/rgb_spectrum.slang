@@ -37,10 +37,14 @@ public func reflectance_coefficients<Lut>(lut : Lut, rgb : float3) -> float3 whe
                                    : clamp((v - 0.5) * rsqrt(v * (1.0 - v)), -8192.0, 8192.0);
         return float3(0.0, 0.0, c);
     }
-    let maxc : uint = rgb.x > rgb.y ? (rgb.x > rgb.z ? 0u : 2u) : (rgb.y > rgb.z ? 1u : 2u);
-    let z : float = max(1.0e-6, rgb[maxc]);
-    var p : float3 = float3(rgb[(maxc + 1u) % 3u] / z, rgb[(maxc + 2u) % 3u] / z,
-                            inverse_smoothstep(inverse_smoothstep(z)));
+    // 显式循环置换，避免短向量动态下标和两次模三运算；平局仍优先蓝、再绿。
+    let red = rgb.x > rgb.y && rgb.x > rgb.z;
+    let green = !red && rgb.y > rgb.z;
+    let maxc : uint = select(red, 0u, select(green, 1u, 2u));
+    let rotated = select(bool3(red), rgb.yzx, select(bool3(green), rgb.zxy, rgb.xyz));
+    let z : float = max(1.0e-6, rotated.z);
+    var p : float3 =
+                float3(rotated.x / z, rotated.y / z, inverse_smoothstep(inverse_smoothstep(z)));
     p = (p * 63.0 + 0.5) / 64.0;
     p.x = (p.x + float(maxc)) / 3.0;
     return lut.coefficients(p);
