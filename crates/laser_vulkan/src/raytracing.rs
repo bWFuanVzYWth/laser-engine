@@ -647,6 +647,7 @@ pub(crate) struct RayPass {
     pub raygen: vk::StridedDeviceAddressRegionKHR,
     pub miss: vk::StridedDeviceAddressRegionKHR,
     pub hit: vk::StridedDeviceAddressRegionKHR,
+    callable: vk::StridedDeviceAddressRegionKHR,
 }
 
 pub struct RtPipeline {
@@ -820,6 +821,16 @@ impl RtPipeline {
                         .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
                 }),
             );
+            if !program.callables.is_empty() {
+                for binding in &mut bindings {
+                    if binding
+                        .stage_flags
+                        .contains(vk::ShaderStageFlags::RAYGEN_KHR)
+                    {
+                        binding.stage_flags |= vk::ShaderStageFlags::CALLABLE_KHR;
+                    }
+                }
+            }
             let descriptor_layout = gpu.device.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
@@ -897,6 +908,7 @@ impl RtPipeline {
                 variants,
                 any_hit,
                 [program.raygen, program.miss, program.closest_hit],
+                program.callables,
             )?;
             let following = variants
                 .following
@@ -908,16 +920,17 @@ impl RtPipeline {
                         variants,
                         any_hit,
                         [raygen, program.miss, program.closest_hit],
+                        program.callables,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let guides = variants
                 .guides
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages))
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[]))
                 .transpose()?;
             let pre_trace = variants
                 .pre_trace
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages))
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[]))
                 .transpose()?;
             let compute = variants
                 .compute_before
@@ -940,6 +953,14 @@ impl RtPipeline {
                 any_hit,
                 serde_json::json!({
                     "main":format!("0x{:x}", main.raw.as_raw()),
+                    "groupStackBytes": {
+                        "main": crate::evidence::group_stack_sizes(gpu,main.raw,hit_count,any_hit.is_some(),program.callables.len()),
+                        "guides": guides.as_ref().map(|p|crate::evidence::group_stack_sizes(gpu,p.raw,hit_count,any_hit.is_some(),0)),
+                    },
+                    "compilerStatistics": {
+                        "main": crate::evidence::compiler_statistics(gpu, main.raw)?,
+                        "guides": guides.as_ref().map(|p|crate::evidence::compiler_statistics(gpu,p.raw)).transpose()?,
+                    },
                     "following":following.iter().map(|p|format!("0x{:x}",p.raw.as_raw())).collect::<Vec<_>>(),
                     "guides":guides.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                     "pre_trace":pre_trace.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
@@ -1074,6 +1095,7 @@ impl RayPass {
         variants: &RayProgramVariants<'_>,
         any_hit: Option<&[u8]>,
         [raygen, miss, closest_hit]: [&[u8]; 3],
+        callables: &[crate::CallableShader<'_>],
     ) -> Result<Self> {
         let device = gpu.device.clone();
         let program = &variants.program;
@@ -1205,12 +1227,41 @@ impl RayPass {
                     })
                     .intersection_shader(unused)
             }));
+            for callable in callables {
+                let code = ash::util::read_spv(&mut Cursor::new(callable.spirv))?;
+                let module = device.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&code),
+                    None,
+                )?;
+                modules.push(module);
+                let index = stages.len() as u32;
+                stages.push(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::CALLABLE_KHR)
+                        .module(module)
+                        .name(callable.entry),
+                );
+                groups.push(
+                    vk::RayTracingShaderGroupCreateInfoKHR::default()
+                        .ty(vk::RayTracingShaderGroupTypeKHR::GENERAL)
+                        .general_shader(index)
+                        .closest_hit_shader(unused)
+                        .any_hit_shader(unused)
+                        .intersection_shader(unused),
+                );
+            }
             let info = vk::RayTracingPipelineCreateInfoKHR::default()
-                .flags(if gpu.micromap_limits.is_some() {
-                    vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT
-                } else {
-                    vk::PipelineCreateFlags::empty()
-                })
+                .flags(
+                    (if gpu.micromap_limits.is_some() {
+                        vk::PipelineCreateFlags::RAY_TRACING_OPACITY_MICROMAP_EXT
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    }) | if gpu.executable_statistics {
+                        vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    },
+                )
                 .stages(&stages)
                 .groups(&groups)
                 .max_pipeline_ray_recursion_depth(1)
@@ -1228,9 +1279,11 @@ impl RayPass {
             let base_alignment = u64::from(p.shader_group_base_alignment);
             let spacing = align_up(stride, base_alignment);
             let hit_bytes = stride * u64::from(hit_count);
+            let callable_offset = align_up(2 * spacing + hit_bytes, base_alignment);
+            let callable_bytes = stride * callables.len() as u64;
             let sbt = Buffer::resident(
                 gpu,
-                base_alignment - 1 + 2 * spacing + hit_bytes,
+                base_alignment - 1 + callable_offset + callable_bytes,
                 vk::BufferUsageFlags::SHADER_BINDING_TABLE_KHR
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )?;
@@ -1245,7 +1298,8 @@ impl RayPass {
             let mut bytes = vec![0u8; sbt.size as usize];
             let record_offsets = [0, spacing]
                 .into_iter()
-                .chain((0..hit_count).map(|i| 2 * spacing + u64::from(i) * stride));
+                .chain((0..hit_count).map(|i| 2 * spacing + u64::from(i) * stride))
+                .chain((0..callables.len()).map(|i| callable_offset + i as u64 * stride));
             for (record, handle) in record_offsets.zip(handles.chunks_exact(handle_size as usize)) {
                 let dst = (offset + record) as usize;
                 bytes[dst..dst + handle.len()].copy_from_slice(handle);
@@ -1263,6 +1317,15 @@ impl RayPass {
                 raygen: region(0, stride),
                 miss: region(1, stride),
                 hit: region(2, hit_bytes),
+                callable: if callables.is_empty() {
+                    vk::StridedDeviceAddressRegionKHR::default()
+                } else {
+                    vk::StridedDeviceAddressRegionKHR {
+                        device_address: start + callable_offset,
+                        stride,
+                        size: callable_bytes,
+                    }
+                },
             })
         }
     }
@@ -1275,7 +1338,7 @@ impl RayPass {
             &self.raygen,
             &self.miss,
             &self.hit,
-            &vk::StridedDeviceAddressRegionKHR::default(),
+            &self.callable,
             extent.width,
             extent.height,
             1,

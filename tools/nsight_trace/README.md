@@ -1,6 +1,6 @@
 # Nsight Trace 离线分析
 
-优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)。
+优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)。
 
 ## 新捕获与证据冻结
 
@@ -25,6 +25,9 @@ Counters 模式关闭实时 Shader Profiler，以帧结束时启用 multi-pass�
 `pipeline.json` 保存管线句柄、SBT/SpecId、any-hit 前缀、raygen 特化、debug 状态、设备和驱动；
 `frames.jsonl` 保存提交序号、主机时间、尺寸和绑定 5 的原始 u32 参数。主机时间不能直接当作 GPU Ptimer。
 逐次写主机文件可能影响性能，须另抓关闭证据输出的 timing-only 数据。旧目标缺失这些信息时保留 unavailable。
+`pipelines.groupStackBytes` 附带 Vulkan 各 shader group 的栈需求（字节），借用的游戏设备也可记录；这不是某个 PC 的 live state 或 spill。
+独占设备的证据模式还按可用性请求 executable-properties 统计，原名/描述/值写到 `compilerStatistics`；当前 NVIDIA RT 管线可能返回空列表，不可当成零寄存器。
+离线对照可显式启用 `RayDispatch::set_stage_timing` 后读取 GPU pass 时间；默认关闭，不需要管理员权限。
 
 混淆 shader 用同捕获的冻结 SPIR-V 明确指定 `--xor-reference-blob` 派生映射，再用其他完整 SPIR-V hash 独立验证。
 `unavailableObjects` 给出 blob、字节数及同尺寸候选；尺寸相同不证明身份，SPIR-V 身份也不能代替 SBT/参数证据。

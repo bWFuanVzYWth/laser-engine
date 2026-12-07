@@ -27,6 +27,7 @@ fn mixed_sided_instances_match_software_alpha_and_hit_kind()
     let keys = [[71, 149], [213, 38]];
     let program = || {
         RayProgram {
+            callables: &[],
             raygen: &code,
             closest_hit: &code,
             miss: &code,

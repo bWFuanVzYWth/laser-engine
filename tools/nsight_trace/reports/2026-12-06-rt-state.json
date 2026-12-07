@@ -1,0 +1,789 @@
+{
+  "formatVersion": 1,
+  "date": "2026-12-06",
+  "device": "NVIDIA GeForce RTX 4090",
+  "driver": "616.56",
+  "inputExtent": [
+    1920,
+    1080
+  ],
+  "outputExtent": [
+    1920,
+    1080
+  ],
+  "spp": 1,
+  "strategy": "PBRT SampleVisible 6",
+  "features": {
+    "OMM": true,
+    "SER": true
+  },
+  "warmupFrames": 32,
+  "measuredFrames": 48,
+  "frames": 80,
+  "fog": false,
+  "cases": {
+    "facade-before-final": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\facade-before-final.csv",
+      "sha256": "88626149002bdd4094c4b265ba238fef7ad1c7587055aae8369d3aed90c6af23",
+      "medianMs": {
+        "guide_ms": 65.238016,
+        "pt_ms": 7.360144,
+        "rr_ms": 2.0058559999999996
+      },
+      "p95Ms": {
+        "guide_ms": 67.325312,
+        "pt_ms": 8.218016,
+        "rr_ms": 2.501376
+      }
+    },
+    "facade-after-final": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\facade-after-final.csv",
+      "sha256": "411ebb4a469e5735658b014580fb45c4cdd259b9e539aece3dd0b218b4ed3dc0",
+      "medianMs": {
+        "guide_ms": 3.07824,
+        "pt_ms": 5.349856,
+        "rr_ms": 2.0078240000000003
+      },
+      "p95Ms": {
+        "guide_ms": 4.148096,
+        "pt_ms": 6.63104,
+        "rr_ms": 2.482176
+      }
+    },
+    "cavern-before-final": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\cavern-before-final.csv",
+      "sha256": "8cf9aee1e0f28ce0fcb09adaed8414de02c556cfb44d52b4a0d9418f5f4dffdf",
+      "medianMs": {
+        "guide_ms": 24.728015999999997,
+        "pt_ms": 13.369568000000001,
+        "rr_ms": 2.007104
+      },
+      "p95Ms": {
+        "guide_ms": 25.728864,
+        "pt_ms": 14.545696,
+        "rr_ms": 2.436544
+      }
+    },
+    "cavern-after-final": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\cavern-after-final.csv",
+      "sha256": "0cf30491659a8bd9b95923abe94ebb35ee82764e87f1843ca4d10318e8f5414d",
+      "medianMs": {
+        "guide_ms": 1.575824,
+        "pt_ms": 8.147952,
+        "rr_ms": 2.006384
+      },
+      "p95Ms": {
+        "guide_ms": 2.00592,
+        "pt_ms": 8.93424,
+        "rr_ms": 2.438144
+      }
+    },
+    "facade-before-static": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\facade-before-static.csv",
+      "sha256": "71a3d492989681b4575ac657ff4e311025e184f551c9d09b07786339c33291ce",
+      "medianMs": {
+        "guide_ms": 1.509248,
+        "pt_ms": 7.206272,
+        "rr_ms": 1.9997120000000002
+      },
+      "p95Ms": {
+        "guide_ms": 1.906624,
+        "pt_ms": 8.3488,
+        "rr_ms": 2.315616
+      }
+    },
+    "facade-after-static": {
+      "csv": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\facade-after-static.csv",
+      "sha256": "8d2b56c2048e3a279da6d65dfe5005ccbb1a2855e14dad73320994ef167d7cec",
+      "medianMs": {
+        "guide_ms": 1.2351839999999998,
+        "pt_ms": 5.041296,
+        "rr_ms": 2.0010719999999997
+      },
+      "p95Ms": {
+        "guide_ms": 1.559168,
+        "pt_ms": 6.363168,
+        "rr_ms": 2.32752
+      }
+    }
+  },
+  "captures": {
+    "20261206-005346-full": {
+      "provenance": {
+        "input": {
+          "bytes": 224235029,
+          "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_06_00_53_46.ngfx-gputrace",
+          "sha256": "827f90c87d55c0810bb9b34889ecc01c4cb0f39cae9c9061a3442362757ef269"
+        },
+        "inputSha256After": "827f90c87d55c0810bb9b34889ecc01c4cb0f39cae9c9061a3442362757ef269",
+        "inputUnchanged": true,
+        "nvperfHostLibrary": {
+          "bytes": 28571824,
+          "path": "\\\\?\\C:\\Program Files\\NVIDIA Corporation\\Nsight Graphics 2026.1.0\\host\\windows-desktop-nomad-x64\\nvperf_grfx_host.dll",
+          "sha256": "514b6c48833d37827b6661c8638cf0a8886d9fb9fbacb163e26a2206f05bc6d2"
+        },
+        "xorReference": {
+          "blob": 243,
+          "capture": {
+            "bytes": 224235029,
+            "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_06_00_53_46.ngfx-gputrace",
+            "sha256": "827f90c87d55c0810bb9b34889ecc01c4cb0f39cae9c9061a3442362757ef269"
+          },
+          "device": 0,
+          "identity": "caller-supplied reference; identity not independently verified; same-target derivation is circular",
+          "mappingBytes": 1614656,
+          "mappingSha256": "4a9a00a885b33843bb63794ab28b51ccfc3f6e55c4c7677ecdd953bf549d7a89",
+          "source": {
+            "bytes": 1614656,
+            "path": "\\\\?\\C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\0cdc99a66c40ceb7\\out\\raygen_main_omm_ser_rr.spv",
+            "sha256": "d043431c2fb5f5772925d355374dd9b247637ab160d98d3ab7cd899415e30433"
+          }
+        }
+      },
+      "status": "partial",
+      "errors": []
+    },
+    "20261206-005333-decoded": {
+      "provenance": {
+        "input": {
+          "bytes": 86030815,
+          "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_06_00_53_33.ngfx-gputrace",
+          "sha256": "d0e5440dd50fe982a6d11462ae936b23ed122df5916385620aea7c9a04877ed1"
+        },
+        "inputSha256After": "d0e5440dd50fe982a6d11462ae936b23ed122df5916385620aea7c9a04877ed1",
+        "inputUnchanged": true,
+        "nvperfHostLibrary": {
+          "bytes": 28571824,
+          "path": "\\\\?\\C:\\Program Files\\NVIDIA Corporation\\Nsight Graphics 2026.1.0\\host\\windows-desktop-nomad-x64\\nvperf_grfx_host.dll",
+          "sha256": "514b6c48833d37827b6661c8638cf0a8886d9fb9fbacb163e26a2206f05bc6d2"
+        },
+        "xorReference": {
+          "blob": 234,
+          "capture": {
+            "bytes": 86030815,
+            "path": "\\\\?\\C:\\Users\\linlin\\Documents\\NVIDIA Nsight Graphics\\prime_pt\\java_2026_12_06_00_53_33.ngfx-gputrace",
+            "sha256": "d0e5440dd50fe982a6d11462ae936b23ed122df5916385620aea7c9a04877ed1"
+          },
+          "device": 0,
+          "identity": "caller-supplied reference; identity not independently verified; same-target derivation is circular",
+          "mappingBytes": 1614656,
+          "mappingSha256": "4a9a00a885b33843bb63794ab28b51ccfc3f6e55c4c7677ecdd953bf549d7a89",
+          "source": {
+            "bytes": 1614656,
+            "path": "\\\\?\\C:\\repositories\\prime_pt\\target\\nsight\\build\\realtime_pt\\0cdc99a66c40ceb7\\out\\raygen_main_omm_ser_rr.spv",
+            "sha256": "d043431c2fb5f5772925d355374dd9b247637ab160d98d3ab7cd899415e30433"
+          }
+        }
+      },
+      "status": "partial",
+      "errors": []
+    }
+  },
+  "imageComparison": {
+    "facade": {
+      "finite": true,
+      "rmse": 0.00031103467583280147,
+      "maxAbs": 0.35205078125,
+      "differentComponents": 36,
+      "relativeL2": 0.0008973261069954151,
+      "pixels": 2073600,
+      "beforeSha256": "1c9a74efb1bceaa52694fd722490a9a1f5a318e9a0873e9bdac706d4d751931c",
+      "afterSha256": "7a2da0adafaedf6f8cfba6acaf45df24b4cf5bc5f26157bede81b45ee353cbe4"
+    },
+    "cavern": {
+      "finite": true,
+      "rmse": 2.699979494636447e-05,
+      "maxAbs": 0.066558837890625,
+      "differentComponents": 96,
+      "relativeL2": 0.0002454346447664677,
+      "pixels": 2073600,
+      "beforeSha256": "4b37f3a91d43d5263af8d7ebe7c9296935500cf70c9316afa6e8bf00e467f67d",
+      "afterSha256": "3f3897fc0181719ad8d080ba00efcef12ad0a09de8b6a96c65d5bc1f8d0ed2b2"
+    }
+  },
+  "repos": {
+    "prime_pt": {
+      "head": "d0d08b931b8135aefdd87f538ca2cebc38b1d70a",
+      "diffSha256": "eb34942583248b06c4ea3874e6af6c7b752bebb590a3203b996b7c50ea9ea020"
+    },
+    "laser-engine": {
+      "head": "57fe304ee864f99ae6c932e3371f0e0b757b9fef",
+      "diffSha256": "7a8d402ceae06386052964f90d384eeeb75fef56f80606a8ccee95e272059533"
+    }
+  },
+  "groupStackBytes": {
+    "stats-ser-before": {
+      "file": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\stats-ser-before\\pipeline-776-0000\\pipeline.json",
+      "sha256": "08c549c16fc9dbd1ad92927dd62cc6c03c33b3182a966d43fc10728bdc1b1a4f",
+      "value": {
+        "guides": {
+          "anyHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "closestHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "miss": 0,
+          "raygen": 8320
+        },
+        "main": {
+          "anyHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "closestHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "miss": 0,
+          "raygen": 288
+        }
+      },
+      "compilerStatistics": {
+        "guides": [],
+        "main": []
+      }
+    },
+    "stats-final": {
+      "file": "C:\\repositories\\prime_pt\\output\\rt-state-20261206\\stats-final\\pipeline-27656-0000\\pipeline.json",
+      "sha256": "f00b0840908d70ebf4e617ddd2afc91ae8560f6bd9f2a51732b0c0c115da7d51",
+      "value": {
+        "guides": {
+          "anyHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "closestHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "miss": 0,
+          "raygen": 256
+        },
+        "main": {
+          "anyHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "closestHit": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "miss": 0,
+          "raygen": 224
+        }
+      },
+      "compilerStatistics": {
+        "guides": [],
+        "main": []
+      }
+    }
+  },
+  "nativeDllSha256": "bc6efa7044ca920f78da2aeb6cfbdf06c5c706238ef61f4022203b9c139322a3",
+  "checks": [
+    {
+      "name": "rt-state-projection-4k",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_projection_accuracy",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 26.53,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-projection-4k.log"
+    },
+    {
+      "name": "rt-state-renderer-regressions",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--release",
+        "-p",
+        "prime_renderer",
+        "--test",
+        "dielectric",
+        "--test",
+        "local_lighting",
+        "--test",
+        "material_variants",
+        "--test",
+        "atmosphere",
+        "--",
+        "--include-ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 76.97,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-renderer-regressions.log"
+    },
+    {
+      "name": "rt-state-vulkan-unit",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--release",
+        "-p",
+        "laser_vulkan",
+        "--lib"
+      ],
+      "cwd": "C:/repositories/laser-engine",
+      "exit_code": 0,
+      "seconds": 3.91,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-vulkan-unit.log"
+    },
+    {
+      "name": "rt-state-prime-unit",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--release",
+        "-p",
+        "prime_renderer",
+        "--lib",
+        "--",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 0.42,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-prime-unit.log"
+    },
+    {
+      "name": "rt-state-native",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "app",
+        "-p",
+        "minecraft"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 119.72,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-native.log"
+    },
+    {
+      "name": "rt-state-gradle-final",
+      "command": [
+        "gradlew.bat",
+        "--console=plain",
+        "build",
+        "--init-script",
+        "C:/Users/linlin/AppData/Local/Temp/prime-hue50-verify.init.gradle"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 9.45,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-gradle-final.log"
+    },
+    {
+      "name": "rt-state-stats-final",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_moving",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 7.39,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-stats-final.log"
+    },
+    {
+      "name": "rt-state-verified-facade-before-final",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_moving",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 11.98,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-facade-before-final.log"
+    },
+    {
+      "name": "rt-state-verified-facade-after-final",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_moving",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 8.61,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-facade-after-final.log"
+    },
+    {
+      "name": "rt-state-verified-cavern-before-final",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_moving",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 11.36,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-cavern-before-final.log"
+    },
+    {
+      "name": "rt-state-verified-cavern-after-final",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_moving",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 7.7,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-cavern-after-final.log"
+    },
+    {
+      "name": "rt-state-verified-facade-before-static",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_static",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 6.48,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-facade-before-static.log"
+    },
+    {
+      "name": "rt-state-verified-facade-after-static",
+      "command": [
+        "target/release/build/prime_renderer/78ffcd1bed0f2c47/out/prime_renderer-78ffcd1bed0f2c47.exe",
+        "--exact",
+        "projection_tests::hardware_rr_optical_workload_static",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 6.28,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-verified-facade-after-static.log"
+    },
+    {
+      "name": "rt-state-native-final",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "app",
+        "-p",
+        "minecraft"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 9.3,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-native-final.log"
+    },
+    {
+      "name": "rt-state-gradle-package-final",
+      "command": [
+        "gradlew.bat",
+        "--console=plain",
+        "build",
+        "--init-script",
+        "C:/Users/linlin/AppData/Local/Temp/prime-hue50-verify.init.gradle"
+      ],
+      "cwd": "C:/repositories/prime_pt",
+      "exit_code": 0,
+      "seconds": 8.89,
+      "log": "C:\\Users\\linlin\\AppData\\Local\\Temp\\engine-prime-checks-20261203\\rt-state-gradle-package-final.log"
+    }
+  ],
+  "sourceFiles": {
+    "C:\\repositories\\prime_pt\\Cargo.lock": "dd837c89837f0f7a241a09f905ccad6e95e94760bf2eef09ed9cf09cc8d2df72",
+    "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_stages.slang": "f6db3b10151dd722d42f83e95bc68960bb298eb5d58f5ea3c45393a9a9e30f3c",
+    "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_state.slang": "719241274c5cdfa6e3dd81d0a8ee9625dde0ada80bad944d4f0178871141d6db",
+    "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\path_trace.slang": "80082ec4b8de6acbd382f41a53bc526a6600193995d1370afee7200f359672d0",
+    "C:\\repositories\\prime_pt\\crates\\realtime_pt\\shaders\\rr_guides.slang": "1e15c21fbfbf235ef54371fa01ae2eb1ddb9780fad8158eecdb775b1f92c3d91",
+    "C:\\repositories\\prime_pt\\crates\\renderer\\Cargo.toml": "a4c50bd43bb9d06d0dcc29e7af0a13bd1f397065ad5ea4f88395ce07dddd6b0a",
+    "C:\\repositories\\prime_pt\\crates\\renderer\\src\\projection_tests.rs": "988f41a86668cd1e4b7cacef62121fc3c018fe17a57730ff2139d3ba0df6c00d",
+    "C:\\repositories\\prime_pt\\crates\\renderer\\src\\replay.rs": "10c1baa4e9ce3b799f9500ab01d42c7e0a01763890b020eb5a3d8310c71a5adf",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\dispatch.rs": "ab8bb0f249e5ce5c5397f11337e8a3a42539ef445ee591a85196fb1ff2143017",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\evidence.rs": "a8c5881b17451edaabafd6fa5624a9cc3e6c5680760e4d06510aa780c41e3ef6",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\gpu.rs": "4477d5298e6aa2970ec89f56b0a70bcf55c807c162960f67fca874aeef51c707",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\lib.rs": "dfd7e1372aaacdb024e8daa2c4c2c9bb2dea9ae0bd7bb5456a9e7b62df079cd1",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\raytracing.rs": "5110b57785ff796ebf29b658d6a652090e245dfa135191aa77745745fac63d44",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\reconstruction.rs": "165d5f1ea04e4c0030cdac3b697e8120619002582f6026b0a76cc677e72757bd",
+    "C:\\repositories\\laser-engine\\crates\\laser_vulkan\\src\\timing.rs": "f3be2840abcbbda6d6b836a15b34a21b579c7e4d4d2a8bec40690550f6f3c3e2"
+  },
+  "frozenBaselineShaders": {
+    "closest_hit_main_guides.spv": {
+      "bytes": 632112,
+      "sha256": "6758048308f59ca6d099e53732a3f3902d70ff542bbbb8c0c5ab93b48f93ccfc"
+    },
+    "miss_main_guides.spv": {
+      "bytes": 417008,
+      "sha256": "584de93a4a2636f4bd4aa357301df47bd950302c9f045ee39755dda0df47714a"
+    },
+    "raygen_main_guides.spv": {
+      "bytes": 545072,
+      "sha256": "346357217a9fbb7576ec13c6b741b3acaf56523040f6b26cedd296fff3290e14"
+    },
+    "raygen_main_hdr_rr.spv": {
+      "bytes": 1616336,
+      "sha256": "52515278793953ada36a671c14f10083978628c02b8a28ac340cb9bdf848550d"
+    },
+    "raygen_main_omm_guides.spv": {
+      "bytes": 545408,
+      "sha256": "c6b25518ffa9fc169a43ca3caedc4fb4e335e5f3eec20012d3cf4ef7102c07fd"
+    },
+    "raygen_main_omm_ser_hdr_rr.spv": {
+      "bytes": 1617188,
+      "sha256": "aeb8c2e9a476bfe12d9585a28364bfde267df430413fc9784ea6bc9a6c2855d1"
+    }
+  }
+}

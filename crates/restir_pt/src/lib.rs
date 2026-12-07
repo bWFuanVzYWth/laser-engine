@@ -18,6 +18,7 @@ const PASSES: &[&[u8]] = &[
 /// 三角形场景程序，按 V-buffer、初采、时域和空域复用顺序录制。
 pub fn program() -> RayProgramVariants<'static> {
     RayProgram {
+        callables: &[],
         raygen: shader!("vbuffer"),
         miss: shader!("miss"),
         closest_hit: shader!("hit"),

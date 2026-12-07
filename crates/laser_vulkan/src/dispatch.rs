@@ -446,6 +446,7 @@ pub struct RayDispatch {
     #[cfg(all(windows, feature = "streamline"))]
     reconstruction: Option<crate::reconstruction::Reconstruction>,
     meter: Option<crate::metering::Meter>,
+    stage_timer: Option<crate::timing::Timer>,
     #[cfg(feature = "circular-bloom")]
     bloom: Option<crate::bloom::Bloom>,
     #[cfg(feature = "circular-bloom")]
@@ -772,6 +773,7 @@ impl RayDispatch {
             #[cfg(all(windows, feature = "streamline"))]
             reconstruction: None,
             meter,
+            stage_timer: None,
             #[cfg(feature = "circular-bloom")]
             bloom: None,
             #[cfg(feature = "circular-bloom")]
@@ -1503,6 +1505,26 @@ impl RayDispatch {
         Ok(address)
     }
 
+    /// 显式开启/关闭 GPU 阶段计时；切换前等待上一帧，默认关闭，不需要管理员权限。
+    pub fn set_stage_timing(&mut self, enabled: bool) -> Result<()> {
+        self.complete_frame()?;
+        if enabled && self.stage_timer.is_none() {
+            self.stage_timer = Some(crate::timing::Timer::new(&self.gpu)?);
+        }
+        if !enabled && let Some(timer) = self.stage_timer.take() {
+            unsafe { self.gpu.device.destroy_query_pool(timer.pool, None) };
+        }
+        Ok(())
+    }
+    /// 等待已提交帧后读回八个时间戳；不触发额外 GPU 提交。
+    pub fn read_stage_timing(&self) -> Result<crate::GpuStageTimes> {
+        self.wait_for_frame()?;
+        self.stage_timer
+            .as_ref()
+            .ok_or(Error::InvalidInput("stage timing disabled"))?
+            .read(&self.gpu)
+    }
+
     /// 等待上一帧的 GPU 工作完成。
     pub fn wait_for_frame(&self) -> Result<()> {
         if !self.in_flight {
@@ -1596,15 +1618,23 @@ impl RayDispatch {
     /// 诊断读回当前 RR 输入分辨率的主运动与镜面运动，两个连续的 RG32F 平面。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn read_reconstruction_motion(&mut self) -> Result<Vec<u8>> {
-        self.read_reconstruction_planes(false)
+        self.read_reconstruction_planes(crate::reconstruction::Readback::Motion)
     }
     /// 诊断读回反射终点反照率 RGBA32F，随后为 R8_UNORM 历史失效掩码；均为左上原点。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn read_reconstruction_auxiliary(&mut self) -> Result<Vec<u8>> {
-        self.read_reconstruction_planes(true)
+        self.read_reconstruction_planes(crate::reconstruction::Readback::Auxiliary)
+    }
+    /// 诊断读回降噪前的 RR 原始颜色输入，左上原点 RGBA16F；尺寸等于 RR 输入。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub fn read_reconstruction_noisy(&mut self) -> Result<Vec<u8>> {
+        self.read_reconstruction_planes(crate::reconstruction::Readback::Noisy)
     }
     #[cfg(all(windows, feature = "streamline"))]
-    fn read_reconstruction_planes(&mut self, auxiliary: bool) -> Result<Vec<u8>> {
+    fn read_reconstruction_planes(
+        &mut self,
+        kind: crate::reconstruction::Readback,
+    ) -> Result<Vec<u8>> {
         self.complete_frame()?;
         let rr = self
             .reconstruction
@@ -1613,15 +1643,11 @@ impl RayDispatch {
         let size = rr.input()?;
         let readback = Buffer::new(
             &self.gpu,
-            u64::from(size.width) * u64::from(size.height) * if auxiliary { 17 } else { 16 },
+            u64::from(size.width) * u64::from(size.height) * kind.bytes_per_pixel(),
             vk::BufferUsageFlags::TRANSFER_DST,
             true,
         )?;
-        if auxiliary {
-            rr.copy_auxiliary(&mut self.gpu, &readback)?;
-        } else {
-            rr.copy_motion(&mut self.gpu, &readback)?;
-        }
+        rr.copy_readback(&mut self.gpu, &readback, kind)?;
         self.gpu
             .submit_commands(&mut self.previous, None, self.fence, None)?;
         self.in_flight = true;
@@ -2168,6 +2194,9 @@ impl RayDispatch {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
+            if let Some(timer) = &self.stage_timer {
+                gpu.device.cmd_reset_query_pool(cmd, timer.pool, 0, 8);
+            }
             if host.is_some() {
                 // 宿主可能刚上传动态图集，先让同队列的写入对光追采样可见。
                 let atlas = vk::MemoryBarrier::default()
@@ -2246,11 +2275,18 @@ impl RayDispatch {
                 .map(|rr| rr.input())
                 .transpose()?
                 .unwrap_or(trace_extent);
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 0);
+            }
             #[cfg(all(windows, feature = "streamline"))]
             if self.reconstruction.is_some() {
                 if let Some(guides) = &self.pipeline.guides {
                     guides.trace(gpu, cmd, trace_extent);
                 }
+            }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 1);
+                timer.stamp(gpu, cmd, 2);
             }
             if self.pre_trace_enabled {
                 if let Some(pass) = &self.pipeline.pre_trace {
@@ -2280,6 +2316,10 @@ impl RayDispatch {
                         &[],
                     );
                 }
+            }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 3);
+                timer.stamp(gpu, cmd, 4);
             }
             self.pipeline.main.trace(gpu, cmd, trace_extent);
             for (index, pass) in self.pipeline.following.iter().enumerate() {
@@ -2332,9 +2372,16 @@ impl RayDispatch {
                 );
                 pass.trace(gpu, cmd, trace_extent);
             }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 5);
+                timer.stamp(gpu, cmd, 6);
+            }
             #[cfg(all(windows, feature = "streamline"))]
             if let Some(rr) = self.reconstruction.as_mut() {
                 rr.record(gpu, cmd, &self.film.color)?;
+            }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 7);
             }
 
             if let Some(push) = metered {
@@ -2549,6 +2596,9 @@ impl RayDispatch {
                 image_index.map(|(swapchain, index)| (self.acquired, swapchain.finished[index])),
             )?;
             self.in_flight = true;
+            if let Some(timer) = &mut self.stage_timer {
+                timer.submitted = true;
+            }
             #[cfg(all(windows, feature = "streamline"))]
             if let Some(rr) = &mut self.reconstruction {
                 rr.submitted();
@@ -2825,6 +2875,9 @@ impl Drop for RayDispatch {
             {
                 let mut batch = std::mem::take(&mut self.gpu.pending);
                 batch.recycle(&self.gpu);
+            }
+            if let Some(timer) = self.stage_timer.take() {
+                self.gpu.device.destroy_query_pool(timer.pool, None);
             }
             self.gpu.device.destroy_fence(self.fence, None);
             self.gpu.device.destroy_semaphore(self.acquired, None);

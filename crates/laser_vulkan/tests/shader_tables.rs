@@ -122,6 +122,7 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
         },
         &[],
         RayProgram {
+            callables: &[],
             raygen: &spv,
             miss: &spv,
             closest_hit: &spv,

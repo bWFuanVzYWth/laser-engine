@@ -28,6 +28,7 @@ pub fn renderer(
         },
         &[],
         RayProgram {
+            callables: &[],
             raygen: include_bytes!(concat!(env!("OUT_DIR"), "/fixture_raygen_main.spv")),
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/fixture_miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/fixture_closest_hit_main.spv")),

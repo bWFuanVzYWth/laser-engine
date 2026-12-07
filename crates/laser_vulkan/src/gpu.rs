@@ -62,6 +62,7 @@ pub struct Gpu {
     pub queue: vk::Queue,
     pub(crate) queue_family: u32,
     pub(crate) rr_capable: bool,
+    pub(crate) executable_statistics: bool,
 
     pub pool: vk::CommandPool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
@@ -199,6 +200,23 @@ impl Gpu {
                 }) {
                     continue;
                 }
+                // 仅证据模式请求编译统计；游戏借用设备与普通渲染不启用该扩展。
+                if std::env::var_os("LASER_SHADER_EVIDENCE_DIR").is_some()
+                    && available.iter().any(|e| {
+                        CStr::from_ptr(e.extension_name.as_ptr())
+                            == khr::pipeline_executable_properties::NAME
+                    })
+                {
+                    let mut stats =
+                        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+                    instance.get_physical_device_features2(
+                        physical,
+                        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut stats),
+                    );
+                    if stats.pipeline_executable_info != 0 {
+                        extensions.push(khr::pipeline_executable_properties::NAME);
+                    }
+                }
                 let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
                 let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
                 let mut rt = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
@@ -328,6 +346,13 @@ impl Gpu {
             if shader_reorder {
                 info = info.push_next(&mut reorder);
             }
+            let executable_statistics =
+                extensions.contains(&khr::pipeline_executable_properties::NAME);
+            let mut stats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                .pipeline_executable_info(true);
+            if executable_statistics {
+                info = info.push_next(&mut stats);
+            }
             let debug_api = if validate {
                 if !shared.extensions().contains(&ash::ext::debug_utils::NAME) {
                     return Err(Error::NoDebugUtils);
@@ -353,6 +378,7 @@ impl Gpu {
             let mut gpu = Self {
                 queue_family: family,
                 rr_capable,
+                executable_statistics,
                 pending: Default::default(),
                 rt: khr::ray_tracing_pipeline::Device::new(&instance, &device),
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
@@ -466,6 +492,7 @@ impl Gpu {
             _loader: Some(entry),
             queue_family: host.family,
             rr_capable: false,
+            executable_statistics: false,
             _instance_owner: None,
             _surface_owner: None,
             window: None,

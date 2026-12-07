@@ -21,8 +21,10 @@ mod sky;
 mod sky_solve;
 mod spectrum_tables;
 mod submission;
+mod timing;
 pub use instances::{AffineInstance, InstanceTransforms, SimilarityInstance, Translation};
 pub use micromap::OpacityMap;
+pub use timing::GpuStageTimes;
 mod raytracing;
 #[cfg(all(windows, feature = "streamline"))]
 mod reconstruction;
@@ -64,12 +66,21 @@ impl<'a> From<DisplayProgram<'a>> for RayOutput<'a> {
     }
 }
 
+/// 一个独立编译的 callable 入口。SPIR-V 与入口名由调用方保活至管线创建结束。
+#[derive(Clone, Copy)]
+pub struct CallableShader<'a> {
+    pub spirv: &'a [u8],
+    pub entry: &'a std::ffi::CStr,
+}
+
 /// 光线生成着色器的绑定依次为 TLAS (0)、输出图像 (1)、
 /// float4 顶点 (3)、应用存储缓冲区 (4) 和 uniform 缓冲区 (5)。绑定 2 留给显示转换。
 /// 三个 SPIR-V 入口为 `raygen_main`, `miss_main` 和
 /// `closest_hit_main`。光线生成阶段的特化常量使用 u32 ID，
 /// 从零开始连续编号。
 pub struct RayProgram<'a> {
+    /// 按 SBT 索引排列的共享 callable；不随 closest-hit 特化键复制。
+    pub callables: &'a [CallableShader<'a>],
     pub raygen: &'a [u8],
     pub miss: &'a [u8],
     pub closest_hit: &'a [u8],

@@ -54,10 +54,15 @@ impl Evidence {
         let mut stages = json!({
             "raygen":shader(&dir,"raygen_main",p.raygen)?,
             "miss":shader(&dir,"miss_main",p.miss)?,
-            "closestHit":shader(&dir,"closest_hit_main",p.closest_hit)?,
+        "closestHit":shader(&dir,"closest_hit_main",p.closest_hit)?,
         });
         if let Some(bytes) = any_hit {
             stages["anyHit"] = shader(&dir, "any_hit_main", bytes)?;
+        }
+        for (i, callable) in p.callables.iter().enumerate() {
+            let mut entry = shader(&dir, &format!("callable_{i}"), callable.spirv)?;
+            entry["entry"] = json!(callable.entry.to_string_lossy());
+            stages[format!("callable_{i}")] = entry;
         }
         for (i, bytes) in variants.following.iter().enumerate() {
             stages[format!("followingRaygen{i}")] = shader(&dir, &format!("following_{i}"), bytes)?;
@@ -115,4 +120,63 @@ impl Evidence {
         self.sequence += 1;
         Ok(())
     }
+}
+
+/// 保留驱动统计的原名、描述与单位，不把寄存器分配或源码结构大小当作 spill 计数。
+pub(crate) fn compiler_statistics(gpu: &Gpu, pipeline: ash::vk::Pipeline) -> Result<Value> {
+    use ash::{khr, vk};
+    use std::ffi::CStr;
+    if !gpu.executable_statistics {
+        return Ok(Value::Null);
+    }
+    let api = khr::pipeline_executable_properties::Device::new(&gpu.instance, &gpu.device);
+    let properties = unsafe {
+        api.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipeline))?
+    };
+    let mut result = Vec::new();
+    for (index, p) in properties.into_iter().enumerate() {
+        let info = vk::PipelineExecutableInfoKHR::default()
+            .pipeline(pipeline)
+            .executable_index(index as u32);
+        let stats = unsafe { api.get_pipeline_executable_statistics(&info)? };
+        let mut values = Vec::new();
+        for s in stats {
+            let value = unsafe {
+                match s.format {
+                    vk::PipelineExecutableStatisticFormatKHR::BOOL32 => json!(s.value.b32 != 0),
+                    vk::PipelineExecutableStatisticFormatKHR::INT64 => json!(s.value.i64),
+                    vk::PipelineExecutableStatisticFormatKHR::UINT64 => json!(s.value.u64),
+                    vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => json!(s.value.f64),
+                    _ => Value::Null,
+                }
+            };
+            values.push(json!({"name":unsafe{CStr::from_ptr(s.name.as_ptr())}.to_string_lossy(),"description":unsafe{CStr::from_ptr(s.description.as_ptr())}.to_string_lossy(),"value":value}));
+        }
+        result.push(json!({"index":index,"name":unsafe{CStr::from_ptr(p.name.as_ptr())}.to_string_lossy(),"description":unsafe{CStr::from_ptr(p.description.as_ptr())}.to_string_lossy(),"stages":p.stages.as_raw(),"subgroupSize":p.subgroup_size,"statistics":values}));
+    }
+    Ok(json!(result))
+}
+
+/// Vulkan 返回的各 shader group 栈需求（字节），不是 CUDA local memory 或某个调用点的 live state。
+pub(crate) fn group_stack_sizes(
+    gpu: &Gpu,
+    pipeline: ash::vk::Pipeline,
+    hits: u32,
+    any_hit: bool,
+    callables: usize,
+) -> Value {
+    use ash::vk;
+    // 栈查询只要求 RT 管线，不依赖 executable-properties；借用的游戏设备同样可记录。
+    if std::env::var_os("LASER_SHADER_EVIDENCE_DIR").is_none() {
+        return Value::Null;
+    }
+    let stack = |group, shader| unsafe {
+        gpu.rt
+            .get_ray_tracing_shader_group_stack_size(pipeline, group, shader)
+    };
+    json!({"raygen":stack(0,vk::ShaderGroupShaderKHR::GENERAL),
+        "miss":stack(1,vk::ShaderGroupShaderKHR::GENERAL),
+        "callable":(0..callables).map(|i|stack(2+hits+i as u32,vk::ShaderGroupShaderKHR::GENERAL)).collect::<Vec<_>>(),
+        "closestHit":(0..hits).map(|i|stack(i+2,vk::ShaderGroupShaderKHR::CLOSEST_HIT)).collect::<Vec<_>>(),
+        "anyHit":any_hit.then(||(0..hits).map(|i|stack(i+2,vk::ShaderGroupShaderKHR::ANY_HIT)).collect::<Vec<_>>())})
 }

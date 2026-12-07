@@ -39,6 +39,7 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
         },
         &[],
         RayProgram {
+            callables: &[],
             raygen: &spv,
             miss: &spv,
             closest_hit: &spv,

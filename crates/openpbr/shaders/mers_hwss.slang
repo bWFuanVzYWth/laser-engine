@@ -125,13 +125,20 @@ public func evaluate(float3 wi, float3 wo, State s) -> Evaluation {
 /// 理论：Wilkie/Nawaz/Droske/Weidlich/Hanika, Hero Wavelength Spectral Sampling,
 /// Computer Graphics Forum 33(4), 2014, §3；https://doi.org/10.1111/cgf.12419 。
 /// 此处只实现逐 lane 条件响应/PDF；调用方须按 §3.2 组合整条路径密度，不能仅用 hero PDF。
-public func sample(float3 wi, float3 u, State s) -> Sample {
-    Sample result = {};
+/// 方向选择阶段不调用连续 evaluate；离散质量与 VNDF 导体响应保留采样时的精确结果。
+public struct DirectionSample {
+    public float3 direction;
+    public Evaluation value;
+    public bool valid, evaluated;
+};
+/// 只选择方向；valid=false 时不求值，evaluated=true 时禁止重建 VNDF/离散响应。
+public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
+    DirectionSample result = {};
     if (wi.z < 0.)
         return result;
     if (s.ior == 0.) {
         result.direction = kernel::cosine_sample_hemisphere(u.xy);
-        result.value = evaluate(wi, result.direction, s);
+        result.valid = true;
         return result;
     }
     let w = weights(s);
@@ -163,7 +170,7 @@ public func sample(float3 wi, float3 u, State s) -> Sample {
             result.direction = kernel::cosine_sample_hemisphere(u.xy);
             if (sss && z <= 0.3333333134651184)
                 result.direction.z = -result.direction.z;
-            result.value = evaluate(wi, result.direction, s);
+            result.valid = true;
             return result;
         }
     }
@@ -173,19 +180,29 @@ public func sample(float3 wi, float3 u, State s) -> Sample {
     if (reflection.proposal.response.flags == 0)
         return result;
     result.direction = reflection.proposal.wo;
+    result.valid = true;
     if (s.alpha < 1e-4) {
+        result.evaluated = true;
         result.value = {lerp(SpectralPacket(kernel::dielectric_reflectance(s.ior, wi.z)),
                              conductor_fresnel(s, wi.z), s.metalness),
                         w.metal.second + w.metal.first * w.layer.second,
                         kernel::LOBE_DELTA_REFLECTION};
     } else if (s.metalness == 1.) {
+        result.evaluated = true;
         // 保留VNDF采样时的半向量，窄高光不能经wi+wo重建后再计算另一份PDF。
         result.value = {
             conductor_fresnel(s, reflection.micro_cosine) * reflection.proposal.response.value.x *
                 (1. + s.color * s.conductor_ratio),
             SpectralPacket(reflection.proposal.pdf), reflection.proposal.response.flags};
-    } else
-        result.value = evaluate(wi, result.direction, s);
+    }
     return result;
+}
+/// 普通入口复用方向选择；批量求值入口可让多个方向共用一份连续 evaluate 代码。
+public func sample(float3 wi, float3 u, State s) -> Sample {
+    let proposal = sample_direction(wi, u, s);
+    if (!proposal.valid)
+        return {};
+    return {proposal.direction,
+            proposal.evaluated ? proposal.value : evaluate(wi, proposal.direction, s)};
 }
 } // namespace openpbr::hwss

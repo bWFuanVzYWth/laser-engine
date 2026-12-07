@@ -31,6 +31,7 @@ const HISTOGRAM_PASSES: &[&[u8]] = &[
 /// 三角形场景程序，按 V-buffer、初采、时域和空域复用顺序录制。
 pub fn program(gather: bool, histogram: bool, parallel: bool) -> RayProgramVariants<'static> {
     let program = RayProgram {
+        callables: &[],
         raygen: shader!("vbuffer"),
         miss: shader!("miss"),
         closest_hit: shader!("hit"),
@@ -55,6 +56,7 @@ pub fn program(gather: bool, histogram: bool, parallel: bool) -> RayProgramVaria
 /// 独立的首命中分裂估计器，提交一次 raygen，无跨帧路径工作区。
 pub fn split_program() -> RayProgramVariants<'static> {
     RayProgram {
+        callables: &[],
         raygen: shader!("conditional_split"),
         miss: shader!("miss"),
         closest_hit: shader!("hit"),

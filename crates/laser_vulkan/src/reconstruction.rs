@@ -17,6 +17,20 @@ const FORMATS: [vk::Format; 9] = [
     vk::Format::R8_UNORM,
 ];
 const BINDINGS: [u32; 9] = [11, 12, 13, 14, 15, 16, 17, 32, 33];
+pub(crate) enum Readback {
+    Motion,
+    Auxiliary,
+    Noisy,
+}
+impl Readback {
+    pub fn bytes_per_pixel(&self) -> u64 {
+        match self {
+            Self::Motion => 16,
+            Self::Auxiliary => 17,
+            Self::Noisy => 8,
+        }
+    }
+}
 pub(crate) struct Reconstruction {
     runtime: Runtime<'static>,
     targets: Option<Targets>,
@@ -73,6 +87,13 @@ impl Reconstruction {
     pub(crate) fn input(&self) -> Result<vk::Extent2D> {
         Ok(self.targets()?.input)
     }
+    pub(crate) fn copy_readback(&self, gpu: &mut Gpu, dst: &Buffer, kind: Readback) -> Result<()> {
+        match kind {
+            Readback::Motion => self.copy_motion(gpu, dst),
+            Readback::Auxiliary => self.copy_auxiliary(gpu, dst),
+            Readback::Noisy => self.copy_images(gpu, dst, [(0, 0)]),
+        }
+    }
     pub(crate) fn copy_motion(&self, gpu: &mut Gpu, dst: &Buffer) -> Result<()> {
         let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
         self.copy_images(gpu, dst, [(0, 2), (n * 8, 6)])
@@ -84,7 +105,12 @@ impl Reconstruction {
         let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
         self.copy_images(gpu, dst, [(0, 7), (n * 16, 8)])
     }
-    fn copy_images(&self, gpu: &mut Gpu, dst: &Buffer, planes: [(u64, usize); 2]) -> Result<()> {
+    fn copy_images<const N: usize>(
+        &self,
+        gpu: &mut Gpu,
+        dst: &Buffer,
+        planes: [(u64, usize); N],
+    ) -> Result<()> {
         let t = self.targets()?;
         if !t.initialized {
             return Err(Error::InvalidInput("no submitted RR guides"));
@@ -170,7 +196,7 @@ impl Reconstruction {
         let mut tags = [Resource::default(); 9];
         for (i, format) in FORMATS.into_iter().take(count).enumerate() {
             let mut usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            if matches!(i, 2 | 6 | 7 | 8) {
+            if matches!(i, 0 | 2 | 6 | 7 | 8) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
             let image = Image::new(gpu, input, format, usage)?;

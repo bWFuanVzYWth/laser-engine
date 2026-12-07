@@ -53,6 +53,7 @@ impl Renderer {
             storage: bytemuck::cast_slice(&materials),
         };
         let program = RayProgram {
+            callables: &[],
             raygen: include_bytes!(concat!(env!("OUT_DIR"), "/raygen_main.spv")),
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/closest_hit_main.spv")),

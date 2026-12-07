@@ -42,6 +42,7 @@ fn bench(c: &mut Criterion) {
         },
         &[],
         RayProgram {
+            callables: &[],
             raygen: &code,
             miss: &code,
             closest_hit: &code,
