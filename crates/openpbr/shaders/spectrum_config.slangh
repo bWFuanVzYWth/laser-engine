@@ -1,7 +1,7 @@
-// 编译期波长包：游戏默认 PBRT SampleVisible 六通道，离屏试验通过 -D 显式覆盖。
-// 六通道是实测折中，并非 PBRT 原版默认；理论出处与差异见本 crate README 的 HWSS 小节。
+// 编译期波长包：游戏默认 PBRT SampleVisible 四通道，离屏试验通过 -D 显式覆盖。
+// 通道数是本项目选择；理论出处与差异见本 crate README 的 HWSS 小节。
 #ifndef SPECTRAL_CHANNELS
-#define SPECTRAL_CHANNELS 6
+#define SPECTRAL_CHANNELS 4
 #endif
 #ifndef SPECTRAL_STRATEGY
 #define SPECTRAL_STRATEGY 1

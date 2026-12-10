@@ -42,6 +42,11 @@ fn main() -> shader_build::Result<()> {
             )
         };
         compile("tests/production.slang", "production.spv", None)?;
+        compile(
+            "tests/production.slang",
+            "production-hwss6.spv",
+            Some("-DSPECTRAL_CHANNELS=6"),
+        )?;
         compile("tests/spectral_entry.slang", "spectral.spv", None)?;
         for capability in 0..8 {
             compile(

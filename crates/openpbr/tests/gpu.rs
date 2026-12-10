@@ -191,9 +191,10 @@ fn hwss_six_lanes_match_monochromatic_response_pdf_and_hero_mapping() -> Result 
         case.view[3] = 3.;
         case
     }));
+    let shader = include_bytes!(concat!(env!("OUT_DIR"), "/production-hwss6.spv"));
     for (i, (case, row)) in cases
         .iter()
-        .zip(Kernel::new(&cases, false)?.run()?)
+        .zip(Kernel::from_shader(&cases, false, shader)?.run()?)
         .enumerate()
     {
         assert_eq!(row[2][3].to_bits() >> 16, 84, "HWSS state ABI");

@@ -18,9 +18,9 @@ RGB MERS 实时入口 `compact_opaque` 只接收底色和标量参数，薄层�
 ### HWSS 共路径入口
 
 `mers_hwss` 使用 `spectrum_packet` 的编译期波长包，默认由 `spectrum_config.slangh`
-选择 **PBRT SampleVisible、6 通道**（`SPECTRAL_STRATEGY=1`、`SPECTRAL_CHANNELS=6`）。
+选择 **PBRT SampleVisible、4 通道**（`SPECTRAL_STRATEGY=1`、`SPECTRAL_CHANNELS=4`）。
 离屏实验可用 `-D` 显式覆盖；下文三波长 Rust 材料 ABI 是独立入口，不控制该默认值。
-状态为 `2*N+9` 个 FP32 标量，默认 84 B；所有 lane 共享几何、能量查询及 lane0 提案方向，
+状态为 `2*N+9` 个 FP32 标量，默认 68 B；所有 lane 共享几何、能量查询及 lane0 提案方向，
 各 lane 返回自身的响应和方向边缘 PDF。调用方维护整条路径的混合密度，并在传感器补偿波长 PDF。
 
 波长分布及 PBRT 实现出处见 [color 数据说明](../color/data/README.md#可见光采样出处)。

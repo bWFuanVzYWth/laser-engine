@@ -32,12 +32,9 @@
 pub const SHADER_DIR: &str = env!("OUT_DIR");
 /// 物理表四个通道的中心波长，单位 nm，按 GPU float4 的通道顺序。
 pub const WAVELENGTHS_NM: [u16; 4] = [450, 510, 580, 650];
-include!(concat!(env!("OUT_DIR"), "/spectral8_nodes.rs"));
-/// 八波段物理介质表；仅静态系数，完整辐亮度仍在GPU启动时求解。
-pub const SPECTRAL_MEDIA: [&[u8]; 2] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/medium8-0.le")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/medium8-1.le")),
-];
+include!(concat!(env!("OUT_DIR"), "/spectral4_nodes.rs"));
+/// 原生四波段物理介质表；仅静态系数，完整辐亮度仍在GPU启动时求解。
+pub const SPECTRAL_MEDIA: [&[u8]; 1] = [include_bytes!(concat!(env!("OUT_DIR"), "/medium4-0.le"))];
 include!(concat!(env!("OUT_DIR"), "/solar_d65.rs"));
 
 use bytemuck::{Pod, Zeroable};
@@ -383,13 +380,10 @@ impl Parameters {
         p.output_height = SKY_SIZE;
         (self, map)
     }
-    /// 八波段的连续四通道组（0或1）；每组保留完整高度和全部散射阶数。
+    /// 当前原生四通道组（仅0）；保留完整高度和全部散射阶数。
     /// 仅供原生谱输出，RGB拟合列为零；非法组返回None。
     pub fn spectral_group(group: usize) -> Option<Self> {
-        let tables: [&[u8; 400]; 2] = [
-            include_bytes!(concat!(env!("OUT_DIR"), "/params8-0.le")),
-            include_bytes!(concat!(env!("OUT_DIR"), "/params8-1.le")),
-        ];
+        let tables: [&[u8; 400]; 1] = [include_bytes!(concat!(env!("OUT_DIR"), "/params4-0.le"))];
         let bytes = tables.get(group)?;
         let words: [u32; 100] = std::array::from_fn(|i| {
             u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap())
@@ -513,9 +507,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eight_band_groups_keep_full_grid_and_distinct_physical_coefficients() {
-        let mut surface_rayleigh = [0.; 8];
-        for group in 0..2 {
+    fn four_band_group_keeps_full_grid_and_distinct_physical_coefficients() {
+        let mut surface_rayleigh = [0.; 4];
+        for group in 0..1 {
             let p = Parameters::spectral_group(group).unwrap();
             assert_eq!(p.source_height_count, 40);
             assert_eq!(p.low_height_count, p.source_height_count);
@@ -540,11 +534,11 @@ mod tests {
         assert!(surface_rayleigh.windows(2).all(|v| v[0] > v[1]));
         assert!(
             surface_rayleigh[0]
-                > (f32::from(SPECTRAL_WAVELENGTHS_NM[7]) / f32::from(SPECTRAL_WAVELENGTHS_NM[0]))
+                > (f32::from(SPECTRAL_WAVELENGTHS_NM[3]) / f32::from(SPECTRAL_WAVELENGTHS_NM[0]))
                     .powi(3)
-                    * surface_rayleigh[7]
+                    * surface_rayleigh[3]
         );
-        assert!(Parameters::spectral_group(2).is_none());
+        assert!(Parameters::spectral_group(1).is_none());
     }
 
     #[test]

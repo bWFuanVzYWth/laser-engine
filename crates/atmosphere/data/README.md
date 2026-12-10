@@ -7,9 +7,34 @@
 | medium.txt | 12,474 行 float4，包括消光、散射、相函数和求积节点 | be1ae66c600c6df21ea730cd24b10bb88b9f6dfa00200539a4cc65420c7aefb5 |
 | params.txt | 400 B，Earth/balanced v63 参数，含四波长至线性 Rec.2020 的标定列 | fa3defbf0e576edac74525f286e787b418ddefbce42718ee2299feaf834e763b |
 
-模型半径 6360 km，大气厚度 120 km。上述原始参考表的波长依次为 450、510、580、650 nm，保留供旧 RGB 接口回归；当前原生光谱入口使用下述八波段。输入长度以 km 计，地形接口以米计。
+模型半径 6360 km，大气厚度 120 km。上述原始参考表的波长依次为 450、510、580、650 nm，保留供旧 RGB 接口回归；当前原生光谱入口使用下述重拟合四节点。输入长度以 km 计，地形接口以米计。
 
-## 原生八波段与重新拟合（2026-12-05）
+## 当前四节点：PBRT/D65 连续谱恢复（2026-12-08）
+
+节点为 **440、470、600、660 nm**。`medium4-0.txt` / `params4-0.txt` 从原始41波段物理模型
+直接导出；没有从八节点介质表补值。`spectral4-provenance.json` 核对节点/物性配对，
+`spectral4-fit.json` 记录冻结教师查询、数据哈希、目标和盲测。复用了上一轮已校验的完整教师
+查询谱，包含全部多重散射和高空，不把旧教师太阳直接当作 D65。
+
+先以教师原太阳逐带功率还原传输，再在固定D65下拟合。区域等权与波长权重分开：
+七类姿态区域等权，逐姿态相对谱损失的波长权重为 `Δλ * D65² * ||CIE XYZ||² / pPBRT`。
+这是单波长XYZ估计器的二阶矩型可加目标，不是最终RGB积分误差，不允许不同波长的误差
+靠积分相互抵消；四通道CDF分层的协方差未计入，不声称整包最优。D65与PBRT PDF均固定。
+
+GPU计算区间重建损失，FP64块归并，无原子操作；动态规划在41个波段网格上选择四节点，
+与独立CPU重建核对。保留生产的log-log插值、零端点线性规则和端点外推。
+该目标下盲测加权谱误差P95为5.551%，RGB误差P95为5.679%；不是实时求解器总误差。
+
+运行时只求解一组float4，完整40高度层、160太阳节点、八轮散射不变，第二组不创建。
+SkyView/太阳/Fog原生谱均为四通道，Fog输运保持FP32。旧RGB接口仍用原四节点标定。
+下面八节点部分为历史记录，物理文件与旧拟合记录保留以便复现。
+
+```powershell
+python crates/atmosphere/tools/fit_four_nodes.py --dataset C:/repositories/prime_pt/output/atmosphere8-refit-20261205/spectra --out C:/repositories/prime_pt/output/atmosphere4-20261208/pbrt-fit
+python crates/atmosphere/tools/import_four_bands.py --original C:/WorkSpace/sky_tracer --fit-record C:/repositories/prime_pt/output/atmosphere4-20261208/pbrt-fit/report.json
+```
+
+## 历史：原生八波段与重新拟合（2026-12-05）
 
 当前节点为 **430、450、490、550、570、610、650、670 nm**。
 `medium8-0/1.txt` 和 `params8-0/1.txt` 从 Sky Tracer 原始 41 波段物理模型直接导入，

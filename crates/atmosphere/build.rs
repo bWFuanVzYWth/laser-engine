@@ -140,8 +140,8 @@ fn pack_params(out: &std::path::Path) -> shader_build::Result<()> {
     pack_params_file("params", out)?;
     let d65_scale = pack_d65_params(out)?;
     let nodes = spectral_nodes(out)?;
-    for group in 0..2 {
-        let name = format!("medium8-{group}");
+    for group in 0..1 {
+        let name = format!("medium4-{group}");
         let text = fs::read_to_string(format!("data/{name}.txt"))?;
         let rows = text
             .lines()
@@ -152,7 +152,7 @@ fn pack_params(out: &std::path::Path) -> shader_build::Result<()> {
             .ok_or("missing medium row count")?
             .parse()?;
         table_build::pack(&name, rows, 1, 32, out)?;
-        let name = format!("params8-{group}");
+        let name = format!("params4-{group}");
         pack_params_file(&name, out)?;
         let mut bytes = fs::read(out.join(format!("{name}.le")))?;
         for lane in 0..4 {
@@ -255,9 +255,9 @@ fn pack_d65_params(out: &std::path::Path) -> shader_build::Result<f64> {
 }
 
 // 节点位置和物理表一起导入；构建时核对配对，Rust/Slang共用同一个标定，避免节点与系数错位。
-fn spectral_nodes(out: &std::path::Path) -> shader_build::Result<[u16; 8]> {
+fn spectral_nodes(out: &std::path::Path) -> shader_build::Result<[u16; 4]> {
     use sha2::{Digest, Sha256};
-    let path = "data/spectral8-provenance.json";
+    let path = "data/spectral4-provenance.json";
     println!("cargo:rerun-if-changed={path}");
     let record: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
     let nodes: Vec<u16> = record["wavelengths_nm"]
@@ -270,16 +270,16 @@ fn spectral_nodes(out: &std::path::Path) -> shader_build::Result<[u16; 8]> {
                 .ok_or("invalid spectral node")
         })
         .collect::<Result<_, _>>()?;
-    let nodes: [u16; 8] = nodes
+    let nodes: [u16; 4] = nodes
         .try_into()
-        .map_err(|_| "expected eight spectral nodes")?;
+        .map_err(|_| "expected four spectral nodes")?;
     if nodes.iter().any(|v| !(380..=780).contains(v)) || !nodes.windows(2).all(|v| v[0] < v[1]) {
         return Err("spectral nodes must be increasing in 380..780 nm".into());
     }
-    for group in 0..2 {
+    for group in 0..1 {
         for name in [
-            format!("medium8-{group}.txt"),
-            format!("params8-{group}.txt"),
+            format!("medium4-{group}.txt"),
+            format!("params4-{group}.txt"),
         ] {
             let path = format!("data/{name}");
             println!("cargo:rerun-if-changed={path}");
@@ -295,16 +295,16 @@ fn spectral_nodes(out: &std::path::Path) -> shader_build::Result<[u16; 8]> {
     }
     let rust = nodes.map(|v| v.to_string()).join(", ");
     fs::write(
-        out.join("spectral8_nodes.rs"),
+        out.join("spectral4_nodes.rs"),
         format!(
-            "/// 原生八波段节点；与物理介质表由同一provenance生成，连续两个float4分别完整求解。\npub const SPECTRAL_WAVELENGTHS_NM: [u16; 8] = [{rust}];\n"
+            "/// D65连续光谱恢复拟合的四节点；与物性表同源，一组float4完整求解。\npub const SPECTRAL_WAVELENGTHS_NM: [u16; 4] = [{rust}];\n"
         ),
     )?;
     let slang = nodes.map(|v| format!("{v}.0")).join(", ");
     fs::write(
         out.join("atmosphere_spectrum_nodes.slang"),
         format!(
-            "// Generated from spectral8-provenance.json.\nmodule atmosphere_spectrum_nodes;\npublic static const float SPECTRAL_NODES_NM[8] = {{{slang}}};\n"
+            "// Generated from spectral4-provenance.json.\nmodule atmosphere_spectrum_nodes;\npublic static const float SPECTRAL_NODES_NM[4] = {{{slang}}};\n"
         ),
     )?;
     Ok(nodes)

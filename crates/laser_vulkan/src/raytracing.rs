@@ -821,12 +821,12 @@ impl RtPipeline {
             #[cfg(feature = "atmosphere")]
             bindings.extend(
                 [
-                    (25, vk::DescriptorType::UNIFORM_BUFFER, 2),
-                    (26, vk::DescriptorType::STORAGE_BUFFER, 2),
-                    (27, vk::DescriptorType::SAMPLED_IMAGE, 2),
-                    (28, vk::DescriptorType::SAMPLED_IMAGE, 2),
-                    (29, vk::DescriptorType::SAMPLED_IMAGE, 2),
-                    (30, vk::DescriptorType::SAMPLED_IMAGE, 2),
+                    (25, vk::DescriptorType::UNIFORM_BUFFER, 1),
+                    (26, vk::DescriptorType::STORAGE_BUFFER, 1),
+                    (27, vk::DescriptorType::SAMPLED_IMAGE, 1),
+                    (28, vk::DescriptorType::SAMPLED_IMAGE, 1),
+                    (29, vk::DescriptorType::SAMPLED_IMAGE, 1),
+                    (30, vk::DescriptorType::SAMPLED_IMAGE, 1),
                     (31, vk::DescriptorType::SAMPLER, 1),
                 ]
                 .map(|(binding, ty, count)| {

@@ -445,7 +445,7 @@ pub struct RayDispatch {
     #[cfg(feature = "atmosphere")]
     sky: Option<crate::sky::Sky>,
     #[cfg(feature = "atmosphere")]
-    spectral_sky: Option<[crate::sky::Sky; 2]>,
+    spectral_sky: Option<[crate::sky::Sky; 1]>,
     #[cfg(all(windows, feature = "streamline"))]
     reconstruction: Option<crate::reconstruction::Reconstruction>,
     meter: Option<crate::metering::Meter>,
@@ -1702,14 +1702,14 @@ impl RayDispatch {
         self.sky_view_impl(height_km, elevation, false)
     }
 
-    /// 生成SPECTRAL_WAVELENGTHS_NM标定的原生八波段SkyView；返回参数、共享映射与两个连续float4组地址。
-    /// 两组独立求解全部多重散射，不从旧四波段扩展；地址由本会话独占，下一次更新前有效。
+    /// 生成新拟合四节点的原生SkyView；返回参数、映射与一组float4地址。
+    /// 启动时完整求解多重散射；地址由本会话独占，下一次更新前有效。
     #[cfg(feature = "atmosphere")]
     pub fn sky_view_spectrum(
         &mut self,
         height_km: f32,
         elevation: f32,
-    ) -> Result<(u64, u64, [u64; 2])> {
+    ) -> Result<(u64, u64, [u64; 1])> {
         if !height_km.is_finite()
             || !(0.0..=36000.).contains(&height_km)
             || !(-std::f32::consts::FRAC_PI_2..=std::f32::consts::FRAC_PI_2).contains(&elevation)
@@ -1721,7 +1721,7 @@ impl RayDispatch {
                 .all(|g| g.key == Some((height_km, elevation, true)))
         }) {
             let (params, mapping, low) = groups[0].addresses();
-            return Ok((params, mapping, [low, groups[1].addresses().2]));
+            return Ok((params, mapping, [low]));
         }
         self.initialize_atmosphere()?;
         self.prepare(|this| {
@@ -1732,7 +1732,7 @@ impl RayDispatch {
                 }
             }
             let (params, mapping, low) = groups[0].addresses();
-            Ok((params, mapping, [low, groups[1].addresses().2]))
+            Ok((params, mapping, [low]))
         })
     }
 
@@ -1764,8 +1764,8 @@ impl RayDispatch {
         })
     }
 
-    /// 在当前设备对八个波段分别完成八轮完整大气求解，等待完成并释放初始化临时资源。
-    /// 两个float4组由会话独占，后续相机/太阳变化只更新SkyView；设备初始化失败后须结束会话。
+    /// 在当前设备对四个波段完成八轮完整大气求解，等待完成并释放初始化临时资源。
+    /// 一个float4组由会话独占，后续相机/太阳变化只更新SkyView；设备初始化失败后须结束会话。
     #[cfg(feature = "atmosphere")]
     pub fn initialize_atmosphere(&mut self) -> Result<()> {
         if self
@@ -1777,8 +1777,7 @@ impl RayDispatch {
             self.prepare(|this| {
                 if this.spectral_sky.is_none() {
                     let low = crate::sky::Sky::new_spectral(&mut this.gpu, 0)?;
-                    let high = crate::sky::Sky::new_spectral(&mut this.gpu, 1)?;
-                    this.spectral_sky = Some([low, high]);
+                    this.spectral_sky = Some([low]);
                     this.bindings_dirty = true;
                 }
                 Ok(())
@@ -1794,7 +1793,7 @@ impl RayDispatch {
         Ok(())
     }
 
-    // 旧RGB参考接口独立持有原四节点标定；原生八波段路径不创建这一组资源。
+    // 旧RGB参考接口独立持有原四节点标定；新原生谱路径不创建这一组资源。
     #[cfg(feature = "atmosphere")]
     fn initialize_legacy_atmosphere(&mut self) -> Result<()> {
         if self.sky.as_ref().is_none_or(|s| s.tau.is_empty()) {
@@ -1826,10 +1825,10 @@ impl RayDispatch {
         Ok(sky.sun_radiance(height_km, mu, scale))
     }
 
-    /// 当前八波段太阳盘辐亮度，返回两个连续四通道组；与原生SkyView使用同一物理源和tau。
+    /// 当前四波段太阳盘辐亮度，返回一组四通道；与原生SkyView使用同一物理源和tau。
     /// 须先初始化大气；保留完整原生谱，不经过颜色矩阵。
     #[cfg(feature = "atmosphere")]
-    pub fn sky_sun_spectrum(&self, height_km: f32, mu: f32, scale: f32) -> Result<[[f32; 4]; 2]> {
+    pub fn sky_sun_spectrum(&self, height_km: f32, mu: f32, scale: f32) -> Result<[[f32; 4]; 1]> {
         let groups = self
             .spectral_sky
             .as_ref()
@@ -1906,6 +1905,7 @@ impl RayDispatch {
         meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
         Ok(())
     }
+
     /// 复用最后一次测光的 GPU 状态。首次测光完成后才能冻结。
     pub fn freeze_exposure(&mut self, frozen: bool) {
         if let Some(meter) = &mut self.meter {
