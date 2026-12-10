@@ -11,6 +11,38 @@ struct Step {
 static const uint TILE = 256u;
 groupshared uint2 tile[TILE];
 
+#if defined(VCM_INDEX)
+#include "vcm_cache_layout.inc.slang"
+
+func index_vcm_cache(uint index) {
+    let slots = step.photon_count;
+    let sorted = step.width;
+    // 按键前缀建立查询目录。末项指向第一个空槽。
+    if (index < VCM_DIRECTORY_ENTRIES) {
+        let key = index << VCM_DIRECTORY_SHIFT;
+        var lo = 0u;
+        var hi = sorted;
+        [loop] while (lo < hi) {
+            let mid = (lo + hi) >> 1u;
+            if (workspace.Load(8u * mid) < key)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        workspace.Store(vcm_directory_base(sorted, slots) + 4u * index, lo);
+    }
+    // 合并先线性读取位置与通量，命中圆核后才访问原始顶点。
+    if (index < slots) {
+        let entry = workspace.Load2(8u * index);
+        if (entry.x < VCM_KEY_LIMIT) {
+            let position_beta = workspace.Load4(vcm_address(sorted, entry.y));
+            workspace.Store4(vcm_query_base(sorted, slots) + VCM_QUERY_BYTES * index,
+                             position_beta);
+        }
+    }
+}
+#endif
+
 func less(uint2 a, uint2 b) -> bool {
     return a.x < b.x || (a.x == b.x && a.y < b.y);
 }
@@ -33,6 +65,12 @@ func local_merge(uint index, uint local, uint width, uint first_stride) {
     let local = lane.x;
     let width = step.width;
     let stride = step.stride;
+#if defined(VCM_INDEX)
+    if (stride == 0xffffffffu) {
+        index_vcm_cache(index);
+        return;
+    }
+#endif
     if (stride >= TILE) {
         // 每对全局位置只有低地址线程读写，所有对互不相交。
         if ((index & stride) == 0u) {

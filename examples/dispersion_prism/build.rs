@@ -52,16 +52,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         validate(&out, output)?;
     }
-    shader_build::compile_entry(
-        &out,
-        "shaders/sppm_sort.slang",
-        "compute_main",
-        "compute",
-        "spirv_1_5",
-        &options,
-        "sppm_sort.spv",
-    )?;
-    validate(&out, "sppm_sort.spv")?;
+    for output in ["sppm_sort.spv", "vcm_index.spv"] {
+        let mut variant_options = options.clone();
+        if output == "vcm_index.spv" {
+            variant_options.push("-DVCM_INDEX=1");
+        }
+        shader_build::compile_entry(
+            &out,
+            "shaders/sppm_sort.slang",
+            "compute_main",
+            "compute",
+            "spirv_1_5",
+            &variant_options,
+            output,
+        )?;
+        validate(&out, output)?;
+    }
     Ok(())
 }
 

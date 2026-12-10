@@ -1,6 +1,7 @@
 mod prism_scene;
 mod renderer;
 mod sppm;
+mod vcm_boundary;
 mod water_scene;
 
 use clap::{Parser, ValueEnum};
@@ -93,9 +94,12 @@ struct Options {
     /// 输运模式。sms 和 photon-guided-sms 估计镜面链焦散。connections 仅显示 BDPT 内部连接。
     #[arg(long)]
     technique: Option<Technique>,
-    /// 每轮发射的光路数。VCM 默认 32768，SPPM 和光子引导 SMS 默认 131072。
+    /// SPPM 和光子引导 SMS 每轮发射的光路数，默认 131072。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     sppm_photons: Option<u32>,
+    /// VCM 每轮发射的光路数，默认 32768。设置后优先于 --sppm-photons。
+    #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
+    vcm_photons: Option<u32>,
     /// SPPM、VCM 初始合并半径或 SMS 引导范围，默认取场景包围盒对角线的 1%。
     #[arg(long)]
     sppm_radius: Option<f32>,

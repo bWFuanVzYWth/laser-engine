@@ -7,8 +7,8 @@ func squared(float value) -> float {
     return value * value;
 }
 
-/// 当前子路径顶点的平方 MIS 前缀。adjacent 为 dVCM，其余两项为 §6.1 的 cVC、cVM。
-/// 前缀与合并半径无关，密度转换采用几何法线与面积度量。
+/// 当前子路径顶点的平方 MIS 前缀。adjacent 为 dVCM，connections 为 §6.1 的 cVC。
+/// merges 在推进时纳入各竞争顶点的有效核面积，密度转换采用几何法线与面积度量。
 /// https://iliyan.com/publications/ImplementingVCM/
 public struct Prefix {
     public float adjacent, connections, merges;
@@ -20,9 +20,10 @@ public struct Prefix {
                       squared(reverse_jacobian * light_area / forward_area), 0.);
     }
 
-    /// 通过一条边推进。连续事件传入立体角密度，delta 事件传入离散概率质量。
+    /// 通过一条边推进。连续事件传入立体角密度和出发顶点的 (N * 核面积)²。
+    /// delta 事件传入离散概率质量，无本地合并策略。
     public func advance(float forward, float reverse, float cosine_out, float cosine_in,
-                        float distance_squared, bool delta) -> Prefix {
+                        float distance_squared, bool delta, float eta_squared) -> Prefix {
         let inverse_forward = rcp(forward * cosine_in);
         let scale = cosine_out * inverse_forward;
         let reverse_ratio = squared(scale * reverse);
@@ -31,22 +32,22 @@ public struct Prefix {
 
         return Prefix(squared(distance_squared * inverse_forward),
                       connections * reverse_ratio + adjacent * squared(scale),
-                      merges * reverse_ratio + squared(scale));
+                      merges * reverse_ratio + eta_squared * squared(scale));
     }
 
-    /// 返回连接使用的累计比率 dVC。eta 取发射路径数乘合并圆盘面积。
-    public func connection_ratio(float eta_squared) -> float {
-        return connections + eta_squared * merges;
+    /// 返回此前顶点产生的连接与合并累计比率。
+    public func connection_ratio() -> float {
+        return connections + merges;
     }
 
-    /// 一个端点对连接权重的竞争项，调用方再乘生成该端点的面积密度平方。
+    /// 一个端点对连接权重的竞争项，eta 使用当前端点的有效核面积。
     public func connection_sum(float eta_squared, float reverse) -> float {
-        return eta_squared + adjacent + connection_ratio(eta_squared) * squared(reverse);
+        return eta_squared + merging_sum(reverse);
     }
 
     /// 合并权重分母的一侧，已乘 eta²。调用方用 eta 除以完整分母，包含合并归一化。
-    public func merging_sum(float eta_squared, float reverse) -> float {
-        return adjacent + connection_ratio(eta_squared) * squared(reverse);
+    public func merging_sum(float reverse) -> float {
+        return adjacent + connection_ratio() * squared(reverse);
     }
 };
 

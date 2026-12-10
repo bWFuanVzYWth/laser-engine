@@ -1,4 +1,6 @@
-use crate::{Options, Result, Scene, Technique, View, prism_scene, sppm, water_scene};
+use crate::{
+    Options, Result, Scene, Technique, View, prism_scene, sppm, vcm_boundary, water_scene,
+};
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -51,9 +53,14 @@ impl Renderer {
         let use_vcm = matches!(technique, Technique::Vcm);
         let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
         let use_photons = use_sppm || photon_guided || use_vcm;
-        let light_paths = options
-            .sppm_photons
-            .unwrap_or(if use_vcm { 32768 } else { 131072 });
+        let light_paths = if use_vcm {
+            options
+                .vcm_photons
+                .or(options.sppm_photons)
+                .unwrap_or(32768)
+        } else {
+            options.sppm_photons.unwrap_or(131072)
+        };
         let max_bounces = options
             .bounces
             .unwrap_or(if options.scene == Scene::WaterCaustic {
@@ -76,7 +83,7 @@ impl Renderer {
             );
         }
         let cornell_glass = options.scene == Scene::CornellGlass;
-        let (triangles, storage, camera, lamp, optics) = match options.scene {
+        let (triangles, mut storage, camera, lamp, optics) = match options.scene {
             Scene::CornellGlass => (
                 cornell::glass::geometry(false).triangles,
                 Cow::Borrowed(bytemuck::cast_slice(&cornell::spectra::SAMPLES)),
@@ -120,6 +127,11 @@ impl Renderer {
                     ],
                 )
             }
+        };
+        let boundary_base = if use_vcm {
+            vcm_boundary::append(&triangles, storage.to_mut())
+        } else {
+            0
         };
         let scene = TriangleScene {
             triangles: &triangles,
@@ -183,7 +195,11 @@ impl Renderer {
                 .with_ray_passes(&following)
                 .with_compute_sequence_before(
                     0,
-                    include_bytes!(concat!(env!("OUT_DIR"), "/sppm_sort.spv")),
+                    if use_vcm {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/vcm_index.spv"))
+                    } else {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/sppm_sort.spv"))
+                    },
                     dispatches,
                 )
         } else {
@@ -208,7 +224,7 @@ impl Renderer {
         println!("Scene: {} triangles; BLAS + TLAS built", triangles.len());
         if use_vcm && let Some(settings) = &photons {
             println!(
-                "VCM: {} MiB light vertex workspace",
+                "VCM: {light_paths} light paths per pass, {} MiB light vertex workspace",
                 settings.photon_bytes().div_ceil(1 << 20)
             );
         }
@@ -224,7 +240,7 @@ impl Renderer {
                 options
                     .dispersion
                     .unwrap_or(f32::from(options.scene == Scene::Prism)),
-                0.,
+                f32::from_bits(boundary_base),
                 0.,
                 0.,
             ],

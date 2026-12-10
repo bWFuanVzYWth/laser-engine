@@ -4,14 +4,17 @@ use laser_vulkan::RayComputeDispatch;
 const SORT_TILE: u32 = 256;
 const PIXEL_BYTES: u64 = 32;
 const PHOTON_BYTES: u64 = 48;
+// 与 vcm_cache_layout.inc.slang 保持一致。
 const VCM_VERTEX_BYTES: u64 = 80;
+const VCM_QUERY_BYTES: u64 = 16;
+const VCM_DIRECTORY_ENTRIES: u32 = (1 << 14) + 1;
 const KEY_BYTES: u64 = 8;
 
 /// 一轮仅发射一个光子批次。网格尺度、光子缓冲与派发序列在渲染期间保持稳定。
 pub(super) struct Settings {
     photon_count: u32,
     vertex_slots: u32,
-    vertex_bytes: u64,
+    use_vcm: bool,
     sorted_count: u32,
     initial_radius: f32,
 }
@@ -60,23 +63,26 @@ impl Settings {
             initial_radius,
             photon_count,
             vertex_slots,
-            vertex_bytes: if vcm_depth.is_some() {
-                VCM_VERTEX_BYTES
-            } else {
-                PHOTON_BYTES
-            },
+            use_vcm: vcm_depth.is_some(),
             sorted_count,
         };
         settings.workspace_bytes(0, 0)?;
         Ok(settings)
     }
 
-    /// 排序索引和光子记录的共享缓存大小，适用于只读种子查询。
+    /// 光子缓存大小，包含排序索引、光子记录及 VCM 合并查询目录和候选数据。
     pub fn photon_bytes(&self) -> u64 {
-        KEY_BYTES * u64::from(self.sorted_count) + self.vertex_bytes * u64::from(self.vertex_slots)
+        let keys = KEY_BYTES * u64::from(self.sorted_count);
+        let slots = u64::from(self.vertex_slots);
+        if self.use_vcm {
+            keys + (VCM_VERTEX_BYTES + VCM_QUERY_BYTES) * slots
+                + 4 * u64::from(VCM_DIRECTORY_ENTRIES)
+        } else {
+            keys + PHOTON_BYTES * slots
+        }
     }
 
-    /// 与 shader 的布局一致，依次为排序索引、光子记录和逐像素历史。
+    /// 先分配光子缓存，再为使用逐像素历史的 SPPM 分配空间。
     pub fn workspace_bytes(&self, width: usize, height: usize) -> Result<u64> {
         let pixels = (width as u64)
             .checked_mul(height as u64)
@@ -91,17 +97,17 @@ impl Settings {
         Ok(total)
     }
 
-    /// 前三项分别是发射路径数、排序长度和半径位模式。
+    /// 依次传递发射路径数、排序长度、半径位模式和顶点槽数。
     pub fn params(&self) -> [u32; 4] {
         [
             self.photon_count,
             self.sorted_count,
             self.initial_radius.to_bits(),
-            0,
+            self.vertex_slots,
         ]
     }
 
-    /// 先在工作组内排序，再做跨组归并。小于一个工作组的归并尾部在共享内存完成。
+    /// 先排序和跨组归并，再为 VCM 构建查询目录及连续候选数据。
     pub fn sort_dispatches(&self) -> Vec<RayComputeDispatch> {
         let tiles = self.sorted_count / SORT_TILE;
         let columns = tiles.min(32768);
@@ -119,6 +125,22 @@ impl Settings {
                 stride >>= 1;
             }
             width <<= 1;
+        }
+        if self.use_vcm {
+            let tiles = self
+                .vertex_slots
+                .max(VCM_DIRECTORY_ENTRIES)
+                .div_ceil(SORT_TILE);
+            let columns = tiles.min(32768);
+            result.push(RayComputeDispatch {
+                groups: [columns, tiles.div_ceil(columns), 1],
+                constants: [
+                    self.vertex_slots,
+                    self.sorted_count,
+                    u32::MAX,
+                    columns * SORT_TILE,
+                ],
+            });
         }
         result
     }
