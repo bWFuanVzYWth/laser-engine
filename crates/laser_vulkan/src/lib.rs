@@ -93,11 +93,19 @@ pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
     pub(crate) miss_constants: &'a [u32],
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
+    pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) following: &'a [&'a [u8]],
     pub(crate) guides: Option<[&'a [u8]; 3]>,
     pub(crate) pre_trace: Option<[&'a [u8]; 3]>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
+}
+
+/// 多阶段光追中一次固定尺寸的计算派发，参数以四个 u32 推送给 shader。
+#[derive(Clone, Copy)]
+pub struct RayComputeDispatch {
+    pub groups: [u32; 3],
+    pub constants: [u32; 4],
 }
 
 impl<'a> RayProgram<'a> {
@@ -113,6 +121,7 @@ impl<'a> RayProgram<'a> {
             miss_constants: &[],
             following: &[],
             compute_before: None,
+            compute_dispatches: &[],
             guides: None,
             pre_trace: None,
             any_hit_constants: 0,
@@ -140,6 +149,20 @@ impl<'a> RayProgramVariants<'a> {
     /// 分别提供逐帧参数和工作区。工作组尺寸须与 shader 声明一致，边界组由 shader 裁剪。
     pub fn with_compute_before(mut self, index: usize, shader: &'a [u8], group: [u32; 2]) -> Self {
         self.compute_before = Some((index, shader, group));
+        self.compute_dispatches = &[];
+        self
+    }
+
+    /// 在后续 ray pass 前插入使用同一 compute_main 的固定派发序列。shader 使用绑定 5、
+    /// 10 和 16 字节推送常量。序列不能为空，派发间同步工作区的读写。
+    pub fn with_compute_sequence_before(
+        mut self,
+        index: usize,
+        shader: &'a [u8],
+        dispatches: &'a [RayComputeDispatch],
+    ) -> Self {
+        self.compute_before = Some((index, shader, [0; 2]));
+        self.compute_dispatches = dispatches;
         self
     }
 

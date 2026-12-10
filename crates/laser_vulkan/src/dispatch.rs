@@ -2386,12 +2386,38 @@ impl RayDispatch {
                         &[self.pipeline.set],
                         &[],
                     );
-                    gpu.device.cmd_dispatch(
-                        cmd,
-                        trace_extent.width.div_ceil(group[0]),
-                        trace_extent.height.div_ceil(group[1]),
-                        1,
-                    );
+                    if self.pipeline.compute_dispatches.is_empty() {
+                        gpu.device.cmd_dispatch(
+                            cmd,
+                            trace_extent.width.div_ceil(group[0]),
+                            trace_extent.height.div_ceil(group[1]),
+                            1,
+                        );
+                    } else {
+                        for (step, dispatch) in self.pipeline.compute_dispatches.iter().enumerate()
+                        {
+                            if step != 0 {
+                                gpu.device.cmd_pipeline_barrier(
+                                    cmd,
+                                    compute,
+                                    compute,
+                                    vk::DependencyFlags::empty(),
+                                    &[dependency],
+                                    &[],
+                                    &[],
+                                );
+                            }
+                            gpu.device.cmd_push_constants(
+                                cmd,
+                                self.pipeline.layout,
+                                vk::ShaderStageFlags::COMPUTE,
+                                0,
+                                bytemuck::bytes_of(&dispatch.constants),
+                            );
+                            let [x, y, z] = dispatch.groups;
+                            gpu.device.cmd_dispatch(cmd, x, y, z);
+                        }
+                    }
                     source |= compute;
                 }
                 gpu.device.cmd_pipeline_barrier(

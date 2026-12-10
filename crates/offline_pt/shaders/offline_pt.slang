@@ -1,4 +1,5 @@
 module offline_pt;
+__include sppm;
 import sampling;
 
 namespace offline_pt {

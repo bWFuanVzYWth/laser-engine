@@ -37,6 +37,28 @@ cargo run --release -p dispersion_prism -- --headless --frames 4096 --output tar
 
 [SCHOTT N-SF11 光学数据](https://us.shop.schott.com/advanced-optics/en/Optical-Glass/N-SF11/c/glass-N-SF11)
 
+## 离线 SPPM
+
+```powershell
+cargo run --release -p dispersion_prism -- --scene water-caustic --technique sppm --headless --frames 512 --output target/water-sppm.exr
+```
+
+每次迭代在 GPU 发射一批光子，按空间格排序，再由一条带抖动的相机路径查询光子。
+面积灯直射由相机独立采样。穿过镜面链的光子可落到漫反射表面，接收点再通过相机侧
+镜面读取焦散。每条光子路径均匀保留一个间接顶点，通量乘以候选顶点数。逐像素历史
+按 SPPM 更新半径、计数与通量。有限迭代数下，查询半径会平滑焦散细节。
+
+`--sppm-photons` 设置每轮发射光子数，默认 131,072。`--sppm-radius` 设置世界空间的
+初始查询半径，默认使用场景包围盒对角线的 1%。每次提交对应一轮迭代，`--spp-per-frame`
+取 1。相机和光子逐轮共享一个重新采样的 hero 波长，`--dispersion 0` 固定折射率，
+`--dispersion 1` 启用场景的色散曲线。
+
+RTX 4090 上，Water Caustic 以 384×384、9 次反弹、固定折射率及种子 20261、20262、20263
+各渲染 2 秒。SPPM 的中位迭代数为 3,696，水面下方区域对现有 PT 参考图的中位 RMSE
+为 1.33，PT 为 6.14。参考图任一半与平均图的区域 RMSE 为 1.34。
+
+[Hachisuka 与 Jensen，Stochastic Progressive Photon Mapping](https://cseweb.ucsd.edu/~henrik/papers/sppm/)
+
 ## 玻璃兔与龙
 
 ```powershell

@@ -672,6 +672,7 @@ pub struct RtPipeline {
     pub(crate) main: RayPass,
     pub(crate) following: Vec<RayPass>,
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
+    pub(crate) compute_dispatches: Vec<crate::RayComputeDispatch>,
     pub(crate) guides: Option<RayPass>,
     pub(crate) pre_trace: Option<RayPass>,
     pub layout: vk::PipelineLayout,
@@ -724,7 +725,20 @@ impl RtPipeline {
             ];
             let multipass = !variants.following.is_empty();
             if let Some((index, _, group)) = variants.compute_before {
-                if index >= variants.following.len() || group.contains(&0) {
+                let limits = gpu
+                    .instance
+                    .get_physical_device_properties(gpu.physical)
+                    .limits;
+                if index >= variants.following.len()
+                    || (variants.compute_dispatches.is_empty() && group.contains(&0))
+                    || variants.compute_dispatches.iter().any(|dispatch| {
+                        dispatch
+                            .groups
+                            .into_iter()
+                            .zip(limits.max_compute_work_group_count)
+                            .any(|(size, max)| size == 0 || size > max)
+                    })
+                {
                     return Err(Error::InvalidInput(
                         "invalid compute pass placement or group size",
                     ));
@@ -907,13 +921,24 @@ impl RtPipeline {
                     .set_layouts(&vec![*descriptor_layout; set_count as usize]),
             )?;
             let set = sets[0];
+            let meter_bytes = if metered {
+                crate::metering::PUSH_SIZE
+            } else {
+                0
+            };
+            let dispatch_bytes = if variants.compute_dispatches.is_empty() {
+                0
+            } else {
+                16
+            };
+            let push_size = meter_bytes.max(dispatch_bytes);
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(crate::metering::PUSH_SIZE)];
+                .size(push_size)];
             let layout = gpu.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
-                    .push_constant_ranges(if metered { &push } else { &[] }),
+                    .push_constant_ranges(if push_size != 0 { &push } else { &[] }),
                 None,
             )?;
 
@@ -996,6 +1021,7 @@ impl RtPipeline {
                 following,
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
+                compute_dispatches: variants.compute_dispatches.to_vec(),
                 guides,
                 pre_trace,
                 display,

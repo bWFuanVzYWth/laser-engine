@@ -27,6 +27,7 @@ struct Params {
     float4 optics;      // d 线 IOR、Abbe 数、棱镜入射面上的一点 XZ。
     float4 neutral_xyz; // 同一观察者下的等能谱积分。
     float4 cornell_emission;
+    uint4 sppm; // 光子数、排序槽数、初始半径位模式。
 };
 [[vk::binding(5, 0)]] ConstantBuffer<Params> params;
 
@@ -586,6 +587,9 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
            params.neutral_xyz.xyz * L.neutral;
 }
 
+#if defined(SPPM_EMIT) || defined(SPPM_GATHER)
+#include "sppm.inc.slang"
+#else
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
@@ -606,3 +610,4 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
                      dot(xyz, float3(0.05563, -0.20398, 1.05697)));
     offline_pt::accumulate(accumulation, pixel, index, rgb, SPP_PER_FRAME);
 }
+#endif

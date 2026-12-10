@@ -31,6 +31,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         laser_engine::color::SHADER_DIR,
     ]);
     compile(&out, "shaders/dispersion_prism.slang", "prism_", &options)?;
+    for (define, output) in [
+        ("-DSPPM_EMIT=1", "sppm_emit.spv"),
+        ("-DSPPM_GATHER=1", "sppm_gather.spv"),
+    ] {
+        let mut variant_options = options.clone();
+        variant_options.push(define);
+        shader_build::compile_entry(
+            &out,
+            "shaders/dispersion_prism.slang",
+            "raygen_main",
+            "raygeneration",
+            "spirv_1_5",
+            &variant_options,
+            output,
+        )?;
+        validate(&out, output)?;
+    }
+    shader_build::compile_entry(
+        &out,
+        "shaders/sppm_sort.slang",
+        "compute_main",
+        "compute",
+        "spirv_1_5",
+        &options,
+        "sppm_sort.spv",
+    )?;
+    validate(&out, "sppm_sort.spv")?;
     Ok(())
 }
 
@@ -47,16 +74,20 @@ fn compile(
     ] {
         let output = format!("{prefix}{name}.spv");
         shader_build::compile_entry(out, source, name, stage, "spirv_1_5", options, &output)?;
-        // 可选的 SPIR-V 规范验证；不要求用户必须安装这个工具。
-        if let Some(validator) = env::var_os("SPIRV_VAL") {
-            let status = Command::new(validator)
-                .args(["--target-env", "vulkan1.2"])
-                .arg(out.join(&output))
-                .status()
-                .map_err(|error| format!("failed to launch SPIRV_VAL ({error})"))?;
-            if !status.success() {
-                return Err(format!("SPIR-V validation failed: {name}").into());
-            }
+        validate(out, &output)?;
+    }
+    Ok(())
+}
+
+fn validate(out: &std::path::Path, name: &str) -> shader_build::Result<()> {
+    if let Some(validator) = env::var_os("SPIRV_VAL") {
+        let status = Command::new(validator)
+            .args(["--target-env", "vulkan1.2"])
+            .arg(out.join(name))
+            .status()
+            .map_err(|error| format!("failed to launch SPIRV_VAL ({error})"))?;
+        if !status.success() {
+            return Err(format!("SPIR-V validation failed: {name}").into());
         }
     }
     Ok(())

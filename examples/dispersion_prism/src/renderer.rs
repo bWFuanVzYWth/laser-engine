@@ -1,4 +1,4 @@
-use crate::{Options, Result, Scene, Technique, View, prism_scene, water_scene};
+use crate::{Options, Result, Scene, Technique, View, prism_scene, sppm, water_scene};
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -20,6 +20,7 @@ struct Params {
     optics: [f32; 4],
     neutral_xyz: [f32; 4],
     cornell_emission: [f32; 4],
+    sppm: [u32; 4],
 }
 
 pub(super) struct Renderer {
@@ -32,6 +33,8 @@ pub(super) struct Renderer {
     spp_per_frame: u32,
     camera: prism_scene::Camera,
     lamp: prism_scene::Lamp,
+    sppm: Option<sppm::Settings>,
+    history_extent: Option<(usize, usize)>,
 }
 impl Renderer {
     /// 按示例的几何、光谱数据和着色器创建渲染后端。
@@ -40,8 +43,10 @@ impl Renderer {
             .output
             .as_deref()
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
+        let technique = options.technique.unwrap_or_default();
+        let use_sppm = matches!(technique, Technique::Sppm);
         let spp_per_frame = options.spp_per_frame.unwrap_or_else(|| {
-            if window.is_some() {
+            if window.is_some() && !use_sppm {
                 // 按初始窗口面积限制每次提交的工作量。
                 let pixels = u64::from(size.width) * u64::from(size.height);
                 (4 * 1024 * 640 / pixels.max(1)).clamp(1, 4) as u32
@@ -49,6 +54,11 @@ impl Renderer {
                 1
             }
         });
+        if use_sppm && spp_per_frame != 1 {
+            return Err(
+                "SPPM requires one camera sample per photon batch (--spp-per-frame 1)".into(),
+            );
+        }
         let cornell_glass = options.scene == Scene::CornellGlass;
         let (triangles, storage, camera, lamp, optics) = match options.scene {
             Scene::CornellGlass => (
@@ -100,7 +110,9 @@ impl Renderer {
             storage: bytemuck::cast_slice(&storage),
         };
         // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
-        let technique = options.technique.unwrap_or_default();
+        let sppm = use_sppm
+            .then(|| sppm::Settings::new(options.sppm_photons, options.sppm_radius, &triangles))
+            .transpose()?;
         let specialization = [
             u32::from(
                 options.scene != Scene::Prism || options.view.unwrap_or_default() == View::Direct,
@@ -116,11 +128,29 @@ impl Renderer {
         ];
         let program = RayProgram {
             callables: &[],
-            raygen: include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv")),
+            raygen: if use_sppm {
+                include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv"))
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv"))
+            },
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/prism_miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/prism_closest_hit_main.spv")),
             specialization: &specialization,
             debug_info: cfg!(shader_debug_info),
+        };
+        let following: [&[u8]; 1] = [include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv"))];
+        let dispatches = sppm.as_ref().map(sppm::Settings::sort_dispatches);
+        let program = if let Some(dispatches) = &dispatches {
+            program
+                .with_hit_constants::<1>(&[])
+                .with_ray_passes(&following)
+                .with_compute_sequence_before(
+                    0,
+                    include_bytes!(concat!(env!("OUT_DIR"), "/sppm_sort.spv")),
+                    dispatches,
+                )
+        } else {
+            program.into()
         };
         let display =
             (window.is_some() || capture_display).then_some(laser_vulkan::DisplayProgram {
@@ -162,6 +192,8 @@ impl Renderer {
                 0.,
             ],
             optics,
+            sppm,
+            history_extent: None,
         })
     }
     /// 调整渲染尺寸；创建新图像后从首个样本开始累积。
@@ -179,6 +211,14 @@ impl Renderer {
             return Ok(false);
         }
         let (width, height) = self.backend.extent();
+        if let Some(settings) = &self.sppm {
+            if self.history_extent != Some((width, height)) {
+                self.backend
+                    .allocate_shader_history(settings.workspace_bytes(width, height)?)?;
+                self.samples = Default::default();
+                self.history_extent = Some((width, height));
+            }
+        }
         let next = self
             .samples
             .advance(self.spp_per_frame)
@@ -200,6 +240,7 @@ impl Renderer {
             optics: self.optics,
             neutral_xyz: prism_scene::NEUTRAL_XYZ,
             cornell_emission: cornell::spectra::EMISSION,
+            sppm: self.sppm.as_ref().map_or([0; 4], sppm::Settings::params),
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {
             laser_vulkan::FrameStatus::Submitted => {

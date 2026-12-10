@@ -1,5 +1,6 @@
 mod prism_scene;
 mod renderer;
+mod sppm;
 mod water_scene;
 
 use clap::{Parser, ValueEnum};
@@ -33,6 +34,7 @@ enum Technique {
     Bdpt,
     Pt,
     Connections,
+    Sppm,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -88,6 +90,12 @@ struct Options {
     /// 输运模式。connections 仅显示 BDPT 内部连接。
     #[arg(long)]
     technique: Option<Technique>,
+    /// SPPM 每次迭代发射的光子数。
+    #[arg(long, default_value_t = 131072, value_parser = clap::value_parser!(u32).range(256..=1048576))]
+    sppm_photons: u32,
+    /// SPPM 初始查询半径，单位与场景坐标相同，默认取场景包围盒对角线的 1%。
+    #[arg(long)]
+    sppm_radius: Option<f32>,
     /// 三棱镜视图，overview 为全景，screen 为屏幕特写，direct 透过棱镜看灯条。
     #[arg(long)]
     view: Option<View>,
