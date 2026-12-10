@@ -36,6 +36,7 @@ enum Technique {
     Connections,
     Sppm,
     Sms,
+    PhotonGuidedSms,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -88,19 +89,19 @@ struct Options {
     /// 色散倍率，三棱镜默认 1，其余场景默认 0。设为 0 固定使用 d 线折射率。
     #[arg(long)]
     dispersion: Option<f32>,
-    /// 输运模式。sms 在离线路径追踪中估计镜面链焦散。connections 仅显示 BDPT 内部连接。
+    /// 输运模式。sms 和 photon-guided-sms 估计镜面链焦散。connections 仅显示 BDPT 内部连接。
     #[arg(long)]
     technique: Option<Technique>,
-    /// SPPM 每次迭代发射的光子数。
+    /// SPPM 和光子引导 SMS 每次迭代发射的光子数。
     #[arg(long, default_value_t = 131072, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     sppm_photons: u32,
-    /// SPPM 初始查询半径，单位与场景坐标相同，默认取场景包围盒对角线的 1%。
+    /// SPPM 初始查询半径或 SMS 引导范围，默认取场景包围盒对角线的 1%。
     #[arg(long)]
     sppm_radius: Option<f32>,
     /// SMS 在光源与连续散射顶点之间求解的最大镜面顶点数。
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=8))]
     sms_bounces: u32,
-    /// SMS 每个成功样本的 Bernoulli 权重上限。普通 PT 估计剩余贡献。
+    /// 普通 SMS 的 Bernoulli 权重上限。普通 PT 估计剩余贡献。
     #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=64))]
     sms_trials: u32,
     /// 三棱镜视图，overview 为全景，screen 为屏幕特写，direct 透过棱镜看灯条。

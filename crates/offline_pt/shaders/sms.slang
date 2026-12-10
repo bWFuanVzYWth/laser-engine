@@ -54,6 +54,13 @@ public struct Sample {
     public uint events;
 };
 
+/// 从相近路径复制的镜面链种子。position 是接收点一侧的第一个镜面顶点。
+/// events 按从接收点出发的顺序从低位编码，1 表示透射。length 取 1..32。
+public struct Seed {
+    public float3 position;
+    public uint length, events;
+};
+
 /// PCG RXS-M-XS 的独立试验采样流。需要与相机子路径和光源采样使用不同的种子。
 public struct Random {
     private uint state;
@@ -189,28 +196,20 @@ func close_path<S : IScene>(S scene, Ray ray, pt::TriangleEndpoint light, float3
     return Sample(direction, goal, weight, ray.events);
 }
 
-func attempt<S : IScene>(S scene, Receiver receiver, pt::TriangleEndpoint light, uint count,
-                         inout Random rng) -> Optional<Sample> {
-    let to_light = light.position - receiver.point.position;
-    let axis = normalize(to_light);
-    // 灯光方向附近的种子与全半球提案混合，保留镜面反射和强偏折解的支持。
-    let guided = dot(axis, receiver.normal) > 0. && rng.next() < 0.5;
-    let z = guided ? lerp(0.8660254, 1., rng.next()) : sqrt(rng.next());
-    let phi = 6.283185307179586 * rng.next();
-    let r = sqrt(1. - z * z);
-    let n = guided ? axis : receiver.normal;
-    let frame = tangent_frame(n);
-    var direction = normalize(n * z + r * (cos(phi) * frame.u + sin(phi) * frame.v));
-
+func solve<S : IScene, let random_events : bool>(S scene, Receiver receiver,
+                                                 pt::TriangleEndpoint light, uint count,
+                                                 float3 initial_direction, uint initial_events,
+                                                 inout Random rng) -> Optional<Sample> {
+    var direction = initial_direction;
     var best_error = 4.01;
     var base = direction;
     var step = float3(0.);
     var scale = 1.;
-    var events = 0u;
+    var events = initial_events;
     [loop] for (uint i = 0u; i < 20u; ++i) {
         Optional<Ray> ray = none;
         if (dot(receiver.normal, direction) > 0.)
-            ray = walk(scene, receiver, direction, count, i == 0u, events, rng);
+            ray = walk(scene, receiver, direction, count, random_events && i == 0u, events, rng);
         if (ray.hasValue) {
             events = ray.value.events;
             let delta = light.position - ray.value.origin.position;
@@ -249,7 +248,36 @@ func attempt<S : IScene>(S scene, Receiver receiver, pt::TriangleEndpoint light,
     return none;
 }
 
-func same_root(Optional<Sample> result, float3 direction, uint events) -> bool {
+func attempt<S : IScene>(S scene, Receiver receiver, pt::TriangleEndpoint light, uint count,
+                         inout Random rng) -> Optional<Sample> {
+    let to_light = light.position - receiver.point.position;
+    let axis = normalize(to_light);
+    // 灯光方向附近的种子与全半球提案混合，保留镜面反射和强偏折解的支持。
+    let guided = dot(axis, receiver.normal) > 0. && rng.next() < 0.5;
+    let z = guided ? lerp(0.8660254, 1., rng.next()) : sqrt(rng.next());
+    let phi = 6.283185307179586 * rng.next();
+    let r = sqrt(1. - z * z);
+    let n = guided ? axis : receiver.normal;
+    let frame = tangent_frame(n);
+    let direction = normalize(n * z + r * (cos(phi) * frame.u + sin(phi) * frame.v));
+    return solve<S, true>(scene, receiver, light, count, direction, 0u, rng);
+}
+
+/// 给定固定种子和灯面位置，返回至多一个确定的镜面流形解。权重含面积 Jacobian 和镜面响应。
+/// 调用方在 PT 命中同一光源时以相同种子重求，且仅移除与该解匹配的路径贡献。
+public func solve_seed<S : IScene>(S scene, Receiver receiver, pt::TriangleEndpoint light,
+                                   Seed seed) -> Optional<Sample> {
+    let edge = seed.position - receiver.point.position;
+    let length_squared = dot(edge, edge);
+    if (seed.length == 0u || seed.length > 32u || !(length_squared > 0.))
+        return none;
+    var unused_rng = Random(0u);
+    return solve<S, false>(scene, receiver, light, seed.length, edge * rsqrt(length_squared),
+                           seed.events, unused_rng);
+}
+
+/// 用首射线方向容差和事件掩码检验同一链长下的路径是否对应求出的解。
+public func same_root(Optional<Sample> result, float3 direction, uint events) -> bool {
     if (!result.hasValue || result.value.events != events)
         return false;
     let difference = result.value.direction - direction;

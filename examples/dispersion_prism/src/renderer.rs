@@ -34,7 +34,8 @@ pub(super) struct Renderer {
     spp_per_frame: u32,
     camera: prism_scene::Camera,
     lamp: prism_scene::Lamp,
-    sppm: Option<sppm::Settings>,
+    photons: Option<sppm::Settings>,
+    photon_pixel_history: bool,
     history_extent: Option<(usize, usize)>,
     sms: [u32; 4],
 }
@@ -47,8 +48,10 @@ impl Renderer {
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
         let technique = options.technique.unwrap_or_default();
         let use_sppm = matches!(technique, Technique::Sppm);
+        let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
+        let use_photons = use_sppm || photon_guided;
         let spp_per_frame = options.spp_per_frame.unwrap_or_else(|| {
-            if window.is_some() && !use_sppm {
+            if window.is_some() && !use_photons {
                 // 按初始窗口面积限制每次提交的工作量。
                 let pixels = u64::from(size.width) * u64::from(size.height);
                 (4 * 1024 * 640 / pixels.max(1)).clamp(1, 4) as u32
@@ -56,9 +59,9 @@ impl Renderer {
                 1
             }
         });
-        if use_sppm && spp_per_frame != 1 {
+        if use_photons && spp_per_frame != 1 {
             return Err(
-                "SPPM requires one camera sample per photon batch (--spp-per-frame 1)".into(),
+                "Photon passes require one camera sample per batch (--spp-per-frame 1)".into(),
             );
         }
         let cornell_glass = options.scene == Scene::CornellGlass;
@@ -112,10 +115,10 @@ impl Renderer {
             storage: bytemuck::cast_slice(&storage),
         };
         // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
-        let sppm = use_sppm
+        let photons = use_photons
             .then(|| sppm::Settings::new(options.sppm_photons, options.sppm_radius, &triangles))
             .transpose()?;
-        let sms_enabled = matches!(technique, Technique::Sms);
+        let sms_enabled = matches!(technique, Technique::Sms | Technique::PhotonGuidedSms);
         let specialization = [
             u32::from(
                 sms_enabled
@@ -134,18 +137,24 @@ impl Renderer {
         ];
         let program = RayProgram {
             callables: &[],
-            raygen: if use_sppm {
-                include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv"))
-            } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv"))
+            raygen: match technique {
+                Technique::Sppm => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv")),
+                Technique::PhotonGuidedSms => {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_emit.spv"))
+                }
+                _ => include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv")),
             },
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/prism_miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/prism_closest_hit_main.spv")),
             specialization: &specialization,
             debug_info: cfg!(shader_debug_info),
         };
-        let following: [&[u8]; 1] = [include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv"))];
-        let dispatches = sppm.as_ref().map(sppm::Settings::sort_dispatches);
+        let following: [&[u8]; 1] = [if photon_guided {
+            include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_camera.spv"))
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv"))
+        }];
+        let dispatches = photons.as_ref().map(sppm::Settings::sort_dispatches);
         let program = if let Some(dispatches) = &dispatches {
             program
                 .with_hit_constants::<1>(&[])
@@ -198,7 +207,8 @@ impl Renderer {
                 0.,
             ],
             optics,
-            sppm,
+            photons,
+            photon_pixel_history: use_sppm,
             history_extent: None,
             sms: [options.sms_bounces, options.sms_trials, 0, 0],
         })
@@ -218,12 +228,17 @@ impl Renderer {
             return Ok(false);
         }
         let (width, height) = self.backend.extent();
-        if let Some(settings) = &self.sppm {
-            if self.history_extent != Some((width, height)) {
+        if let Some(settings) = &self.photons {
+            let extent = if self.photon_pixel_history {
+                (width, height)
+            } else {
+                (0, 0)
+            };
+            if self.history_extent != Some(extent) {
                 self.backend
-                    .allocate_shader_history(settings.workspace_bytes(width, height)?)?;
+                    .allocate_shader_history(settings.workspace_bytes(extent.0, extent.1)?)?;
                 self.samples = Default::default();
-                self.history_extent = Some((width, height));
+                self.history_extent = Some(extent);
             }
         }
         let next = self
@@ -247,7 +262,7 @@ impl Renderer {
             optics: self.optics,
             neutral_xyz: prism_scene::NEUTRAL_XYZ,
             cornell_emission: cornell::spectra::EMISSION,
-            sppm: self.sppm.as_ref().map_or([0; 4], sppm::Settings::params),
+            sppm: self.photons.as_ref().map_or([0; 4], sppm::Settings::params),
             sms: self.sms,
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {

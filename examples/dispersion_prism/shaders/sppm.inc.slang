@@ -1,39 +1,19 @@
-[[vk::binding(10, 0)]] RWByteAddressBuffer workspace;
+#include "photon_workspace.inc.slang"
 
-static const uint KEY_BYTES = 8u;
-static const uint PHOTON_BYTES = 48u;
-static const uint PIXEL_BYTES = 32u;
+#if defined(SPPM_EMIT) || defined(SMS_PHOTON_EMIT)
+#if defined(SMS_PHOTON_EMIT)
+#include "sms_photon_guide.inc.slang"
+#endif
 
-func photon_address(uint i) -> uint {
-    return KEY_BYTES * params.sppm.y + PHOTON_BYTES * i;
-}
-func pixel_address(uint i) -> uint {
-    return photon_address(params.sppm.x) + PIXEL_BYTES * i;
-}
-
-struct PassWavelength {
-    Wavelength material;
-    float3 observer;
-};
-
-func pass_wavelength() -> PassWavelength {
-    // 光源和相机共享同一波长，每轮再重采样，历史只累积已重建的 XYZ。
-    let rng =
-        offline_pt::PathSampler(uint2(0u), params.frame.xz, params.frame.w ^ 0x25b84ef1u, 64u);
-    let u = rng.sample_1d(BSDF_EVENT, 0u);
-    let nm = CORNELL_GLASS ? mad(u, 300., 400.) : color::spectrum::sample_visible_wavelength(u);
-    let factor = CORNELL_GLASS ? (300. / 106.856895)
-                               : rcp(106.856895 * color::spectrum::visible_sample_pdf(u));
-    return {wavelength_material(nm), xyz_observer(nm) * factor};
-}
-
-#if defined(SPPM_EMIT)
 func emit(uint i, Wavelength wave, float inv_cell_width) {
     let index = params.frame.xz;
     let rng = offline_pt::PathSampler(uint2(i & 1023u, i >> 10u), index,
                                       params.frame.w ^ 0xe825a4d7u, 64u);
     let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
     var end = start_light(rng, light_area, wave);
+#if defined(SMS_PHOTON_EMIT)
+    emit_seed(i, end, wave, rng, LAMP_ID, inv_cell_width);
+#else
     var saved : End = {};
     var depth_saved = 0u;
     var deposits = 0u;
@@ -64,6 +44,7 @@ func emit(uint i, Wavelength wave, float inv_cell_width) {
         key = offline_pt::sppm::cell_key(offline_pt::sppm::cell(position, inv_cell_width));
     }
     workspace.Store2(KEY_BYTES * i, uint2(key, i));
+#endif
 }
 
 [shader("raygeneration")] func raygen_main() {
@@ -77,6 +58,12 @@ func emit(uint i, Wavelength wave, float inv_cell_width) {
     }
 }
 #else
+static const uint PIXEL_BYTES = 32u;
+
+func pixel_address(uint i) -> uint {
+    return photon_address(params.sppm.x) + PIXEL_BYTES * i;
+}
+
 struct GatherPoint {
     float3 position, normal;
     float weight;
@@ -134,24 +121,11 @@ func camera_sample(uint2 pixel, uint2 size, PassWavelength wave, out GatherPoint
     return wave.observer * (radiance + env.hero) + params.neutral_xyz.xyz * env.neutral;
 }
 
-func lower_bound(uint key) -> uint {
-    var lo = 0u;
-    var hi = params.sppm.y;
-    [loop] while (lo < hi) {
-        let mid = (lo + hi) >> 1u;
-        if (workspace.Load(KEY_BYTES * mid) < key)
-            lo = mid + 1u;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
 func gather_cell(GatherPoint point, int3 grid, float inv_cell_width, float rr, inout uint found)
     -> float {
     let key = offline_pt::sppm::cell_key(grid);
     var flux = 0.;
-    [loop] for (uint i = lower_bound(key); i < params.sppm.y; ++i) {
+    [loop] for (uint i = photon_lower_bound(key); i < params.sppm.y; ++i) {
         let item = workspace.Load2(KEY_BYTES * i);
         if (item.x != key)
             break;

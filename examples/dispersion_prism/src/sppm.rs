@@ -43,16 +43,19 @@ impl Settings {
         })
     }
 
+    /// 排序索引和光子记录的共享缓存大小，适用于只读种子查询。
+    pub fn photon_bytes(&self) -> u64 {
+        KEY_BYTES * u64::from(self.sorted_count) + PHOTON_BYTES * u64::from(self.photon_count)
+    }
+
     /// 与 shader 的布局一致，依次为排序索引、光子记录和逐像素历史。
     pub fn workspace_bytes(&self, width: usize, height: usize) -> Result<u64> {
         let pixels = (width as u64)
             .checked_mul(height as u64)
             .and_then(|n| n.checked_mul(PIXEL_BYTES))
             .ok_or("SPPM pixel workspace overflow")?;
-        let photons =
-            KEY_BYTES * u64::from(self.sorted_count) + PHOTON_BYTES * u64::from(self.photon_count);
         let total = pixels
-            .checked_add(photons)
+            .checked_add(self.photon_bytes())
             .ok_or("SPPM workspace overflow")?;
         if total > u64::from(u32::MAX) {
             return Err("SPPM workspace exceeds shader address range".into());
