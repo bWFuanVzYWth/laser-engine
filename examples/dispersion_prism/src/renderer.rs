@@ -21,6 +21,7 @@ struct Params {
     neutral_xyz: [f32; 4],
     cornell_emission: [f32; 4],
     sppm: [u32; 4],
+    sms: [u32; 4],
 }
 
 pub(super) struct Renderer {
@@ -35,6 +36,7 @@ pub(super) struct Renderer {
     lamp: prism_scene::Lamp,
     sppm: Option<sppm::Settings>,
     history_extent: Option<(usize, usize)>,
+    sms: [u32; 4],
 }
 impl Renderer {
     /// 按示例的几何、光谱数据和着色器创建渲染后端。
@@ -113,9 +115,12 @@ impl Renderer {
         let sppm = use_sppm
             .then(|| sppm::Settings::new(options.sppm_photons, options.sppm_radius, &triangles))
             .transpose()?;
+        let sms_enabled = matches!(technique, Technique::Sms);
         let specialization = [
             u32::from(
-                options.scene != Scene::Prism || options.view.unwrap_or_default() == View::Direct,
+                sms_enabled
+                    || options.scene != Scene::Prism
+                    || options.view.unwrap_or_default() == View::Direct,
             ),
             u32::from(matches!(
                 technique,
@@ -125,6 +130,7 @@ impl Renderer {
             spp_per_frame,
             u32::from(cornell_glass),
             u32::from(options.scene == Scene::WaterCaustic),
+            u32::from(sms_enabled),
         ];
         let program = RayProgram {
             callables: &[],
@@ -194,6 +200,7 @@ impl Renderer {
             optics,
             sppm,
             history_extent: None,
+            sms: [options.sms_bounces, options.sms_trials, 0, 0],
         })
     }
     /// 调整渲染尺寸；创建新图像后从首个样本开始累积。
@@ -241,6 +248,7 @@ impl Renderer {
             neutral_xyz: prism_scene::NEUTRAL_XYZ,
             cornell_emission: cornell::spectra::EMISSION,
             sppm: self.sppm.as_ref().map_or([0; 4], sppm::Settings::params),
+            sms: self.sms,
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {
             laser_vulkan::FrameStatus::Submitted => {

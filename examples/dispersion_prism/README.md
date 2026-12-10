@@ -59,6 +59,27 @@ RTX 4090 上，Water Caustic 以 384×384、9 次反弹、固定折射率及种�
 
 [Hachisuka 与 Jensen，Stochastic Progressive Photon Mapping](https://cseweb.ucsd.edu/~henrik/papers/sppm/)
 
+## 离线 SMS
+
+```powershell
+cargo run --release -p dispersion_prism -- --scene cornell-glass --technique sms --headless --dispersion 1 --frames 1024 --output target/cornell-sms.exr
+```
+
+`--technique sms` 在连续散射点采样面积光源并尝试接通一段镜面链。三个场景共用
+`offline_pt::sms`，场景适配器提供最近求交、材质响应、几何和着色法线、末段可见性。
+求解器目前支持有限面积光源与理想镜面反射、折射。它沿射线传播位置和方向的微分，
+用 2×2 Newton 求解接收点方向，并通过灯面 Jacobian 计算贡献。每个线程的求解状态
+大小与镜面链长和总反弹深度无关。
+
+`--sms-bounces` 设置待求解的最大镜面链长，默认 2，可设为 1 到 8。普通路径继续采样
+较长镜面链。每次接收点随机选择一个可用链长，同链长的普通路径命中与 SMS 互补。
+`--sms-trials` 默认 8，限制每个逆概率估计的 Bernoulli 次数。截断后的缺额由普通 PT
+的独立试验估计。解的匹配按起始方向容差和镜面事件序列判断。
+
+相机路径和镜面求解共享同一个波长下的 IOR。`--dispersion 0` 固定折射率，
+`--dispersion 1` 启用 Cauchy 色散。Water Caustic 默认仍用原场景 IOR 1.8，
+手动启用时用 Abbe 数 55.8 构造示例介质的色散曲线。
+
 ## 玻璃兔与龙
 
 ```powershell

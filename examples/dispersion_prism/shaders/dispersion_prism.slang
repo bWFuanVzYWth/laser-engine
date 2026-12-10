@@ -28,6 +28,7 @@ struct Params {
     float4 neutral_xyz; // 同一观察者下的等能谱积分。
     float4 cornell_emission;
     uint4 sppm; // 光子数、排序槽数、初始半径位模式。
+    uint4 sms;  // 最大镜面链长、Bernoulli 试验上限。
 };
 [[vk::binding(5, 0)]] ConstantBuffer<Params> params;
 
@@ -37,6 +38,7 @@ struct Params {
 [[vk::constant_id(3)]] const uint SPP_PER_FRAME = 1u;
 [[vk::constant_id(4)]] const bool CORNELL_GLASS = false;
 [[vk::constant_id(5)]] const bool WATER_CAUSTIC = false;
+[[vk::constant_id(6)]] const bool USE_SMS = false;
 
 static const uint VISIBLE_ROWS = 471u;
 static const uint MISS = 0xffffffffu;
@@ -198,6 +200,54 @@ func read_end(Payload hit, float3 incoming, float beta) -> End {
     }
     return end;
 }
+
+struct SmsScene : offline_pt::sms::IScene {
+    float ior;
+
+    func intersect(float3 origin, float3 direction) -> Optional<offline_pt::sms::Surface> {
+        let hit = trace(origin, direction, 1e20);
+        if (hit.primitive == MISS)
+            return none;
+        let base = hit.primitive * 3u;
+        let a = vertices[base];
+        if (uint(a.w) != GLASS)
+            return none;
+        let b = vertices[base + 1u].xyz;
+        let c = vertices[base + 2u].xyz;
+        var surface : offline_pt::sms::Surface = {};
+        surface.point = pt::triangle_point(a.xyz, b, c, hit.barycentrics);
+        surface.raw_normal = surface.point.normal;
+        surface.ior = ior;
+        surface.material = GLASS;
+        if (WATER_CAUSTIC) {
+            let normals = glass_normals(base);
+            let ab = b - a.xyz;
+            let ac = c - a.xyz;
+            let ng = surface.point.normal;
+            let inverse_area = rcp(dot(cross(ab, ac), ng));
+            surface.raw_normal = interpolate_normal(normals, hit.barycentrics);
+            surface.normal_du = normals[1] - normals[0];
+            surface.normal_dv = normals[2] - normals[0];
+            surface.grad_u = cross(ac, ng) * inverse_area;
+            surface.grad_v = cross(ng, ab) * inverse_area;
+        }
+        return surface;
+    }
+
+    func response(offline_pt::sms::Surface surface, float cosine) -> float2 {
+        let fresnel = openpbr::kernel::SpecularFresnel(surface.ior, surface.ior, float3(1.));
+        let rt = openpbr::kernel::specular_interface_response(fresnel, cosine);
+        let eta = cosine > 0. ? rcp(surface.ior) : surface.ior;
+        return float2(rt.reflection.x, rt.transmission.x * eta * eta);
+    }
+
+    func visible(pt::SurfacePoint source, pt::TriangleEndpoint light) -> bool {
+        let ray = pt::connection_ray(source, light);
+        return ray.hasValue &&
+               trace<true>(ray.value.origin, ray.value.direction, ray.value.t_max).primitive ==
+                   MISS;
+    }
+};
 
 func move_bit(End end) -> float {
     return end.can_move_connection ? 1. : 0.;
@@ -444,7 +494,7 @@ func connect(End eye, End light, Wavelength wave) -> float {
 }
 
 func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_area,
-                      offline_pt::PathSampler sampler) -> float {
+                      offline_pt::PathSampler sampler, float emission_weight = 1.) -> float {
     var result = 0.;
     if (eye.material == LIGHT && emission_pdf(eye.point.normal, eye.incoming) > 0.) {
         var emission_sum = 0.;
@@ -453,7 +503,7 @@ func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_
             emission_sum = USE_BDPT ? move_sum(eye, rcp(light_area), reverse)
                                     : scale_sum(move_bit(eye), rcp(light_area), eye.pdf);
         }
-        result = eye.beta * wave.emission * power_weight(emission_sum);
+        result = eye.beta * wave.emission * (emission_weight * power_weight(emission_sum));
     }
     if (!DIRECT_LIGHTING || t >= limit || eye.material >= GLASS)
         return result;
@@ -513,6 +563,75 @@ func advance_eye(inout End eye, inout Radiance L, Wavelength wave, offline_pt::P
     eye = advance<openpbr::TransportMode.Radiance>(eye, wave, rng, depth);
     if (keep_pt && (eye.material == MISS) != control)
         environment(L, eye.beta * (control ? -ambient : ambient));
+}
+
+func sms_transport(End eye, Wavelength wave, offline_pt::PathSampler camera_rng,
+                   offline_pt::PathSampler sms_rng) -> Radiance {
+    let limit = params.frame.y + 2u;
+    let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
+    let adapter = SmsScene(wave.glass_ior);
+    eye.pdf = 1.;
+    eye.previous_pdf = 1.;
+    var L : Radiance = {};
+    var receiver : offline_pt::sms::Receiver = {};
+    var first_direction = float3(0.);
+    var target_length = 0u;
+    var chain_length = 0u;
+    var events = 0u;
+    [loop] for (uint t = 2u; eye.material != MISS; ++t) {
+        var emission_weight = 1.;
+        if (eye.material == LIGHT && target_length != 0u && chain_length == target_length &&
+            emission_pdf(eye.point.normal, eye.incoming) > 0.) {
+            var rng = offline_pt::sms::Random(asuint(sms_rng.sample_1d(BSDF_EVENT, t)));
+            emission_weight =
+                offline_pt::sms::path_weight(adapter, receiver, eye.point, target_length,
+                                             params.sms.y, first_direction, events, rng);
+        }
+        L.hero += eye_contribution(eye, t, limit, wave, light_area, camera_rng, emission_weight);
+        if (t >= limit)
+            break;
+
+        let start = eye.material < GLASS;
+        if (start) {
+            // 条件于随机选出的链长，SMS 与该链长的 PT 互补，其余路径照常用 PT。
+            let maximum = min(params.sms.x, limit - t - 1u);
+            target_length = 0u;
+            if (maximum > 0u) {
+                target_length = 1u + uint(sms_rng.sample_1d(SPLIT, t) * float(maximum));
+                chain_length = 0u;
+                events = 0u;
+                receiver = offline_pt::sms::Receiver(pt::surface_point(eye.point),
+                                                     normal(eye, eye.incoming));
+                let lamp = light_endpoint(sms_rng.sample_2d(LIGHT_UV, t));
+                var rng = offline_pt::sms::Random(asuint(sms_rng.sample_1d(BSDF_UV, t)));
+                let sample = offline_pt::sms::sample(adapter, receiver, lamp, target_length,
+                                                     params.sms.y, rng);
+                if (sample.hasValue &&
+                    emission_pdf(lamp.normal, -sample.value.light_direction) > 0.) {
+                    let bsdf = reflectance(eye.material, wave) *
+                               cosine_pdf(receiver.normal, sample.value.direction);
+                    L.hero += eye.beta * bsdf * wave.emission * (light_area * sample.value.weight);
+                }
+            }
+        }
+
+        let previous = eye;
+        advance_eye(eye, L, wave, camera_rng, t, true);
+        if (target_length != 0u && eye.material != MISS) {
+            let d = -eye.incoming;
+            if (start) {
+                first_direction = d;
+            } else {
+                let n = previous.point.normal;
+                if (dot(previous.incoming, n) * dot(d, n) < 0.)
+                    events |= 1u << chain_length;
+                ++chain_length;
+                if (chain_length > target_length)
+                    target_length = 0u;
+            }
+        }
+    }
+    return L;
 }
 
 func transport(End eye, Wavelength wave, offline_pt::PathSampler camera_rng,
@@ -580,7 +699,8 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
         let selected = uint(4. * tile_rng.sample_1d(SPLIT, 0u));
         connection_weight = (index.x & 3u) == selected ? 4. : 0.;
     }
-    let L = transport(eye, wave, camera_rng, light_rng, split_rng, connection_weight);
+    let L = USE_SMS ? sms_transport(eye, wave, camera_rng, light_rng)
+                    : transport(eye, wave, camera_rng, light_rng, split_rng, connection_weight);
     if (CORNELL_GLASS)
         return xyz_observer(nm) * (L.hero * (300. / 106.856895));
     return xyz_observer(nm) * (L.hero / (106.856895 * color::spectrum::visible_sample_pdf(u))) +

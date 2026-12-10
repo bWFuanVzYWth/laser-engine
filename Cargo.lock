@@ -2021,6 +2021,7 @@ dependencies = [
 name = "offline_pt"
 version = "0.1.0"
 dependencies = [
+ "pt",
  "sampling",
  "shader_build",
 ]

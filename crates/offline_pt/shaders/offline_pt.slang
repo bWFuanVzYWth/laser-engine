@@ -1,5 +1,6 @@
 module offline_pt;
 __include sppm;
+__include sms;
 import sampling;
 
 namespace offline_pt {
