@@ -2,6 +2,8 @@
 //! [Cornell 原始数据页存档](https://web.archive.org/web/20221201223530id_/https://www.graphics.cornell.edu/online/box/data.html)
 
 mod blocks;
+#[cfg(feature = "glass")]
+pub mod glass;
 mod light;
 mod room;
 pub mod spectra;
@@ -35,20 +37,26 @@ const fn quad(material: u32, points: [[f32; 3]; 4]) -> Quad {
     Quad { points, material }
 }
 
-/// 按场景顺序拆分 CCW 三角形；各三角形首顶点 w 保存材质索引的 f32 值，其余为零。
-pub fn triangles() -> impl Iterator<Item = [[f32; 4]; 3]> {
+fn triangulate(quad: Quad) -> [[[f32; 4]; 3]; 2] {
+    [[0, 1, 2], [0, 2, 3]].map(|indices| {
+        indices.map(|i| {
+            let [x, y, z] = quad.points[i];
+            [x, y, z, if i == 0 { quad.material as f32 } else { 0.0 }]
+        })
+    })
+}
+
+/// 返回房间和顶灯的三角形，坐标和材质编号与完整 Cornell Box 一致。
+pub fn room_triangles() -> impl Iterator<Item = [[f32; 4]; 3]> {
     room::QUADS
         .into_iter()
         .chain([light::FACE])
-        .chain(blocks::faces())
-        .flat_map(|quad| {
-            [[0, 1, 2], [0, 2, 3]].map(|indices| {
-                indices.map(|i| {
-                    let [x, y, z] = quad.points[i];
-                    [x, y, z, if i == 0 { quad.material as f32 } else { 0.0 }]
-                })
-            })
-        })
+        .flat_map(triangulate)
+}
+
+/// 按场景顺序拆分 CCW 三角形；各三角形首顶点 w 保存材质索引的 f32 值，其余为零。
+pub fn triangles() -> impl Iterator<Item = [[f32; 4]; 3]> {
+    room_triangles().chain(blocks::faces().flat_map(triangulate))
 }
 
 // 旧版沿用 Ray Tracing: The Rest of Your Life 的 Cornell 场景 RGB 参数。

@@ -2,10 +2,15 @@
 name = "cornell_box_spectral"
 version = "0.1.0"
 edition = "2024"
+default-run = "cornell_box_spectral"
+
+[[bin]]
+name = "cornell_box_glass"
+path = "src/glass.rs"
 
 [dependencies]
 drt = { path = "../../crates/drt" }
-cornell_box_scene = { path = "../../scenes/cornell_box" }
+cornell_box_scene = { path = "../../scenes/cornell_box", features = ["glass"] }
 laser_window = { path = "../../crates/laser_window" }
 laser_vulkan = { path = "../../crates/laser_vulkan" }
 offline_pt = { path = "../../crates/offline_pt" }

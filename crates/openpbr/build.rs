@@ -17,6 +17,8 @@ fn main() -> shader_build::Result<()> {
         println!("cargo:rerun-if-changed=tests/opaque_reference.slang");
         println!("cargo:rerun-if-changed=tests/specialized_entry.slang");
         println!("cargo:rerun-if-changed=tests/spectral_entry.slang");
+        println!("cargo:rerun-if-changed=tests/bidirectional.slang");
+        println!("cargo:rerun-if-changed=../pt/shaders");
         let out = shader_build::output_dir(&imports)?;
         let compile = |source, output: &str, define: Option<&str>| {
             let mut options = vec![
@@ -28,6 +30,8 @@ fn main() -> shader_build::Result<()> {
                 shader_math::SHADER_DIR,
                 "-I",
                 color::SHADER_DIR,
+                "-I",
+                "../pt/shaders",
                 "-emit-spirv-directly",
             ];
             options.extend(define);
@@ -48,6 +52,12 @@ fn main() -> shader_build::Result<()> {
             Some("-DSPECTRAL_CHANNELS=6"),
         )?;
         compile("tests/spectral_entry.slang", "spectral.spv", None)?;
+        compile("tests/bidirectional.slang", "bidirectional.spv", None)?;
+        compile(
+            "tests/bidirectional.slang",
+            "bidirectional-hwss6.spv",
+            Some("-DSPECTRAL_CHANNELS=6"),
+        )?;
         for capability in 0..8 {
             compile(
                 "tests/specialized_entry.slang",

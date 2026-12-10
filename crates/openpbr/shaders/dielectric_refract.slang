@@ -42,13 +42,27 @@ internal struct PhysicalRefractionPolicy : IRefractionPolicy {
 };
 
 /// 连续 solid 同方向共享半向量、Fresnel 和 D，保留响应与密度各自算序。
-public func refractive_evaluate_continuous(wi : float3, wo : float3, state : TransmissionState,
-                                           sampling_flags : uint) -> TransmissionEvaluation {
-    return evaluate_solid_microfacet<false, PhysicalRefractionPolicy>(
+public func refractive_evaluate_continuous<let mode : TransportMode = TransportMode.Radiance>(
+    wi : float3, wo : float3, state : TransmissionState, sampling_flags : uint)
+    -> TransmissionEvaluation {
+    return evaluate_solid_microfacet<false, PhysicalRefractionPolicy, mode>(
         wi, wo, state.specular_microfacet, state.specular_fresnel, sampling_flags);
 }
 
-public func evaluate_solid_microfacet<let isotropic : bool, Policy : IRefractionPolicy>(
+/// 粗糙固体界面的反向立体角 PDF。正反方向共用同一个固定材料帧，交换方向
+/// 会由原实现重新确定入射介质侧、折射 Jacobian、Fresnel 概率及 GGX 可见法线密度。
+/// 光滑、匹配 IOR 和薄壁应查询各自的事件概率。
+public func refractive_reverse_pdf(float3 wi, float3 wo, TransmissionState state,
+                                   uint sampling_flags) -> float {
+    if (state.geometry_thin_walled != 0u || state.specular_fresnel.ior == 1. ||
+        microfacet_effectively_smooth(state.specular_microfacet))
+        return 0.;
+    return refractive_evaluate_continuous(wo, wi, state, sampling_flags).pdf;
+}
+
+/// 固定材料法线坐标下的连续响应。mode 只改变透射响应，不改变方向密度。
+public func evaluate_solid_microfacet<let isotropic : bool, Policy : IRefractionPolicy,
+                                      let mode : TransportMode = TransportMode.Radiance>(
     wi : float3, wo : float3, microfacet_input : Policy.MicrofacetInput,
     fresnel_input : Policy.FresnelInput, sampling_flags : uint) -> TransmissionEvaluation {
 
@@ -83,7 +97,8 @@ public func evaluate_solid_microfacet<let isotropic : bool, Policy : IRefraction
         result.response.value = rt.transmission * distribution *
                                 ggx_transmission_masking(microfacet, wi, wo) *
                                 abs(micro_incident * micro_outgoing / denominator);
-        result.response.value *= 1.0 / square(eta_path);
+        if (mode == TransportMode.Radiance)
+            result.response.value *= 1.0 / square(eta_path);
         result.response.flags = LOBE_SPECULAR_TRANSMISSION;
     }
     var reflection_probability : float = spectrum_to_weight(rt.reflection);
@@ -122,15 +137,18 @@ public func refractive_sample(wi : float3, random_value : float3, state : Transm
     return refractive_sample_continuous(wi, random_value, state, sampling_flags);
 }
 
-public func refractive_sample_continuous(wi : float3, random_value : float3,
-                                         state : TransmissionState, sampling_flags : uint)
+/// 样本保留原始 VNDF 的正向 PDF，反向密度用实际方向重新评估。
+public func refractive_sample_continuous<let mode : TransportMode = TransportMode.Radiance>(
+    wi : float3, random_value : float3, state : TransmissionState, sampling_flags : uint)
     -> Proposal {
-    return sample_solid_microfacet<false, false, PhysicalRefractionPolicy>(
+    return sample_solid_microfacet<false, false, PhysicalRefractionPolicy, mode>(
         wi, random_value, state.specular_microfacet, state.specular_fresnel, sampling_flags);
 }
 
+/// 采样连续固体界面。mode 不改变 VNDF、反射/透射选样或 PDF。
 public func sample_solid_microfacet<let isotropic : bool, let reject_tangent : bool,
-                                    Policy : IRefractionPolicy>(
+                                    Policy : IRefractionPolicy,
+                                    let mode : TransportMode = TransportMode.Radiance>(
     wi : float3, random_value : float3, microfacet_input : Policy.MicrofacetInput,
     fresnel_input : Policy.FresnelInput, sampling_flags : uint) -> Proposal {
     if (reject_tangent && wi.z == 0)
@@ -196,7 +214,8 @@ public func sample_solid_microfacet<let isotropic : bool, let reject_tangent : b
                                 ggx_transmission_masking(microfacet, wi, wo) *
                                 abs(micro_incident * micro_outgoing / (wi.z * denominator));
         result.response.flags = LOBE_SPECULAR_TRANSMISSION;
-        result.response.value *= 1.0 / square(eta_path);
+        if (mode == TransportMode.Radiance)
+            result.response.value *= 1.0 / square(eta_path);
     } else {
         var wo : float3 = reflect(-wi, half_vector);
         if (wi.z * wo.z < 0.0) {

@@ -1,0 +1,99 @@
+# 三棱镜色散
+
+打开渐进窗口，按 R 重置累积，Esc 退出。
+
+```powershell
+cargo run --release -p dispersion_prism
+```
+
+离屏渲染可保存 PNG 或线性 EXR。
+
+```powershell
+cargo run --release -p dispersion_prism -- --headless --frames 4096 --output target/prism-overview.png
+```
+
+默认从斜上方同时观察光源狭缝、棱镜和磨砂屏，窗口变窄时等比放宽取景。
+在 1024×640 窗口中，每次显示更新累积 4 spp。启动时按窗口面积选择 1 至 4 spp，
+也可以用 `--spp-per-frame` 手动指定。离屏默认每帧 1 spp，`--frames` 统计提交次数。
+60° 的 N-SF11 棱镜把白光狭缝的准直光投到约 500 mm 外的屏上。
+按照 d 线最小偏向布置，Cauchy 模型给出的 F、C 线角分离约为 4°。
+`--view screen` 正面观察谱带特写。`--view direct` 用较宽的出光锥，从棱镜后方直接观察白条的谱像。
+`--dispersion 0` 将折射率固定为 d 线数值，便于用相同种子对照。
+
+相机与光源子路径共享一个按 PBRT 可见光分布采样的 hero 波长。屏幕散射在瞄向狭缝的窄矩形、
+覆盖该波长出射方向的宽矩形和余弦提案之间混合，正反向 PDF 都使用该混合密度。折射和可见性
+由实际求交确定。直达的均匀背景光按等能谱积分。磨砂屏解析积出均匀环境项，余下部分由路径采样估计。
+
+每个 raygen invocation 只写自己的像素。相机与光源子路径在同一循环内推进，只保留两个端点
+及固定大小的平方 MIS 递推量。默认 BDPT 在每个 8×8 像素块的四个连续样本中选择一个估计内部连接，
+在每种总顶点数下再均匀抽取一个切分。连接贡献按实际访问概率倒数补偿，MIS 仍使用完整策略的密度。
+视图的窄光束完全落在玻璃入射面上，宽光束视图额外采面积灯 NEE。策略集合限定为 `t >= 2`。
+
+`--technique pt` 在同一棱镜场景中使用单向 PT。`--technique connections`
+每个样本都估计经 MIS 加权的内部连接项。直达屏幕的谱带主要由引导的相机路径采样。
+
+测量等时间 RMSE 时，用 `--headless --budget-ms 2000 --seed 20261 --output target/prism-2s.exr`。
+时间从 GPU 预热并清空计数后开始，包含逐帧提交与等待，EXR 读回在计时结束后执行。
+
+[SCHOTT N-SF11 光学数据](https://us.shop.schott.com/advanced-optics/en/Optical-Glass/N-SF11/c/glass-N-SF11)
+
+## 玻璃兔与龙
+
+```powershell
+cargo run --release -p dispersion_prism -- --scene cornell-glass
+```
+
+使用与 `cornell_box_glass` 相同的几何、相机、墙面光谱和余弦面积灯。两条子路径共享
+400–700 nm 的 hero 波长，玻璃按几何法线折射。Cornell 默认折射率固定为 1.52，可用
+`--dispersion 1` 启用按 Abbe 数 64.2 拟合的色散。Cornell 的 BDPT 每个样本都生成光源子路径，
+复用流式连接与平方 MIS，路径状态大小与反弹深度无关。
+
+用同一个可执行文件切换 `--technique pt` 和 `--technique bdpt` 可对比采样效率。
+以下命令让两种方法采用相同的波长采样、反弹上限和计时方式。
+
+```powershell
+cargo build --release -p dispersion_prism
+$common = @('--scene', 'cornell-glass', '--headless', '--width', '384', '--height', '384', '--bounces', '12', '--dispersion', '0', '--seed', '20261')
+target/release/dispersion_prism.exe @common --technique pt --budget-ms 2000 --output target/cornell-pt.exr
+target/release/dispersion_prism.exe @common --technique bdpt --budget-ms 2000 --output target/cornell-bdpt.exr
+```
+
+RTX 4090 上离屏 2 秒的中位数取自种子 20261、20262 和 20263。线性 RGB 参考由两次独立
+16,384 spp 的 PT 渲染平均，参考种子为 926661 和 104427。玻璃与地面区域按左上角原点截取
+`x=[74,327)`、`y=[205,368)`。
+
+| 方法 | 2 秒累积 spp | 整图 RMSE | 玻璃与地面 RMSE |
+|---|---:|---:|---:|
+| PT | 6,280 | 0.01107 | 0.01686 |
+| BDPT | 2,400 | 0.01662 | 0.02581 |
+
+种子 20261 在同为 1,024 spp 时，整图 RMSE 为 PT 0.02520、BDPT 0.02489。这里的 BDPT
+在每种总路径长度抽取一个内部切分，策略限定为 `t >= 2`。
+
+独立的四波长 `cornell_box_glass --geometric-normals` 在同样时间内累积 9,465 spp，中位整图 RMSE
+为 0.00569。该入口同时使用四波长采样和俄罗斯轮盘赌，反映现有实现的整体效率。
+
+## Water Caustic
+
+```powershell
+cargo run --release -p dispersion_prism -- --scene water-caustic
+cargo run --release -p dispersion_prism -- --scene water-caustic --headless --frames 16384 --output target/water-caustic.exr
+```
+
+移植自 Benedikt Bitterli 的 CC0 场景，保留波浪水面、相机侧界面、针孔相机和单个小面积灯。
+两片界面使用原场景的固定折射率 1.8。水面保留顶点法线，几何法线用于介质侧判断和射线偏移。
+灯和房间的 RGB 参数在启动时用引擎的光谱重建转换。 [来源与再生成方式](assets/water_caustic/README.md)
+
+使用 `--technique pt`、`--technique bdpt` 和 `--technique connections` 检查相机路径和内部连接。
+主要焦散先经波浪水面再落到漫反射墙面，视线还需穿过相机侧界面。流式 BDPT 保留 `t >= 2`，
+这类仅含一个漫反射顶点的镜面链依赖相机路径命中小灯，短时间内会有明显的高亮采样噪声。
+
+RTX 4090 上用 384×384、9 次反弹和种子 20261、20262、20263 各跑 2 秒。水面下方区域
+`x=[54,330)`、`y=[145,348)` 的线性 RGB RMSE 以两张独立 65,536 spp 的 PT 图平均作参考。
+
+| 方法 | 2 秒中位 spp | 水面下方的中位 RMSE |
+|---|---:|---:|
+| PT | 6,837 | 6.25 |
+| BDPT | 2,484 | 7.81 |
+
+参考图任一半与平均图的区域 RMSE 为 1.34。该比较对稀有高亮样本敏感。

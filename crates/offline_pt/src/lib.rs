@@ -21,6 +21,11 @@ impl SampleCount {
 
     /// 返回计入一个样本后的计数，计数器耗尽时返回空值。
     pub fn next_sample(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
+        self.advance(1)
+    }
+
+    /// 返回计入一批样本后的计数，计数器耗尽时返回空值。
+    pub fn advance(self, count: u32) -> Option<Self> {
+        self.0.checked_add(u64::from(count)).map(Self)
     }
 }

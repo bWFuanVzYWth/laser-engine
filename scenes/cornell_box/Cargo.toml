@@ -3,5 +3,8 @@ name = "cornell_box_scene"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+glass = []
+
 [dependencies]
 color = { path = "../../crates/color" }

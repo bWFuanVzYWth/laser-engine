@@ -3,6 +3,129 @@ use fixture::{Case, Kernel, Result};
 use openpbr::{Material, Medium};
 
 #[test]
+#[ignore = "requires Vulkan compute: bidirectional BSDF and shared-hero density"]
+fn bidirectional_density_and_hero_collapse() -> Result {
+    fn close(actual: f32, expected: f32) {
+        assert!(
+            actual.is_finite() && (actual - expected).abs() <= 3e-5 * expected.abs().max(1.),
+            "{actual} != {expected}"
+        );
+    }
+
+    let case = |view, u, eta| Case {
+        material: Material::dielectric(0., None).unwrap(),
+        view,
+        u,
+        incident: Medium::VACUUM,
+        transmitted: Medium::new(eta, [0.; 3]).unwrap(),
+    };
+    let cases = [
+        case([0., 0., 1., 1.], [0.; 4], 1.5),
+        case([0., 0., 1., 0.], [0.; 4], 1.5),
+        case([0., 0., 1., 0.2], [0., 0., 0.1, 1.], 1.5),
+        case([0.6, 0., 0.8, 0.2], [0.2, 0.3, 0.99, 1.], 1.5),
+        case([0.6, 0., -0.8, 0.2], [0.2, 0.3, 0.1, 1.], 1.5),
+        case([0., 0., 1., 1.], [0., 0., 0.1, 2.], 1.5),
+        case([0., 0., 1., 0.], [0., 0., 0.99, 2.], 1.5),
+        case([0.8, 0., -0.6, 0.], [0., 0., 0.1, 2.], 1.5),
+        case([0., 0., 1., 1.], [0., 0., 0.1, 2.], 1.),
+        case([0.6, 0., 0.8, 0.4], [0., 0.8, 0.6, 3.], 1.),
+        case([0.6, 0., 0.8, 0.4], [0., 0.8, 0.6, 3.], 1.5),
+        case([0.6, 0., 0.8, 0.], [0., 0.8, 0.6, 3.], 1.5),
+    ];
+    let variants: [(usize, &[u8]); 2] = [
+        (
+            4,
+            include_bytes!(concat!(env!("OUT_DIR"), "/bidirectional.spv")),
+        ),
+        (
+            6,
+            include_bytes!(concat!(env!("OUT_DIR"), "/bidirectional-hwss6.spv")),
+        ),
+    ];
+    for (lanes, shader) in variants {
+        let rows = Kernel::from_shader(&cases, false, shader)?.run()?;
+        for (row, hero_supported) in rows[..2].iter().zip([true, false]) {
+            let first = usize::from(!hero_supported);
+            let forward = (first..lanes).map(|i| i + 1).sum::<usize>() as f32 / lanes as f32;
+            let joint =
+                (first..lanes).map(|i| (i + 1) * (lanes - i)).sum::<usize>() as f32 / lanes as f32;
+            close(row[0][0], forward);
+            close(row[0][1], (lanes + 1) as f32 / 2.);
+            close(row[0][2], joint);
+            close(row[3][0] - row[3][2], 0.5 / 60.);
+            close(row[3][1], 1.5);
+            close(row[3][3], 1.5);
+            if hero_supported {
+                close(row[0][3], 1. / lanes as f32);
+                close(row[1][0], 1. / (lanes as f32 * forward));
+                assert_eq!(row[1][1], 1.);
+                close(row[1][2], forward);
+                assert_eq!(row[1][3], 0.);
+                assert_eq!(&row[4][1..3], &[1., 0.]);
+                close(row[4][0], 1.);
+                close(row[4][3], forward);
+            } else {
+                assert_eq!(row[0][3], 0.);
+                assert_eq!(&row[1][..2], &[0., 0.]);
+                assert_eq!(row[4][0], 0.);
+                close(row[4][3], 1.);
+            }
+        }
+
+        for ((row, event), cos_i) in rows[2..5].iter().zip([8, 4, 8]).zip([1., 0.8, 0.8]) {
+            assert_eq!(row[2][0].to_bits(), event, "{row:?}");
+            assert_eq!(row[2][1].to_bits(), event);
+            let [sample_pdf, importance_pdf, evaluated_pdf, reverse_pdf] = row[1];
+            let [radiance, importance, evaluated, reverse_importance] = row[3];
+            let eta = row[0][3];
+            assert!(sample_pdf > 0. && reverse_pdf > 0.);
+            close(sample_pdf, importance_pdf);
+            close(sample_pdf, evaluated_pdf);
+            close(radiance, evaluated);
+            close(radiance * eta * eta, importance);
+            close(radiance / row[0][2].abs(), reverse_importance / cos_i);
+        }
+        close(rows[2][1][3], rows[2][1][0] / 1.5_f32.powi(2));
+
+        for (row, (event, reflect_mass)) in
+            rows[5..9]
+                .iter()
+                .zip([(32, 0.2), (16, 0.04), (16, 1.), (32, 0.)])
+        {
+            assert_eq!(row[2][0].to_bits(), event);
+            assert_eq!(row[2][1].to_bits(), event);
+            for offset in [0, 2] {
+                close(row[1][offset], reflect_mass);
+                close(row[1][offset + 1], 1. - reflect_mass);
+            }
+            close(
+                row[3][0],
+                if event == 16 {
+                    reflect_mass
+                } else {
+                    1. - reflect_mass
+                },
+            );
+            close(row[3][0], row[3][1]);
+            close(row[3][2] * row[0][3].powi(2), row[3][3]);
+        }
+
+        for row in &rows[9..] {
+            close(row[0][1], row[0][2]);
+            close(row[1][0], 0.6 / 4.);
+            assert_eq!(row[1][1], 0.);
+            close(row[1][2], 1.5625);
+            assert_eq!(row[1][3], 1.);
+        }
+        assert!((rows[10][0][0] - rows[10][0][1]).abs() > 0.01);
+        assert_eq!(rows[11][3][3], 16.);
+        close(rows[11][3][0], rows[11][3][1]);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Vulkan compute: delta branch frequencies and independent weighted-energy oracle"]
 fn delta_sqrt_proposals_preserve_energy_and_cover_all_discrete_entries() -> Result {
     const N: usize = 16384;

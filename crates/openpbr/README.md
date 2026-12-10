@@ -31,6 +31,19 @@ RGB MERS 实时入口 `compact_opaque` 只接收底色和标量参数，薄层�
 本项目采用 PBRT 的 **CDF 空间**等距循环移位，而原 HWSS 的基本构造在波长空间等距移位；
 不能直接把两者的采样密度互换，也不声称完整移植 PBRT 或论文中的积分器。
 
+### 色散和双向密度
+
+`dispersion` 用 d 线 IOR 和 Abbe 数计算 hero 两侧的绝对折射率。调用方在路径方向开始随波长分离时
+使用 `spectral_path::collapse_to_hero`，按当前前缀的 hero 后验概率补偿吞吐，保持已累积的辐射不变。
+均匀后验时对应 [PBRT TerminateSecondary](https://github.com/mmp/pbrt-v4/blob/5f7a606/src/pbrt/util/spectrum.h) 的 `N` 倍补偿。
+
+`spectral_path::PrefixDensity` 在各子路径自己的生成顺序中消费逐波长概率。
+共用一组波长及同一个均匀 hero 时，用 `shared_hero_log_density` 求联合密度。
+它计算的是 `mean(p_camera[lane] * p_light[lane])` 的 `log2`；样本连接使用的测度由调用方统一。
+`mers_hwss::reverse_pdf` 提供普通 MERS 提案的反向条件概率。固体界面的连续反向概率用
+`refractive_reverse_pdf`，已验证镜面方向的离散概率用 `refractive_delta_mass`。
+两种 `TransportMode` 共享采样概率，按传输模式调整折射响应。
+
 ### 三波长材料转换接口
 
 开启 `spectrum` feature 后，`openpbr::spectral` 将线性 Rec.2020 / D65 的材料重建为三个波长的反射率。

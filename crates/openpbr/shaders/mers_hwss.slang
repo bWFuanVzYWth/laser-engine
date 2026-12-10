@@ -106,6 +106,23 @@ func delta_mass(State s) -> SpectralPacket {
     let layer = layer_weights(s);
     return metal.second + metal.first * layer.second;
 }
+func prepare_energy<Energy : openpbr::IEnergyLut>(Energy energy, State s, float roughness,
+                                                  float3 wi) -> State {
+    var s = s;
+    kernel::Microfacet distribution = {float2(s.alpha)};
+    if (s.metalness < 1.)
+        s.dielectric_energy = kernel::dielectric_energy<false, true, false, true>(
+                                  energy, distribution, wi.z, s.ior, roughness)
+                                  .xz;
+    if (s.metalness > 0.) {
+        s.conductor_ab =
+            kernel::microfacet_directional_albedo_coefficients<true>(distribution, wi.z);
+        let ess = s.alpha < 1e-4 ? 1. : s.conductor_ab.x + s.conductor_ab.y;
+        s.conductor_ratio = (1. - ess) / ess;
+    }
+    return s;
+}
+
 /// 全部波长共享一次能量表查询；导体与匹配IOR零查询。提案概率只在消费阶段重建。
 public func prepare<Energy : openpbr::IEnergyLut>(Energy energy, SpectralPacket color,
                                                   SpectralPacket sss, float roughness, float ior,
@@ -118,18 +135,7 @@ public func prepare<Energy : openpbr::IEnergyLut>(Energy energy, SpectralPacket 
     s.ior = kernel::ior_adjustment(ior, 1.);
     s.metalness = metalness;
     s.subsurface = subsurface;
-    kernel::Microfacet distribution = {float2(s.alpha)};
-    if (metalness < 1.)
-        s.dielectric_energy = kernel::dielectric_energy<false, true, false, true>(
-                                  energy, distribution, wi.z, s.ior, roughness)
-                                  .xz;
-    if (metalness > 0.) {
-        s.conductor_ab =
-            kernel::microfacet_directional_albedo_coefficients<true>(distribution, wi.z);
-        let ess = s.alpha < 1e-4 ? 1. : s.conductor_ab.x + s.conductor_ab.y;
-        s.conductor_ratio = (1. - ess) / ess;
-    }
-    return s;
+    return prepare_energy(energy, s, roughness, wi);
 }
 func conductor_fresnel(State s, float cosine) -> SpectralPacket {
     return saturate(lerp(s.color, SpectralPacket(1), kernel::pow5(1. - cosine)));
@@ -181,6 +187,23 @@ public func evaluate<let primary_lane : int = -1>(float3 wi, float3 wo, State s)
         }
     }
     return result;
+}
+
+/// 普通 HWSS 提案的逐波长反向 PDF。准备反向状态时重算方向能量和混合权重。
+/// wi/wo 使用正向采样的局部帧，wi 在正半球。discrete 只给已确认的理想镜面事件置真，
+/// 此时返回离散概率质量。首表面双采样使用另外的提案分布，不调用此接口。
+public func reverse_pdf<Energy : openpbr::IEnergyLut>(Energy energy, float3 wi, float3 wo,
+                                                      State forward, bool discrete)
+    -> SpectralPacket {
+    if (wi.z <= 0. || wo.z == 0.)
+        return SpectralPacket(0.);
+    // 薄表面透射的反向入射侧用翻转后的帧，保持反向入射在正半球。
+    let side = wo.z > 0. ? float3(1.) : float3(-1., 1., -1.);
+    let backward = prepare_energy(energy, forward, sqrt(forward.alpha), wo * side);
+    if (discrete)
+        return wo.z > 0. && backward.ior != 0. && backward.alpha < 1e-4 ? delta_mass(backward)
+                                                                        : SpectralPacket(0.);
+    return evaluate(wo * side, wi * side, backward).pdf;
 }
 /// 只有hero lane0决定分支和方向；不逐波长追踪射线，不用RGB或lane平均决定分支。
 /// 理论：Wilkie/Nawaz/Droske/Weidlich/Hanika, Hero Wavelength Spectral Sampling,

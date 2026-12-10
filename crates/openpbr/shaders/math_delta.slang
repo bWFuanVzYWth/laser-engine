@@ -34,35 +34,44 @@ public func thin_wall_rt(cosine_theta : float, specular_fresnel : SpecularFresne
     return result;
 }
 
-public func refractive_delta_sample<let balanced : bool = false>(wi : float3, random_event : float,
-                                                                 specular_fresnel : SpecularFresnel,
-                                                                 sampling_flags : uint,
-                                                                 sqrt_proposal : bool = true)
-    -> Proposal {
-    let micro_incident : float = wi.z;
-    let rt : InterfaceResponse = specular_interface_response(specular_fresnel, micro_incident);
+func refractive_delta_weights(InterfaceResponse rt, bool can_refract, uint sampling_flags,
+                              bool sqrt_proposal) -> float2 {
+    let r = is_reflective(sampling_flags) ? spectrum_to_weight(rt.reflection) : 0.;
+    let t =
+        can_refract && is_transmissive(sampling_flags) ? spectrum_to_weight(rt.transmission) : 0.;
+    return sqrt_proposal ? openpbr::sampling::delta_probabilities(r, t) : float2(r, t);
+}
+
+/// 给已验证满足镜面方向约束的反射或透射事件返回概率质量，次序为 R、T。
+/// wi 指向上一顶点，在固定材料法线坐标中用 z 的符号表示介质侧。
+public func refractive_delta_mass(float3 wi, SpecularFresnel fresnel, uint sampling_flags,
+                                  bool sqrt_proposal = true) -> float2 {
+    if (wi.z == 0.)
+        return float2(0.);
+    let rt = specular_interface_response(fresnel, wi.z);
+    let refracted = specular_fresnel_refract(fresnel, -wi, float3(0., 0., 1.));
+    let weights =
+        refractive_delta_weights(rt, refracted.valid != 0u, sampling_flags, sqrt_proposal);
+    let total = weights.x + weights.y;
+    return total > 0. ? weights / total : float2(0.);
+}
+
+/// 模式在编译期选择。固体透射的 eta 修正只影响响应，离散概率保持一致。
+public func refractive_delta_sample<let balanced : bool = false,
+                                    let mode : TransportMode = TransportMode.Radiance>(
+    wi : float3, random_event : float, specular_fresnel : SpecularFresnel, sampling_flags : uint,
+    sqrt_proposal : bool = true) -> Proposal {
+    let rt = specular_interface_response(specular_fresnel, wi.z);
     var reflection : float3 = rt.reflection;
     let transmission : float3 = rt.transmission;
-    var reflection_probability : float = spectrum_to_weight(reflection);
-    var transmission_probability : float = spectrum_to_weight(transmission);
-    if (!is_reflective(sampling_flags)) {
-        reflection_probability = 0.0;
-    }
-    if (!is_transmissive(sampling_flags)) {
-        transmission_probability = 0.0;
-    }
     let refracted : RefractResult =
                         specular_fresnel_refract(specular_fresnel, -wi, float3(0.0, 0.0, 1.0));
-    if (refracted.valid == 0u) {
-        transmission_probability = 0.0;
+    let weights =
+        refractive_delta_weights(rt, refracted.valid != 0u, sampling_flags, sqrt_proposal);
+    let reflection_probability = weights.x;
+    let transmission_probability = weights.y;
+    if (refracted.valid == 0u)
         reflection = float3(1.0);
-    }
-    if (sqrt_proposal) {
-        let probabilities = openpbr::sampling::delta_probabilities(reflection_probability,
-                                                                   transmission_probability);
-        reflection_probability = probabilities.x;
-        transmission_probability = probabilities.y;
-    }
     let probability_sum : float = reflection_probability + transmission_probability;
     if (probability_sum == 0.0) {
         return empty_proposal();
@@ -75,7 +84,9 @@ public func refractive_delta_sample<let balanced : bool = false>(wi : float3, ra
         }
         result.wo = wo;
         result.eta = refracted.relative_ior;
-        result.response.value = transmission / square(refracted.relative_ior);
+        result.response.value = transmission;
+        if (mode == TransportMode.Radiance)
+            result.response.value /= square(refracted.relative_ior);
         result.response.flags = LOBE_DELTA_TRANSMISSION;
         result.pdf = transmission_probability / probability_sum;
     } else {

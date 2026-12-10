@@ -31,15 +31,16 @@ public func pinhole_direction(uint2 pixel, uint2 size, float2 jitter, float3 for
     return normalize(forward + sensor.x * right - sensor.y * up);
 }
 
-/// 更新调用方持有的线性均值图像；首个样本直接覆盖旧内容。
+/// 用新样本或一批样本的均值更新线性图像；首批直接覆盖旧内容。
 /// 递推式在精确算术下等价于算术平均，长序列的 float32 累积仍有舍入误差。
 public func accumulate(RWTexture2D<float4> film, uint2 pixel, uint2 previous_count,
-                       float3 sample_value) {
-    var mean = sample_value;
+                       float3 sample_mean, uint sample_count = 1u) {
+    var mean = sample_mean;
     if ((previous_count.x | previous_count.y) != 0u) {
         let n = float(previous_count.x) + float(previous_count.y) * 4294967296.0;
         let previous = film[pixel].xyz;
-        mean = mad(sample_value - previous, rcp(n + 1.0), previous);
+        let count = float(sample_count);
+        mean = mad(sample_mean - previous, count * rcp(n + count), previous);
     }
     film[pixel] = float4(mean, 1.0);
 }

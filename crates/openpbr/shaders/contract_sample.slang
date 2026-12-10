@@ -6,6 +6,12 @@ module contract_sample;
 import contract_flags;
 
 namespace openpbr {
+/// 相机子路径沿 Radiance 模式求值，光源子路径沿 Importance 模式求值。
+public enum TransportMode {
+    Radiance,
+    Importance
+};
+
 /// 内部局部坐标数值核：响应含cosine、尚未除PDF，proposal尚未做世界坐标sanitize或介质交接。
 namespace kernel {
 public struct Response {

@@ -9,6 +9,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (laser_engine::brdf::SHADER_DIR, "brdf"),
     ];
     let out = shader_build::output_dir(&modules)?;
+    println!(
+        "cargo:rerun-if-changed={}",
+        laser_engine::openpbr::SHADER_DIR
+    );
     println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
     if shader_build::emits_debug_info(&out) {
         println!("cargo:rustc-cfg=shader_debug_info");
@@ -19,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (dir, _) in modules {
         options.extend(["-I", dir]);
     }
+    options.extend(["-I", laser_engine::openpbr::SHADER_DIR]);
     for (name, stage) in [
         ("raygen_main", "raygeneration"),
         ("miss_main", "miss"),

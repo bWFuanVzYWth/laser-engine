@@ -817,6 +817,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dispersion_prism"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "clap",
+ "color",
+ "cornell_box_scene",
+ "drt",
+ "laser_capture",
+ "laser_engine",
+ "laser_vulkan",
+ "laser_window",
+ "offline_pt",
+ "shader_build",
+]
+
+[[package]]
 name = "dlib"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

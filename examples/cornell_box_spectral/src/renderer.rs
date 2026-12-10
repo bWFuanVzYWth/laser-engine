@@ -1,4 +1,4 @@
-use crate::{Options, Result};
+use crate::{Demo, Options, Result};
 use cornell_box_scene as scene;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -26,22 +26,41 @@ pub(super) struct Renderer {
 }
 impl Renderer {
     /// 按示例材质和着色器创建 Cornell 场景及渲染后端。
-    pub fn new(options: &Options, window: Option<Window>, size: PhysicalSize<u32>) -> Result<Self> {
+    pub fn new(
+        demo: Demo,
+        options: &Options,
+        window: Option<Window>,
+        size: PhysicalSize<u32>,
+    ) -> Result<Self> {
         let capture_display = options
             .output
             .as_deref()
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
-        let triangles = scene::triangles().collect::<Vec<_>>();
+        let mut storage: Vec<[f32; 4]> = bytemuck::cast_slice(&scene::spectra::SAMPLES).to_vec();
+        let glass = matches!(demo, Demo::Glass);
+        let smooth = glass && !options.geometric_normals;
+        let triangles = if glass {
+            let geometry = scene::glass::geometry(smooth);
+            storage.extend(geometry.normals);
+            geometry.triangles
+        } else {
+            scene::triangles().collect()
+        };
         let scene = TriangleScene {
             triangles: &triangles,
-            storage: bytemuck::cast_slice(&scene::spectra::SAMPLES),
+            storage: bytemuck::cast_slice(&storage),
         };
+        let specialization = [
+            u32::from(glass),
+            u32::from(smooth),
+            scene::glass::IOR.to_bits(),
+        ];
         let program = RayProgram {
             callables: &[],
             raygen: include_bytes!(concat!(env!("OUT_DIR"), "/raygen_main.spv")),
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/closest_hit_main.spv")),
-            specialization: &[],
+            specialization: &specialization,
             debug_info: cfg!(shader_debug_info),
         };
         let display =
@@ -63,7 +82,7 @@ impl Renderer {
         println!(
             "Scene: {} triangles, {} materials; BLAS + TLAS built",
             triangles.len(),
-            scene::MATERIAL_COUNT
+            scene::MATERIAL_COUNT + usize::from(glass)
         );
         Ok(Self {
             backend,
