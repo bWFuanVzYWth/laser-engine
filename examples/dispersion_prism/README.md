@@ -59,6 +59,38 @@ RTX 4090 上，Water Caustic 以 384×384、9 次反弹、固定折射率及种�
 
 [Hachisuka 与 Jensen，Stochastic Progressive Photon Mapping](https://cseweb.ucsd.edu/~henrik/papers/sppm/)
 
+## 离线 VCM 原型
+
+```powershell
+cargo run --release -p dispersion_prism -- --scene water-caustic --technique vcm --headless --width 384 --height 384 --frames 512 --output target/water-vcm.exr
+```
+
+每轮的相机路径与光路径共享一个 hero 波长。光侧在每条路径的独占槽中记录连续散射顶点，
+按世界空间格排序。相机在各个连续散射点估计直接光、从配对光路径抽取一个深度槽做连接，
+并合并圆核内的光顶点。连接项按抽中的槽概率补权，合并项按实际发射路径数与圆盘面积归一化。
+两者与相机直接命中光源共用平方 MIS。每条活动路径只保留当前端点及三个递推量。
+
+`--sppm-photons` 在 VCM 中的默认值是每轮 32,768 条光路径。`--sppm-radius` 为初始合并
+半径，第 (i) 轮使用 (R_i=R_0 i^{-1/6})。缓存按发射路径和深度预留固定槽，
+与像素数无关。原型支持示例的单面积灯、连续漫反射及镜面介电界面，使用相机至少有一个
+表面顶点的策略 `t >= 2`。有限半径的合并仍会平滑焦散。
+
+RTX 4090，384×384，固定折射率和种子 20261–20263，各运行 2 秒。SPPM 与 VCM 每轮
+发射 32,768 条光路径。表中为中位数，区域和 PT 参考与本页对应场景的对照一致。
+
+| 场景与方法 | spp | 区域线性 RGB RMSE |
+|---|---:|---:|
+| Water Caustic，BDPT | 1,294 | 10.41 |
+| Water Caustic，SPPM | 1,712 | 1.3348 |
+| Water Caustic，VCM | 597 | 1.3347 |
+| Cornell Glass，BDPT | 1,516 | 0.03200 |
+| Cornell Glass，VCM | 565 | 0.03477 |
+
+Water 的 VCM 区域平均线性亮度中位数为 0.1379，PT 参考为 0.1372。该参考在这一裁剪区
+的半样本差异约为 1.34 RMSE，限制了对 SPPM 与 VCM 细小差异的判断。
+
+[VCM 原论文](https://iliyan.com/publications/VertexMerging/) · [平方权重所用递推](https://iliyan.com/publications/ImplementingVCM/)
+
 ## 离线 SMS
 
 ```powershell

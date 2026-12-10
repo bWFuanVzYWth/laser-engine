@@ -4,7 +4,7 @@ struct Step {
     uint photon_count;
     uint width;
     uint stride;
-    uint unused;
+    uint row_width;
 };
 [[vk::push_constant]] ConstantBuffer<Step> step;
 
@@ -29,7 +29,7 @@ func local_merge(uint index, uint local, uint width, uint first_stride) {
 
 [shader("compute")][numthreads(256, 1, 1)] void compute_main(uint3 global : SV_DispatchThreadID,
                                                              uint3 lane : SV_GroupThreadID) {
-    let index = global.x;
+    let index = global.x + global.y * step.row_width;
     let local = lane.x;
     let width = step.width;
     let stride = step.stride;

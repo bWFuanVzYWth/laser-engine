@@ -35,6 +35,7 @@ enum Technique {
     Pt,
     Connections,
     Sppm,
+    Vcm,
     Sms,
     PhotonGuidedSms,
 }
@@ -92,10 +93,10 @@ struct Options {
     /// 输运模式。sms 和 photon-guided-sms 估计镜面链焦散。connections 仅显示 BDPT 内部连接。
     #[arg(long)]
     technique: Option<Technique>,
-    /// SPPM 和光子引导 SMS 每次迭代发射的光子数。
-    #[arg(long, default_value_t = 131072, value_parser = clap::value_parser!(u32).range(256..=1048576))]
-    sppm_photons: u32,
-    /// SPPM 初始查询半径或 SMS 引导范围，默认取场景包围盒对角线的 1%。
+    /// 每轮发射的光路数。VCM 默认 32768，SPPM 和光子引导 SMS 默认 131072。
+    #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
+    sppm_photons: Option<u32>,
+    /// SPPM、VCM 初始合并半径或 SMS 引导范围，默认取场景包围盒对角线的 1%。
     #[arg(long)]
     sppm_radius: Option<f32>,
     /// SMS 在光源与连续散射顶点之间求解的最大镜面顶点数。

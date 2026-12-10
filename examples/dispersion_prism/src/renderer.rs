@@ -48,8 +48,19 @@ impl Renderer {
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
         let technique = options.technique.unwrap_or_default();
         let use_sppm = matches!(technique, Technique::Sppm);
+        let use_vcm = matches!(technique, Technique::Vcm);
         let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
-        let use_photons = use_sppm || photon_guided;
+        let use_photons = use_sppm || photon_guided || use_vcm;
+        let light_paths = options
+            .sppm_photons
+            .unwrap_or(if use_vcm { 32768 } else { 131072 });
+        let max_bounces = options
+            .bounces
+            .unwrap_or(if options.scene == Scene::WaterCaustic {
+                9
+            } else {
+                12
+            });
         let spp_per_frame = options.spp_per_frame.unwrap_or_else(|| {
             if window.is_some() && !use_photons {
                 // 按初始窗口面积限制每次提交的工作量。
@@ -116,12 +127,20 @@ impl Renderer {
         };
         // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
         let photons = use_photons
-            .then(|| sppm::Settings::new(options.sppm_photons, options.sppm_radius, &triangles))
+            .then(|| {
+                sppm::Settings::new(
+                    light_paths,
+                    options.sppm_radius,
+                    &triangles,
+                    use_vcm.then_some(max_bounces),
+                )
+            })
             .transpose()?;
         let sms_enabled = matches!(technique, Technique::Sms | Technique::PhotonGuidedSms);
         let specialization = [
             u32::from(
                 sms_enabled
+                    || use_vcm
                     || options.scene != Scene::Prism
                     || options.view.unwrap_or_default() == View::Direct,
             ),
@@ -139,6 +158,7 @@ impl Renderer {
             callables: &[],
             raygen: match technique {
                 Technique::Sppm => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv")),
+                Technique::Vcm => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv")),
                 Technique::PhotonGuidedSms => {
                     include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_emit.spv"))
                 }
@@ -149,10 +169,12 @@ impl Renderer {
             specialization: &specialization,
             debug_info: cfg!(shader_debug_info),
         };
-        let following: [&[u8]; 1] = [if photon_guided {
-            include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_camera.spv"))
-        } else {
-            include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv"))
+        let following: [&[u8]; 1] = [match technique {
+            Technique::Vcm => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_gather.spv")),
+            Technique::PhotonGuidedSms => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_camera.spv"))
+            }
+            _ => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv")),
         }];
         let dispatches = photons.as_ref().map(sppm::Settings::sort_dispatches);
         let program = if let Some(dispatches) = &dispatches {
@@ -184,17 +206,17 @@ impl Renderer {
             display,
         )?;
         println!("Scene: {} triangles; BLAS + TLAS built", triangles.len());
+        if use_vcm && let Some(settings) = &photons {
+            println!(
+                "VCM: {} MiB light vertex workspace",
+                settings.photon_bytes().div_ceil(1 << 20)
+            );
+        }
         Ok(Self {
             backend,
             samples: Default::default(),
             seed: options.seed,
-            max_bounces: options
-                .bounces
-                .unwrap_or(if options.scene == Scene::WaterCaustic {
-                    9
-                } else {
-                    12
-                }),
+            max_bounces,
             spp_per_frame,
             camera,
             lamp,

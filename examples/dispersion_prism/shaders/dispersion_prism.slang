@@ -27,7 +27,7 @@ struct Params {
     float4 optics;      // d 线 IOR、Abbe 数、棱镜入射面上的一点 XZ。
     float4 neutral_xyz; // 同一观察者下的等能谱积分。
     float4 cornell_emission;
-    uint4 sppm; // 光子数、排序槽数、初始半径位模式。
+    uint4 sppm; // 发射路径数、排序槽数、初始半径位模式。
     uint4 sms;  // 最大镜面链长、Bernoulli 试验上限。
 };
 [[vk::binding(5, 0)]] ConstantBuffer<Params> params;
@@ -402,9 +402,11 @@ func make_ray(End end, float3 direction) -> Payload {
     return trace(origin, direction, 1e20);
 }
 
-func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
-                                                offline_pt::PathSampler sampler, uint depth,
-                                                PhotonProposal photons = PhotonProposal()) -> End {
+func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave,
+                                                        offline_pt::PathSampler sampler, uint depth,
+                                                        PhotonProposal photons,
+                                                        out float scatter_pdf) -> End {
+    scatter_pdf = 0.;
     let delta = end.material >= GLASS;
     float3 direction;
     float pdf, beta;
@@ -424,6 +426,7 @@ func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
         }
         direction = normalize(openpbr::kernel::to_world(frame, sample.wo));
         beta = end.beta * (sample.response.value.x / sample.pdf);
+        scatter_pdf = sample.pdf;
         if (WATER_CAUSTIC) {
             let in_geo = dot(end.incoming, geometric);
             let out_geo = dot(direction, geometric);
@@ -473,6 +476,7 @@ func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
         }
         let cosine = cosine_pdf(n, direction);
         beta = pdf > 0. ? end.beta * reflectance(end.material, wave) * (cosine / pdf) : 0.;
+        scatter_pdf = pdf;
     }
     var next = read_end(make_ray(end, direction), -direction, beta);
     if (next.material == MISS)
@@ -493,6 +497,13 @@ func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
     }
     next.can_move_connection = !delta && next.material < GLASS;
     return next;
+}
+
+func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
+                                                offline_pt::PathSampler sampler, uint depth,
+                                                PhotonProposal photons = PhotonProposal()) -> End {
+    float unused_pdf;
+    return advance_sampled<mode>(end, wave, sampler, depth, photons, unused_pdf);
 }
 
 func power_weight(float sum) -> float {
@@ -599,10 +610,12 @@ func environment(inout Radiance L, float value) {
         L.neutral += value;
 }
 
-func advance_eye(inout End eye, inout Radiance L, Wavelength wave, offline_pt::PathSampler rng,
-                 uint depth, bool keep_pt, PhotonProposal photons = PhotonProposal()) {
+func advance_eye_sampled(inout End eye, inout Radiance L, Wavelength wave,
+                         offline_pt::PathSampler rng, uint depth, bool keep_pt,
+                         PhotonProposal photons, out float scatter_pdf) {
     if (CORNELL_GLASS || WATER_CAUSTIC) {
-        eye = advance<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons);
+        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons,
+                                                               scatter_pdf);
         return;
     }
     let ambient = params.light_emission.w;
@@ -614,9 +627,16 @@ func advance_eye(inout End eye, inout Radiance L, Wavelength wave, offline_pt::P
     // 色散界面改变方向或权重；屏的引导方向同样随波长改变。
     L.spectral_path |=
         params.transport.x != 0. && (eye.material >= GLASS || eye.material == SCREEN);
-    eye = advance<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons);
+    eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons,
+                                                           scatter_pdf);
     if (keep_pt && (eye.material == MISS) != control)
         environment(L, eye.beta * (control ? -ambient : ambient));
+}
+
+func advance_eye(inout End eye, inout Radiance L, Wavelength wave, offline_pt::PathSampler rng,
+                 uint depth, bool keep_pt, PhotonProposal photons = PhotonProposal()) {
+    float unused_pdf;
+    advance_eye_sampled(eye, L, wave, rng, depth, keep_pt, photons, unused_pdf);
 }
 
 #if defined(SMS_GUIDED)
@@ -808,7 +828,9 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
 #endif
 }
 
-#if defined(SPPM_EMIT) || defined(SPPM_GATHER) || defined(SMS_PHOTON_EMIT)
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+#include "vcm.inc.slang"
+#elif defined(SPPM_EMIT) || defined(SPPM_GATHER) || defined(SMS_PHOTON_EMIT)
 #include "sppm.inc.slang"
 #else
 [shader("raygeneration")] func raygen_main() {

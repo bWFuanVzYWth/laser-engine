@@ -34,6 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (define, output) in [
         ("-DSPPM_EMIT=1", "sppm_emit.spv"),
         ("-DSPPM_GATHER=1", "sppm_gather.spv"),
+        ("-DVCM_EMIT=1", "vcm_emit.spv"),
+        ("-DVCM_GATHER=1", "vcm_gather.spv"),
         ("-DSMS_PHOTON_EMIT=1", "guided_sms_emit.spv"),
         ("-DSMS_GUIDED=1", "guided_sms_camera.spv"),
     ] {
