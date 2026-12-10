@@ -31,6 +31,7 @@ pub(crate) struct Meter {
     origin: Instant,
     pub(crate) timeline: Timeline,
     pub(crate) prime: PrimeDrtParameters,
+    pub(crate) frozen: bool,
 }
 impl Meter {
     pub(crate) fn new(gpu: &Gpu, layout: vk::PipelineLayout, rr: bool) -> Result<Self> {
@@ -62,6 +63,7 @@ impl Meter {
             origin: Instant::now(),
             timeline,
             prime,
+            frozen: false,
         })
     }
     // 宿主已等待前帧 fence。录制失败后 pending 时间可覆盖，提交成功才推进历史。
@@ -138,7 +140,7 @@ impl Meter {
                 0,
                 bytemuck::bytes_of(push),
             );
-            if self.timeline.enabled() {
+            if self.timeline.enabled() && !self.frozen {
                 barrier();
                 self.device
                     .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.measure);

@@ -91,6 +91,7 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
+    pub(crate) miss_constants: &'a [u32],
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) following: &'a [&'a [u8]],
     pub(crate) guides: Option<[&'a [u8]; 3]>,
@@ -109,6 +110,7 @@ impl<'a> RayProgram<'a> {
         const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
         RayProgramVariants {
             program: self,
+            miss_constants: &[],
             following: &[],
             compute_before: None,
             guides: None,
@@ -120,6 +122,13 @@ impl<'a> RayProgram<'a> {
 }
 
 impl<'a> RayProgramVariants<'a> {
+    /// 从 SpecId 0 起连续设置主通道及同一 miss 模块的后续通道常量。
+    /// 独立的 Guide 和 pre-trace miss 模块保留其默认常量。
+    pub fn with_miss_constants(mut self, values: &'a [u32]) -> Self {
+        self.miss_constants = values;
+        self
+    }
+
     /// 按序追加全屏 raygen pass，复用 miss、hit 和描述符。相邻 pass 之间同步 shader 读写。
     /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
     pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {

@@ -36,7 +36,8 @@ public func thin_wall_rt(cosine_theta : float, specular_fresnel : SpecularFresne
 
 public func refractive_delta_sample<let balanced : bool = false>(wi : float3, random_event : float,
                                                                  specular_fresnel : SpecularFresnel,
-                                                                 sampling_flags : uint)
+                                                                 sampling_flags : uint,
+                                                                 sqrt_proposal : bool = true)
     -> Proposal {
     let micro_incident : float = wi.z;
     let rt : InterfaceResponse = specular_interface_response(specular_fresnel, micro_incident);
@@ -56,11 +57,12 @@ public func refractive_delta_sample<let balanced : bool = false>(wi : float3, ra
         transmission_probability = 0.0;
         reflection = float3(1.0);
     }
-    // 所有 delta T/R 共用平方根提案，包括深层界面；balanced 只再影响连续闭包。
-    let probabilities =
-        openpbr::sampling::delta_probabilities(reflection_probability, transmission_probability);
-    reflection_probability = probabilities.x;
-    transmission_probability = probabilities.y;
+    if (sqrt_proposal) {
+        let probabilities = openpbr::sampling::delta_probabilities(reflection_probability,
+                                                                   transmission_probability);
+        reflection_probability = probabilities.x;
+        transmission_probability = probabilities.y;
+    }
     let probability_sum : float = reflection_probability + transmission_probability;
     if (probability_sum == 0.0) {
         return empty_proposal();

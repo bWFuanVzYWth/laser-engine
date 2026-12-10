@@ -360,6 +360,7 @@ impl Placement {
 
 pub(crate) fn dynamic(
     catalog: Option<&crate::raytracing::TemplateCatalog>,
+    extra: Option<&crate::raytracing::QuadTemplate>,
     transforms: crate::InstanceTransforms,
     emission: &[f32],
     base: usize,
@@ -371,16 +372,18 @@ pub(crate) fn dynamic(
         return Err(Error::InvalidInput("invalid dynamic emission multipliers"));
     }
     let mut result = Vec::new();
-    let Some(catalog) = catalog else {
-        return Ok(result);
-    };
+    let geometries = catalog.map_or(&[][..], |catalog| catalog.geometries.as_slice());
     let mut index = base;
     let mut visit =
         |slot: u32, make: &dyn Fn(&Tree, usize, f32) -> Result<Placement>| -> Result<()> {
             let scale = emission.get(index - base).copied().unwrap_or(1.);
-            let geometry = catalog
-                .geometries
+            let geometry = geometries
                 .get(slot as usize)
+                .or_else(|| {
+                    (slot as usize == geometries.len())
+                        .then_some(extra)
+                        .flatten()
+                })
                 .ok_or(Error::InvalidInput("invalid dynamic light slot"))?;
             if scale > 0.
                 && let Some(tree) = &geometry.lights

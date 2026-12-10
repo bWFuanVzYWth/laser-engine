@@ -83,7 +83,7 @@ void mutateVertex(HitInfo h, uint i, inout PathReservoir r, inout uint rng) {
                     proposal.lightPdf = lightPdf;
                 else
                     proposal.reconnectionIncidentRadiance =
-                        anchor.emission * balance(cosinePdf(next, connect), lightPdf);
+                        anchor.emission * pt::power_heuristic(cosinePdf(next, connect), lightPdf);
             }
         }
         PrecomputedShiftData f = shift(proposedPrefix, proposal, bound);
@@ -117,7 +117,7 @@ void mutateEmitter(HitInfo hit, inout PathReservoir r, inout uint rng) {
         return;
     float pdf = cosinePdf(s, wi);
     float lightPdf = 1.0 / (lightArea() * g);
-    float3 contribution = s.color * pdf * light.emission * balance(lightPdf, pdf);
+    float3 contribution = s.color * pdf * light.emission * pt::power_heuristic(lightPdf, pdf);
     float oldTarget = target(r.integrand), newTarget = target(contribution);
     if (!(newTarget > 0) || uniform(rng) * oldTarget * r.reconnectionJacobian >= newTarget * g)
         return;

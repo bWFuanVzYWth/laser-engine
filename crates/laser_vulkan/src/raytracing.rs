@@ -500,12 +500,13 @@ impl RtScene {
         gpu: &mut Gpu,
         expand: &crate::instances::Expansion,
         catalog: Option<&TemplateCatalog>,
+        extra: Option<(crate::RayGeometry, &QuadTemplate)>,
         transforms: crate::InstanceTransforms,
         instance_data: &[u8],
         prefix: Option<&crate::instances::Prefix>,
     ) -> Result<Self> {
         let base = prefix.as_ref().map_or(0, |p| p.count as usize);
-        let slots = catalog.map_or(0, |c| c.geometries.len());
+        let slots = catalog.map_or(0, |c| c.geometries.len()) + usize::from(extra.is_some());
         if base.saturating_add(transforms.len()) > 1 << 24
             || transforms
                 .translations
@@ -538,9 +539,21 @@ impl RtScene {
                 vertices: Buffer::upload(gpu, &[0; 16], vk::BufferUsageFlags::STORAGE_BUFFER)?,
             });
         }
-        let table = &catalog
-            .ok_or(Error::InvalidInput("missing template catalog"))?
-            .table;
+        let extended = if let Some((_, geometry)) = extra {
+            let entries = catalog
+                .into_iter()
+                .flat_map(|c| &c.geometries)
+                .chain(std::iter::once(geometry))
+                .map(QuadTemplate::table_entry)
+                .collect::<Vec<_>>();
+            Some(address_table(gpu, &entries)?)
+        } else {
+            None
+        };
+        let table = extended
+            .as_ref()
+            .or_else(|| catalog.map(|c| &c.table))
+            .ok_or(Error::InvalidInput("missing template catalog"))?;
         let buffers = expand.prepare(gpu, table.address(), transforms, base as u32)?;
         let tlas = Self::build_tlas(
             gpu,
@@ -549,6 +562,9 @@ impl RtScene {
             |cmd| expand.record(cmd, &buffers, prefix),
         )?;
         gpu.retire(buffers.instances);
+        if let Some(extended) = extended {
+            gpu.retire(extended);
+        }
         Ok(Self {
             tlas,
 
@@ -556,7 +572,7 @@ impl RtScene {
 
             storage: buffers.hits.raw,
             _storage: Some(buffers.hits),
-            geometry_ids: Vec::new(),
+            geometry_ids: extra.map(|(id, _)| id).into_iter().collect(),
             vertices: Buffer::upload(
                 gpu,
                 if instance_data.is_empty() {
@@ -909,6 +925,7 @@ impl RtPipeline {
                 any_hit,
                 [program.raygen, program.miss, program.closest_hit],
                 program.callables,
+                variants.miss_constants,
             )?;
             let following = variants
                 .following
@@ -921,16 +938,17 @@ impl RtPipeline {
                         any_hit,
                         [raygen, program.miss, program.closest_hit],
                         program.callables,
+                        variants.miss_constants,
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
             let guides = variants
                 .guides
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[]))
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[], &[]))
                 .transpose()?;
             let pre_trace = variants
                 .pre_trace
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[]))
+                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[], &[]))
                 .transpose()?;
             let compute = variants
                 .compute_before
@@ -1096,6 +1114,7 @@ impl RayPass {
         any_hit: Option<&[u8]>,
         [raygen, miss, closest_hit]: [&[u8]; 3],
         callables: &[crate::CallableShader<'_>],
+        miss_constants: &[u32],
     ) -> Result<Self> {
         let device = gpu.device.clone();
         let program = &variants.program;
@@ -1151,6 +1170,13 @@ impl RayPass {
                 .map_entries(&entries)
                 .data(bytemuck::cast_slice(settings));
             stages[0] = stages[0].specialization_info(&spec);
+            let miss_entries = constant_entries(miss_constants.len() as u32);
+            let miss_spec = vk::SpecializationInfo::default()
+                .map_entries(&miss_entries)
+                .data(bytemuck::cast_slice(miss_constants));
+            if !miss_constants.is_empty() {
+                stages[1] = stages[1].specialization_info(&miss_spec);
+            }
             let unused = vk::SHADER_UNUSED_KHR;
             let closest = stages.pop().unwrap();
             let specialize_any =

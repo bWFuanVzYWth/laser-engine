@@ -411,6 +411,9 @@ impl TemplateBuilder<'_> {
             if withdraw {
                 this.dispatch.replace_dynamic(Default::default(), &[])?;
             }
+            if let Some(extra) = this.dispatch.dynamic_geometry.take() {
+                this.dispatch.release_geometry(extra)?;
+            }
             let next = crate::raytracing::TemplateCatalog::new(
                 table,
                 std::mem::take(&mut this.geometry),
@@ -468,6 +471,7 @@ pub struct RayDispatch {
     pre_trace_enabled: bool,
     film: Film,
     atlas: Option<Image>,
+    dynamic_geometry: Option<RayGeometry>,
     shader_resources: Option<Buffer>,
     shader_tables: Option<crate::shader_tables::ShaderTables>,
     spectrum_tables: Option<crate::spectrum_tables::SpectrumTables>,
@@ -800,6 +804,7 @@ impl RayDispatch {
             pre_trace_enabled: true,
             film,
             atlas: None,
+            dynamic_geometry: None,
             shader_resources: None,
             shader_tables: None,
             spectrum_tables: None,
@@ -1183,7 +1188,10 @@ impl RayDispatch {
     }
     /// 释放已撤下的几何。本会话中已释放或仍由当前场景引用的标识返回错误。
     pub fn release_geometry(&mut self, id: RayGeometry) -> Result<()> {
-        if self.prefix_ids.contains(&id) || self.scene.geometry_ids.contains(&id) {
+        if self.dynamic_geometry == Some(id)
+            || self.prefix_ids.contains(&id)
+            || self.scene.geometry_ids.contains(&id)
+        {
             return Err(Error::InvalidInput("geometry still published"));
         }
         let retired = self
@@ -1204,6 +1212,7 @@ impl RayDispatch {
     /// 撤下静态覆盖并释放本会话持有的所有区块几何，用于世界或配置重置。
     pub fn clear_geometry(&mut self) -> Result<()> {
         self.replace_instances(&[])?;
+        self.dynamic_geometry = None;
         for (_, geometry) in self.geometries.drain() {
             self.gpu.retire(geometry);
         }
@@ -1240,10 +1249,12 @@ impl RayDispatch {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let prefix = RtScene::prepare_static(&mut this.gpu, expand, &geometries, placements)?;
+            let extra = this.dynamic_geometry.map(|id| (id, &this.geometries[&id]));
             let scene = RtScene::translated(
                 &mut this.gpu,
                 expand,
                 this.templates.as_ref(),
+                extra,
                 transforms,
                 instance_data,
                 prefix.as_ref(),
@@ -1267,6 +1278,7 @@ impl RayDispatch {
             )?;
             let dynamic = crate::lights::dynamic(
                 this.templates.as_ref(),
+                extra.map(|(_, geometry)| geometry),
                 transforms,
                 emission,
                 placements.len(),
@@ -1305,6 +1317,14 @@ impl RayDispatch {
     ) -> Result<()> {
         self.replace_dynamic_lit(transforms, instance_data, &[])
     }
+    /// 选择普通模板目录之后的一个临时模板。已提交 TLAS 保有原几何，直至发布下一帧。
+    pub fn set_dynamic_geometry(&mut self, geometry: Option<RayGeometry>) -> Result<()> {
+        if geometry.is_some_and(|id| !self.geometries.contains_key(&id)) {
+            return Err(Error::InvalidInput("unknown dynamic geometry"));
+        }
+        self.dynamic_geometry = geometry;
+        Ok(())
+    }
     /// 在发布同一 TLAS 时选择动态发光实例。倍率按三段姿态顺序排列，零值排除该实例；
     /// 空切片使用 1。静态发光覆盖由上一次 replace_translations 确定。
     pub fn replace_dynamic_lit(
@@ -1315,17 +1335,24 @@ impl RayDispatch {
     ) -> Result<()> {
         self.prepare(|this| {
             this.prepare_instance_pipeline()?;
+            let extra = this.dynamic_geometry.map(|id| (id, &this.geometries[&id]));
             let scene = RtScene::translated(
                 &mut this.gpu,
                 this.expansion.as_ref().unwrap(),
                 this.templates.as_ref(),
+                extra,
                 transforms,
                 instance_data,
                 this.prefix.as_ref(),
             )?;
             let base = this.prefix.as_ref().map_or(0, |p| p.count as usize);
-            let dynamic =
-                crate::lights::dynamic(this.templates.as_ref(), transforms, emission, base)?;
+            let dynamic = crate::lights::dynamic(
+                this.templates.as_ref(),
+                extra.map(|(_, geometry)| geometry),
+                transforms,
+                emission,
+                base,
+            )?;
             let next_lights = crate::lights::World::build(
                 &mut this.gpu,
                 this.light_builder.as_ref(),
@@ -1878,6 +1905,12 @@ impl RayDispatch {
             .ok_or(Error::InvalidInput("output has no exposure meter"))?;
         meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
         Ok(())
+    }
+    /// 复用最后一次测光的 GPU 状态。首次测光完成后才能冻结。
+    pub fn freeze_exposure(&mut self, frozen: bool) {
+        if let Some(meter) = &mut self.meter {
+            meter.frozen = frozen;
+        }
     }
 
     /// 启停 Guide 后的独立光追通道，不清空应用的累积或 RR 历史。

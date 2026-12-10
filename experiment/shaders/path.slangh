@@ -87,8 +87,8 @@ PathReservoir initialPath(HitInfo primaryHit, uint pathSeed) {
         float p = cosinePdf(s, wi);
         if (g > 0 && p > 0 && any(endpoint.emission > 0) && visible(s, endpoint)) {
             float pdf = 1 / (g * lightArea());
-            float3 lighting =
-                s.color * p * endpoint.emission * (continuation ? balance(pdf, p) : 1) / pdf;
+            let weight = continuation ? pt::power_heuristic(pdf, p) : 1;
+            float3 lighting = s.color * p * endpoint.emission * weight / pdf;
             Connection choice = rc;
             float mixedPdf = connectionPdf;
             if (rc.hit.data.x == 0 && depth > 0 && connectible(pred, s, incoming, p, bound)) {
@@ -154,7 +154,7 @@ PathReservoir initialPath(HitInfo primaryHit, uint pathSeed) {
             suffixBeta = 1;
         }
         if (any(next.emission > 0) && geom > 0) {
-            float3 emission = next.emission * balance(pdf, 1 / (geom * lightArea()));
+            float3 emission = next.emission * pt::power_heuristic(pdf, 1 / (geom * lightArea()));
             Connection choice = rc;
             float mixedPdf = connectionPdf;
             if (!rc.hit.data.x) {
@@ -265,7 +265,8 @@ ReconnectionData retraceProposal(HitInfo h, Camera camera, PathReservoir source,
                 return rc;
             float g = geometryTerm(next, s.point.position);
             if (g > 0)
-                rc.pathThroughput = beta * next.emission * balance(pdf, 1 / (g * lightArea()));
+                rc.pathThroughput =
+                    beta * next.emission * pt::power_heuristic(pdf, 1 / (g * lightArea()));
             return rc;
         }
         origin = s.point.position;
@@ -319,11 +320,12 @@ PrecomputedShiftData shift(ReconnectionData rc, PathReservoir source, float boun
         if (!any(to.emission > 0))
             return v;
         float pdfLight = source.lightPdf / g;
-        lo = to.emission *
-             (source.pathFlags.lastVertexNEE()
-                  ? (uint(source.pathFlags.pathLength()) == params.frame.z ? 1
-                                                                           : balance(pdfLight, pdf))
-                  : balance(pdf, pdfLight));
+        float weight = source.pathFlags.lastVertexNEE()
+                           ? (uint(source.pathFlags.pathLength()) == params.frame.z
+                                  ? 1
+                                  : pt::power_heuristic(pdfLight, pdf))
+                           : pt::power_heuristic(pdf, pdfLight);
+        lo = to.emission * weight;
     } else {
         float secondPdf = cosinePdf(to, source.reconnectionWi);
         if (secondPdf <= 0 || !connectible(s, to, wi, secondPdf, bound))
@@ -332,7 +334,7 @@ PrecomputedShiftData shift(ReconnectionData rc, PathReservoir source, float boun
         if (source.pathFlags.lastVertexNEE() &&
             source.pathFlags.pathLength() == source.pathFlags.rcVertexLength() &&
             uint(source.pathFlags.pathLength()) < params.frame.z)
-            lo *= balance(source.lightPdf, secondPdf);
+            lo *= pt::power_heuristic(source.lightPdf, secondPdf);
     }
     if (!visible(s, to))
         return v;

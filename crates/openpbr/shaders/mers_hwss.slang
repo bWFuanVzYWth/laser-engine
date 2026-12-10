@@ -87,6 +87,18 @@ func hero_layer_weights(State s) -> float2 {
     let base = lerp(packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0), s.subsurface);
     return hero_normalize((1. - s.dielectric_energy.y) * base, s.dielectric_energy.y);
 }
+func primary_has_reflection(State s) -> bool {
+    return s.metalness > 0. || s.dielectric_energy.y > 0.;
+}
+// 两条首表面路径合计的边缘概率。单一有效族由两条路径共同采样。
+func primary_reflection_mass(State s) -> SpectralPacket {
+    if (!primary_has_reflection(s))
+        return SpectralPacket(0.);
+    if (s.metalness == 1.)
+        return SpectralPacket(1.);
+    let base = (1. - s.dielectric_energy.y) * lerp(s.color, s.subsurface_color, s.subsurface);
+    return select(base > 0., SpectralPacket(0.5), SpectralPacket(1.));
+}
 func delta_mass(State s) -> SpectralPacket {
     if (s.metalness == 1.)
         return SpectralPacket(1.);
@@ -123,7 +135,7 @@ func conductor_fresnel(State s, float cosine) -> SpectralPacket {
     return saturate(lerp(s.color, SpectralPacket(1), kernel::pow5(1. - cosine)));
 }
 /// 共用一次反射几何；每个波长保留自身的lobe提案概率，供HWSS路径密度更新。
-public func evaluate(float3 wi, float3 wo, State s) -> Evaluation {
+public func evaluate<let primary_lane : int = -1>(float3 wi, float3 wo, State s) -> Evaluation {
     if (s.ior == 0.) {
         let density = wi.z >= 0. && wo.z > 0. ? wo.z * math::FRAC_1_PI : 0.;
         return {s.color * density, SpectralPacket(density), kernel::LOBE_DIFFUSE_REFLECTION};
@@ -144,8 +156,13 @@ public func evaluate(float3 wi, float3 wo, State s) -> Evaluation {
         let specular = kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor *
                        s.dielectric_energy.x;
         result.response = (1. - s.dielectric_energy.y) * base + specular;
-        let layer = layer_weights(s);
-        result.pdf = layer.first * base_pdf + layer.second * r.pdf;
+        if (primary_lane >= 0) {
+            let q = primary_reflection_mass(s);
+            result.pdf = (1. - q) * base_pdf + q * r.pdf;
+        } else {
+            let layer = layer_weights(s);
+            result.pdf = layer.first * base_pdf + layer.second * r.pdf;
+        }
         result.flags = r.flags | (any((1. - s.dielectric_energy.y) * base > 0.)
                                       ? (reflected ? kernel::LOBE_DIFFUSE_REFLECTION
                                                    : kernel::LOBE_DIFFUSE_TRANSMISSION)
@@ -157,9 +174,11 @@ public func evaluate(float3 wi, float3 wo, State s) -> Evaluation {
             conductor_fresnel(s, r.micro_cosine) * r.factor * (1. + s.color * s.conductor_ratio);
         if (s.metalness == 1.)
             return {metal, SpectralPacket(r.pdf), r.flags};
-        let mix = metal_weights(s);
         result.response = lerp(result.response, metal, s.metalness);
-        result.pdf = mix.first * result.pdf + mix.second * r.pdf;
+        if (primary_lane < 0) {
+            let mix = metal_weights(s);
+            result.pdf = mix.first * result.pdf + mix.second * r.pdf;
+        }
     }
     return result;
 }
@@ -173,8 +192,29 @@ public struct DirectionSample {
     public Evaluation value;
     public bool valid, evaluated;
 };
+func sample_interior(float2 u, float selection, State s) -> DirectionSample {
+    DirectionSample result = {};
+    var z = selection;
+    var sss = s.subsurface == 1.;
+    if (s.subsurface > 0. && s.subsurface < 1.) {
+        let diffuse =
+            hero_mix(s.subsurface, packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0));
+        if (diffuse.x + diffuse.y == 0.)
+            return result;
+        sss = z <= diffuse.y && diffuse.y > 0.;
+        if (sss)
+            z /= diffuse.y;
+    }
+    result.direction = kernel::cosine_sample_hemisphere(u);
+    if (sss && z <= 0.3333333134651184)
+        result.direction.z = -result.direction.z;
+    result.valid = true;
+    return result;
+}
 /// 只选择方向；valid=false 时不求值，evaluated=true 时禁止重建 VNDF/离散响应。
-public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
+/// primary_lane 为 0 时优先反射，1 时优先进入材质，-1 时使用普通提案。
+public func sample_direction<let primary_lane : int = -1>(float3 wi, float3 u, State s)
+    -> DirectionSample {
     DirectionSample result = {};
     if (wi.z < 0.)
         return result;
@@ -183,37 +223,31 @@ public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
         result.valid = true;
         return result;
     }
-    var z = u.z;
-    var specular = s.metalness == 1.;
-    if (s.metalness > 0. && s.metalness < 1.) {
-        let metal = hero_metal_weights(s);
-        if (metal.x + metal.y == 0.)
+    if (primary_lane >= 0) {
+        let reflection = primary_has_reflection(s);
+        let base = lerp(packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0), s.subsurface);
+        let interior = s.metalness < 1. && (1. - s.dielectric_energy.y) * base > 0.;
+        if (!reflection && !interior)
             return result;
-        specular = metal.y > 0. && (z <= metal.y || metal.x == 0.);
-        z = specular ? z / metal.y : (z - metal.y) / metal.x;
-    }
-    if (!specular) {
-        let layer = hero_layer_weights(s);
-        if (layer.x + layer.y == 0.)
-            return result;
-        specular = z <= layer.y && layer.y > 0.;
+        if (!reflection || (primary_lane == 1 && interior))
+            return sample_interior(u.xy, u.z, s);
+    } else {
+        var z = u.z;
+        var specular = s.metalness == 1.;
+        if (s.metalness > 0. && s.metalness < 1.) {
+            let metal = hero_metal_weights(s);
+            if (metal.x + metal.y == 0.)
+                return result;
+            specular = metal.y > 0. && (z <= metal.y || metal.x == 0.);
+            z = specular ? z / metal.y : (z - metal.y) / metal.x;
+        }
         if (!specular) {
-            z = (z - layer.y) / layer.x;
-            var sss = s.subsurface == 1.;
-            if (s.subsurface > 0. && s.subsurface < 1.) {
-                let diffuse = hero_mix(s.subsurface, packet_lane(s.color, 0),
-                                       packet_lane(s.subsurface_color, 0));
-                if (diffuse.x + diffuse.y == 0.)
-                    return result;
-                sss = z <= diffuse.y && diffuse.y > 0.;
-                if (sss)
-                    z /= diffuse.y;
-            }
-            result.direction = kernel::cosine_sample_hemisphere(u.xy);
-            if (sss && z <= 0.3333333134651184)
-                result.direction.z = -result.direction.z;
-            result.valid = true;
-            return result;
+            let layer = hero_layer_weights(s);
+            if (layer.x + layer.y == 0.)
+                return result;
+            specular = z <= layer.y && layer.y > 0.;
+            if (!specular)
+                return sample_interior(u.xy, (z - layer.y) / layer.x, s);
         }
     }
     kernel::Microfacet distribution = {float2(s.alpha)};
@@ -227,7 +261,8 @@ public func sample_direction(float3 wi, float3 u, State s) -> DirectionSample {
         result.evaluated = true;
         result.value = {lerp(SpectralPacket(kernel::dielectric_reflectance(s.ior, wi.z)),
                              conductor_fresnel(s, wi.z), s.metalness),
-                        delta_mass(s), kernel::LOBE_DELTA_REFLECTION};
+                        primary_lane >= 0 ? primary_reflection_mass(s) : delta_mass(s),
+                        kernel::LOBE_DELTA_REFLECTION};
     } else if (s.metalness == 1.) {
         result.evaluated = true;
         // 保留VNDF采样时的半向量，窄高光不能经wi+wo重建后再计算另一份PDF。

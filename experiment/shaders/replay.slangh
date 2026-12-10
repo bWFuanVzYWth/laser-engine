@@ -30,7 +30,7 @@ float3 replayContribution(HitInfo hit, PathReservoir r, uint proposal, bool muta
                 return 0;
             float pdf = 1 / (lightArea() * g);
             return beta * s.color * light.emission * p / pdf *
-                   (depth == params.frame.z ? 1 : balance(pdf, p));
+                   (depth == params.frame.z ? 1 : pt::power_heuristic(pdf, p));
         }
         float3 wi = brdf::lambertian_sample(s.n, uv);
         origin = s.point.position;
@@ -40,7 +40,7 @@ float3 replayContribution(HitInfo hit, PathReservoir r, uint proposal, bool muta
             Surface light = surface(hit, origin);
             float g = geometryTerm(light, origin);
             return g > 0 ? beta * light.emission *
-                               balance(invPi * max(0.0, dot(s.n, wi)), 1 / (lightArea() * g))
+                               pt::power_heuristic(cosinePdf(s, wi), 1 / (lightArea() * g))
                          : float3(0);
         }
     }
