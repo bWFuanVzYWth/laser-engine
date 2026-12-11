@@ -86,7 +86,7 @@ struct Options {
     /// 图像高度
     #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     height: u32,
-    /// 最大反弹数，Water Caustic 默认 9，其余场景默认 12
+    /// 最大反弹数。VCM 默认 16，其他模式在 Water Caustic 默认 9，其余场景默认 12。
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: Option<u32>,
     /// 保存显示图像（.png）或线性 HDR（.exr）
@@ -104,7 +104,7 @@ struct Options {
     /// SPPM 和光子引导 SMS 每轮发射的光路数，默认 131072。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     sppm_photons: Option<u32>,
-    /// VCM 每轮发射的光路数。4K Water Caustic 默认 131072，其余默认 32768。
+    /// VCM 每轮发射的光路数，默认 524288。
     /// 显式设置时优先于 --sppm-photons。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     vcm_photons: Option<u32>,
@@ -115,7 +115,7 @@ struct Options {
     #[arg(long, requires = "headless", conflicts_with = "budget_ms")]
     vcm_profile: bool,
     /// SPPM、VCM 初始合并半径或 SMS 引导范围。
-    /// 4K Water Caustic 的 VCM 默认 0.016，其余默认取包围盒对角线的 1%。
+    /// VCM 默认 0.004，其余模式默认取包围盒对角线的 1%。
     #[arg(long)]
     sppm_radius: Option<f32>,
     /// SMS 在光源与连续散射顶点之间求解的最大镜面顶点数。

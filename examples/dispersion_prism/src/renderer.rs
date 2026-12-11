@@ -67,26 +67,22 @@ impl Renderer {
         };
         let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
         let use_photons = use_sppm || photon_guided || use_vcm;
-        let water_4k_vcm = use_vcm
-            && options.scene == Scene::WaterCaustic
-            && size.width >= 3840
-            && size.height >= 2160;
         let light_paths = if use_vcm {
             options
                 .vcm_photons
                 .or(options.sppm_photons)
-                .unwrap_or(if water_4k_vcm { 131072 } else { 32768 })
+                .unwrap_or(524_288)
         } else {
             options.sppm_photons.unwrap_or(131072)
         };
-        let initial_radius = options.sppm_radius.or(water_4k_vcm.then_some(0.016));
-        let max_bounces = options
-            .bounces
-            .unwrap_or(if options.scene == Scene::WaterCaustic {
-                9
-            } else {
-                12
-            });
+        let initial_radius = options.sppm_radius.or(use_vcm.then_some(0.004));
+        let max_bounces = options.bounces.unwrap_or(if use_vcm {
+            16
+        } else if options.scene == Scene::WaterCaustic {
+            9
+        } else {
+            12
+        });
         let spp_per_frame = options.spp_per_frame.unwrap_or_else(|| {
             if window.is_some() && !use_photons {
                 // 按初始窗口面积限制每次提交的工作量。
