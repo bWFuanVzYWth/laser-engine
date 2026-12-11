@@ -13,6 +13,8 @@ pub use laser_wgpu as wgpu;
 
 #[cfg(feature = "vulkan")]
 pub use laser_vulkan as vulkan;
+#[cfg(feature = "vcm")]
+pub use vcm;
 
 #[cfg(feature = "capture")]
 pub use laser_capture as capture;

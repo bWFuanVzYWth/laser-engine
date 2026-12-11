@@ -40,6 +40,7 @@ drt = { path = "crates/drt" }
 brdf = { path = "crates/brdf" }
 shader_math = { path = "crates/shader_math" }
 pt = { path = "crates/pt" }
+vcm = { path = "crates/vcm", optional = true, features = ["vulkan"] }
 sampling = { path = "crates/sampling" }
 
 laser_window = { path = "crates/laser_window", optional = true }
@@ -60,5 +61,6 @@ shader-build = ["dep:shader_build"]
 window = ["dep:laser_window"]
 wgpu = ["dep:laser_wgpu"]
 vulkan = ["dep:laser_vulkan"]
+vcm = ["dep:vcm", "vulkan"]
 vulkan-frame-timing = ["vulkan", "laser_vulkan/frame-timing"]
 capture = ["dep:laser_capture"]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // https://github.com/NVIDIA/self-intersection-avoidance/tree/5a5c45bc61aca5d095032860058481e0497350e0
 
-implementing pt;
+implementing ray_geometry;
 
 namespace pt {
 // c0、c1、c2 依上游三角形重建与遍历误差模型；c1 的求交误差界与硬件有关。

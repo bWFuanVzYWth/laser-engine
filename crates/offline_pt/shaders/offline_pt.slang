@@ -1,7 +1,4 @@
 module offline_pt;
-__include sppm;
-__include sms;
-__include vcm;
 import sampling;
 
 namespace offline_pt {

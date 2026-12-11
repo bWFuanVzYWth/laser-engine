@@ -1,7 +1,5 @@
 mod prism_scene;
 mod renderer;
-mod sppm;
-mod vcm_boundary;
 mod water_scene;
 
 use clap::{Parser, ValueEnum};
@@ -20,7 +18,6 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const VCM_MAX_BOUNCES: u32 = 256;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum Scene {
@@ -33,20 +30,8 @@ enum Scene {
 #[derive(Clone, Copy, Default, ValueEnum)]
 enum Technique {
     #[default]
-    Bdpt,
     Pt,
-    Connections,
-    Sppm,
     Vcm,
-    Sms,
-    PhotonGuidedSms,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-enum VcmIndex {
-    Hash,
-    #[default]
-    Rtnn,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -99,35 +84,21 @@ struct Options {
     /// 色散倍率，三棱镜默认 1，其余场景默认 0。设为 0 固定使用 d 线折射率。
     #[arg(long)]
     dispersion: Option<f32>,
-    /// 输运模式。sms 和 photon-guided-sms 估计镜面链焦散。connections 仅显示 BDPT 内部连接。
-    #[arg(long)]
-    technique: Option<Technique>,
-    /// SPPM 和光子引导 SMS 每轮发射的光路数，默认 131072。
-    #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
-    sppm_photons: Option<u32>,
+    /// 输运模式，默认 PT。VCM 使用 RTNN 光子合并。
+    #[arg(long, value_enum, default_value = "pt")]
+    technique: Technique,
     /// VCM 每轮发射的光路数，默认 524288。
-    /// 显式设置时优先于 --sppm-photons。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     vcm_photons: Option<u32>,
     /// 每条 VCM 光路的顶点缓存槽数。必须为 2 的幂，默认 4。
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(VCM_MAX_BOUNCES)))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(vcm::MAX_BOUNCES)))]
     vcm_path_vertices: Option<u32>,
-    /// VCM 光子合并使用的空间索引，默认 rtnn。
-    #[arg(long, value_enum)]
-    vcm_index: Option<VcmIndex>,
-    /// 输出每轮发射、构建索引和合并派发的 GPU 毫秒数。
+    /// 输出每轮发射、构建索引和相机派发的 GPU 毫秒数。
     #[arg(long, requires = "headless", conflicts_with = "budget_ms")]
     vcm_profile: bool,
-    /// SPPM、VCM 初始合并半径或 SMS 引导范围。
-    /// VCM 默认 0.004，其余模式默认取包围盒对角线的 1%。
-    #[arg(long)]
-    sppm_radius: Option<f32>,
-    /// SMS 在光源与连续散射顶点之间求解的最大镜面顶点数。
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(1..=8))]
-    sms_bounces: u32,
-    /// 普通 SMS 的 Bernoulli 权重上限。普通 PT 估计剩余贡献。
-    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=64))]
-    sms_trials: u32,
+    /// VCM 初始合并半径，默认 0.004。
+    #[arg(long, alias = "sppm-radius")]
+    vcm_radius: Option<f32>,
     /// 三棱镜视图，overview 为全景，screen 为屏幕特写，direct 透过棱镜看灯条。
     #[arg(long)]
     view: Option<View>,
@@ -150,13 +121,10 @@ struct App {
 
 impl Options {
     fn title(&self) -> &'static str {
-        match (self.scene, self.technique.unwrap_or_default()) {
-            (Scene::Prism, Technique::Sms) => "三棱镜色散 | 光谱 SMS",
-            (Scene::CornellGlass, Technique::Sms) => "Cornell Box | 玻璃兔与龙 | 光谱 SMS",
-            (Scene::WaterCaustic, Technique::Sms) => "Water Caustic | 水面焦散 | 光谱 SMS",
-            (Scene::Prism, _) => "三棱镜色散 | 光谱路径追踪",
-            (Scene::CornellGlass, _) => "Cornell Box | 玻璃兔与龙",
-            (Scene::WaterCaustic, _) => "Water Caustic | 水面焦散",
+        match self.scene {
+            Scene::Prism => "三棱镜色散 | 光谱路径追踪",
+            Scene::CornellGlass => "Cornell Box | 玻璃兔与龙",
+            Scene::WaterCaustic => "Water Caustic | 水面焦散",
         }
     }
 
@@ -331,7 +299,7 @@ fn main() -> Result<()> {
             }
         } else {
             if options.vcm_profile {
-                if !matches!(options.technique, Some(Technique::Vcm)) {
+                if !matches!(options.technique, Technique::Vcm) {
                     return Err("--vcm-profile requires --technique vcm".into());
                 }
                 renderer.backend.set_stage_timing(true)?;

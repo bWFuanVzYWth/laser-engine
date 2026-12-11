@@ -3,7 +3,7 @@ struct MergeSurface {
 };
 
 func merge_surface(uint primitive) -> MergeSurface {
-    let row = asuint(spectra[asuint(params.transport.y) + primitive]);
+    let row = vcm_surface_row(primitive);
     return MergeSurface(row.x, row.y, row.z);
 }
 
@@ -34,8 +34,8 @@ func merge_near_boundary(MergeSurface surface, float3 position, float radius) ->
     let radius_squared = radius * radius;
     var node = surface.first;
     [loop] while (node < surface.end) {
-        let a = spectra[node];
-        let b = spectra[node + 1u];
+        let a = vcm_boundary_row(node);
+        let b = vcm_boundary_row(node + 1u);
         if (b.w == 0.) {
             node = boundary_box_overlaps(position, radius, a.xyz, b.xyz) ? node + 2u : asuint(a.w);
             continue;
@@ -84,18 +84,15 @@ func clipped_ellipse_fraction(MergeSurface surface, End end, MergeEllipse ellips
     let normal = end.point.normal;
     let stretch = ellipse.minor * sqrt((rcp(ellipse.minor_ratio) - 1.) /
                                        max(dot(ellipse.minor, ellipse.minor), 1e-12));
-    let base = end.primitive * 3u;
-    let toward_inside = ((vertices[base].xyz - position) + (vertices[base + 1u].xyz - position) +
-                         (vertices[base + 2u].xyz - position)) /
-                        3.;
+    let toward_inside = vcm_toward_inside(end.primitive, position);
     // 从命中三角形内侧取极限。局部偏移避免世界坐标舍入将边/角上的点推到面外。
     let offset = toward_inside * (2e-6 * radius / max(radius, length(toward_inside)));
     let inverse_radius = rcp(radius);
     var correction = 0.;
     var node = surface.first;
     [loop] while (node < surface.end) {
-        let a = spectra[node];
-        let b = spectra[node + 1u];
+        let a = vcm_boundary_row(node);
+        let b = vcm_boundary_row(node + 1u);
         if (b.w == 0.) {
             node = boundary_box_overlaps(position, radius, a.xyz, b.xyz) ? node + 2u : asuint(a.w);
             continue;

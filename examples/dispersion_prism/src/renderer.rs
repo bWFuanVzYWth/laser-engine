@@ -1,7 +1,4 @@
-use crate::{
-    Options, Result, Scene, Technique, VCM_MAX_BOUNCES, VcmIndex, View, prism_scene, sppm,
-    vcm_boundary, water_scene,
-};
+use crate::{Options, Result, Scene, Technique, View, prism_scene, water_scene};
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -10,7 +7,7 @@ use std::{borrow::Cow, path::Path};
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    frame: [u32; 4],
+    iteration: vcm::Iteration,
     light_emission: [f32; 4],
     camera_origin: [f32; 4],
     camera_forward: [f32; 4],
@@ -23,27 +20,19 @@ struct Params {
     optics: [f32; 4],
     neutral_xyz: [f32; 4],
     cornell_emission: [f32; 4],
-    sppm: [u32; 4],
-    sms: [u32; 4],
-    photon_origin: [f32; 4],
-    photon_scale: [f32; 4],
 }
 
 pub(super) struct Renderer {
     pub backend: laser_vulkan::RayDispatch,
     pub samples: offline_pt::SampleCount,
-    seed: u32,
-    max_bounces: u32,
+    iteration: vcm::Iteration,
     transport: [f32; 4],
     optics: [f32; 4],
     spp_per_frame: u32,
     camera: prism_scene::Camera,
     lamp: prism_scene::Lamp,
-    photons: Option<sppm::Settings>,
-    photon_pixel_history: bool,
-    history_extent: Option<(usize, usize)>,
-    sms: [u32; 4],
 }
+
 impl Renderer {
     /// 按示例的几何、光谱数据和着色器创建渲染后端。
     pub fn new(options: &Options, window: Option<Window>, size: PhysicalSize<u32>) -> Result<Self> {
@@ -51,52 +40,30 @@ impl Renderer {
             .output
             .as_deref()
             .is_some_and(|p| laser_capture::extension_is(p, "png"));
-        let technique = options.technique.unwrap_or_default();
-        let use_sppm = matches!(technique, Technique::Sppm);
-        let use_vcm = matches!(technique, Technique::Vcm);
-        let vcm_path_vertices = options.vcm_path_vertices.unwrap_or(4);
-        if options.vcm_path_vertices.is_some() && !use_vcm {
-            return Err("--vcm-path-vertices requires --technique vcm".into());
+        let use_vcm = matches!(options.technique, Technique::Vcm);
+        if !use_vcm
+            && (options.vcm_path_vertices.is_some()
+                || options.vcm_photons.is_some()
+                || options.vcm_radius.is_some())
+        {
+            return Err("VCM cache options require --technique vcm".into());
         }
         if use_vcm
             && options
                 .bounces
-                .is_some_and(|bounces| bounces > VCM_MAX_BOUNCES)
+                .is_some_and(|bounces| bounces > vcm::MAX_BOUNCES)
         {
             return Err("VCM bounce safety limit is 256".into());
         }
-        if !use_vcm
-            && options
-                .vcm_index
-                .is_some_and(|index| index != VcmIndex::Hash)
-        {
-            return Err("--vcm-index requires --technique vcm".into());
-        }
-        let index = if use_vcm {
-            options.vcm_index.unwrap_or_default()
-        } else {
-            VcmIndex::Hash
-        };
-        let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
-        let use_photons = use_sppm || photon_guided || use_vcm;
-        let light_paths = if use_vcm {
-            options
-                .vcm_photons
-                .or(options.sppm_photons)
-                .unwrap_or(524_288)
-        } else {
-            options.sppm_photons.unwrap_or(131072)
-        };
-        let initial_radius = options.sppm_radius.or(use_vcm.then_some(0.004));
         let max_bounces = options.bounces.unwrap_or(if use_vcm {
-            VCM_MAX_BOUNCES
+            vcm::MAX_BOUNCES
         } else if options.scene == Scene::WaterCaustic {
             9
         } else {
             12
         });
         let spp_per_frame = options.spp_per_frame.unwrap_or_else(|| {
-            if window.is_some() && !use_photons {
+            if window.is_some() && !use_vcm {
                 // 按初始窗口面积限制每次提交的工作量。
                 let pixels = u64::from(size.width) * u64::from(size.height);
                 (4 * 1024 * 640 / pixels.max(1)).clamp(1, 4) as u32
@@ -104,10 +71,8 @@ impl Renderer {
                 1
             }
         });
-        if use_photons && spp_per_frame != 1 {
-            return Err(
-                "Photon passes require one camera sample per batch (--spp-per-frame 1)".into(),
-            );
+        if use_vcm && spp_per_frame != 1 {
+            return Err("VCM requires one camera sample per iteration (--spp-per-frame 1)".into());
         }
         let cornell_glass = options.scene == Scene::CornellGlass;
         let (triangles, mut storage, camera, lamp, optics) = match options.scene {
@@ -156,7 +121,7 @@ impl Renderer {
             }
         };
         let boundary_base = if use_vcm {
-            vcm_boundary::append(&triangles, storage.to_mut())
+            vcm::append_merge_boundaries(&triangles, storage.to_mut(), |material| material < 3.)
         } else {
             0
         };
@@ -164,95 +129,47 @@ impl Renderer {
             triangles: &triangles,
             storage: bytemuck::cast_slice(&storage),
         };
-        // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
-        let photons = use_photons
+        let light_paths = options.vcm_photons.unwrap_or(vcm::DEFAULT_LIGHT_PATHS);
+        let cache = use_vcm
             .then(|| {
-                sppm::Settings::new(
+                vcm::Cache::new(
                     light_paths,
-                    initial_radius,
-                    &triangles,
-                    use_vcm.then_some(vcm_path_vertices),
-                    index,
+                    options
+                        .vcm_path_vertices
+                        .unwrap_or(vcm::DEFAULT_PATH_VERTICES),
+                    options.vcm_radius.unwrap_or(vcm::DEFAULT_RADIUS),
+                    triangles.iter().flatten().map(|&[x, y, z, _]| [x, y, z]),
                 )
             })
             .transpose()?;
-        let sms_enabled = matches!(technique, Technique::Sms | Technique::PhotonGuidedSms);
+        // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
         let specialization = [
             u32::from(
-                sms_enabled
-                    || use_vcm
+                use_vcm
                     || options.scene != Scene::Prism
                     || options.view.unwrap_or_default() == View::Direct,
             ),
-            u32::from(matches!(
-                technique,
-                Technique::Bdpt | Technique::Connections
-            )),
-            u32::from(!matches!(technique, Technique::Connections)),
             spp_per_frame,
             u32::from(cornell_glass),
             u32::from(options.scene == Scene::WaterCaustic),
-            u32::from(sms_enabled),
         ];
         let program = RayProgram {
             callables: &[],
-            raygen: match technique {
-                Technique::Sppm => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv")),
-                Technique::Vcm => match index {
-                    VcmIndex::Hash => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv")),
-                    VcmIndex::Rtnn => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/vcm_morton_emit.spv"))
-                    }
-                },
-                Technique::PhotonGuidedSms => {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_emit.spv"))
-                }
-                _ => include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv")),
+            raygen: if use_vcm {
+                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv"))
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv"))
             },
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/prism_miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/prism_closest_hit_main.spv")),
             specialization: &specialization,
             debug_info: true,
         };
-        let following: [&[u8]; 1] = [match technique {
-            Technique::Vcm => match index {
-                VcmIndex::Hash => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_gather.spv")),
-                VcmIndex::Rtnn => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_rtnn_gather.spv")),
-            },
-            Technique::PhotonGuidedSms => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_camera.spv"))
-            }
-            _ => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_gather.spv")),
-        }];
-        let dispatches = photons.as_ref().map(sppm::Settings::sort_dispatches);
-        let program = if let Some(dispatches) = &dispatches {
-            program
-                .with_hit_constants::<1>(&[])
-                .with_ray_passes(&following)
-                .with_compute_sequence_before(
-                    0,
-                    if use_vcm {
-                        match index {
-                            VcmIndex::Hash => {
-                                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_index.spv"))
-                            }
-                            VcmIndex::Rtnn => {
-                                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_rtnn_index.spv"))
-                            }
-                        }
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/sppm_sort.spv"))
-                    },
-                    dispatches,
-                )
-        } else {
-            program.into()
-        };
-        let program = match &photons {
-            Some(settings) if index == VcmIndex::Rtnn => {
-                program.with_aabb_query(settings.index_base(), settings.leaf_capacity())
-            }
-            _ => program,
+        let camera_shader: [&[u8]; 1] =
+            [include_bytes!(concat!(env!("OUT_DIR"), "/vcm_gather.spv"))];
+        let program = match &cache {
+            Some(cache) => cache.configure(program.into(), &camera_shader),
+            None => program.into(),
         };
         let display =
             (window.is_some() || capture_display).then_some(laser_vulkan::DisplayProgram {
@@ -261,7 +178,7 @@ impl Renderer {
                 workgroup: [std::num::NonZeroU32::new(8).unwrap(); 2],
                 debug_info: drt::DISPLAY_DEBUG_INFO,
             });
-        let backend = laser_vulkan::RayDispatch::new(
+        let mut backend = laser_vulkan::RayDispatch::new(
             window,
             size,
             options.validate,
@@ -271,18 +188,21 @@ impl Renderer {
             display,
         )?;
         println!("Scene: {} triangles; BLAS + TLAS built", triangles.len());
-        if use_vcm && let Some(settings) = &photons {
+        let mut iteration = vcm::Iteration::default();
+        if let Some(cache) = &cache {
+            backend.allocate_shader_history(cache.workspace_bytes())?;
+            iteration = cache.iteration();
             println!(
                 "VCM: {light_paths} light paths per pass, {} workspace bytes, {} AABB build bytes",
-                settings.photon_bytes(),
+                cache.workspace_bytes(),
                 backend.aabb_query_bytes()
             );
         }
+        iteration.frame = [0, max_bounces, 0, options.seed];
         Ok(Self {
             backend,
             samples: Default::default(),
-            seed: options.seed,
-            max_bounces,
+            iteration,
             spp_per_frame,
             camera,
             lamp,
@@ -295,12 +215,9 @@ impl Renderer {
                 0.,
             ],
             optics,
-            photons,
-            photon_pixel_history: use_sppm,
-            history_extent: None,
-            sms: [options.sms_bounces, options.sms_trials, 0, 0],
         })
     }
+
     /// 调整渲染尺寸；创建新图像后从首个样本开始累积。
     pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<()> {
         self.backend.resize(size)?;
@@ -316,32 +233,17 @@ impl Renderer {
             return Ok(false);
         }
         let (width, height) = self.backend.extent();
-        if let Some(settings) = &self.photons {
-            let extent = if self.photon_pixel_history {
-                (width, height)
-            } else {
-                (0, 0)
-            };
-            if self.history_extent != Some(extent) {
-                self.backend
-                    .allocate_shader_history(settings.workspace_bytes(extent.0, extent.1)?)?;
-                self.samples = Default::default();
-                self.history_extent = Some(extent);
-            }
-        }
         let next = self
             .samples
             .advance(self.spp_per_frame)
             .ok_or("64-bit sample counter exhausted")?;
         let [low, high] = self.samples.words();
+        self.iteration.frame[0] = low;
+        self.iteration.frame[2] = high;
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         let (right, up) = self.camera.axes(width as f32 / height as f32);
-        let (photon_origin, photon_scale) = self
-            .photons
-            .as_ref()
-            .map_or(([0.; 4], [0.; 4]), sppm::Settings::morton_params);
         let params = Params {
-            frame: [low, self.max_bounces, high, self.seed],
+            iteration: self.iteration,
             light_emission: self.lamp.emission,
             camera_origin: v4(self.camera.origin),
             camera_forward: v4(self.camera.forward),
@@ -354,10 +256,6 @@ impl Renderer {
             optics: self.optics,
             neutral_xyz: prism_scene::NEUTRAL_XYZ,
             cornell_emission: cornell::spectra::EMISSION,
-            sppm: self.photons.as_ref().map_or([0; 4], sppm::Settings::params),
-            sms: self.sms,
-            photon_origin,
-            photon_scale,
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {
             laser_vulkan::FrameStatus::Submitted => {
@@ -371,6 +269,7 @@ impl Renderer {
             laser_vulkan::FrameStatus::Skipped => Ok(false),
         }
     }
+
     /// 检查并报告线性 HDR 结果，可按路径扩展名保存截图。
     pub fn finish(&mut self, path: Option<&Path>) -> Result<()> {
         let (width, height) = self.backend.extent();

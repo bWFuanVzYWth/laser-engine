@@ -1,0 +1,14 @@
+[package]
+name = "vcm"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+vulkan = ["dep:bytemuck", "dep:laser_vulkan"]
+
+[dependencies]
+bytemuck = { workspace = true, optional = true }
+laser_vulkan = { path = "../laser_vulkan", optional = true }
+
+[build-dependencies]
+shader_build = { path = "../shader_build" }

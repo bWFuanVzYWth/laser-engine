@@ -1,6 +1,5 @@
-implementing offline_pt;
+implementing vcm;
 
-namespace offline_pt {
 namespace vcm {
 
 func squared(float value) -> float {
@@ -52,4 +51,3 @@ public struct Prefix {
 };
 
 } // namespace vcm
-} // namespace offline_pt

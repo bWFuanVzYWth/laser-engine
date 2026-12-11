@@ -1,8 +1,6 @@
 //! 连续接收面及其有向边界。每个面的边界树按先序排列，节点包含遍历跳转位置。
 
-use crate::prism_scene::Triangle;
-
-const LIGHT: f32 = 3.;
+type Triangle = [[f32; 4]; 3];
 const MIN_NORMAL_COSINE: f32 = 0.9;
 
 #[derive(Clone, Copy)]
@@ -76,12 +74,17 @@ fn append_tree(edges: &mut [[[f32; 3]; 2]], rows: &mut Vec<[f32; 4]>) {
 
 /// 将 VCM 几何记录追加到场景只读缓冲，返回按 float4 寻址的首行。
 /// 同材质、共边且法线连续的三角形共享一个面编号。非流形边视为边界。
-pub(super) fn append(triangles: &[Triangle], rows: &mut Vec<[f32; 4]>) -> u32 {
+/// 每个顶点的 w 为材质标识。只为调用方判定可接收合并的三角形构建边界。
+pub fn append_merge_boundaries(
+    triangles: &[Triangle],
+    rows: &mut Vec<[f32; 4]>,
+    can_merge: impl Fn(f32) -> bool,
+) -> u32 {
     let base = rows.len();
     rows.resize(base + triangles.len(), [0.; 4]);
     let mut edges = Vec::new();
     for (triangle, face) in triangles.iter().enumerate() {
-        if face[0][3] >= LIGHT {
+        if !can_merge(face[0][3]) {
             continue;
         }
         let corners = face.map(|v| position(v).map(|x| if x == 0. { 0 } else { x.to_bits() }));
@@ -152,7 +155,11 @@ mod tests {
         let e = [0., 0., 1., 0.];
         let f = [1., 0., 1., 0.];
         let mut rows = vec![[1.; 4]];
-        let base = append(&[[a, b, c], [a, c, d], [b, a, e], [b, e, f]], &mut rows) as usize;
+        let base = append_merge_boundaries(
+            &[[a, b, c], [a, c, d], [b, a, e], [b, e, f]],
+            &mut rows,
+            |_| true,
+        ) as usize;
         let row = |triangle: usize| rows[base + triangle].map(f32::to_bits);
         assert_eq!(rows[0], [1.; 4]);
         assert_eq!(row(0), row(1));
@@ -184,7 +191,9 @@ mod tests {
         let different_material = [[0., 0., 0., 1.], c, [0., 1., 0., 0.]];
         let nearby = [a, b, c].map(|[x, y, _, material]| [x, y, 0.001, material]);
         let mut rows = Vec::new();
-        append(&[[a, b, c], different_material, nearby], &mut rows);
+        append_merge_boundaries(&[[a, b, c], different_material, nearby], &mut rows, |_| {
+            true
+        });
         for (triangle, row) in rows[..3].iter().enumerate() {
             assert_eq!(row[0].to_bits(), triangle as u32);
             assert_eq!(row[2].to_bits() - row[1].to_bits(), 10);

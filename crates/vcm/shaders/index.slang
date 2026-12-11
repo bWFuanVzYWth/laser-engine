@@ -1,7 +1,11 @@
+import vcm;
+using namespace vcm;
+
+[[vk::binding(5, 0)]] ConstantBuffer<Iteration> iteration;
 [[vk::binding(10, 0)]] RWByteAddressBuffer workspace;
 
 struct Step {
-    uint photon_count;
+    uint slots;
     uint width;
     uint stride;
     uint row_width;
@@ -11,17 +15,11 @@ struct Step {
 static const uint TILE = 256u;
 groupshared uint2 tile[TILE];
 
-#if defined(VCM_INDEX)
-#include "vcm_cache_layout.inc.slang"
-#if defined(VCM_RTNN)
-#include "prism_params.inc.slang"
-#endif
-
-#if defined(VCM_RTNN)
 func build_vcm_bounds(uint index, uint sorted, uint slots) {
-    if (index >= sorted / VCM_LEAF_WIDTH)
+    let leaves = sorted / VCM_LEAF_WIDTH;
+    if (index >= leaves)
         return;
-    let base = vcm_directory_base(sorted, slots);
+    let base = vcm_bounds_base(sorted, slots);
     float3 low = 1e30;
     float3 high = -1e30;
     let query = vcm_query_base(sorted, slots);
@@ -35,33 +33,16 @@ func build_vcm_bounds(uint index, uint sorted, uint slots) {
     }
     // 加速结构按叶容量重建。以 NaN 标识没有有效光子的 AABB。
     let address = base + VCM_BOUNDS_BYTES * index;
-    let radius = vcm_radius(params.frame, params.sppm);
+    let radius = vcm_radius(iteration.frame, iteration.cache);
     if (any(low > high))
         low = high = asfloat(0x7fc00000u);
     workspace.Store3(address, asuint(low - radius));
     workspace.Store3(address + 12u, asuint(high + radius));
 }
-#endif
 
 func index_vcm_cache(uint index) {
-    let slots = step.photon_count;
+    let slots = step.slots;
     let sorted = step.width;
-#if !defined(VCM_RTNN)
-    // 按键前缀建立查询目录。末项指向第一个空槽。
-    if (index < VCM_DIRECTORY_ENTRIES) {
-        let key = index << VCM_DIRECTORY_SHIFT;
-        var lo = 0u;
-        var hi = sorted;
-        [loop] while (lo < hi) {
-            let mid = (lo + hi) >> 1u;
-            if (workspace.Load(8u * mid) < key)
-                lo = mid + 1u;
-            else
-                hi = mid;
-        }
-        workspace.Store(vcm_directory_base(sorted, slots) + 4u * index, lo);
-    }
-#endif
     // 合并先线性读取位置与通量，命中圆核后才访问原始顶点。
     if (index < slots) {
         let entry = workspace.Load2(8u * index);
@@ -72,7 +53,6 @@ func index_vcm_cache(uint index) {
         }
     }
 }
-#endif
 
 func less(uint2 a, uint2 b) -> bool {
     return a.x < b.x || (a.x == b.x && a.y < b.y);
@@ -96,18 +76,14 @@ func local_merge(uint index, uint local, uint width, uint first_stride) {
     let local = lane.x;
     let width = step.width;
     let stride = step.stride;
-#if defined(VCM_INDEX)
     if (stride == 0xffffffffu) {
         index_vcm_cache(index);
         return;
     }
-#if defined(VCM_RTNN)
     if (stride == 0xfffffffeu) {
-        build_vcm_bounds(index, width, step.photon_count);
+        build_vcm_bounds(index, width, step.slots);
         return;
     }
-#endif
-#endif
     if (stride >= TILE) {
         // 每对全局位置只有低地址线程读写，所有对互不相交。
         if ((index & stride) == 0u) {
@@ -121,8 +97,8 @@ func local_merge(uint index, uint local, uint width, uint first_stride) {
         }
         return;
     }
-    tile[local] = stride == 0u && index >= step.photon_count ? uint2(0xffffffffu)
-                                                             : workspace.Load2(8u * index);
+    tile[local] =
+        stride == 0u && index >= step.slots ? uint2(0xffffffffu) : workspace.Load2(8u * index);
     GroupMemoryBarrierWithGroupSync();
     if (stride == 0u) {
         for (uint k = 2u; k <= TILE; k <<= 1u)

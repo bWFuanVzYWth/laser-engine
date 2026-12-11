@@ -1,6 +1,7 @@
 module dispersion_prism;
 import offline_pt;
-import pt;
+import ray_geometry;
+import vcm;
 import brdf;
 import math;
 import visible_wavelengths;
@@ -21,26 +22,18 @@ import math_frame;
 #include "prism_params.inc.slang"
 
 [[vk::constant_id(0)]] const bool DIRECT_LIGHTING = false;
-[[vk::constant_id(1)]] const bool USE_BDPT = true;
-[[vk::constant_id(2)]] const bool KEEP_PT = true;
-[[vk::constant_id(3)]] const uint SPP_PER_FRAME = 1u;
-[[vk::constant_id(4)]] const bool CORNELL_GLASS = false;
-[[vk::constant_id(5)]] const bool WATER_CAUSTIC = false;
-[[vk::constant_id(6)]] const bool USE_SMS = false;
+[[vk::constant_id(1)]] const uint SPP_PER_FRAME = 1u;
+[[vk::constant_id(2)]] const bool CORNELL_GLASS = false;
+[[vk::constant_id(3)]] const bool WATER_CAUSTIC = false;
 
 static const uint VISIBLE_ROWS = 471u;
 static const uint MISS = 0xffffffffu;
 static const uint SCREEN = 1u;
 static const uint LIGHT = 3u;
-static const uint LAMP_ID = 0u;
 static const uint GLASS = 4u;
 static const uint BSDF_UV = 0u;
 static const uint BSDF_EVENT = 1u;
 static const uint LIGHT_UV = 2u;
-#if defined(VCM_EMIT) || defined(VCM_GATHER)
-// 与宿主 VCM_MAX_BOUNCES 一致。保留硬上限以限制单次 GPU 派发的路径执行时间。
-static const uint VCM_BOUNCE_SAFETY_LIMIT = 256u;
-#endif
 static const uint SPLIT = 3u;
 
 struct Payload {
@@ -153,15 +146,13 @@ func wavelength_material(float nm) -> Wavelength {
             float3(projection - b * exit_normal.xz, offset)};
 }
 
-// 仅保存当前顶点及上一条边的几何因子。MIS 递推采用 PBRT 的面积密度和 delta 约定，
-// 平方比率前缀递推见 van Antwerpen, Recursive MIS Computation for Streaming BDPT, §5。
+// 仅保存当前顶点和相邻边的几何因子，路径状态大小与深度无关。
 struct End {
     pt::TriangleEndpoint point;
     float3 shading_normal;
     float3 incoming;
     float beta;
-    float pdf, previous_pdf, previous_jacobian;
-    float previous_sum; // 连接向前移到上一顶点时，从该顶点起的平方比率前缀。
+    float pdf, previous_jacobian;
     uint material;
     bool can_move_connection;
 #if defined(VCM_EMIT) || defined(VCM_GATHER)
@@ -206,66 +197,6 @@ func read_end(Payload hit, float3 incoming, float beta) -> End {
     return end;
 }
 
-struct SmsScene : offline_pt::sms::IScene {
-    float ior;
-
-    func intersect(float3 origin, float3 direction) -> Optional<offline_pt::sms::Surface> {
-        let hit = trace(origin, direction, 1e20);
-        if (hit.primitive == MISS)
-            return none;
-        let base = hit.primitive * 3u;
-        let a = vertices[base];
-        if (uint(a.w) != GLASS)
-            return none;
-        let b = vertices[base + 1u].xyz;
-        let c = vertices[base + 2u].xyz;
-        var surface : offline_pt::sms::Surface = {};
-        surface.point = pt::triangle_point(a.xyz, b, c, hit.barycentrics);
-        surface.raw_normal = surface.point.normal;
-        surface.ior = ior;
-        surface.material = GLASS;
-        if (WATER_CAUSTIC) {
-            let normals = glass_normals(base);
-            let ab = b - a.xyz;
-            let ac = c - a.xyz;
-            let ng = surface.point.normal;
-            let inverse_area = rcp(dot(cross(ab, ac), ng));
-            surface.raw_normal = interpolate_normal(normals, hit.barycentrics);
-            surface.normal_du = normals[1] - normals[0];
-            surface.normal_dv = normals[2] - normals[0];
-            surface.grad_u = cross(ac, ng) * inverse_area;
-            surface.grad_v = cross(ng, ab) * inverse_area;
-        }
-        return surface;
-    }
-
-    func response(offline_pt::sms::Surface surface, float cosine) -> float2 {
-        let fresnel = openpbr::kernel::SpecularFresnel(surface.ior, surface.ior, float3(1.));
-        let rt = openpbr::kernel::specular_interface_response(fresnel, cosine);
-        let eta = cosine > 0. ? rcp(surface.ior) : surface.ior;
-        return float2(rt.reflection.x, rt.transmission.x * eta * eta);
-    }
-
-    func visible(pt::SurfacePoint source, pt::TriangleEndpoint light) -> bool {
-        let ray = pt::connection_ray(source, light);
-        return ray.hasValue &&
-               trace<true>(ray.value.origin, ray.value.direction, ray.value.t_max).primitive ==
-                   MISS;
-    }
-};
-
-func move_bit(End end) -> float {
-    return end.can_move_connection ? 1. : 0.;
-}
-
-func scale_sum(float sum, float reverse_pdf, float forward_pdf) -> float {
-    if (sum == 0. || reverse_pdf <= 0. || forward_pdf <= 0.)
-        return 0.;
-    let r = reverse_pdf / forward_pdf;
-    let ratio_squared = r * r;
-    return ratio_squared == 0. ? 0. : sum * ratio_squared;
-}
-
 func normal(End end, float3 incoming) -> float3 {
     return dot(incoming, end.point.normal) >= 0. ? end.point.normal : -end.point.normal;
 }
@@ -285,43 +216,6 @@ func sample_cone(float3 axis, float2 uv, float sine_squared) -> float3 {
     let direction = float3(r * cos(phi), r * sin(phi), sqrt(1. - r * r));
     return normalize(
         openpbr::kernel::to_world(openpbr::kernel::frame_from_normal(axis), direction));
-}
-
-static const float PHOTON_WEIGHT = 0.5;
-static const float PHOTON_NARROW = 0.7;
-
-struct PhotonProposal {
-    float4 primary, secondary;
-
-    __init() {
-        primary = float4(0.);
-        secondary = float4(0.);
-    }
-};
-
-func wide_photon_cone(float4 cone) -> float {
-    return min(0.5, 16. * cone.w);
-}
-
-// sampled 标识实际生成方向的锥，避免锥边界的舍入误差漏掉对应密度。
-func photon_cone_pdf(float4 cone, float3 direction, uint sampled) -> float {
-    let wide = wide_photon_cone(cone);
-    let cosine = max(0., dot(cone.xyz, direction));
-    let narrow_pdf =
-        sampled == 1u ? cosine * math::FRAC_1_PI / cone.w : cone_pdf(cone.xyz, direction, cone.w);
-    let wide_pdf =
-        sampled != 0u ? cosine * math::FRAC_1_PI / wide : cone_pdf(cone.xyz, direction, wide);
-    return PHOTON_NARROW * narrow_pdf + (1. - PHOTON_NARROW) * wide_pdf;
-}
-
-func mixed_photon_pdf(float base, PhotonProposal proposal, float3 direction,
-                      uint primary_sampled = 0u, uint secondary_sampled = 0u) -> float {
-    if (proposal.primary.w <= 0.)
-        return base;
-    var guided = photon_cone_pdf(proposal.primary, direction, primary_sampled);
-    if (proposal.secondary.w > 0.)
-        guided = 0.5 * (guided + photon_cone_pdf(proposal.secondary, direction, secondary_sampled));
-    return (1. - PHOTON_WEIGHT) * base + PHOTON_WEIGHT * guided;
 }
 
 static const float NARROW_SLOPE = 0.0048;
@@ -389,18 +283,6 @@ func reflectance(uint material, Wavelength wave) -> float {
     return material == 2u ? 0.08 : 0.17;
 }
 
-func move_sum(End end, float reverse_pdf, float previous_reverse_pdf) -> float {
-    let sum = move_bit(end) + scale_sum(end.previous_sum, previous_reverse_pdf, end.previous_pdf);
-    return scale_sum(sum, reverse_pdf, end.pdf);
-}
-
-func previous_reverse(End end, float3 outgoing, Wavelength wave) -> float {
-    // 相邻 delta 事件的 PDF 按 PBRT 的 remap0 取 1，连接移到该事件旁的策略不计入权重。
-    if (end.material >= GLASS)
-        return 1.;
-    return diffuse_pdf(end, outgoing, end.incoming, wave) * end.previous_jacobian;
-}
-
 func make_ray(End end, float3 direction) -> Payload {
     let origin = pt::offset_origin(pt::surface_point(end.point), direction);
     return trace(origin, direction, 1e20);
@@ -408,7 +290,6 @@ func make_ray(End end, float3 direction) -> Payload {
 
 func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave,
                                                         offline_pt::PathSampler sampler, uint depth,
-                                                        PhotonProposal photons,
                                                         out float scatter_pdf) -> End {
     scatter_pdf = 0.;
     let delta = end.material >= GLASS;
@@ -452,37 +333,23 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
     } else {
         let n = normal(end, end.incoming);
         let uv = sampler.sample_2d(BSDF_UV, depth);
-        let photon_sample = photons.primary.w > 0. ? sampler.sample_1d(SPLIT, depth) : 1.;
-        if (photon_sample < PHOTON_WEIGHT) {
-            let mass = photons.secondary.w > 0. ? 0.5 * PHOTON_WEIGHT : PHOTON_WEIGHT;
-            let second = photon_sample >= mass;
-            let local = photon_sample - (second ? mass : 0.);
-            let narrow = local < PHOTON_NARROW * mass;
-            let cone = second ? photons.secondary : photons.primary;
-            direction = sample_cone(cone.xyz, uv, narrow ? cone.w : wide_photon_cone(cone));
-            let sampled = narrow ? 1u : 2u;
-            pdf = mixed_photon_pdf(diffuse_pdf(end, end.incoming, direction, wave), photons,
-                                   direction, second ? 0u : sampled, second ? sampled : 0u);
-        } else {
-            let slope = guide_slope(end, n, wave);
-            let event = slope.hasValue ? sampler.sample_1d(BSDF_EVENT, depth) : 1.;
-            let width = event < NARROW_WEIGHT                 ? NARROW_SLOPE
-                        : event < NARROW_WEIGHT + WIDE_WEIGHT ? WIDE_SLOPE
-                                                              : 0.;
-            direction =
-                width == NARROW_SLOPE
-                    ? sample_aperture(n, slope.value, float2(NARROW_SLOPE, VERTICAL_SLOPE), uv)
-                : width == WIDE_SLOPE ? sample_aperture(n, wave.guide_slope, float2(WIDE_SLOPE), uv)
-                                      : brdf::lambertian_sample(n, uv);
-            // 已在导向域内生成的方向保留对应 PDF，避免浮点误差误判采样边界。
-            let c = dot(n, direction);
-            let cosine = max(0., c) * math::FRAC_1_PI;
-            pdf = slope.hasValue
-                      ? cosine * (1. - NARROW_WEIGHT - WIDE_WEIGHT) +
-                            aperture_pdf(n, c, slope.value, wave.guide_slope, direction, width)
-                      : cosine;
-            pdf = mixed_photon_pdf(pdf, photons, direction);
-        }
+        let slope = guide_slope(end, n, wave);
+        let event = slope.hasValue ? sampler.sample_1d(BSDF_EVENT, depth) : 1.;
+        let width = event < NARROW_WEIGHT                 ? NARROW_SLOPE
+                    : event < NARROW_WEIGHT + WIDE_WEIGHT ? WIDE_SLOPE
+                                                          : 0.;
+        direction = width == NARROW_SLOPE
+                        ? sample_aperture(n, slope.value, float2(NARROW_SLOPE, VERTICAL_SLOPE), uv)
+                    : width == WIDE_SLOPE
+                        ? sample_aperture(n, wave.guide_slope, float2(WIDE_SLOPE), uv)
+                        : brdf::lambertian_sample(n, uv);
+        // 已在导向域内生成的方向保留对应 PDF，避免浮点误差误判采样边界。
+        let c = dot(n, direction);
+        let cosine_component = max(0., c) * math::FRAC_1_PI;
+        pdf = slope.hasValue
+                  ? cosine_component * (1. - NARROW_WEIGHT - WIDE_WEIGHT) +
+                        aperture_pdf(n, c, slope.value, wave.guide_slope, direction, width)
+                  : cosine_component;
         let cosine = cosine_pdf(n, direction);
         beta = pdf > 0. ? end.beta * reflectance(end.material, wave) * (cosine / pdf) : 0.;
         scatter_pdf = pdf;
@@ -492,7 +359,7 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
     if (depth >= 3u) {
         let survival = sqrt(saturate(beta * end.roulette_scale));
         if (survival < 1.) {
-            if (sampler.sample_1d(BSDF_EVENT, depth + VCM_BOUNCE_SAFETY_LIMIT) >= survival) {
+            if (sampler.sample_1d(BSDF_EVENT, depth + vcm::MAX_BOUNCES) >= survival) {
                 end.material = MISS;
                 end.beta = 0.;
                 return end;
@@ -514,22 +381,8 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
         next.beta = 0.;
         return next;
     }
-    next.previous_pdf = end.pdf;
-    next.previous_jacobian = pt::surface_density_jacobian(edge, end.point.normal);
-    next.previous_sum = move_bit(end);
-    if (end.previous_sum > 0.) {
-        next.previous_sum +=
-            scale_sum(end.previous_sum, previous_reverse(end, direction, wave), end.previous_pdf);
-    }
     next.can_move_connection = !delta && next.material < GLASS;
     return next;
-}
-
-func advance<let mode : openpbr::TransportMode>(End end, Wavelength wave,
-                                                offline_pt::PathSampler sampler, uint depth,
-                                                PhotonProposal photons = PhotonProposal()) -> End {
-    float unused_pdf;
-    return advance_sampled<mode>(end, wave, sampler, depth, photons, unused_pdf);
 }
 
 func power_weight(float sum) -> float {
@@ -556,49 +409,17 @@ func start_light(offline_pt::PathSampler sampler, float light_area, Wavelength w
         end.material = MISS;
         return end;
     }
-    end.previous_pdf = rcp(light_area);
     end.previous_jacobian = pt::surface_density_jacobian(edge, source.normal);
-    end.previous_sum = 1.; // 矩形灯自身允许 s=0 的 BSDF 命中策略。
     end.can_move_connection = end.material < GLASS;
     return end;
 }
 
-func connect(End eye, End light, Wavelength wave) -> float {
-    if (eye.material >= GLASS || light.material >= GLASS)
-        return 0.;
-    let edge = light.point.position - eye.point.position;
-    let distance2 = dot(edge, edge);
-    if (!(distance2 > 0.))
-        return 0.;
-    let d = edge * rsqrt(distance2);
-    let eye_cosine = cosine_pdf(normal(eye, eye.incoming), d);
-    let light_cosine = cosine_pdf(normal(light, light.incoming), -d);
-    if (!(eye_cosine > 0. && light_cosine > 0.) || !visible(eye.point, light.point))
-        return 0.;
-    let eye_pdf = diffuse_pdf(eye, eye.incoming, d, wave);
-    let light_pdf = diffuse_pdf(light, light.incoming, -d, wave);
-    let eye_sum = move_sum(eye, light_pdf * pt::surface_density_jacobian(edge, eye.point.normal),
-                           previous_reverse(eye, d, wave));
-    let light_sum =
-        move_sum(light, eye_pdf * pt::surface_density_jacobian(edge, light.point.normal),
-                 previous_reverse(light, -d, wave));
-    return (eye.beta * reflectance(eye.material, wave)) *
-           (light.beta * reflectance(light.material, wave)) *
-           (eye_cosine * light_cosine / distance2) * power_weight(eye_sum + light_sum);
-}
-
 func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_area,
-                      offline_pt::PathSampler sampler, float emission_weight = 1.,
-                      PhotonProposal photons = PhotonProposal()) -> float {
+                      offline_pt::PathSampler sampler) -> float {
     var result = 0.;
     if (eye.material == LIGHT && emission_pdf(eye.point.normal, eye.incoming) > 0.) {
-        var emission_sum = 0.;
-        if (eye.can_move_connection || (USE_BDPT && eye.previous_sum > 0.)) {
-            let reverse = emission_pdf(eye.point.normal, eye.incoming) * eye.previous_jacobian;
-            emission_sum = USE_BDPT ? move_sum(eye, rcp(light_area), reverse)
-                                    : scale_sum(move_bit(eye), rcp(light_area), eye.pdf);
-        }
-        result = eye.beta * wave.emission * (emission_weight * power_weight(emission_sum));
+        let ratio = eye.can_move_connection ? rcp(light_area) / eye.pdf : 0.;
+        result = eye.beta * wave.emission * power_weight(ratio * ratio);
     }
     if (!DIRECT_LIGHTING || t >= limit || eye.material >= GLASS)
         return result;
@@ -615,16 +436,10 @@ func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_
     if (!(eye_cosine > 0. && lamp_pdf > 0.) || !visible(eye.point, lamp))
         return result;
     let geometry = lamp_cos / distance2;
-    // 光源位置均匀采样，s=1 的光源侧只有转成 s=0 这一项。
-    let eye_pdf = mixed_photon_pdf(diffuse_pdf(eye, eye.incoming, d, wave), photons, d);
-    let light_sum = scale_sum(1., eye_pdf * geometry, rcp(light_area));
-    let eye_sum =
-        USE_BDPT ? move_sum(eye, lamp_pdf * pt::surface_density_jacobian(edge, eye.point.normal),
-                            previous_reverse(eye, d, wave))
-                 : 0.;
-    result += eye.beta * reflectance(eye.material, wave) * wave.emission *
-              (eye_cosine * light_area * geometry) * power_weight(eye_sum + light_sum);
-    return result;
+    let eye_pdf = diffuse_pdf(eye, eye.incoming, d, wave);
+    let ratio = (eye_pdf * geometry) / rcp(light_area);
+    return result + eye.beta * reflectance(eye.material, wave) * wave.emission *
+                        (eye_cosine * light_area * geometry) * power_weight(ratio * ratio);
 }
 
 struct Radiance {
@@ -641,15 +456,13 @@ func environment(inout Radiance L, float value) {
 }
 
 func advance_eye_sampled(inout End eye, inout Radiance L, Wavelength wave,
-                         offline_pt::PathSampler rng, uint depth, bool keep_pt,
-                         PhotonProposal photons, out float scatter_pdf) {
+                         offline_pt::PathSampler rng, uint depth, out float scatter_pdf) {
     if (CORNELL_GLASS || WATER_CAUSTIC) {
-        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons,
-                                                               scatter_pdf);
+        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, scatter_pdf);
         return;
     }
     let ambient = params.light_emission.w;
-    let control = keep_pt && eye.material == SCREEN;
+    let control = eye.material == SCREEN;
     if (control) {
         // Lambert 屏对均匀环境的积分为反照率乘环境；后续散射只估计相对该常量的残差。
         environment(L, eye.beta * reflectance(SCREEN, wave) * ambient);
@@ -657,216 +470,76 @@ func advance_eye_sampled(inout End eye, inout Radiance L, Wavelength wave,
     // 色散界面改变方向或权重；屏的引导方向同样随波长改变。
     L.spectral_path |=
         params.transport.x != 0. && (eye.material >= GLASS || eye.material == SCREEN);
-    eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, photons,
-                                                           scatter_pdf);
-    if (keep_pt && (eye.material == MISS) != control)
+    eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, scatter_pdf);
+    if ((eye.material == MISS) != control)
         environment(L, eye.beta * (control ? -ambient : ambient));
 }
 
-func advance_eye(inout End eye, inout Radiance L, Wavelength wave, offline_pt::PathSampler rng,
-                 uint depth, bool keep_pt, PhotonProposal photons = PhotonProposal()) {
-    float unused_pdf;
-    advance_eye_sampled(eye, L, wave, rng, depth, keep_pt, photons, unused_pdf);
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+#include "vcm_wavelength.inc.slang"
+
+func vcm_surface_row(uint primitive) -> uint4 {
+    return asuint(spectra[asuint(params.transport.y) + primitive]);
 }
 
-#if defined(SMS_GUIDED)
-#include "photon_workspace.inc.slang"
-#include "sms_photon_guide.inc.slang"
-#endif
+func vcm_boundary_row(uint index) -> float4 {
+    return spectra[index];
+}
 
-func sms_transport(End eye, Wavelength wave, offline_pt::PathSampler camera_rng,
-                   offline_pt::PathSampler sms_rng) -> Radiance {
-    let limit = params.frame.y + 2u;
-    let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
-    let adapter = SmsScene(wave.glass_ior);
-    eye.pdf = 1.;
-    eye.previous_pdf = 1.;
-    var L : Radiance = {};
-    var receiver : offline_pt::sms::Receiver = {};
-    var first_direction = float3(0.);
-    var target_length = 0u;
-    var chain_length = 0u;
-    var events = 0u;
-#if defined(SMS_GUIDED)
-    var guide : PhotonGuide = {};
-    var guide_queries = 2u;
-#endif
-    [loop] for (uint t = 2u; eye.material != MISS && eye.beta > 0.; ++t) {
-        var emission_weight = 1.;
-        if (eye.material == LIGHT && target_length != 0u && chain_length == target_length &&
-            emission_pdf(eye.point.normal, eye.incoming) > 0.) {
-#if defined(SMS_GUIDED)
-            // 给定种子和灯面位置，SMS 负责确定选中的根。PT 保留其它根。
-            let solved = offline_pt::sms::solve_seed(adapter, receiver, eye.point, guide.seed);
-            if (offline_pt::sms::same_root(solved, first_direction, events) &&
-                emission_pdf(eye.point.normal, -solved.value.light_direction) > 0.)
-                emission_weight = 0.;
-#else
-            var rng = offline_pt::sms::Random(asuint(sms_rng.sample_1d(BSDF_EVENT, t)));
-            emission_weight =
-                offline_pt::sms::path_weight(adapter, receiver, eye.point, target_length,
-                                             params.sms.y, first_direction, events, rng);
-#endif
-        }
-        let start = eye.material < GLASS;
-        if (t >= limit || (start && reflectance(eye.material, wave) <= 0.)) {
-            L.hero +=
-                eye_contribution(eye, t, limit, wave, light_area, camera_rng, emission_weight);
-            break;
-        }
+func vcm_toward_inside(uint primitive, float3 position) -> float3 {
+    let base = primitive * 3u;
+    return ((vertices[base].xyz - position) + (vertices[base + 1u].xyz - position) +
+            (vertices[base + 2u].xyz - position)) /
+           3.;
+}
 
-        var photons = PhotonProposal();
-        if (start) {
-            let maximum = min(params.sms.x, limit - t - 1u);
-            target_length = 0u;
-#if defined(SMS_GUIDED)
-            // 优先查询最早的接收点。查不到种子时，仍可在下一个接收点尝试。
-            let try_sms = maximum > 0u && guide_queries > 0u;
-#else
-            let try_sms = maximum > 0u;
-#endif
-            if (try_sms) {
-                receiver = offline_pt::sms::Receiver(pt::surface_point(eye.point),
-                                                     normal(eye, eye.incoming));
-#if defined(SMS_GUIDED)
-                guide = photon_seed(receiver, LAMP_ID, maximum);
-                target_length = guide.seed.length;
-                guide_queries = target_length != 0u ? 0u : guide_queries - 1u;
-                photons = guide.proposal;
-#else
-                // 随机选中的链长由 SMS 和 PT 互补估计。
-                target_length = 1u + uint(sms_rng.sample_1d(SPLIT, t) * float(maximum));
-#endif
-            }
-            if (target_length != 0u) {
-                chain_length = 0u;
-                events = 0u;
-                let lamp = light_endpoint(sms_rng.sample_2d(LIGHT_UV, t));
-#if defined(SMS_GUIDED)
-                let sample = offline_pt::sms::solve_seed(adapter, receiver, lamp, guide.seed);
-#else
-                var rng = offline_pt::sms::Random(asuint(sms_rng.sample_1d(BSDF_UV, t)));
-                let sample = offline_pt::sms::sample(adapter, receiver, lamp, target_length,
-                                                     params.sms.y, rng);
-#endif
-                if (sample.hasValue &&
-                    emission_pdf(lamp.normal, -sample.value.light_direction) > 0.) {
-                    let bsdf = reflectance(eye.material, wave) *
-                               cosine_pdf(receiver.normal, sample.value.direction);
-                    L.hero += eye.beta * bsdf * wave.emission * (light_area * sample.value.weight);
-                }
-            }
-        }
-
-        L.hero +=
-            eye_contribution(eye, t, limit, wave, light_area, camera_rng, emission_weight, photons);
-        let previous = eye;
-        advance_eye(eye, L, wave, camera_rng, t, true, photons);
-        if (target_length != 0u && eye.material != MISS) {
-            let d = -eye.incoming;
-            if (start) {
-                first_direction = d;
-            } else {
-                let n = previous.point.normal;
-                if (dot(previous.incoming, n) * dot(d, n) < 0.)
-                    events |= 1u << chain_length;
-                ++chain_length;
-                if (chain_length > target_length)
-                    target_length = 0u;
-            }
-        }
+func vcm_reverse_pdf(End previous, float3 outgoing, Wavelength wave, bool delta) -> float {
+    if (delta) {
+        let n = WATER_CAUSTIC ? previous.shading_normal : previous.point.normal;
+        let frame = openpbr::kernel::frame_from_normal(n);
+        let wi = openpbr::kernel::to_local(frame, previous.incoming);
+        let wo = openpbr::kernel::to_local(frame, outgoing);
+        let eta = wave.glass_ior;
+        let fresnel = openpbr::kernel::SpecularFresnel(eta, eta, float3(1.));
+        let masses = openpbr::kernel::refractive_delta_mass(wo, fresnel, openpbr::kernel::LOBE_ALL);
+        return wi.z * wo.z < 0. ? masses.y : masses.x;
     }
-    return L;
+    return diffuse_pdf(previous, outgoing, previous.incoming, wave);
 }
 
-func transport(End eye, Wavelength wave, offline_pt::PathSampler camera_rng,
-               offline_pt::PathSampler light_rng, offline_pt::PathSampler split_rng,
-               float connection_weight) -> Radiance {
-    let limit = params.frame.y + 2u;
-    let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
-    eye.pdf = 1.; // t=1 不参与 MIS，首表面的相机密度在其余策略的比率中约掉。
-    eye.previous_pdf = 1.;
-    var L : Radiance = {};
-    uint t = 2u;
-    uint s = 2u;
-    L.hero = KEEP_PT ? eye_contribution(eye, t, limit, wave, light_area, camera_rng) : 0.;
-    var light : End = {};
-    light.material = MISS;
-    if (USE_BDPT && connection_weight > 0. && limit >= 4u)
-        light = start_light(light_rng, light_area, wave);
-    [loop] while (eye.material != MISS) {
-        if (USE_BDPT && light.material != MISS) {
-            let k = s + t;
-            // 在 k 上均匀访问 k-3 个内部切分之一。对完整 BDPT 的连接估计做抽稀，
-            // MIS 保持原策略集合，贡献按实际访问概率的倒数补偿。
-            L.hero += (connection_weight * float(k - 3u)) * connect(eye, light, wave);
-            if (k >= limit) {
-                light.material = MISS;
-            } else if (split_rng.sample_1d(SPLIT, k) < float(s - 1u) / float(k - 2u)) {
-                light = advance<openpbr::TransportMode.Importance>(light, wave, light_rng, s);
-                ++s;
-                continue;
-            }
-        }
-        if (t >= limit || (!KEEP_PT && light.material == MISS))
-            break;
-        advance_eye(eye, L, wave, camera_rng, t, KEEP_PT);
-        ++t;
-        if (KEEP_PT && eye.material != MISS)
-            L.hero += eye_contribution(eye, t, limit, wave, light_area, camera_rng);
-    }
-    return L;
-}
-
+#include "vcm_pass.inc.slang"
+#else
 func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
-    let seed = params.frame.w;
-    let camera_rng = offline_pt::PathSampler(pixel, index, seed, 64u);
-    let jitter = camera_rng.sample_2d(BSDF_UV, 0u);
-    let ray = offline_pt::pinhole_direction(pixel, size, jitter, params.camera_forward.xyz,
-                                            params.camera_right.xyz, params.camera_up.xyz);
-    let hit = trace(params.camera_origin.xyz, ray, 1e20);
-    if (hit.primitive == MISS)
-        return params.neutral_xyz.xyz * (KEEP_PT ? params.light_emission.w : 0.);
-
-    // 两条子路径共享一个波长。Cornell 保持原始光谱表的 400–700 nm 积分范围。
-    let eye = read_end(hit, -ray, 1.);
-    let light_rng = offline_pt::PathSampler(pixel, index, seed ^ 0xa511e9b3u, 64u);
-#if defined(SMS_GUIDED)
-    let spectral = pass_wavelength();
-    let L = sms_transport(eye, spectral.material, camera_rng, light_rng);
-    return spectral.observer * L.hero + params.neutral_xyz.xyz * L.neutral;
-#else
-    let split_rng = offline_pt::PathSampler(pixel, index, seed ^ 0x63d83595u, 64u);
-    let u = camera_rng.sample_1d(BSDF_EVENT, 0u);
+    let rng = offline_pt::PathSampler(pixel, index, params.iteration.frame.w, 64u);
+    let ray = offline_pt::pinhole_direction(pixel, size, rng.sample_2d(BSDF_UV, 0u),
+                                            params.camera_forward.xyz, params.camera_right.xyz,
+                                            params.camera_up.xyz);
+    var eye = read_end(trace(params.camera_origin.xyz, ray, 1e20), -ray, 1.);
+    if (eye.material == MISS)
+        return params.neutral_xyz.xyz * params.light_emission.w;
+    let u = rng.sample_1d(BSDF_EVENT, 0u);
     let nm = CORNELL_GLASS ? mad(u, 300., 400.) : color::spectrum::sample_visible_wavelength(u);
     let wave = wavelength_material(nm);
-    // 同一小块共享抽样决策，让跳过光源子路径的线程尽量一起执行。
-    // 相机路径的 MIS 仍使用全策略的密度，连接项按实际抽中概率补偿。
-    var connection_weight = 1.;
-    if (!CORNELL_GLASS && !WATER_CAUSTIC && USE_BDPT && KEEP_PT) {
-        let group = uint2((index.x >> 2u) | (index.y << 30u), index.y >> 2u);
-        let tile_rng = offline_pt::PathSampler(pixel >> 3u, group, seed ^ 0xf3494bf3u, 64u);
-        let selected = uint(4. * tile_rng.sample_1d(SPLIT, 0u));
-        connection_weight = (index.x & 3u) == selected ? 4. : 0.;
+    let limit = params.iteration.frame.y + 2u;
+    let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
+    var L : Radiance = {};
+    [loop] for (uint t = 2u; eye.material != MISS; ++t) {
+        L.hero += eye_contribution(eye, t, limit, wave, light_area, rng);
+        if (t >= limit)
+            break;
+        float pdf;
+        advance_eye_sampled(eye, L, wave, rng, t, pdf);
     }
-    let L = USE_SMS ? sms_transport(eye, wave, camera_rng, light_rng)
-                    : transport(eye, wave, camera_rng, light_rng, split_rng, connection_weight);
     if (CORNELL_GLASS)
         return xyz_observer(nm) * (L.hero * (300. / 106.856895));
     return xyz_observer(nm) * (L.hero / (106.856895 * color::spectrum::visible_sample_pdf(u))) +
            params.neutral_xyz.xyz * L.neutral;
-#endif
 }
 
-#if defined(VCM_EMIT) || defined(VCM_GATHER)
-#include "vcm.inc.slang"
-#elif defined(SPPM_EMIT) || defined(SPPM_GATHER) || defined(SMS_PHOTON_EMIT)
-#include "sppm.inc.slang"
-#else
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
-    let index = params.frame.xz;
+    let index = params.iteration.frame.xz;
     var xyz = float3(0.);
     if (SPP_PER_FRAME == 1u) {
         xyz = sample_xyz(pixel, size, index);

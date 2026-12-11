@@ -9,11 +9,14 @@ cornell_box_scene = { path = "../../scenes/cornell_box", features = ["glass"] }
 laser_window = { path = "../../crates/laser_window" }
 laser_vulkan = { path = "../../crates/laser_vulkan" }
 offline_pt = { path = "../../crates/offline_pt" }
+vcm = { path = "../../crates/vcm", features = ["vulkan"] }
 laser_capture = { path = "../../crates/laser_capture" }
 clap.workspace = true
 bytemuck.workspace = true
 
 [build-dependencies]
 offline_pt = { path = "../../crates/offline_pt" }
+vcm = { path = "../../crates/vcm" }
+ray_geometry = { path = "../../crates/ray_geometry" }
 shader_build = { path = "../../crates/shader_build" }
 laser_engine = { path = "../.." }

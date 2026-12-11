@@ -6,4 +6,3 @@ edition = "2024"
 [build-dependencies]
 shader_build = { path = "../shader_build" }
 sampling = { path = "../sampling" }
-pt = { path = "../pt" }

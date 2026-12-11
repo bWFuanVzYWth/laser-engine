@@ -7,3 +7,4 @@ edition = "2024"
 
 [build-dependencies]
 shader_build = { path = "../shader_build" }
+ray_geometry = { path = "../ray_geometry" }
