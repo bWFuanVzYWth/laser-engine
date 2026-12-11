@@ -1,5 +1,6 @@
 use crate::{
-    Options, Result, Scene, Technique, VcmIndex, View, prism_scene, sppm, vcm_boundary, water_scene,
+    Options, Result, Scene, Technique, VCM_MAX_BOUNCES, VcmIndex, View, prism_scene, sppm,
+    vcm_boundary, water_scene,
 };
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
@@ -53,6 +54,17 @@ impl Renderer {
         let technique = options.technique.unwrap_or_default();
         let use_sppm = matches!(technique, Technique::Sppm);
         let use_vcm = matches!(technique, Technique::Vcm);
+        let vcm_path_vertices = options.vcm_path_vertices.unwrap_or(4);
+        if options.vcm_path_vertices.is_some() && !use_vcm {
+            return Err("--vcm-path-vertices requires --technique vcm".into());
+        }
+        if use_vcm
+            && options
+                .bounces
+                .is_some_and(|bounces| bounces > VCM_MAX_BOUNCES)
+        {
+            return Err("VCM bounce safety limit is 256".into());
+        }
         if !use_vcm
             && options
                 .vcm_index
@@ -77,7 +89,7 @@ impl Renderer {
         };
         let initial_radius = options.sppm_radius.or(use_vcm.then_some(0.004));
         let max_bounces = options.bounces.unwrap_or(if use_vcm {
-            16
+            VCM_MAX_BOUNCES
         } else if options.scene == Scene::WaterCaustic {
             9
         } else {
@@ -159,7 +171,7 @@ impl Renderer {
                     light_paths,
                     initial_radius,
                     &triangles,
-                    use_vcm.then_some(max_bounces),
+                    use_vcm.then_some(vcm_path_vertices),
                     index,
                 )
             })

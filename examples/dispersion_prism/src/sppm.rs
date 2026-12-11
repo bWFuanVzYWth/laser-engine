@@ -29,7 +29,7 @@ impl Settings {
         photon_count: u32,
         radius: Option<f32>,
         triangles: &[Triangle],
-        vcm_depth: Option<u32>,
+        vcm_path_vertices: Option<u32>,
         index: VcmIndex,
     ) -> Result<Self> {
         let mut low = [f32::INFINITY; 3];
@@ -52,14 +52,17 @@ impl Settings {
                 "SPPM radius must be finite, positive and representable on the grid".into(),
             );
         }
-        if vcm_depth.is_some() {
+        if let Some(vertices) = vcm_path_vertices {
+            if !vertices.is_power_of_two() {
+                return Err("VCM path vertex capacity must be a power of two".into());
+            }
             let eta = std::f32::consts::PI * initial_radius * initial_radius * photon_count as f32;
             if !(eta * eta).is_normal() {
                 return Err("VCM merging density exceeds shader float range".into());
             }
         }
         let vertex_slots = photon_count
-            .checked_mul(vcm_depth.unwrap_or(1))
+            .checked_mul(vcm_path_vertices.unwrap_or(1))
             .ok_or("Photon vertex count overflow")?;
         let sorted_count = vertex_slots
             .checked_next_power_of_two()
@@ -74,7 +77,7 @@ impl Settings {
             initial_radius,
             photon_count,
             vertex_slots,
-            vcm_index: vcm_depth.map(|_| index),
+            vcm_index: vcm_path_vertices.map(|_| index),
             sorted_count,
             photon_origin,
             photon_scale,

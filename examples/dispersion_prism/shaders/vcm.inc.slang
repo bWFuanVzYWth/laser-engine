@@ -62,6 +62,25 @@ func vcm_prefix(offline_pt::vcm::Prefix prefix, End previous, End next, Waveleng
 }
 
 #if defined(VCM_EMIT)
+func cache_light_vertex(uint slot, uint info, End light, offline_pt::vcm::Prefix prefix, uint patch,
+                        float eta_squared, MergeDisk disk) {
+    let point = light.point;
+    let address = vcm_address(slot);
+    workspace.Store4(address, asuint(float4(point.position, light.beta)));
+    workspace.Store4(address + 16u, asuint(float4(point.normal, point.base_offset)));
+    workspace.Store4(address + 32u, uint4(asuint(light.incoming), info));
+    workspace.Store4(address + 48u, uint4(asuint(point.traversal_weight), asuint(eta_squared)));
+    workspace.Store4(address + 64u, uint4(asuint(prefix.adjacent), asuint(prefix.connections),
+                                          asuint(prefix.merges), patch));
+#if defined(VCM_MORTON)
+    let key = vcm_morton(point.position, params.photon_origin.xyz, params.photon_scale.xyz);
+#else
+    let cell = offline_pt::sppm::cell(point.position, disk.inverse_cell_width);
+    let key = offline_pt::sppm::cell_key(cell);
+#endif
+    workspace.Store2(KEY_BYTES * slot, uint2(key, slot));
+}
+
 func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDisk disk) {
     let rng = offline_pt::PathSampler(uint2(path & 1023u, path >> 10u), params.frame.xz,
                                       params.frame.w ^ 0xe825a4d7u, 64u);
@@ -70,48 +89,76 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
     if (light.material != MISS)
         prefix = offline_pt::vcm::Prefix.from_light(light.pdf, light.previous_jacobian, light_area);
 
-    // 每条发射路径独占各深度的槽。排序会把无效槽排到末尾。
-    [loop] for (uint depth = 1u; depth <= params.frame.y; ++depth) {
-        let slot = (depth - 1u) * params.sppm.x + path;
-        let address = vcm_address(slot);
-        var key = MISS;
+    let capacity = params.sppm.w / params.sppm.x;
+    let base = path * capacity;
+    let tail_slots = min(4u, capacity);
+    let head_slots = capacity - tail_slots;
+    let limit = min(params.frame.y, VCM_BOUNCE_SAFETY_LIMIT);
+    uint used = 0u;
+    uint first_info = MISS;
+    float4 priorities = 0.;
+    float4 flux = 0.;
+    float threshold = 0.;
+    [loop] for (uint depth = 1u; depth <= limit && light.material != MISS &&
+                                 light.material != LIGHT && light.beta > 0.;
+                ++depth) {
         var eta_squared = 0.;
-        if (light.material < LIGHT && light.beta > 0. && reflectance(light.material, wave) > 0.) {
-            let point = light.point;
+        if (light.material < LIGHT && reflectance(light.material, wave) > 0.) {
             var surface = merge_surface(light.primitive);
-            if (!merge_near_boundary(surface, point.position, disk.radius))
+            if (!merge_near_boundary(surface, light.point.position, disk.radius))
                 surface.end = surface.first;
             eta_squared = vcm_eta_squared(light, surface, light.incoming, disk);
-            workspace.Store4(address, asuint(float4(point.position, light.beta)));
-            workspace.Store4(address + 16u, asuint(float4(point.normal, point.base_offset)));
-            workspace.Store4(address + 32u, uint4(asuint(light.incoming), light.material));
-            workspace.Store4(address + 48u,
-                             uint4(asuint(point.traversal_weight), asuint(eta_squared)));
-            workspace.Store4(address + 64u,
-                             uint4(asuint(prefix.adjacent), asuint(prefix.connections),
-                                   asuint(prefix.merges), surface.patch));
-#if defined(VCM_MORTON)
-            key = vcm_morton(point.position, params.photon_origin.xyz, params.photon_scale.xyz);
-#else
-            let cell = offline_pt::sppm::cell(point.position, disk.inverse_cell_width);
-            key = offline_pt::sppm::cell_key(cell);
-#endif
-        } else {
-            workspace.Store(address + 44u, MISS);
+            var slot = used;
+            if (used >= head_slots) {
+                let u = max(1. - rng.sample_1d(SPLIT, depth), 5.96046448e-8);
+                let priority = light.beta / u;
+                if (used == capacity) {
+                    uint lowest = 0u;
+                    [unroll] for (uint i = 1u; i < 4u; ++i) {
+                        if (i < tail_slots && priorities[i] < priorities[lowest])
+                            lowest = i;
+                    }
+                    threshold = max(threshold, min(priority, priorities[lowest]));
+                    if (priority > priorities[lowest])
+                        slot = head_slots + lowest;
+                }
+                if (slot < capacity) {
+                    priorities[slot - head_slots] = priority;
+                    flux[slot - head_slots] = light.beta;
+                }
+            }
+            if (slot < capacity) {
+                let info = ((depth - 1u) << 8u) | light.material;
+                if (slot == 0u)
+                    first_info = info;
+                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared,
+                                   disk);
+                used = min(used + 1u, capacity);
+            }
         }
-        workspace.Store2(KEY_BYTES * slot, uint2(key, slot));
 
-        if (depth < params.frame.y && light.material != MISS && light.material != LIGHT &&
-            light.beta > 0.) {
-            float pdf;
-            let next = advance_sampled<openpbr::TransportMode.Importance>(
-                light, wave, rng, depth + 1u, PhotonProposal(), pdf);
-            if (next.material != MISS && next.beta > 0.)
-                prefix = vcm_prefix(prefix, light, next, wave, pdf, eta_squared);
-            light = next;
-        } else {
-            light.material = MISS;
+        if (depth == limit)
+            break;
+        float pdf;
+        let next = advance_sampled<openpbr::TransportMode.Importance>(light, wave, rng, depth + 1u,
+                                                                      PhotonProposal(), pdf);
+        if (next.material != MISS && next.beta > 0.)
+            prefix = vcm_prefix(prefix, light, next, wave, pdf, eta_squared);
+        light = next;
+    }
+    // 优先级采样的第 k+1 项给出逆保留概率。通量补偿独立于 MIS 密度。
+    if (threshold > 0.) {
+        [unroll] for (uint i = 0u; i < 4u; ++i) {
+            if (i < tail_slots)
+                workspace.Store(vcm_address(base + head_slots + i) + 12u,
+                                asuint(max(flux[i], threshold)));
         }
+    }
+    // 首槽高位记录有效槽数，低位保留材质和深度，空槽的键仍参与排序。
+    workspace.Store(vcm_address(base) + 44u, first_info | (used << 16u));
+    [loop] for (uint i = used; i < capacity; ++i) {
+        let slot = base + i;
+        workspace.Store2(KEY_BYTES * slot, uint2(MISS, slot));
     }
 }
 
@@ -162,11 +209,15 @@ func vcm_direct(End eye, offline_pt::vcm::Prefix prefix, pt::TriangleEndpoint la
            (eye_cosine * math::FRAC_1_PI * area * geometry) * power_weight(competitors);
 }
 
-func vcm_connect(End eye, offline_pt::vcm::Prefix eye_prefix, uint slot, Wavelength wave,
-                 MergeSurface surface, MergeDisk disk) -> float {
+func vcm_light_depth(uint info) -> uint {
+    return ((info >> 8u) & 255u) + 1u;
+}
+
+func vcm_connect(End eye, offline_pt::vcm::Prefix eye_prefix, uint slot, uint max_depth,
+                 Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
     let address = vcm_address(slot);
     let incoming_material = workspace.Load4(address + 32u);
-    if (incoming_material.w == MISS)
+    if (vcm_light_depth(incoming_material.w) > max_depth)
         return 0.;
     let position_beta = asfloat(workspace.Load4(address));
     let normal_offset = asfloat(workspace.Load4(address + 16u));
@@ -174,7 +225,7 @@ func vcm_connect(End eye, offline_pt::vcm::Prefix eye_prefix, uint slot, Wavelen
     light.point.position = position_beta.xyz;
     light.point.normal = normal_offset.xyz;
     light.incoming = asfloat(incoming_material.xyz);
-    light.material = incoming_material.w;
+    light.material = incoming_material.w & 255u;
     let edge = light.point.position - eye.point.position;
     let distance_squared = dot(edge, edge);
     if (!(distance_squared > 0.))
@@ -235,7 +286,7 @@ func vcm_cell_range(int3 cell) -> uint2 {
 }
 
 func vcm_merge_range<let check_cell : bool>(End eye, float eye_competitors, float3 eye_normal,
-                                            int3 cell, uint slot_limit, Wavelength wave,
+                                            int3 cell, uint max_depth, Wavelength wave,
                                             MergeSurface surface, MergeDisk disk, uint2 range)
     -> float {
     let query_base = vcm_query_base(params.sppm.y, params.sppm.w);
@@ -251,10 +302,11 @@ func vcm_merge_range<let check_cell : bool>(End eye, float eye_competitors, floa
              any(offline_pt::sppm::cell(position_beta.xyz, disk.inverse_cell_width) != cell)))
             continue;
         let slot = workspace.Load(KEY_BYTES * i + 4u);
-        if (slot >= slot_limit)
-            continue;
         let address = vcm_address(slot);
-        let incoming = asfloat(workspace.Load3(address + 32u));
+        let incoming_info = workspace.Load4(address + 32u);
+        if (vcm_light_depth(incoming_info.w) > max_depth)
+            continue;
+        let incoming = asfloat(incoming_info.xyz);
         let cosine = dot(eye_normal, incoming);
         if (!(cosine > 0.))
             continue;
@@ -281,14 +333,14 @@ func vcm_merge_range<let check_cell : bool>(End eye, float eye_competitors, floa
 }
 
 #if defined(VCM_RTNN)
-func vcm_merge_leaf(End eye, float eye_competitors, float3 eye_normal, uint leaf, uint slot_limit,
+func vcm_merge_leaf(End eye, float eye_competitors, float3 eye_normal, uint leaf, uint max_depth,
                     Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
     let lo = leaf * VCM_LEAF_WIDTH;
     var hi = min(lo + VCM_LEAF_WIDTH, params.sppm.w);
     // 只有最后一个有效叶可能同时包含光子和空槽。
     if (hi > lo && workspace.Load(KEY_BYTES * (hi - 1u)) >= VCM_KEY_LIMIT)
         hi = vcm_lower_bound(VCM_KEY_LIMIT, lo, hi);
-    return vcm_merge_range<false>(eye, eye_competitors, eye_normal, int3(0), slot_limit, wave,
+    return vcm_merge_range<false>(eye, eye_competitors, eye_normal, int3(0), max_depth, wave,
                                   surface, disk, uint2(lo, hi));
 }
 #endif
@@ -300,7 +352,6 @@ func vcm_merge(End eye, offline_pt::vcm::Prefix prefix, uint max_depth, Waveleng
     // 合并只接受同半球的入射光子，因此反向提案的法线和出射方向在这次查询中不变。
     let reverse = diffuse_pdf(eye, eye.incoming, eye.incoming, wave);
     let eye_competitors = prefix.merging_sum(reverse);
-    let slot_limit = max_depth * params.sppm.x;
     var sum = 0.;
 #if defined(VCM_RTNN)
     RayDesc ray;
@@ -312,7 +363,7 @@ func vcm_merge(End eye, offline_pt::vcm::Prefix prefix, uint max_depth, Waveleng
     query.TraceRayInline(photon_bounds, 0u, 0xffu, ray);
     [loop] while (query.Proceed()) {
         sum += vcm_merge_leaf(eye, eye_competitors, eye_normal, query.CandidatePrimitiveIndex(),
-                              slot_limit, wave, surface, disk);
+                              max_depth, wave, surface, disk);
     }
 #else
     let lo = offline_pt::sppm::cell(position - disk.radius, disk.inverse_cell_width);
@@ -323,7 +374,7 @@ func vcm_merge(End eye, offline_pt::vcm::Prefix prefix, uint max_depth, Waveleng
         for (int y = lo.y; y <= hi.y; ++y)
             for (int x = lo.x; x <= hi.x; ++x) {
                 let cell = int3(x, y, z);
-                sum += vcm_merge_range<true>(eye, eye_competitors, eye_normal, cell, slot_limit,
+                sum += vcm_merge_range<true>(eye, eye_competitors, eye_normal, cell, max_depth,
                                              wave, surface, disk, vcm_cell_range(cell));
             }
 #endif
@@ -346,7 +397,10 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk
         return params.neutral_xyz.xyz * params.light_emission.w;
     let wave = spectral.material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
-    let limit = params.frame.y + 2u;
+    let limit = min(params.frame.y, VCM_BOUNCE_SAFETY_LIMIT) + 2u;
+    let light_base = light_path * (params.sppm.w / params.sppm.x);
+    let light_info = workspace.Load(vcm_address(light_base) + 44u);
+    let light_count = light_info == MISS ? 0u : light_info >> 16u;
     var L : Radiance = {};
     // 首次相机命中处的零前缀去掉了 t=1 的相机连接策略。
     var prefix : offline_pt::vcm::Prefix = {};
@@ -368,14 +422,12 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk
             let lamp = light_endpoint(rng.sample_2d(LIGHT_UV, t));
             L.hero += vcm_direct(eye, prefix, lamp, wave, area, surface, disk);
             L.hero += vcm_merge(eye, prefix, remaining, wave, surface, disk);
-            let slots = remaining - 1u;
-            if (slots > 0u) {
-                // 对完整配对光路径的连接和作均匀抽稀。空槽仍计入抽样概率。
+            if (light_count > 0u && remaining > 1u) {
+                // 只抽有效槽，完整路径长度通过顶点的真实深度检查。
                 let u = connection_rng.sample_1d(SPLIT, t);
-                let layer = min(uint(u * float(slots)), slots - 1u);
-                L.hero +=
-                    float(slots) * vcm_connect(eye, prefix, layer * params.sppm.x + light_path,
-                                               wave, surface, disk);
+                let slot = min(uint(u * float(light_count)), light_count - 1u);
+                L.hero += float(light_count) * vcm_connect(eye, prefix, light_base + slot,
+                                                           remaining - 1u, wave, surface, disk);
             }
         }
         let previous = eye;

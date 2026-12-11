@@ -20,6 +20,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const VCM_MAX_BOUNCES: u32 = 256;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum Scene {
@@ -86,7 +87,7 @@ struct Options {
     /// 图像高度
     #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     height: u32,
-    /// 最大反弹数。VCM 默认 16，其他模式在 Water Caustic 默认 9，其余场景默认 12。
+    /// 最大反弹数。VCM 的安全上限为 256，可设得更低。其他模式在 Water Caustic 默认 9，其余场景默认 12。
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: Option<u32>,
     /// 保存显示图像（.png）或线性 HDR（.exr）
@@ -108,6 +109,9 @@ struct Options {
     /// 显式设置时优先于 --sppm-photons。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     vcm_photons: Option<u32>,
+    /// 每条 VCM 光路的顶点缓存槽数。必须为 2 的幂，默认 4。
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(VCM_MAX_BOUNCES)))]
+    vcm_path_vertices: Option<u32>,
     /// VCM 光子合并使用的空间索引，默认 rtnn。
     #[arg(long, value_enum)]
     vcm_index: Option<VcmIndex>,

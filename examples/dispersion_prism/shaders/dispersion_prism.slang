@@ -37,6 +37,10 @@ static const uint GLASS = 4u;
 static const uint BSDF_UV = 0u;
 static const uint BSDF_EVENT = 1u;
 static const uint LIGHT_UV = 2u;
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+// 与宿主 VCM_MAX_BOUNCES 一致。保留硬上限以限制单次 GPU 派发的路径执行时间。
+static const uint VCM_BOUNCE_SAFETY_LIMIT = 256u;
+#endif
 static const uint SPLIT = 3u;
 
 struct Payload {
@@ -160,6 +164,9 @@ struct End {
     float previous_sum; // 连接向前移到上一顶点时，从该顶点起的平方比率前缀。
     uint material;
     bool can_move_connection;
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+    float roulette_scale;
+#endif
 #if defined(VCM_GATHER) || defined(VCM_EMIT)
     uint primitive;
 #endif
@@ -178,6 +185,9 @@ func read_end(Payload hit, float3 incoming, float beta) -> End {
     var end : End = {};
     end.material = MISS;
     end.beta = beta;
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+    end.roulette_scale = 1.;
+#endif
     if (hit.primitive != MISS) {
 #if defined(VCM_GATHER) || defined(VCM_EMIT)
         end.primitive = hit.primitive;
@@ -420,6 +430,11 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
         }
         direction = normalize(openpbr::kernel::to_world(frame, sample.wo));
         beta = end.beta * (sample.response.value.x / sample.pdf);
+#if defined(VCM_GATHER)
+        if (mode == openpbr::TransportMode.Radiance &&
+            sample.response.flags == openpbr::kernel::LOBE_DELTA_TRANSMISSION)
+            end.roulette_scale *= sample.eta * sample.eta;
+#endif
         scatter_pdf = sample.pdf;
         if (WATER_CAUSTIC) {
             let in_geo = dot(end.incoming, geometric);
@@ -472,7 +487,24 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
         beta = pdf > 0. ? end.beta * reflectance(end.material, wave) * (cosine / pdf) : 0.;
         scatter_pdf = pdf;
     }
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+    // depth 包含首表面偏移，depth == 3 对应完成第二次散射。
+    if (depth >= 3u) {
+        let survival = sqrt(saturate(beta * end.roulette_scale));
+        if (survival < 1.) {
+            if (sampler.sample_1d(BSDF_EVENT, depth + VCM_BOUNCE_SAFETY_LIMIT) >= survival) {
+                end.material = MISS;
+                end.beta = 0.;
+                return end;
+            }
+            beta /= survival;
+        }
+    }
+#endif
     var next = read_end(make_ray(end, direction), -direction, beta);
+#if defined(VCM_EMIT) || defined(VCM_GATHER)
+    next.roulette_scale = end.roulette_scale;
+#endif
     if (next.material == MISS)
         return next;
     let edge = next.point.position - end.point.position;
@@ -511,6 +543,10 @@ func start_light(offline_pt::PathSampler sampler, float light_area, Wavelength w
     let origin = pt::offset_origin(pt::surface_point(source), direction);
     let beta = wave.emission * light_area * math::PI * sine_squared;
     var end = read_end(trace(origin, direction, 1e20), -direction, beta);
+#if defined(VCM_EMIT)
+    // 光侧使用不含 eta² 响应因子的 Importance 模式，按初始发射通量归一化。
+    end.roulette_scale = beta > 0. ? rcp(beta) : 1.;
+#endif
     if (end.material == MISS)
         return end;
     let edge = end.point.position - source.position;
