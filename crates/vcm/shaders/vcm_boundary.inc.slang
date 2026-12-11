@@ -7,24 +7,6 @@ func merge_surface(uint primitive) -> MergeSurface {
     return MergeSurface(row.x, row.y, row.z);
 }
 
-struct MergeEllipse {
-    float3 minor;
-    float minor_ratio;
-
-    __init(float3 normal, float3 incoming, float cosine) {
-        minor = cross(normal, incoming);
-        // 单段圆形光束投影到切平面。把长轴限制在查询半径，短轴至少为长轴的一半。
-        minor_ratio = clamp(abs(cosine), 0.5, 1.);
-    }
-
-    func squared_radius(float3 displacement, float distance_squared, float height) -> float {
-        let along_minor = dot(minor, displacement);
-        let stretch_squared = rcp(minor_ratio * minor_ratio) - 1.;
-        return distance_squared - height * height +
-               stretch_squared * along_minor * along_minor / max(dot(minor, minor), 1e-12);
-    }
-};
-
 func boundary_box_overlaps(float3 position, float radius, float3 low, float3 high) -> bool {
     return all(max(low - position, position - high) <= radius);
 }

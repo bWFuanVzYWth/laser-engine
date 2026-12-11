@@ -2406,7 +2406,11 @@ impl RayDispatch {
                         &[],
                         &[],
                     );
-                    pass.trace(gpu, cmd, trace_extent);
+                    pass.trace(
+                        gpu,
+                        cmd,
+                        self.pipeline.pre_trace_extent.unwrap_or(trace_extent),
+                    );
                     gpu.device.cmd_pipeline_barrier(
                         cmd,
                         stage,

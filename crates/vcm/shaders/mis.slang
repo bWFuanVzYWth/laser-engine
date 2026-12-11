@@ -19,6 +19,13 @@ public struct Prefix {
                       squared(reverse_jacobian * light_area / forward_area), 0.);
     }
 
+    /// 发射和直接连接允许使用不同的端点密度。无限光源在立体角度量下取 reverse_jacobian=1。
+    public static func from_emitter(float forward_area, float reverse_jacobian, float trace_pdf,
+                                    float connect_pdf) -> Prefix {
+        let inverse = rcp(trace_pdf * forward_area);
+        return Prefix(squared(connect_pdf * inverse), squared(reverse_jacobian * inverse), 0.);
+    }
+
     /// 通过一条边推进。连续事件传入立体角密度和出发顶点的 (N * 核面积)²。
     /// delta 事件传入离散概率质量，无本地合并策略。
     public func advance(float forward, float reverse, float cosine_out, float cosine_in,

@@ -78,16 +78,8 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
     if (light.material != MISS)
         prefix = vcm::Prefix.from_light(light.pdf, light.previous_jacobian, light_area);
 
-    let capacity = params.iteration.cache.y;
-    let base = path * capacity;
-    let tail_slots = min(4u, capacity);
-    let head_slots = capacity - tail_slots;
+    var slots = LightSlots(params.iteration, path);
     let limit = min(params.iteration.frame.y, vcm::MAX_BOUNCES);
-    uint used = 0u;
-    uint first_info = MISS;
-    float4 priorities = 0.;
-    float4 flux = 0.;
-    float threshold = 0.;
     [loop] for (uint depth = 1u; depth <= limit && light.material != MISS &&
                                  light.material != LIGHT && light.beta > 0.;
                 ++depth) {
@@ -98,33 +90,11 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
             if (!merge_near_boundary(surface, light.point.position, disk.radius))
                 surface.end = surface.first;
             eta_squared = vcm_eta_squared(light, surface, light.incoming, disk);
-            var slot = used;
-            if (used >= head_slots) {
-                let u = max(1. - rng.sample_1d(SPLIT, depth), 5.96046448e-8);
-                let priority = light.beta / u;
-                if (used == capacity) {
-                    uint lowest = 0u;
-                    [unroll] for (uint i = 1u; i < 4u; ++i) {
-                        if (i < tail_slots && priorities[i] < priorities[lowest])
-                            lowest = i;
-                    }
-                    threshold = max(threshold, min(priority, priorities[lowest]));
-                    if (priority > priorities[lowest])
-                        slot = head_slots + lowest;
-                }
-                if (slot < capacity) {
-                    priorities[slot - head_slots] = priority;
-                    flux[slot - head_slots] = light.beta;
-                }
-            }
-            if (slot < capacity) {
-                let info = ((depth - 1u) << 8u) | light.material;
-                if (slot == 0u)
-                    first_info = info;
-                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared,
+            let info = ((depth - 1u) << 8u) | light.material;
+            let slot = slots.reserve(light.beta, rng.sample_1d(SPLIT, depth), info);
+            if (slot != MISS)
+                cache_light_vertex(slot, info, light, prefix, surface.patch, eta_squared,
                                    radius.bounds_padding(disk.radius));
-                used = min(used + 1u, capacity);
-            }
         }
 
         if (depth == limit)
@@ -136,19 +106,7 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
             prefix = vcm_prefix(prefix, light, next, wave, pdf, eta_squared);
         light = next;
     }
-    // 优先级采样的第 k+1 项给出逆保留概率。通量补偿独立于 MIS 密度。
-    if (threshold > 0.) {
-        [unroll] for (uint i = 0u; i < 4u; ++i) {
-            if (i < tail_slots)
-                workspace.Store(vcm_address(base + head_slots + i) + 12u,
-                                asuint(max(flux[i], threshold)));
-        }
-    }
-    // 首槽高位记录有效槽数，低位保留材质和深度。
-    workspace.Store(vcm_address(base) + 44u, first_info | (used << 16u));
-    // Vulkan 以 min.x 为 NaN 标记非活动 AABB。清除上轮可能占用的尾槽。
-    [loop] for (uint i = used; i < capacity; ++i)
-        workspace.Store(vcm_bounds_address(base + i), 0x7fc00000u);
+    slots.finish(workspace, params.iteration);
 }
 
 [shader("raygeneration")] func raygen_main() {

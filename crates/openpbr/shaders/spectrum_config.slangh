@@ -9,13 +9,15 @@
 #ifndef SPECTRAL_SAMPLES_PER_DISPATCH
 #define SPECTRAL_SAMPLES_PER_DISPATCH 1
 #endif
-#if SPECTRAL_CHANNELS < 3 || SPECTRAL_CHANNELS > 9
-#error SPECTRAL_CHANNELS must be in 3..9
+#if SPECTRAL_CHANNELS != 1 && (SPECTRAL_CHANNELS < 3 || SPECTRAL_CHANNELS > 9)
+#error SPECTRAL_CHANNELS must be 1 or in 3..9
 #endif
 #if SPECTRAL_STRATEGY == 2 && SPECTRAL_CHANNELS % 3 != 0
 #error AP0 triplets require a complete multiple of three channels
 #endif
-#if SPECTRAL_CHANNELS == 3
+#if SPECTRAL_CHANNELS == 1
+#define PACKET_EACH(F) F(0)
+#elif SPECTRAL_CHANNELS == 3
 #define PACKET_EACH(F) F(0) F(1) F(2)
 #elif SPECTRAL_CHANNELS == 4
 #define PACKET_EACH(F) F(0) F(1) F(2) F(3)

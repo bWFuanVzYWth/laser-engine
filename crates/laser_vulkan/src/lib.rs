@@ -93,6 +93,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
     pub(crate) miss_constants: &'a [u32],
     pub(crate) main_extent: Option<[u32; 2]>,
+    pub(crate) pre_trace_extent: Option<[u32; 2]>,
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) aabb_query: Option<(u64, u32)>,
@@ -123,6 +124,7 @@ impl<'a> RayProgram<'a> {
             miss_constants: &[],
             following: &[],
             main_extent: None,
+            pre_trace_extent: None,
             compute_before: None,
             compute_dispatches: &[],
             aabb_query: None,
@@ -139,6 +141,12 @@ impl<'a> RayProgramVariants<'a> {
     /// 主 raygen 自行裁剪多余线程，后续 raygen 仍按渲染分辨率派发。
     pub fn with_main_extent(mut self, width: u32, height: u32) -> Self {
         self.main_extent = Some([width, height]);
+        self
+    }
+
+    /// 单独指定前置射线 pass 的启动尺寸，供稀疏探测使用。默认跟随主视图分辨率。
+    pub fn with_pre_trace_extent(mut self, width: u32, height: u32) -> Self {
+        self.pre_trace_extent = Some([width, height]);
         self
     }
 

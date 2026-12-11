@@ -875,6 +875,7 @@ pub struct RtPipeline {
     device: ash::Device,
     pub(crate) main: RayPass,
     pub(crate) main_extent: Option<vk::Extent2D>,
+    pub(crate) pre_trace_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) compute_dispatches: Vec<crate::RayComputeDispatch>,
@@ -929,7 +930,10 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
             let multipass = !variants.following.is_empty();
-            if let Some([width, height]) = variants.main_extent {
+            for [width, height] in [variants.main_extent, variants.pre_trace_extent]
+                .into_iter()
+                .flatten()
+            {
                 let limits = gpu
                     .instance
                     .get_physical_device_properties(gpu.physical)
@@ -945,7 +949,7 @@ impl RtPipeline {
                     || u64::from(width) * u64::from(height)
                         > u64::from(gpu.rt_properties.max_ray_dispatch_invocation_count)
                 {
-                    return Err(Error::InvalidInput("invalid main ray dispatch extent"));
+                    return Err(Error::InvalidInput("invalid ray dispatch extent"));
                 }
             }
             if variants.aabb_query.is_some() && !multipass {
@@ -1256,6 +1260,9 @@ impl RtPipeline {
                 evidence,
                 device: gpu.device.clone(),
                 main,
+                pre_trace_extent: variants
+                    .pre_trace_extent
+                    .map(|[width, height]| vk::Extent2D { width, height }),
                 main_extent: variants
                     .main_extent
                     .map(|[width, height]| vk::Extent2D { width, height }),

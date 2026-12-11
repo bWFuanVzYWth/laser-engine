@@ -45,6 +45,7 @@ impl Iteration {
 /// 每个顶点槽对应同编号的 RTNN 图元，空槽也占用构建容量。
 pub struct Cache {
     iteration: Iteration,
+    bounds: [[f32; 3]; 2],
 }
 
 impl Cache {
@@ -90,6 +91,7 @@ impl Cache {
             ));
         }
         Ok(Self {
+            bounds: [low, high],
             iteration: Iteration {
                 frame: [0; 4],
                 cache: [
@@ -101,6 +103,11 @@ impl Cache {
                 ..Default::default()
             },
         })
+    }
+
+    /// 创建时验证过的场景包围盒，可用于无限光源发射平面的投影。
+    pub fn bounds(&self) -> [[f32; 3]; 2] {
+        self.bounds
     }
 
     /// 返回固定大小的 GPU 工作区，包含光路顶点、连接附加数据和逐槽 AABB 表。
