@@ -92,6 +92,7 @@ pub struct RayProgram<'a> {
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
     pub(crate) miss_constants: &'a [u32],
+    pub(crate) main_extent: Option<[u32; 2]>,
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) aabb_query: Option<(u64, u32)>,
@@ -121,6 +122,7 @@ impl<'a> RayProgram<'a> {
             program: self,
             miss_constants: &[],
             following: &[],
+            main_extent: None,
             compute_before: None,
             compute_dispatches: &[],
             aabb_query: None,
@@ -133,8 +135,16 @@ impl<'a> RayProgram<'a> {
 }
 
 impl<'a> RayProgramVariants<'a> {
+    /// 固定主 raygen 的派发尺寸，适用于按路径数写工作区的通道。
+    /// 主 raygen 自行裁剪多余线程，后续 raygen 仍按渲染分辨率派发。
+    pub fn with_main_extent(mut self, width: u32, height: u32) -> Self {
+        self.main_extent = Some([width, height]);
+        self
+    }
+
     /// 在首次后续 raygen 前，从工作区固定容量构建供绑定 36 查询的 AABB 加速结构。
-    /// AABB 为连续六个 f32，记录步长 32 字节。前置 compute 必须初始化每条记录。
+    /// AABB 为连续六个 f32，记录步长 32 字节。主 raygen 或其后的 compute
+    /// 必须逐帧初始化整张表，空记录的 min.x 写 NaN。
     pub fn with_aabb_query(mut self, workspace_offset: u64, capacity: u32) -> Self {
         self.aabb_query = Some((workspace_offset, capacity));
         self

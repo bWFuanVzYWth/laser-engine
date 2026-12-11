@@ -2422,7 +2422,9 @@ impl RayDispatch {
                 timer.stamp(gpu, cmd, 3);
                 timer.stamp(gpu, cmd, 4);
             }
-            self.pipeline.main.trace(gpu, cmd, trace_extent);
+            self.pipeline
+                .main
+                .trace(gpu, cmd, self.pipeline.main_extent.unwrap_or(trace_extent));
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 8);
                 if self.pipeline.following.is_empty() {

@@ -122,7 +122,7 @@ fn build_acceleration_structure(
 const AABB_QUERY_BINDING: u32 = 36;
 const AABB_QUERY_STRIDE: u64 = 32;
 
-/// 独占固定容量的 AABB 查询结构。工作区由调用方的前置 compute 逐轮填充。
+/// 独占固定容量的 AABB 查询结构。工作区由调用方的 raygen 或 compute 逐轮填充。
 pub(crate) struct AabbQuery {
     tlas: AccelerationStructure,
     blas: AccelerationStructure,
@@ -874,6 +874,7 @@ pub struct RtPipeline {
     pub(crate) evidence: Option<crate::evidence::Evidence>,
     device: ash::Device,
     pub(crate) main: RayPass,
+    pub(crate) main_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) compute_dispatches: Vec<crate::RayComputeDispatch>,
@@ -928,11 +929,28 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
             let multipass = !variants.following.is_empty();
-            if variants.aabb_query.is_some()
-                && (!multipass || !matches!(variants.compute_before, Some((0, _, _))))
-            {
+            if let Some([width, height]) = variants.main_extent {
+                let limits = gpu
+                    .instance
+                    .get_physical_device_properties(gpu.physical)
+                    .limits;
+                let max_axis = |axis: usize| {
+                    limits.max_compute_work_group_count[axis]
+                        .saturating_mul(limits.max_compute_work_group_size[axis])
+                };
+                if width == 0
+                    || height == 0
+                    || width > max_axis(0)
+                    || height > max_axis(1)
+                    || u64::from(width) * u64::from(height)
+                        > u64::from(gpu.rt_properties.max_ray_dispatch_invocation_count)
+                {
+                    return Err(Error::InvalidInput("invalid main ray dispatch extent"));
+                }
+            }
+            if variants.aabb_query.is_some() && !multipass {
                 return Err(Error::InvalidInput(
-                    "AABB query requires a compute pass before the first ray pass",
+                    "AABB query requires a following ray pass",
                 ));
             }
             if let Some((index, _, group)) = variants.compute_before {
@@ -1238,6 +1256,9 @@ impl RtPipeline {
                 evidence,
                 device: gpu.device.clone(),
                 main,
+                main_extent: variants
+                    .main_extent
+                    .map(|[width, height]| vk::Extent2D { width, height }),
                 following,
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),

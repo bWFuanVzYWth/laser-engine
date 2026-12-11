@@ -9,8 +9,9 @@ using namespace vcm;
 
 #include "vcm_boundary.inc.slang"
 
-func vcm_address(uint slot) -> uint {
-    return vcm_address(params.iteration.cache.y, slot);
+// 连接所需的射线偏移和 eta² 独立存储，合并每个候选只读一条对齐的 64 字节记录。
+func vcm_connection_address(uint slot) -> uint {
+    return vcm_address(params.iteration.cache.z) + slot * VCM_CONNECTION_BYTES;
 }
 
 struct MergeDisk {
@@ -47,19 +48,26 @@ func vcm_prefix(vcm::Prefix prefix, End previous, End next, Wavelength wave, flo
 }
 
 #if defined(VCM_EMIT)
+func vcm_bounds_address(uint slot) -> uint {
+    return params.iteration.cache.w + slot * VCM_BOUNDS_BYTES;
+}
+
 func cache_light_vertex(uint slot, uint info, End light, vcm::Prefix prefix, uint patch,
-                        float eta_squared) {
+                        float eta_squared, float padding) {
     let point = light.point;
     let address = vcm_address(slot);
     workspace.Store4(address, asuint(float4(point.position, light.beta)));
     workspace.Store4(address + 16u, asuint(float4(point.normal, point.base_offset)));
     workspace.Store4(address + 32u, uint4(asuint(light.incoming), info));
-    workspace.Store4(address + 48u, uint4(asuint(point.traversal_weight), asuint(eta_squared)));
-    workspace.Store4(address + 64u, uint4(asuint(prefix.adjacent), asuint(prefix.connections),
+    workspace.Store4(address + 48u, uint4(asuint(prefix.adjacent), asuint(prefix.connections),
                                           asuint(prefix.merges), patch));
-    let key = vcm_morton(point.position, params.iteration.morton_origin.xyz,
-                         params.iteration.morton_scale.xyz);
-    workspace.Store2(VCM_KEY_BYTES * slot, uint2(key, slot));
+    workspace.Store4(vcm_connection_address(slot),
+                     uint4(asuint(point.traversal_weight), asuint(eta_squared)));
+
+    // RTNN 图元号即光路槽号，尾槽被替换时同步覆盖旧包围盒。
+    let bounds = vcm_bounds_address(slot);
+    workspace.Store3(bounds, asuint(point.position - padding));
+    workspace.Store3(bounds + 12u, asuint(point.position + padding));
 }
 
 func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusField radius) {
@@ -70,7 +78,7 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
     if (light.material != MISS)
         prefix = vcm::Prefix.from_light(light.pdf, light.previous_jacobian, light_area);
 
-    let capacity = params.iteration.cache.z / params.iteration.cache.x;
+    let capacity = params.iteration.cache.y;
     let base = path * capacity;
     let tail_slots = min(4u, capacity);
     let head_slots = capacity - tail_slots;
@@ -113,7 +121,8 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
                 let info = ((depth - 1u) << 8u) | light.material;
                 if (slot == 0u)
                     first_info = info;
-                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared);
+                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared,
+                                   radius.bounds_padding(disk.radius));
                 used = min(used + 1u, capacity);
             }
         }
@@ -135,23 +144,23 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
                                 asuint(max(flux[i], threshold)));
         }
     }
-    // 首槽高位记录有效槽数，低位保留材质和深度，空槽的键仍参与排序。
+    // 首槽高位记录有效槽数，低位保留材质和深度。
     workspace.Store(vcm_address(base) + 44u, first_info | (used << 16u));
-    [loop] for (uint i = used; i < capacity; ++i) {
-        let slot = base + i;
-        workspace.Store2(VCM_KEY_BYTES * slot, uint2(MISS, slot));
-    }
+    // Vulkan 以 min.x 为 NaN 标记非活动 AABB。清除上轮可能占用的尾槽。
+    [loop] for (uint i = used; i < capacity; ++i)
+        workspace.Store(vcm_bounds_address(base + i), 0x7fc00000u);
 }
 
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
+    let path = pixel.y * size.x + pixel.x;
+    if (path >= params.iteration.cache.x)
+        return;
     let radius = RadiusField(params.iteration);
     let wave = pass_wavelength().material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
-    for (uint path = pixel.y * size.x + pixel.x; path < params.iteration.cache.x;
-         path += size.x * size.y)
-        trace_light_vertices(path, wave, area, radius);
+    trace_light_vertices(path, wave, area, radius);
 }
 #else
 func square_pdf(float value) -> float {
@@ -217,12 +226,12 @@ func vcm_connect(End eye, vcm::Prefix eye_prefix, uint slot, uint max_depth, Wav
     if (!(eye_cosine > 0. && light_cosine > 0.))
         return 0.;
     light.point.base_offset = normal_offset.w;
-    let traversal_eta = asfloat(workspace.Load4(address + 48u));
+    let traversal_eta = asfloat(workspace.Load4(vcm_connection_address(slot)));
     light.point.traversal_weight = traversal_eta.xyz;
     if (!visible(eye.point, light.point))
         return 0.;
 
-    let terms = asfloat(workspace.Load3(address + 64u));
+    let terms = asfloat(workspace.Load3(address + 48u));
     let light_prefix = vcm::Prefix(terms.x, terms.y, terms.z);
     let from_eye = diffuse_pdf(eye, eye.incoming, direction, wave) *
                    pt::surface_density_jacobian(edge, light.point.normal);
@@ -239,68 +248,40 @@ func vcm_connect(End eye, vcm::Prefix eye_prefix, uint slot, uint max_depth, Wav
            (power_weight(competitors) / distance_squared);
 }
 
-func vcm_lower_bound(uint key, uint lo, uint hi) -> uint {
-    [loop] while (lo < hi) {
-        let mid = (lo + hi) >> 1u;
-        if (workspace.Load(VCM_KEY_BYTES * mid) < key)
-            lo = mid + 1u;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
-func vcm_merge_range(End eye, float eye_competitors, float3 eye_normal, uint max_depth,
-                     Wavelength wave, MergeSurface surface, MergeDisk disk, uint2 range) -> float {
-    let query_base = vcm_query_base(params.iteration.cache.y, params.iteration.cache.z);
-    var sum = 0.;
-    [loop] for (uint i = range.x; i < range.y; ++i) {
-        let position_beta = asfloat(workspace.Load4(query_base + VCM_QUERY_BYTES * i));
-        let displacement = position_beta.xyz - eye.point.position;
-        let distance_squared = dot(displacement, displacement);
-        let height = dot(eye_normal, displacement);
-        if (distance_squared >= disk.radius_squared || height * height > 0.01 * disk.radius_squared)
-            continue;
-        let slot = workspace.Load(VCM_KEY_BYTES * i + 4u);
-        let address = vcm_address(slot);
-        let incoming_info = workspace.Load4(address + 32u);
-        if (vcm_light_depth(incoming_info.w) > max_depth)
-            continue;
-        let incoming = asfloat(incoming_info.xyz);
-        let cosine = dot(eye_normal, incoming);
-        if (!(cosine > 0.))
-            continue;
-        let ellipse = MergeEllipse(eye_normal, incoming, cosine);
-        if (ellipse.squared_radius(displacement, distance_squared, height) >= disk.radius_squared)
-            continue;
-        let stored = workspace.Load4(address + 64u);
-        if (stored.w != surface.patch)
-            continue;
-        var light_normal = asfloat(workspace.Load3(address + 16u));
-        if (dot(light_normal, incoming) < 0.)
-            light_normal = -light_normal;
-        if (dot(eye_normal, light_normal) <= 0.9)
-            continue;
-        let terms = asfloat(stored.xyz);
-        let light_prefix = vcm::Prefix(terms.x, terms.y, terms.z);
-        let forward = diffuse_pdf(eye, eye.incoming, incoming, wave);
-        let eta = vcm_eta(eye, surface, ellipse, disk);
-        // 将 MIS 分母整体乘当前 eta²，一并完成有效核面积与已发射路径数的归一化。
-        let denominator = eta * eta + light_prefix.merging_sum(forward) + eye_competitors;
-        sum += position_beta.w * (eta / denominator);
-    }
-    return sum;
-}
-
-func vcm_merge_leaf(End eye, float eye_competitors, float3 eye_normal, uint leaf, uint max_depth,
-                    Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
-    let lo = leaf * VCM_LEAF_WIDTH;
-    var hi = min(lo + VCM_LEAF_WIDTH, params.iteration.cache.z);
-    // 只有最后一个有效叶可能同时包含光子和空槽。
-    if (hi > lo && workspace.Load(VCM_KEY_BYTES * (hi - 1u)) >= VCM_KEY_LIMIT)
-        hi = vcm_lower_bound(VCM_KEY_LIMIT, lo, hi);
-    return vcm_merge_range(eye, eye_competitors, eye_normal, max_depth, wave, surface, disk,
-                           uint2(lo, hi));
+func vcm_merge_vertex(End eye, float eye_competitors, float3 eye_normal, uint slot, uint max_depth,
+                      Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
+    let address = vcm_address(slot);
+    let position_beta = asfloat(workspace.Load4(address));
+    let displacement = position_beta.xyz - eye.point.position;
+    let distance_squared = dot(displacement, displacement);
+    let height = dot(eye_normal, displacement);
+    if (distance_squared >= disk.radius_squared || height * height > 0.01 * disk.radius_squared)
+        return 0.;
+    let incoming_info = workspace.Load4(address + 32u);
+    if (vcm_light_depth(incoming_info.w) > max_depth)
+        return 0.;
+    let incoming = asfloat(incoming_info.xyz);
+    let cosine = dot(eye_normal, incoming);
+    if (!(cosine > 0.))
+        return 0.;
+    let ellipse = MergeEllipse(eye_normal, incoming, cosine);
+    if (ellipse.squared_radius(displacement, distance_squared, height) >= disk.radius_squared)
+        return 0.;
+    let stored = workspace.Load4(address + 48u);
+    if (stored.w != surface.patch)
+        return 0.;
+    var light_normal = asfloat(workspace.Load3(address + 16u));
+    if (dot(light_normal, incoming) < 0.)
+        light_normal = -light_normal;
+    if (dot(eye_normal, light_normal) <= 0.9)
+        return 0.;
+    let terms = asfloat(stored.xyz);
+    let light_prefix = vcm::Prefix(terms.x, terms.y, terms.z);
+    let forward = diffuse_pdf(eye, eye.incoming, incoming, wave);
+    let eta = vcm_eta(eye, surface, ellipse, disk);
+    // 将 MIS 分母整体乘当前 eta²，一并完成有效核面积与已发射路径数的归一化。
+    let denominator = eta * eta + light_prefix.merging_sum(forward) + eye_competitors;
+    return position_beta.w * (eta / denominator);
 }
 
 func vcm_merge(End eye, vcm::Prefix prefix, uint max_depth, Wavelength wave, MergeSurface surface,
@@ -319,8 +300,8 @@ func vcm_merge(End eye, vcm::Prefix prefix, uint max_depth, Wavelength wave, Mer
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
     query.TraceRayInline(photon_bounds, 0u, 0xffu, ray);
     [loop] while (query.Proceed()) {
-        sum += vcm_merge_leaf(eye, eye_competitors, eye_normal, query.CandidatePrimitiveIndex(),
-                              max_depth, wave, surface, disk);
+        sum += vcm_merge_vertex(eye, eye_competitors, eye_normal, query.CandidatePrimitiveIndex(),
+                                max_depth, wave, surface, disk);
     }
     // 光子通量以面积计量，合并只乘接收点 BSDF。
     return eye.beta * reflectance(eye.material, wave) * math::FRAC_1_PI * sum;
@@ -343,7 +324,7 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
     let wave = spectral.material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
     let limit = min(params.iteration.frame.y, vcm::MAX_BOUNCES) + 2u;
-    let light_base = light_path * (params.iteration.cache.z / params.iteration.cache.x);
+    let light_base = light_path * params.iteration.cache.y;
     let light_info = workspace.Load(vcm_address(light_base) + 44u);
     let light_count = light_info == MISS ? 0u : light_info >> 16u;
     var L : Radiance = {};

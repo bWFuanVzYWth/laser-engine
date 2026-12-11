@@ -11,7 +11,7 @@ pub use boundary::append_merge_boundaries;
 #[cfg(feature = "vulkan")]
 pub use cache::{Cache, Iteration};
 
-/// 预编译 VCM Slang 模块与索引 compute 的目录。
+/// 预编译 VCM Slang 模块的目录。
 pub const SHADER_DIR: &str = env!("OUT_DIR");
 /// 包含场景适配器要实例化的 `vcm_pass.inc.slang` 的目录。
 pub const SHADER_SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");

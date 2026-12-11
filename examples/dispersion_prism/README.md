@@ -34,18 +34,21 @@ cargo run --release -p dispersion_prism -- --headless --frames 4096 --output tar
 cargo run --release -p dispersion_prism -- --scene water-caustic --technique vcm --headless --frames 512 --output target/water-vcm.exr
 ```
 
-每轮的光路与所有相机路径共用一个 hero 波长。光侧只缓存连续散射顶点，随后按 Morton 键排序，
-每八个有序顶点构成一个 RTNN 叶。相机路径每轮取 1 spp，在接收点估计直接光、从配对光路
-选顶点连接，并查询椭圆核内的光顶点。各策略共用平方 MIS，几何边界裁切进入合并面积和 MIS 密度。
+每轮的光路与所有相机路径共用一个 hero 波长。光侧只缓存连续散射顶点，发射时为每个槽写入
+独立的 RTNN 包围盒，空槽标为非活动。每条光路由一个线程追踪，派发规模由光路预算决定。
+相机路径每轮取 1 spp，在接收点估计直接光、从配对光路选顶点连接，并用 RTNN 返回的图元号
+直接访问光路槽。各策略共用平方 MIS，椭圆核的几何边界裁切进入合并面积和 MIS 密度。
+直接光和顶点连接用内联光线查询测试遮挡。
 
 默认每轮发射 524,288 条光路，每路 4 个对齐槽。用 `--vcm-photons` 和 `--vcm-path-vertices`
 覆盖。每路槽数须为 2 的幂。溢出顶点按通量优先级
 抽样并按逆保留概率补偿。光路和相机路径在第二次散射后使用带折射率补偿的平方根轮盘赌。
-256 次反弹是固定安全上限，`--bounces` 可设得更低。第 i 轮的合并半径为 `R_0 * i^(-1/6)`。
+256 次反弹是固定安全上限，`--bounces` 可设得更低。第 i 轮的合并半径为 `R_0 * i^(-1/8)`。
 默认首轮收集半径为 1 投影像素，可用 `--vcm-radius-pixels` 覆盖。按相机深度换算后，首轮世界空间半径限制在 0.00025 至 0.064 场景单位。
 
-`--vcm-profile` 在离屏逐轮输出发射、排序和建索引、相机派发的 GPU 毫秒数。建索引阶段包含
-RTNN 的 BLAS 和 TLAS 构建。
+`--vcm-profile` 在离屏逐轮输出发射、RTNN 构建和相机派发的 GPU 毫秒数。发射包含包围盒写入，
+RTNN 构建包含 BLAS 和 TLAS。工作区每槽 64 字节顶点、16 字节连接附加数据和 32 字节包围盒，另需按总槽数预留
+设备相关的加速结构和构建临时空间。启动日志分别报告这两项开销。
 
 VCM 的缓存布局、索引、边界处理和 MIS 位于 [VCM crate](../../crates/vcm)。示例提供几何、光谱材质、
 面积灯与相机适配函数。[VCM 原论文](https://iliyan.com/publications/VertexMerging/) · [MIS 递推](https://iliyan.com/publications/ImplementingVCM/)

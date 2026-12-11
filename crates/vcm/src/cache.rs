@@ -1,24 +1,18 @@
 use crate::MAX_BOUNCES;
-use laser_vulkan::{Error, RayComputeDispatch, RayProgramVariants, Result};
+use laser_vulkan::{Error, RayProgramVariants, Result};
 
-const SORT_TILE: u32 = 256;
-const KEY_BYTES: u64 = 8;
-const VERTEX_BYTES: u64 = 80;
-const QUERY_BYTES: u64 = 16;
-const LEAF_WIDTH: u32 = 8;
+const VERTEX_BYTES: u64 = 64;
+const CONNECTION_BYTES: u64 = 16;
 const BOUNDS_BYTES: u64 = 32;
-const MIN_MORTON_EXTENT: f32 = 0.004;
 
 /// `vcm::Iteration` 的宿主布局。必须放在渲染 uniform 的起始位置，
-/// 供索引 compute 与两个 raygen 读取同一轮的样本编号和半径。
+/// 供两个 raygen 读取同一轮的样本编号和半径。
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Iteration {
     /// 样本计数低字、反弹上限、样本计数高字和采样种子。
     pub frame: [u32; 4],
     cache: [u32; 4],
-    morton_origin: [f32; 4],
-    morton_scale: [f32; 4],
     radius_origin: [f32; 4],
     radius_gradient: [f32; 4],
 }
@@ -47,24 +41,20 @@ impl Iteration {
     }
 }
 
-/// 只拥有初始化时生成的派发序列和缓存布局。GPU 工作区由录制渲染的会话独占。
-/// 每条光路占用一个按 2 的幂对齐的槽块，RTNN 按固定叶容量构建。
+/// GPU 工作区由录制渲染的会话独占。每条光路占用一个按 2 的幂对齐的槽块，
+/// 每个顶点槽对应同编号的 RTNN 图元，空槽也占用构建容量。
 pub struct Cache {
     iteration: Iteration,
-    bounds_offset: u64,
-    leaf_capacity: u32,
-    workspace_bytes: u64,
-    dispatches: Vec<RayComputeDispatch>,
 }
 
 impl Cache {
-    /// 用世界空间位置包围盒决定 Morton 编码映射，并验证所有缓存地址可由 shader 表示。
+    /// 检查场景位置范围以及所有缓存地址是否可由 shader 表示。
     pub fn new(
         light_paths: u32,
         path_vertices: u32,
         positions: impl IntoIterator<Item = [f32; 3]>,
     ) -> Result<Self> {
-        if light_paths < SORT_TILE {
+        if light_paths < 256 {
             return Err(Error::InvalidInput("VCM requires at least 256 light paths"));
         }
         if !path_vertices.is_power_of_two() || path_vertices > MAX_BOUNCES {
@@ -83,26 +73,17 @@ impl Cache {
                 high[axis] = high[axis].max(position[axis]);
             }
         }
-        let mut origin = [0.; 4];
-        let mut scale = [0.; 4];
         for axis in 0..3 {
             let extent = high[axis] - low[axis];
             if !(extent >= 0. && extent.is_finite()) {
                 return Err(Error::InvalidInput("invalid VCM scene bounds"));
             }
-            origin[axis] = low[axis];
-            scale[axis] = 1024. / extent.max(MIN_MORTON_EXTENT);
         }
         let vertex_slots = light_paths
             .checked_mul(path_vertices)
             .ok_or(Error::InvalidInput("VCM vertex count overflow"))?;
-        let sorted = vertex_slots
-            .checked_next_power_of_two()
-            .ok_or(Error::InvalidInput("VCM sort count overflow"))?;
-        let leaf_capacity = sorted / LEAF_WIDTH;
-        let bounds_offset =
-            u64::from(sorted) * KEY_BYTES + u64::from(vertex_slots) * (VERTEX_BYTES + QUERY_BYTES);
-        let workspace_bytes = bounds_offset + u64::from(leaf_capacity) * BOUNDS_BYTES;
+        let bounds_offset = u64::from(vertex_slots) * (VERTEX_BYTES + CONNECTION_BYTES);
+        let workspace_bytes = bounds_offset + u64::from(vertex_slots) * BOUNDS_BYTES;
         if workspace_bytes > u64::from(u32::MAX) {
             return Err(Error::InvalidInput(
                 "VCM workspace exceeds shader address range",
@@ -111,21 +92,21 @@ impl Cache {
         Ok(Self {
             iteration: Iteration {
                 frame: [0; 4],
-                cache: [light_paths, sorted, vertex_slots, 0],
-                morton_origin: origin,
-                morton_scale: scale,
+                cache: [
+                    light_paths,
+                    path_vertices,
+                    vertex_slots,
+                    bounds_offset as u32,
+                ],
                 ..Default::default()
             },
-            bounds_offset,
-            leaf_capacity,
-            workspace_bytes,
-            dispatches: index_dispatches(sorted, vertex_slots, leaf_capacity),
         })
     }
 
-    /// 返回固定大小的 GPU 工作区，包含槽、排序键、查询记录及 AABB 表。
+    /// 返回固定大小的 GPU 工作区，包含光路顶点、连接附加数据和逐槽 AABB 表。
     pub fn workspace_bytes(&self) -> u64 {
-        self.workspace_bytes
+        let [_, _, slots, offset] = self.iteration.cache;
+        u64::from(offset) + u64::from(slots) * BOUNDS_BYTES
     }
 
     /// 返回缓存配置固定后的参数。渲染会话在提交前填写 `frame` 和相机投影。
@@ -133,51 +114,18 @@ impl Cache {
         self.iteration
     }
 
-    /// 在发射与相机 pass 之间插入索引及 RTNN 构建。调用方在提交前分配工作区，
+    /// 在发射与相机 pass 之间构建 RTNN。发射 pass 须写完所有槽的 AABB，
     /// 两个 pass 须共用这份缓存布局和同一轮的 [`Iteration`]。
     pub fn configure<'a>(
-        &'a self,
+        &self,
         program: RayProgramVariants<'a>,
         camera: &'a [&'a [u8]; 1],
     ) -> RayProgramVariants<'a> {
+        let [paths, _, slots, offset] = self.iteration.cache;
+        let width = paths.min(1024);
         program
+            .with_main_extent(width, paths.div_ceil(width))
             .with_ray_passes(camera)
-            .with_compute_sequence_before(
-                0,
-                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_index.spv")),
-                &self.dispatches,
-            )
-            .with_aabb_query(self.bounds_offset, self.leaf_capacity)
+            .with_aabb_query(u64::from(offset), slots)
     }
-}
-
-fn index_dispatches(sorted: u32, slots: u32, leaves: u32) -> Vec<RayComputeDispatch> {
-    let tiles = sorted / SORT_TILE;
-    let columns = tiles.min(32768);
-    let groups = [columns, tiles / columns, 1];
-    let step = |width, stride| RayComputeDispatch {
-        groups,
-        constants: [slots, width, stride, columns * SORT_TILE],
-    };
-    let mut result = vec![step(SORT_TILE, 0)];
-    let mut width = 2 * SORT_TILE;
-    while width <= sorted {
-        let mut stride = width / 2;
-        while stride >= SORT_TILE / 2 {
-            result.push(step(width, stride));
-            stride >>= 1;
-        }
-        width <<= 1;
-    }
-    let index = |count: u32, stage| {
-        let tiles = count.div_ceil(SORT_TILE);
-        let columns = tiles.min(32768);
-        RayComputeDispatch {
-            groups: [columns, tiles.div_ceil(columns), 1],
-            constants: [slots, sorted, stage, columns * SORT_TILE],
-        }
-    };
-    result.push(index(slots, u32::MAX));
-    result.push(index(leaves, u32::MAX - 1));
-    result
 }

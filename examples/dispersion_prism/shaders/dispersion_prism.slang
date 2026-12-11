@@ -77,7 +77,21 @@ func visible(pt::TriangleEndpoint a, pt::TriangleEndpoint b) -> bool {
     let ray = pt::connection_ray(pt::surface_point(a), b);
     if (!ray.hasValue)
         return false;
+#if defined(VCM_GATHER)
+    // 两类连接只关心是否受阻。内联遍历避免跨阴影 TraceRay 保存整条 VCM 路径状态。
+    RayDesc segment;
+    segment.Origin = ray.value.origin;
+    segment.Direction = ray.value.direction;
+    segment.TMin = 0.;
+    segment.TMax = ray.value.t_max;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(scene, 0u, 0xffu, segment);
+    while (query.Proceed()) {
+    }
+    return query.CommittedStatus() == COMMITTED_NOTHING;
+#else
     return trace<true>(ray.value.origin, ray.value.direction, ray.value.t_max).primitive == MISS;
+#endif
 }
 
 struct Wavelength {
