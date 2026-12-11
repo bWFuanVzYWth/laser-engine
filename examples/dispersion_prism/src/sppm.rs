@@ -1,4 +1,4 @@
-use crate::{Result, prism_scene::Triangle};
+use crate::{Result, VcmIndex, prism_scene::Triangle};
 use laser_vulkan::RayComputeDispatch;
 
 const SORT_TILE: u32 = 256;
@@ -9,14 +9,18 @@ const VCM_VERTEX_BYTES: u64 = 80;
 const VCM_QUERY_BYTES: u64 = 16;
 const VCM_DIRECTORY_ENTRIES: u32 = (1 << 14) + 1;
 const KEY_BYTES: u64 = 8;
+const VCM_LEAF_WIDTH: u32 = 8;
+const VCM_BOUNDS_BYTES: u64 = 32;
 
 /// 一轮仅发射一个光子批次。网格尺度、光子缓冲与派发序列在渲染期间保持稳定。
 pub(super) struct Settings {
     photon_count: u32,
     vertex_slots: u32,
-    use_vcm: bool,
+    vcm_index: Option<VcmIndex>,
     sorted_count: u32,
     initial_radius: f32,
+    photon_origin: [f32; 4],
+    photon_scale: [f32; 4],
 }
 
 impl Settings {
@@ -26,6 +30,7 @@ impl Settings {
         radius: Option<f32>,
         triangles: &[Triangle],
         vcm_depth: Option<u32>,
+        index: VcmIndex,
     ) -> Result<Self> {
         let mut low = [f32::INFINITY; 3];
         let mut high = [f32::NEG_INFINITY; 3];
@@ -59,12 +64,20 @@ impl Settings {
         let sorted_count = vertex_slots
             .checked_next_power_of_two()
             .ok_or("Photon sort count overflow")?;
+        let mut photon_origin = [0.; 4];
+        let mut photon_scale = [0.; 4];
+        photon_origin[..3].copy_from_slice(&low);
+        for axis in 0..3 {
+            photon_scale[axis] = 1024. / (high[axis] - low[axis]).max(initial_radius);
+        }
         let settings = Self {
             initial_radius,
             photon_count,
             vertex_slots,
-            use_vcm: vcm_depth.is_some(),
+            vcm_index: vcm_depth.map(|_| index),
             sorted_count,
+            photon_origin,
+            photon_scale,
         };
         settings.workspace_bytes(0, 0)?;
         Ok(settings)
@@ -74,12 +87,31 @@ impl Settings {
     pub fn photon_bytes(&self) -> u64 {
         let keys = KEY_BYTES * u64::from(self.sorted_count);
         let slots = u64::from(self.vertex_slots);
-        if self.use_vcm {
-            keys + (VCM_VERTEX_BYTES + VCM_QUERY_BYTES) * slots
-                + 4 * u64::from(VCM_DIRECTORY_ENTRIES)
-        } else {
-            keys + PHOTON_BYTES * slots
-        }
+        let Some(index) = self.vcm_index else {
+            return keys + PHOTON_BYTES * slots;
+        };
+        let leaves = u64::from(self.leaf_capacity());
+        self.index_base()
+            + match index {
+                VcmIndex::Hash => 4 * u64::from(VCM_DIRECTORY_ENTRIES),
+                VcmIndex::Rtnn => VCM_BOUNDS_BYTES * leaves,
+            }
+    }
+
+    /// 空间索引及 AABB 表在同一个光子工作区内，起点与 shader 布局相同。
+    pub fn index_base(&self) -> u64 {
+        KEY_BYTES * u64::from(self.sorted_count)
+            + (VCM_VERTEX_BYTES + VCM_QUERY_BYTES) * u64::from(self.vertex_slots)
+    }
+
+    /// 层次索引用固定宽度的叶，覆盖排序容量。
+    pub fn leaf_capacity(&self) -> u32 {
+        self.sorted_count / VCM_LEAF_WIDTH
+    }
+
+    /// Morton 编码的场景原点和非退化的各轴缩放。
+    pub fn morton_params(&self) -> ([f32; 4], [f32; 4]) {
+        (self.photon_origin, self.photon_scale)
     }
 
     /// 先分配光子缓存，再为使用逐像素历史的 SPPM 分配空间。
@@ -126,21 +158,27 @@ impl Settings {
             }
             width <<= 1;
         }
-        if self.use_vcm {
-            let tiles = self
-                .vertex_slots
-                .max(VCM_DIRECTORY_ENTRIES)
-                .div_ceil(SORT_TILE);
-            let columns = tiles.min(32768);
-            result.push(RayComputeDispatch {
-                groups: [columns, tiles.div_ceil(columns), 1],
-                constants: [
-                    self.vertex_slots,
-                    self.sorted_count,
-                    u32::MAX,
-                    columns * SORT_TILE,
-                ],
-            });
+        if let Some(index) = self.vcm_index {
+            let build = |count: u32, op| {
+                let tiles = count.div_ceil(SORT_TILE);
+                let columns = tiles.min(32768);
+                RayComputeDispatch {
+                    groups: [columns, tiles.div_ceil(columns), 1],
+                    constants: [
+                        self.vertex_slots,
+                        self.sorted_count,
+                        op,
+                        columns * SORT_TILE,
+                    ],
+                }
+            };
+            result.push(build(
+                self.vertex_slots.max(VCM_DIRECTORY_ENTRIES),
+                u32::MAX,
+            ));
+            if index == VcmIndex::Rtnn {
+                result.push(build(self.leaf_capacity(), u32::MAX - 1));
+            }
         }
         result
     }

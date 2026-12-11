@@ -1,5 +1,5 @@
 use crate::{
-    Options, Result, Scene, Technique, View, prism_scene, sppm, vcm_boundary, water_scene,
+    Options, Result, Scene, Technique, VcmIndex, View, prism_scene, sppm, vcm_boundary, water_scene,
 };
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
@@ -24,6 +24,8 @@ struct Params {
     cornell_emission: [f32; 4],
     sppm: [u32; 4],
     sms: [u32; 4],
+    photon_origin: [f32; 4],
+    photon_scale: [f32; 4],
 }
 
 pub(super) struct Renderer {
@@ -51,16 +53,33 @@ impl Renderer {
         let technique = options.technique.unwrap_or_default();
         let use_sppm = matches!(technique, Technique::Sppm);
         let use_vcm = matches!(technique, Technique::Vcm);
+        if !use_vcm
+            && options
+                .vcm_index
+                .is_some_and(|index| index != VcmIndex::Hash)
+        {
+            return Err("--vcm-index requires --technique vcm".into());
+        }
+        let index = if use_vcm {
+            options.vcm_index.unwrap_or_default()
+        } else {
+            VcmIndex::Hash
+        };
         let photon_guided = matches!(technique, Technique::PhotonGuidedSms);
         let use_photons = use_sppm || photon_guided || use_vcm;
+        let water_4k_vcm = use_vcm
+            && options.scene == Scene::WaterCaustic
+            && size.width >= 3840
+            && size.height >= 2160;
         let light_paths = if use_vcm {
             options
                 .vcm_photons
                 .or(options.sppm_photons)
-                .unwrap_or(32768)
+                .unwrap_or(if water_4k_vcm { 131072 } else { 32768 })
         } else {
             options.sppm_photons.unwrap_or(131072)
         };
+        let initial_radius = options.sppm_radius.or(water_4k_vcm.then_some(0.016));
         let max_bounces = options
             .bounces
             .unwrap_or(if options.scene == Scene::WaterCaustic {
@@ -142,9 +161,10 @@ impl Renderer {
             .then(|| {
                 sppm::Settings::new(
                     light_paths,
-                    options.sppm_radius,
+                    initial_radius,
                     &triangles,
                     use_vcm.then_some(max_bounces),
+                    index,
                 )
             })
             .transpose()?;
@@ -170,7 +190,12 @@ impl Renderer {
             callables: &[],
             raygen: match technique {
                 Technique::Sppm => include_bytes!(concat!(env!("OUT_DIR"), "/sppm_emit.spv")),
-                Technique::Vcm => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv")),
+                Technique::Vcm => match index {
+                    VcmIndex::Hash => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv")),
+                    VcmIndex::Rtnn => {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/vcm_morton_emit.spv"))
+                    }
+                },
                 Technique::PhotonGuidedSms => {
                     include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_emit.spv"))
                 }
@@ -179,10 +204,13 @@ impl Renderer {
             miss: include_bytes!(concat!(env!("OUT_DIR"), "/prism_miss_main.spv")),
             closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/prism_closest_hit_main.spv")),
             specialization: &specialization,
-            debug_info: cfg!(shader_debug_info),
+            debug_info: true,
         };
         let following: [&[u8]; 1] = [match technique {
-            Technique::Vcm => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_gather.spv")),
+            Technique::Vcm => match index {
+                VcmIndex::Hash => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_gather.spv")),
+                VcmIndex::Rtnn => include_bytes!(concat!(env!("OUT_DIR"), "/vcm_rtnn_gather.spv")),
+            },
             Technique::PhotonGuidedSms => {
                 include_bytes!(concat!(env!("OUT_DIR"), "/guided_sms_camera.spv"))
             }
@@ -196,7 +224,14 @@ impl Renderer {
                 .with_compute_sequence_before(
                     0,
                     if use_vcm {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/vcm_index.spv"))
+                        match index {
+                            VcmIndex::Hash => {
+                                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_index.spv"))
+                            }
+                            VcmIndex::Rtnn => {
+                                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_rtnn_index.spv"))
+                            }
+                        }
                     } else {
                         include_bytes!(concat!(env!("OUT_DIR"), "/sppm_sort.spv"))
                     },
@@ -204,6 +239,12 @@ impl Renderer {
                 )
         } else {
             program.into()
+        };
+        let program = match &photons {
+            Some(settings) if index == VcmIndex::Rtnn => {
+                program.with_aabb_query(settings.index_base(), settings.leaf_capacity())
+            }
+            _ => program,
         };
         let display =
             (window.is_some() || capture_display).then_some(laser_vulkan::DisplayProgram {
@@ -224,8 +265,9 @@ impl Renderer {
         println!("Scene: {} triangles; BLAS + TLAS built", triangles.len());
         if use_vcm && let Some(settings) = &photons {
             println!(
-                "VCM: {light_paths} light paths per pass, {} MiB light vertex workspace",
-                settings.photon_bytes().div_ceil(1 << 20)
+                "VCM: {light_paths} light paths per pass, {} workspace bytes, {} AABB build bytes",
+                settings.photon_bytes(),
+                backend.aabb_query_bytes()
             );
         }
         Ok(Self {
@@ -286,6 +328,10 @@ impl Renderer {
         let [low, high] = self.samples.words();
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         let (right, up) = self.camera.axes(width as f32 / height as f32);
+        let (photon_origin, photon_scale) = self
+            .photons
+            .as_ref()
+            .map_or(([0.; 4], [0.; 4]), sppm::Settings::morton_params);
         let params = Params {
             frame: [low, self.max_bounces, high, self.seed],
             light_emission: self.lamp.emission,
@@ -302,6 +348,8 @@ impl Renderer {
             cornell_emission: cornell::spectra::EMISSION,
             sppm: self.photons.as_ref().map_or([0; 4], sppm::Settings::params),
             sms: self.sms,
+            photon_origin,
+            photon_scale,
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {
             laser_vulkan::FrameStatus::Submitted => {

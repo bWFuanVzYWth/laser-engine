@@ -66,13 +66,14 @@ cargo run --release -p dispersion_prism -- --scene water-caustic --technique vcm
 ```
 
 每轮的相机路径与光路径共享一个 hero 波长。光侧在每条路径的独占槽中记录连续散射顶点，
-按世界空间格排序。相机在各个连续散射点估计直接光、从配对光路径抽取一个深度槽做连接，
+按空间键排序。相机在各个连续散射点估计直接光、从配对光路径抽取一个深度槽做连接，
 并合并椭圆核内的光顶点。连接项按抽中的槽概率补权，合并项按实际发射路径数与裁切后的核面积归一化。
 两者与相机直接命中光源共用平方 MIS。每条活动路径只保留当前端点及三个递推量。
 
-`--vcm-photons` 设置 VCM 每轮发射的光路数，默认 32,768，可设为 256–1,048,576。
-两个数量参数同时传入时，VCM 优先使用 `--vcm-photons`。旧命令单独使用 `--sppm-photons`
-时仍然有效。`--sppm-radius` 为初始合并半径，第 i 轮使用 `R_i = R_0 * i^(-1/6)`。
+Water Caustic 的 VCM 在启动分辨率至少为 3840×2160 时，默认每轮发射 131,072 条光路，
+初始半径为 0.016。其他配置默认发射 32,768 条光路，初始半径为场景包围盒对角线的 1%。
+`--vcm-photons` 可设为 256–1,048,576，优先于 `--sppm-photons`。两者都可覆盖默认的光路数。
+`--sppm-radius` 可独立覆盖初始合并半径。第 i 轮使用 `R_i = R_0 * i^(-1/6)`。
 缓存按发射路径和深度预留固定槽，
 与像素数无关。原型支持示例的单面积灯、连续漫反射及镜面介电界面，使用相机至少有一个
 表面顶点的策略 `t >= 2`。有限半径的合并仍会平滑焦散。
@@ -81,16 +82,26 @@ cargo run --release -p dispersion_prism -- --scene water-caustic --technique vcm
 同材质、共边且法线连续的三角形共享接收面，光顶点须和相机端点位于同一接收面。
 几何边界通过只读树查询。在归一化后的单位圆内沿有向边积分，得到截断后的核面积。
 该面积参与合并归一化，也按各候选合并顶点进入 MIS 递推。曲面使用局部切平面近似。
-完整的跨镜面光子微分仍在 TODO 中。[Photon Differentials](https://erleben.github.io/pubs/2007/schjoeth.ea07/schjoeth.ea07.pdf) · [网格几何上的光子密度估计](https://www.cg.tuwien.ac.at/research/publications/2002/Hey-thesis/Hey-thesis-pdf.pdf)
+[Photon Differentials](https://erleben.github.io/pubs/2007/schjoeth.ea07/schjoeth.ea07.pdf) · [网格几何上的光子密度估计](https://www.cg.tuwien.ac.at/research/publications/2002/Hey-thesis/Hey-thesis-pdf.pdf)
 
 RTX 4090 上，Water Caustic 以 3840×2160、固定折射率和种子 20261–20263 比较圆核与带
 几何裁切的椭圆核。每轮 32,768 条光路时，中位吞吐为 12.69 和 12.23 spp/s。每轮
 131,072 条光路时为 2.69 和 2.82 spp/s。384×384、768 spp 的同种子对照中，水下区域
 平均亮度由 0.13761 变为 0.13804，参考图为 0.1372，线性 RGB RMSE 均约为 1.335。
 
-排序后按键前缀建立查询目录，并连续存放候选的位置和通量。合并查询只读取通过半径和格坐标
+哈希格按键前缀建立查询目录，并连续存放候选的位置和通量。合并查询只读取通过半径和格坐标
 检查的完整顶点。每轮发射至少 131,072 条光路时，使用更细的网格减少候选项。目录占
 约 64 KiB，候选数据额外占每个预留槽 16 字节。
+
+`--vcm-index` 默认 `rtnn`，可选 `hash` 以对照哈希格。两者共享椭圆核、边界裁切和 MIS。
+RTNN 按 Morton 键排序，每八个连续顶点构成一个叶，按合并半径扩张盒子。每轮按叶容量构建 BLAS 和 TLAS，
+空叶由 GPU 写为 inactive AABB，原语计数无需回读。所有索引的最大分配量与光顶点槽容量有关。
+
+```powershell
+target/release/dispersion_prism.exe --scene water-caustic --headless --technique vcm --width 3840 --height 2160 --frames 32 --vcm-profile
+```
+
+`--vcm-profile` 逐轮输出发射、排序及建索引、相机派发的 GPU 毫秒数。RTNN 的建索引时间包含 BLAS 和 TLAS。
 
 引入椭圆核前，RTX 4090 上以固定折射率和相同光路数对比圆核缓存优化。以种子 20261–20263 各累积
 到 2 秒的预算并完成当前迭代，表中为按实际耗时计算的每秒 spp 中位数。

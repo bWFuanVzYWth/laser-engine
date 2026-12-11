@@ -2,6 +2,10 @@
 #include "vcm_boundary.inc.slang"
 #include "vcm_cache_layout.inc.slang"
 
+#if defined(VCM_RTNN)
+[[vk::binding(36, 0)]] RaytracingAccelerationStructure photon_bounds;
+#endif
+
 static const uint VCM_FINE_GRID_MIN_PATHS = 131072u;
 
 func vcm_address(uint slot) -> uint {
@@ -12,9 +16,8 @@ struct MergeDisk {
     float radius, radius_squared, inverse_cell_width, full_eta;
 
     __init() {
-        let iteration = float(params.frame.x) + 4294967296. * float(params.frame.z) + 1.;
         let base = asfloat(params.sppm.z);
-        radius = base * pow(iteration, -1. / 6.);
+        radius = vcm_radius(params.frame, params.sppm);
         radius_squared = radius * radius;
         // 光路较多时缩小格宽，减少半径外的候选项。格宽下限保证 int32 网格坐标范围。
         let cell_width_in_radii = params.sppm.x >= VCM_FINE_GRID_MIN_PATHS ? 1. : 2.;
@@ -87,8 +90,12 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
             workspace.Store4(address + 64u,
                              uint4(asuint(prefix.adjacent), asuint(prefix.connections),
                                    asuint(prefix.merges), surface.patch));
-            key = offline_pt::sppm::cell_key(
-                offline_pt::sppm::cell(point.position, disk.inverse_cell_width));
+#if defined(VCM_MORTON)
+            key = vcm_morton(point.position, params.photon_origin.xyz, params.photon_scale.xyz);
+#else
+            let cell = offline_pt::sppm::cell(point.position, disk.inverse_cell_width);
+            key = offline_pt::sppm::cell_key(cell);
+#endif
         } else {
             workspace.Store(address + 44u, MISS);
         }
@@ -227,9 +234,10 @@ func vcm_cell_range(int3 cell) -> uint2 {
     return uint2(lo, hi);
 }
 
-func vcm_merge_cell(End eye, float eye_competitors, float3 eye_normal, int3 cell, uint slot_limit,
-                    Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
-    let range = vcm_cell_range(cell);
+func vcm_merge_range<let check_cell : bool>(End eye, float eye_competitors, float3 eye_normal,
+                                            int3 cell, uint slot_limit, Wavelength wave,
+                                            MergeSurface surface, MergeDisk disk, uint2 range)
+    -> float {
     let query_base = vcm_query_base(params.sppm.y, params.sppm.w);
     var sum = 0.;
     [loop] for (uint i = range.x; i < range.y; ++i) {
@@ -239,7 +247,8 @@ func vcm_merge_cell(End eye, float eye_competitors, float3 eye_normal, int3 cell
         let height = dot(eye_normal, displacement);
         if (distance_squared >= disk.radius_squared ||
             height * height > 0.01 * disk.radius_squared ||
-            any(offline_pt::sppm::cell(position_beta.xyz, disk.inverse_cell_width) != cell))
+            (check_cell &&
+             any(offline_pt::sppm::cell(position_beta.xyz, disk.inverse_cell_width) != cell)))
             continue;
         let slot = workspace.Load(KEY_BYTES * i + 4u);
         if (slot >= slot_limit)
@@ -271,24 +280,53 @@ func vcm_merge_cell(End eye, float eye_competitors, float3 eye_normal, int3 cell
     return sum;
 }
 
+#if defined(VCM_RTNN)
+func vcm_merge_leaf(End eye, float eye_competitors, float3 eye_normal, uint leaf, uint slot_limit,
+                    Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
+    let lo = leaf * VCM_LEAF_WIDTH;
+    var hi = min(lo + VCM_LEAF_WIDTH, params.sppm.w);
+    // 只有最后一个有效叶可能同时包含光子和空槽。
+    if (hi > lo && workspace.Load(KEY_BYTES * (hi - 1u)) >= VCM_KEY_LIMIT)
+        hi = vcm_lower_bound(VCM_KEY_LIMIT, lo, hi);
+    return vcm_merge_range<false>(eye, eye_competitors, eye_normal, int3(0), slot_limit, wave,
+                                  surface, disk, uint2(lo, hi));
+}
+#endif
+
 func vcm_merge(End eye, offline_pt::vcm::Prefix prefix, uint max_depth, Wavelength wave,
                MergeSurface surface, MergeDisk disk) -> float {
     let position = eye.point.position;
-    let lo = offline_pt::sppm::cell(position - disk.radius, disk.inverse_cell_width);
-    let max_cell_offset = params.sppm.x >= VCM_FINE_GRID_MIN_PATHS ? 2 : 1;
-    let hi = min(offline_pt::sppm::cell(position + disk.radius, disk.inverse_cell_width),
-                 lo + max_cell_offset);
     let eye_normal = normal(eye, eye.incoming);
     // 合并只接受同半球的入射光子，因此反向提案的法线和出射方向在这次查询中不变。
     let reverse = diffuse_pdf(eye, eye.incoming, eye.incoming, wave);
     let eye_competitors = prefix.merging_sum(reverse);
     let slot_limit = max_depth * params.sppm.x;
     var sum = 0.;
+#if defined(VCM_RTNN)
+    RayDesc ray;
+    ray.Origin = position;
+    ray.Direction = float3(1., 0., 0.);
+    ray.TMin = 0.;
+    ray.TMax = max(disk.radius * 1e-6, 1e-16);
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(photon_bounds, 0u, 0xffu, ray);
+    [loop] while (query.Proceed()) {
+        sum += vcm_merge_leaf(eye, eye_competitors, eye_normal, query.CandidatePrimitiveIndex(),
+                              slot_limit, wave, surface, disk);
+    }
+#else
+    let lo = offline_pt::sppm::cell(position - disk.radius, disk.inverse_cell_width);
+    let max_cell_offset = params.sppm.x >= VCM_FINE_GRID_MIN_PATHS ? 2 : 1;
+    let hi = min(offline_pt::sppm::cell(position + disk.radius, disk.inverse_cell_width),
+                 lo + max_cell_offset);
     for (int z = lo.z; z <= hi.z; ++z)
         for (int y = lo.y; y <= hi.y; ++y)
-            for (int x = lo.x; x <= hi.x; ++x)
-                sum += vcm_merge_cell(eye, eye_competitors, eye_normal, int3(x, y, z), slot_limit,
-                                      wave, surface, disk);
+            for (int x = lo.x; x <= hi.x; ++x) {
+                let cell = int3(x, y, z);
+                sum += vcm_merge_range<true>(eye, eye_competitors, eye_normal, cell, slot_limit,
+                                             wave, surface, disk, vcm_cell_range(cell));
+            }
+#endif
     // 光子通量以面积计量，合并只乘接收点 BSDF。
     return eye.beta * reflectance(eye.material, wave) * math::FRAC_1_PI * sum;
 }

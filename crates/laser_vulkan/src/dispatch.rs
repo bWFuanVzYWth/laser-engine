@@ -476,6 +476,7 @@ pub struct RayDispatch {
     shader_tables: Option<crate::shader_tables::ShaderTables>,
     spectrum_tables: Option<crate::spectrum_tables::SpectrumTables>,
     shader_history: Option<Buffer>,
+    aabb_query: Option<crate::raytracing::AabbQuery>,
     swapchain: Option<Swapchain>,
     bindings_dirty: bool,
     #[cfg(feature = "frame-timing")]
@@ -591,7 +592,11 @@ impl RayDispatch {
             opacity_micromap: omm.is_some(),
             shader_reorder: false,
         };
-        Self::new_instanced_with_features(
+        let query = program.aabb_query.is_some()
+            || omm
+                .as_ref()
+                .is_some_and(|(program, _)| program.aabb_query.is_some());
+        Self::new_instanced_configured(
             window,
             size,
             validate,
@@ -601,6 +606,7 @@ impl RayDispatch {
             output,
             requested,
             debug,
+            query,
             |enabled| match omm {
                 Some((program, hit)) if enabled.opacity_micromap => (program, Some(hit)),
                 _ => (program, any_hit),
@@ -622,28 +628,62 @@ impl RayDispatch {
         shader_debug_info: bool,
         select: impl FnOnce(crate::RayFeatures) -> (P, Option<&'hit [u8]>),
     ) -> Result<Self> {
-        let output = output.into();
-        let gpu = Gpu::new(
+        Self::new_instanced_configured(
             window,
+            size,
             validate,
-            shader_debug_info
-                || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info)
-                || matches!(
-                    output,
-                    crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
-                ) && drt::DISPLAY_DEBUG_INFO,
+            scene_data,
+            instances,
+            uniform_bytes,
+            output,
             requested,
-        )?;
+            shader_debug_info,
+            false,
+            select,
+        )
+    }
+
+    fn new_instanced_configured<'a, 'shader, 'hit, P: Into<RayProgramVariants<'shader>>>(
+        window: Option<Window>,
+        size: PhysicalSize<u32>,
+        validate: bool,
+        scene_data: TriangleScene<'_>,
+        instances: &[crate::TriangleInstance],
+        uniform_bytes: usize,
+        output: impl Into<crate::RayOutput<'a>>,
+        requested: crate::RayFeatures,
+        shader_debug_info: bool,
+        ray_query: bool,
+        select: impl FnOnce(crate::RayFeatures) -> (P, Option<&'hit [u8]>),
+    ) -> Result<Self> {
+        let output = output.into();
+        let debug = shader_debug_info
+            || matches!(output,crate::RayOutput::Hdr(Some(shader)) if shader.debug_info)
+            || matches!(
+                output,
+                crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
+            ) && drt::DISPLAY_DEBUG_INFO;
+        let gpu = if ray_query {
+            Gpu::new_with_ray_query(window, validate, debug, requested, true)?
+        } else {
+            Gpu::new(window, validate, debug, requested)?
+        };
         let (program, any_hit) = select(crate::RayFeatures {
             opacity_micromap: gpu.micromap_limits.is_some(),
             shader_reorder: gpu.shader_reorder,
         });
+        let program = program.into();
+        if program.aabb_query.is_some() && !ray_query {
+            return Err(Error::InvalidInput(
+                "AABB queries require an owned ray query device",
+            ));
+        }
         Self::with_gpu(
             gpu,
             size,
             scene_data,
             instances,
-            program.into(),
+            program,
             any_hit,
             uniform_bytes,
             output,
@@ -663,13 +703,19 @@ impl RayDispatch {
         uniform_bytes: usize,
         output: impl Into<crate::RayOutput<'a>>,
     ) -> Result<Self> {
+        let program = program.into();
+        if program.aabb_query.is_some() {
+            return Err(Error::InvalidInput(
+                "AABB queries require an owned ray query device",
+            ));
+        }
         let gpu = unsafe { Gpu::borrow(host) }?;
         Self::with_gpu(
             gpu,
             size,
             scene_data,
             instances,
-            program.into(),
+            program,
             any_hit,
             uniform_bytes,
             output.into(),
@@ -761,6 +807,14 @@ impl RayDispatch {
             crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
         );
         let pipeline = RtPipeline::new(&mut gpu, &program, any_hit, display_program, metered, rr)?;
+        let aabb_query = program
+            .aabb_query
+            .map(|(offset, capacity)| {
+                let query = crate::raytracing::AabbQuery::new(&mut gpu, offset, capacity)?;
+                query.bind(&gpu, pipeline.set);
+                Ok::<_, Error>(query)
+            })
+            .transpose()?;
         let meter = metered
             .then(|| crate::metering::Meter::new(&gpu, pipeline.layout, rr))
             .transpose()?;
@@ -809,6 +863,7 @@ impl RayDispatch {
             shader_tables: None,
             spectrum_tables: None,
             shader_history: None,
+            aabb_query,
             swapchain,
             previous: Default::default(),
             bindings_dirty: true,
@@ -1510,12 +1565,17 @@ impl RayDispatch {
                 ));
             }
         }
-        let next = Buffer::new(
-            &self.gpu,
-            bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            false,
-        )?;
+        let mut usage =
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if let Some(query) = &self.aabb_query {
+            if bytes < query.workspace_end() {
+                return Err(Error::InvalidInput(
+                    "shader history does not contain the AABB table",
+                ));
+            }
+            usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
+        let next = Buffer::new(&self.gpu, bytes, usage, false)?;
         let address = next.address();
         if !self.pipeline.following.is_empty() {
             let info = [vk::DescriptorBufferInfo::default()
@@ -1530,6 +1590,13 @@ impl RayDispatch {
         }
         self.shader_history = Some(next);
         Ok(address)
+    }
+
+    /// 返回每轮重建使用的专用 BLAS、TLAS、实例和 scratch 缓冲大小。
+    pub fn aabb_query_bytes(&self) -> u64 {
+        self.aabb_query
+            .as_ref()
+            .map_or(0, crate::raytracing::AabbQuery::bytes)
     }
 
     /// 显式开启/关闭 GPU 阶段计时；切换前等待上一帧，默认关闭，不需要管理员权限。
@@ -2228,7 +2295,8 @@ impl RayDispatch {
             )?;
 
             if let Some(timer) = &self.stage_timer {
-                gpu.device.cmd_reset_query_pool(cmd, timer.pool, 0, 8);
+                gpu.device
+                    .cmd_reset_query_pool(cmd, timer.pool, 0, crate::timing::QUERY_COUNT);
             }
             if host.is_some() {
                 // 宿主可能刚上传动态图集，先让同队列的写入对光追采样可见。
@@ -2355,6 +2423,12 @@ impl RayDispatch {
                 timer.stamp(gpu, cmd, 4);
             }
             self.pipeline.main.trace(gpu, cmd, trace_extent);
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 8);
+                if self.pipeline.following.is_empty() {
+                    timer.stamp(gpu, cmd, 9);
+                }
+            }
             for (index, pass) in self.pipeline.following.iter().enumerate() {
                 let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
                 let dependency = vk::MemoryBarrier::default()
@@ -2420,6 +2494,11 @@ impl RayDispatch {
                     }
                     source |= compute;
                 }
+                if index == 0
+                    && let (Some(query), Some(history)) = (&self.aabb_query, &self.shader_history)
+                {
+                    query.record(gpu, cmd, history.address());
+                }
                 gpu.device.cmd_pipeline_barrier(
                     cmd,
                     source,
@@ -2429,6 +2508,11 @@ impl RayDispatch {
                     &[],
                     &[],
                 );
+                if index == 0
+                    && let Some(timer) = &self.stage_timer
+                {
+                    timer.stamp(gpu, cmd, 9);
+                }
                 pass.trace(gpu, cmd, trace_extent);
             }
             if let Some(timer) = &self.stage_timer {

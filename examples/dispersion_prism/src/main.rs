@@ -42,6 +42,13 @@ enum Technique {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum VcmIndex {
+    Hash,
+    #[default]
+    Rtnn,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum View {
     #[default]
     Overview,
@@ -97,10 +104,18 @@ struct Options {
     /// SPPM 和光子引导 SMS 每轮发射的光路数，默认 131072。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     sppm_photons: Option<u32>,
-    /// VCM 每轮发射的光路数，默认 32768。设置后优先于 --sppm-photons。
+    /// VCM 每轮发射的光路数。4K Water Caustic 默认 131072，其余默认 32768。
+    /// 显式设置时优先于 --sppm-photons。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
     vcm_photons: Option<u32>,
-    /// SPPM、VCM 初始合并半径或 SMS 引导范围，默认取场景包围盒对角线的 1%。
+    /// VCM 光子合并使用的空间索引，默认 rtnn。
+    #[arg(long, value_enum)]
+    vcm_index: Option<VcmIndex>,
+    /// 输出每轮发射、构建索引和合并派发的 GPU 毫秒数。
+    #[arg(long, requires = "headless", conflicts_with = "budget_ms")]
+    vcm_profile: bool,
+    /// SPPM、VCM 初始合并半径或 SMS 引导范围。
+    /// 4K Water Caustic 的 VCM 默认 0.016，其余默认取包围盒对角线的 1%。
     #[arg(long)]
     sppm_radius: Option<f32>,
     /// SMS 在光源与连续散射顶点之间求解的最大镜面顶点数。
@@ -311,8 +326,24 @@ fn main() -> Result<()> {
                 }
             }
         } else {
+            if options.vcm_profile {
+                if !matches!(options.technique, Some(Technique::Vcm)) {
+                    return Err("--vcm-profile requires --technique vcm".into());
+                }
+                renderer.backend.set_stage_timing(true)?;
+            }
             for _ in 0..frames {
                 renderer.render()?;
+                if options.vcm_profile {
+                    renderer.backend.wait_for_frame()?;
+                    let timing = renderer.backend.read_stage_timing()?;
+                    println!(
+                        "vcm_gpu_ms {:.6} {:.6} {:.6}",
+                        timing.first_ray_pass.as_secs_f64() * 1000.,
+                        timing.ray_index_build.as_secs_f64() * 1000.,
+                        timing.following_ray_passes.as_secs_f64() * 1000.
+                    );
+                }
             }
         }
         options.finish(&mut renderer)?;

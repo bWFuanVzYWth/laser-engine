@@ -2,12 +2,17 @@
 use crate::{Error, Result, gpu::Gpu};
 use ash::vk;
 use std::time::Duration;
-/// 同一帧、同一队列的 GPU 阶段耗时；不含上传、建加速结构、呈现或 CPU 围栏等待。
+
+pub(crate) const QUERY_COUNT: u32 = 10;
+/// 同一帧、同一队列的 GPU 阶段耗时；索引包含逐帧构建的加速结构。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStageTimes {
     pub guide: Duration,
     pub pre_trace: Duration,
     pub path_trace: Duration,
+    pub first_ray_pass: Duration,
+    pub ray_index_build: Duration,
+    pub following_ray_passes: Duration,
     pub reconstruction: Duration,
 }
 /// pool 由唯一 RayDispatch 持有，等待其 fence 后读取/重置，设备 idle 后销毁。
@@ -32,7 +37,7 @@ impl Timer {
             gpu.device.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(8),
+                    .query_count(QUERY_COUNT),
                 None,
             )?
         };
@@ -57,7 +62,7 @@ impl Timer {
         if !self.submitted {
             return Err(Error::InvalidInput("no submitted stage timestamps"));
         }
-        let mut ticks = [0u64; 8];
+        let mut ticks = [0u64; QUERY_COUNT as usize];
         unsafe {
             gpu.device.get_query_pool_results(
                 self.pool,
@@ -66,16 +71,19 @@ impl Timer {
                 vk::QueryResultFlags::TYPE_64,
             )?
         };
-        let time = |i: usize| {
+        let span = |start: usize, end: usize| {
             Duration::from_secs_f64(
-                (ticks[i + 1].wrapping_sub(ticks[i]) & self.mask) as f64 * self.period * 1e-9,
+                (ticks[end].wrapping_sub(ticks[start]) & self.mask) as f64 * self.period * 1e-9,
             )
         };
         Ok(GpuStageTimes {
-            guide: time(0),
-            pre_trace: time(2),
-            path_trace: time(4),
-            reconstruction: time(6),
+            guide: span(0, 1),
+            pre_trace: span(2, 3),
+            path_trace: span(4, 5),
+            first_ray_pass: span(4, 8),
+            ray_index_build: span(8, 9),
+            following_ray_passes: span(9, 5),
+            reconstruction: span(6, 7),
         })
     }
 }

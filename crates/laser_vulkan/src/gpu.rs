@@ -87,6 +87,17 @@ impl Gpu {
         shader_debug_info: bool,
         requested: crate::RayFeatures,
     ) -> Result<Self> {
+        Self::new_with_ray_query(window, validate, shader_debug_info, requested, false)
+    }
+
+    /// 当调用方声明内联 AABB 查询时，要求 VK_KHR_ray_query。
+    pub(crate) fn new_with_ray_query(
+        window: Option<Window>,
+        validate: bool,
+        shader_debug_info: bool,
+        requested: crate::RayFeatures,
+        require_ray_query: bool,
+    ) -> Result<Self> {
         // SAFETY: 所有借出的 ash 句柄都由下面保留的 wgpu owner 维持生命期。
         unsafe {
             let owner = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -155,6 +166,9 @@ impl Gpu {
                 }
                 if shader_debug_info && properties.api_version < vk::API_VERSION_1_3 {
                     extensions.push(khr::shader_non_semantic_info::NAME);
+                }
+                if require_ray_query {
+                    extensions.push(khr::ray_query::NAME);
                 }
                 let available = instance.enumerate_device_extension_properties(physical)?;
                 #[cfg(feature = "streamline")]
@@ -230,6 +244,16 @@ impl Gpu {
                     || rt.ray_tracing_pipeline == 0
                 {
                     continue;
+                }
+                if require_ray_query {
+                    let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                    instance.get_physical_device_features2(
+                        physical,
+                        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut ray_query),
+                    );
+                    if ray_query.ray_query == 0 {
+                        continue;
+                    }
                 }
                 if requested.shader_reorder
                     && available
@@ -318,6 +342,10 @@ impl Gpu {
                 .enabled_extension_names(&extension_ptrs)
                 .push_next(&mut accel_features)
                 .push_next(&mut rt_features);
+            let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            if require_ray_query {
+                info = info.push_next(&mut ray_query);
+            }
             let rr_capable = extensions.contains(&c"VK_NVX_binary_import");
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)

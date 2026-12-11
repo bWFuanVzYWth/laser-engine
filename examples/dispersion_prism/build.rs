@@ -14,10 +14,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         laser_engine::openpbr::SHADER_DIR
     );
     println!("cargo:rerun-if-changed={}", laser_engine::color::SHADER_DIR);
-    println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
-    if shader_build::emits_debug_info(&out) {
-        println!("cargo:rustc-cfg=shader_debug_info");
-    }
     println!("cargo:rerun-if-env-changed=SPIRV_VAL");
 
     let mut options = vec!["-emit-spirv-directly", "-I", "shaders"];
@@ -36,11 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("-DSPPM_GATHER=1", "sppm_gather.spv"),
         ("-DVCM_EMIT=1", "vcm_emit.spv"),
         ("-DVCM_GATHER=1", "vcm_gather.spv"),
+        ("-DVCM_EMIT=1 -DVCM_MORTON=1", "vcm_morton_emit.spv"),
+        ("-DVCM_GATHER=1 -DVCM_RTNN=1", "vcm_rtnn_gather.spv"),
         ("-DSMS_PHOTON_EMIT=1", "guided_sms_emit.spv"),
         ("-DSMS_GUIDED=1", "guided_sms_camera.spv"),
     ] {
         let mut variant_options = options.clone();
-        variant_options.push(define);
+        variant_options.extend(define.split_ascii_whitespace());
         shader_build::compile_entry(
             &out,
             "shaders/dispersion_prism.slang",
@@ -52,11 +50,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         validate(&out, output)?;
     }
-    for output in ["sppm_sort.spv", "vcm_index.spv"] {
+    for (output, defines) in [
+        ("sppm_sort.spv", ""),
+        ("vcm_index.spv", "-DVCM_INDEX=1"),
+        ("vcm_rtnn_index.spv", "-DVCM_INDEX=1 -DVCM_RTNN=1"),
+    ] {
         let mut variant_options = options.clone();
-        if output == "vcm_index.spv" {
-            variant_options.push("-DVCM_INDEX=1");
-        }
+        variant_options.extend(defines.split_ascii_whitespace());
         shader_build::compile_entry(
             &out,
             "shaders/sppm_sort.slang",

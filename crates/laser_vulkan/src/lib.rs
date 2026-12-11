@@ -94,6 +94,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) miss_constants: &'a [u32],
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
+    pub(crate) aabb_query: Option<(u64, u32)>,
     pub(crate) following: &'a [&'a [u8]],
     pub(crate) guides: Option<[&'a [u8]; 3]>,
     pub(crate) pre_trace: Option<[&'a [u8]; 3]>,
@@ -122,6 +123,7 @@ impl<'a> RayProgram<'a> {
             following: &[],
             compute_before: None,
             compute_dispatches: &[],
+            aabb_query: None,
             guides: None,
             pre_trace: None,
             any_hit_constants: 0,
@@ -131,6 +133,13 @@ impl<'a> RayProgram<'a> {
 }
 
 impl<'a> RayProgramVariants<'a> {
+    /// 在首次后续 raygen 前，从工作区固定容量构建供绑定 36 查询的 AABB 加速结构。
+    /// AABB 为连续六个 f32，记录步长 32 字节。前置 compute 必须初始化每条记录。
+    pub fn with_aabb_query(mut self, workspace_offset: u64, capacity: u32) -> Self {
+        self.aabb_query = Some((workspace_offset, capacity));
+        self
+    }
+
     /// 从 SpecId 0 起连续设置主通道及同一 miss 模块的后续通道常量。
     /// 独立的 Guide 和 pre-trace miss 模块保留其默认常量。
     pub fn with_miss_constants(mut self, values: &'a [u32]) -> Self {

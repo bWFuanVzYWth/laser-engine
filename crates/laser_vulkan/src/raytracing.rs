@@ -35,6 +35,35 @@ impl Drop for AccelerationStructure {
     }
 }
 
+fn allocate_acceleration_structure(
+    gpu: &Gpu,
+    ty: vk::AccelerationStructureTypeKHR,
+    size: u64,
+) -> Result<AccelerationStructure> {
+    let storage = Buffer::new(
+        gpu,
+        size,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        false,
+    )?;
+    let raw = unsafe {
+        gpu.accel.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(storage.raw)
+                .size(size)
+                .ty(ty),
+            None,
+        )?
+    };
+    Ok(AccelerationStructure {
+        accel: gpu.accel.clone(),
+        raw,
+        _storage: storage,
+        instance_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
+    })
+}
+
 fn build_acceleration_structure(
     gpu: &mut Gpu,
     ty: vk::AccelerationStructureTypeKHR,
@@ -55,28 +84,9 @@ fn build_acceleration_structure(
             counts,
             &mut sizes,
         );
-        let storage = Buffer::new(
-            gpu,
-            sizes.acceleration_structure_size,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
-                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            false,
-        )?;
-        let raw = gpu.accel.create_acceleration_structure(
-            &vk::AccelerationStructureCreateInfoKHR::default()
-                .buffer(storage.raw)
-                .size(sizes.acceleration_structure_size)
-                .ty(ty),
-            None,
-        )?;
-        let result = AccelerationStructure {
-            accel: gpu.accel.clone(),
-            raw,
-            _storage: storage,
-            instance_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
-        };
+        let result = allocate_acceleration_structure(gpu, ty, sizes.acceleration_structure_size)?;
         let scratch = gpu.as_scratch(sizes.build_scratch_size)?;
-        build.dst_acceleration_structure = raw;
+        build.dst_acceleration_structure = result.raw;
         build.scratch_data = vk::DeviceOrHostAddressKHR {
             device_address: scratch,
         };
@@ -106,6 +116,200 @@ fn build_acceleration_structure(
             );
         })?;
         Ok(result)
+    }
+}
+
+const AABB_QUERY_BINDING: u32 = 36;
+const AABB_QUERY_STRIDE: u64 = 32;
+
+/// 独占固定容量的 AABB 查询结构。工作区由调用方的前置 compute 逐轮填充。
+pub(crate) struct AabbQuery {
+    tlas: AccelerationStructure,
+    blas: AccelerationStructure,
+    instance: Buffer,
+    scratch: Buffer,
+    offset: u64,
+    count: u32,
+}
+
+impl AabbQuery {
+    fn aabbs(address: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
+        let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+            .stride(AABB_QUERY_STRIDE)
+            .data(vk::DeviceOrHostAddressConstKHR {
+                device_address: address,
+            });
+        vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::AABBS)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs })
+            .flags(vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION)
+    }
+
+    fn instance_geometry(address: u64) -> vk::AccelerationStructureGeometryKHR<'static> {
+        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default().data(
+            vk::DeviceOrHostAddressConstKHR {
+                device_address: address,
+            },
+        );
+        vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { instances })
+    }
+
+    fn build_info<'a>(
+        ty: vk::AccelerationStructureTypeKHR,
+        geometry: &'a [vk::AccelerationStructureGeometryKHR<'a>],
+    ) -> vk::AccelerationStructureBuildGeometryInfoKHR<'a> {
+        vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(ty)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD)
+            .geometries(geometry)
+    }
+
+    pub(crate) fn new(gpu: &mut Gpu, offset: u64, count: u32) -> Result<Self> {
+        if count == 0
+            || !offset.is_multiple_of(8)
+            || offset
+                .checked_add(u64::from(count) * AABB_QUERY_STRIDE)
+                .is_none()
+        {
+            return Err(Error::InvalidInput("invalid AABB query table"));
+        }
+        let allocate = |ty, geometry, count| -> Result<_> {
+            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+            let geometries = [geometry];
+            unsafe {
+                gpu.accel.get_acceleration_structure_build_sizes(
+                    vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                    &Self::build_info(ty, &geometries),
+                    &[count],
+                    &mut sizes,
+                );
+            }
+            Ok((
+                allocate_acceleration_structure(gpu, ty, sizes.acceleration_structure_size)?,
+                sizes.build_scratch_size,
+            ))
+        };
+        let (blas, blas_scratch) = allocate(
+            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            Self::aabbs(0),
+            count,
+        )?;
+        let (tlas, tlas_scratch) = allocate(
+            vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+            Self::instance_geometry(0),
+            1,
+        )?;
+        let record = vk::AccelerationStructureInstanceKHR {
+            transform: vk::TransformMatrixKHR {
+                matrix: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+            },
+            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
+            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, 0),
+            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                device_handle: blas.address(),
+            },
+        };
+        // Vulkan 实例记录的 64 字节均已初始化。
+        let bytes = unsafe {
+            std::slice::from_raw_parts((&raw const record).cast::<u8>(), size_of_val(&record))
+        };
+        let instance = Buffer::upload(
+            gpu,
+            bytes,
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        )?;
+        let scratch = Buffer::new(
+            gpu,
+            blas_scratch.max(tlas_scratch) + gpu.scratch_alignment - 1,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            false,
+        )?;
+        Ok(Self {
+            tlas,
+            blas,
+            instance,
+            scratch,
+            offset,
+            count,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.blas._storage.size + self.tlas._storage.size + self.instance.size + self.scratch.size
+    }
+
+    pub(crate) fn workspace_end(&self) -> u64 {
+        self.offset + u64::from(self.count) * AABB_QUERY_STRIDE
+    }
+
+    pub(crate) fn bind(&self, gpu: &Gpu, set: vk::DescriptorSet) {
+        let structures = [self.tlas.raw];
+        let mut info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
+            .acceleration_structures(&structures);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(AABB_QUERY_BINDING)
+            .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .descriptor_count(1)
+            .push_next(&mut info);
+        unsafe { gpu.device.update_descriptor_sets(&[write], &[]) };
+    }
+
+    pub(crate) fn record(&self, gpu: &Gpu, cmd: vk::CommandBuffer, workspace: u64) {
+        let stage = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+        let ray = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
+        let read = vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR;
+        let write = vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR;
+        let barrier = |src, dst, src_access, dst_access| unsafe {
+            gpu.device.cmd_pipeline_barrier(
+                cmd,
+                src,
+                dst,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)],
+                &[],
+                &[],
+            );
+        };
+        let scratch = vk::DeviceOrHostAddressKHR {
+            device_address: align_up(self.scratch.address(), gpu.scratch_alignment),
+        };
+        let build = |structure: &AccelerationStructure, ty, geometry, count| unsafe {
+            let geometries = [geometry];
+            let info = Self::build_info(ty, &geometries)
+                .dst_acceleration_structure(structure.raw)
+                .scratch_data(scratch);
+            let range =
+                vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count);
+            gpu.accel
+                .cmd_build_acceleration_structures(cmd, &[info], &[&[range]]);
+        };
+        barrier(
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER | ray | stage,
+            stage,
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE | read | write,
+            vk::AccessFlags::SHADER_READ | read | write,
+        );
+        build(
+            &self.blas,
+            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            Self::aabbs(workspace + self.offset),
+            self.count,
+        );
+        barrier(stage, stage, write, read | write);
+        build(
+            &self.tlas,
+            vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+            Self::instance_geometry(self.instance.address()),
+            1,
+        );
+        barrier(stage, ray, write, read);
     }
 }
 
@@ -724,6 +928,13 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
             let multipass = !variants.following.is_empty();
+            if variants.aabb_query.is_some()
+                && (!multipass || !matches!(variants.compute_before, Some((0, _, _))))
+            {
+                return Err(Error::InvalidInput(
+                    "AABB query requires a compute pass before the first ray pass",
+                ));
+            }
             if let Some((index, _, group)) = variants.compute_before {
                 let limits = gpu
                     .instance
@@ -782,6 +993,15 @@ impl RtPipeline {
                         )
                 })
                 .collect();
+            if variants.aabb_query.is_some() {
+                bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(AABB_QUERY_BINDING)
+                        .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
+                );
+            }
             if reconstruction {
                 bindings.extend((11..18).map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
@@ -876,7 +1096,7 @@ impl RtPipeline {
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: types[0],
-                    descriptor_count: 1,
+                    descriptor_count: 1 + u32::from(variants.aabb_query.is_some()),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[1],

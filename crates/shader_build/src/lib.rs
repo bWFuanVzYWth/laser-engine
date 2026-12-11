@@ -8,21 +8,15 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Cargo 的 PROFILE 会把自定义发布配置也报告为 release，输出目录则保留配置名。
-pub fn emits_debug_info(out: &Path) -> bool {
-    let profile = out
-        .ancestors()
-        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
-        .and_then(Path::parent)
-        .and_then(Path::file_name);
-    profile.is_none_or(|name| name != "release-lto")
+/// 所有 Cargo profile 均生成着色器调试信息。
+pub fn emits_debug_info(_out: &Path) -> bool {
+    true
 }
 
-/// 创建 Slang 编译命令，根据输出目录选择调试信息级别。
-pub fn compiler(out: &Path) -> Command {
+/// 创建生成完整着色器调试信息的优化 Slang 编译命令。
+pub fn compiler(_out: &Path) -> Command {
     let mut command = Command::new(env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()));
-    let debug = if emits_debug_info(out) { "-g3" } else { "-g0" };
-    command.args(["-O3", debug]);
+    command.args(["-O3", "-g3"]);
     command
 }
 

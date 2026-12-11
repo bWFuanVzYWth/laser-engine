@@ -13,10 +13,40 @@ groupshared uint2 tile[TILE];
 
 #if defined(VCM_INDEX)
 #include "vcm_cache_layout.inc.slang"
+#if defined(VCM_RTNN)
+#include "prism_params.inc.slang"
+#endif
+
+#if defined(VCM_RTNN)
+func build_vcm_bounds(uint index, uint sorted, uint slots) {
+    if (index >= sorted / VCM_LEAF_WIDTH)
+        return;
+    let base = vcm_directory_base(sorted, slots);
+    float3 low = 1e30;
+    float3 high = -1e30;
+    let query = vcm_query_base(sorted, slots);
+    [unroll] for (uint item = 0u; item < VCM_LEAF_WIDTH; ++item) {
+        let i = index * VCM_LEAF_WIDTH + item;
+        if (i < slots && workspace.Load(8u * i) < VCM_KEY_LIMIT) {
+            let position = asfloat(workspace.Load3(query + VCM_QUERY_BYTES * i));
+            low = min(low, position);
+            high = max(high, position);
+        }
+    }
+    // 加速结构按叶容量重建。以 NaN 标识没有有效光子的 AABB。
+    let address = base + VCM_BOUNDS_BYTES * index;
+    let radius = vcm_radius(params.frame, params.sppm);
+    if (any(low > high))
+        low = high = asfloat(0x7fc00000u);
+    workspace.Store3(address, asuint(low - radius));
+    workspace.Store3(address + 12u, asuint(high + radius));
+}
+#endif
 
 func index_vcm_cache(uint index) {
     let slots = step.photon_count;
     let sorted = step.width;
+#if !defined(VCM_RTNN)
     // 按键前缀建立查询目录。末项指向第一个空槽。
     if (index < VCM_DIRECTORY_ENTRIES) {
         let key = index << VCM_DIRECTORY_SHIFT;
@@ -31,6 +61,7 @@ func index_vcm_cache(uint index) {
         }
         workspace.Store(vcm_directory_base(sorted, slots) + 4u * index, lo);
     }
+#endif
     // 合并先线性读取位置与通量，命中圆核后才访问原始顶点。
     if (index < slots) {
         let entry = workspace.Load2(8u * index);
@@ -70,6 +101,12 @@ func local_merge(uint index, uint local, uint width, uint first_stride) {
         index_vcm_cache(index);
         return;
     }
+#if defined(VCM_RTNN)
+    if (stride == 0xfffffffeu) {
+        build_vcm_bounds(index, width, step.photon_count);
+        return;
+    }
+#endif
 #endif
     if (stride >= TILE) {
         // 每对全局位置只有低地址线程读写，所有对互不相交。
