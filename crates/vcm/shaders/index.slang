@@ -33,9 +33,11 @@ func build_vcm_bounds(uint index, uint sorted, uint slots) {
     }
     // 加速结构按叶容量重建。以 NaN 标识没有有效光子的 AABB。
     let address = base + VCM_BOUNDS_BYTES * index;
-    let radius = vcm_radius(iteration.frame, iteration.cache);
+    float radius = 0.;
     if (any(low > high))
         low = high = asfloat(0x7fc00000u);
+    else
+        radius = RadiusField(iteration).bounds_padding(low, high);
     workspace.Store3(address, asuint(low - radius));
     workspace.Store3(address + 12u, asuint(high + radius));
 }

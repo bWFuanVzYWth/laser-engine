@@ -4,6 +4,10 @@ use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
 use std::{borrow::Cow, path::Path};
 
+// 4K Water 等时对照中，1 像素的相邻像素噪声相关性低于 2 像素，焦散色斑更少，
+// 颗粒观感更接近普通路径追踪。选择该档位意味着接受较高的等时 RMSE。
+const DEFAULT_RADIUS_PIXELS: f32 = 1.;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -27,6 +31,7 @@ pub(super) struct Renderer {
     pub samples: offline_pt::SampleCount,
     iteration: vcm::Iteration,
     transport: [f32; 4],
+    radius_pixels: Option<f32>,
     optics: [f32; 4],
     spp_per_frame: u32,
     camera: prism_scene::Camera,
@@ -44,9 +49,13 @@ impl Renderer {
         if !use_vcm
             && (options.vcm_path_vertices.is_some()
                 || options.vcm_photons.is_some()
-                || options.vcm_radius.is_some())
+                || options.vcm_radius_pixels.is_some())
         {
             return Err("VCM cache options require --technique vcm".into());
+        }
+        let radius_pixels = options.vcm_radius_pixels.unwrap_or(DEFAULT_RADIUS_PIXELS);
+        if !(radius_pixels.is_finite() && radius_pixels > 0.) {
+            return Err("VCM pixel radius must be finite and positive".into());
         }
         if use_vcm
             && options
@@ -137,7 +146,6 @@ impl Renderer {
                     options
                         .vcm_path_vertices
                         .unwrap_or(vcm::DEFAULT_PATH_VERTICES),
-                    options.vcm_radius.unwrap_or(vcm::DEFAULT_RADIUS),
                     triangles.iter().flatten().map(|&[x, y, z, _]| [x, y, z]),
                 )
             })
@@ -203,6 +211,7 @@ impl Renderer {
             backend,
             samples: Default::default(),
             iteration,
+            radius_pixels: use_vcm.then_some(radius_pixels),
             spp_per_frame,
             camera,
             lamp,
@@ -242,6 +251,15 @@ impl Renderer {
         self.iteration.frame[2] = high;
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         let (right, up) = self.camera.axes(width as f32 / height as f32);
+        if let Some(pixels) = self.radius_pixels {
+            let length = |axis: [f32; 3]| axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let pixel_scale = 2. * length(right).min(length(up)) / height as f32;
+            self.iteration.set_pixel_radius(
+                self.camera.origin,
+                self.camera.forward,
+                pixels * pixel_scale,
+            )?;
+        }
         let params = Params {
             iteration: self.iteration,
             light_emission: self.lamp.emission,

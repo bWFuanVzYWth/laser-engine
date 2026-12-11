@@ -7,6 +7,7 @@ const VERTEX_BYTES: u64 = 80;
 const QUERY_BYTES: u64 = 16;
 const LEAF_WIDTH: u32 = 8;
 const BOUNDS_BYTES: u64 = 32;
+const MIN_MORTON_EXTENT: f32 = 0.004;
 
 /// `vcm::Iteration` 的宿主布局。必须放在渲染 uniform 的起始位置，
 /// 供索引 compute 与两个 raygen 读取同一轮的样本编号和半径。
@@ -18,6 +19,32 @@ pub struct Iteration {
     cache: [u32; 4],
     morton_origin: [f32; 4],
     morton_scale: [f32; 4],
+    radius_origin: [f32; 4],
+    radius_gradient: [f32; 4],
+}
+
+impl Iteration {
+    /// 用相机前向深度乘以 `radius_per_depth` 得到首轮世界空间半径。
+    /// 该轮的发射、索引和相机阶段必须使用同一份参数。
+    pub fn set_pixel_radius(
+        &mut self,
+        origin: [f32; 3],
+        forward: [f32; 3],
+        radius_per_depth: f32,
+    ) -> Result<()> {
+        let length = forward.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let gradient = forward.map(|x| x / length * radius_per_depth);
+        if !(radius_per_depth.is_finite()
+            && radius_per_depth > 0.
+            && length.is_normal()
+            && origin.iter().chain(&gradient).all(|x| x.is_finite()))
+        {
+            return Err(Error::InvalidInput("invalid VCM pixel radius projection"));
+        }
+        self.radius_origin = [origin[0], origin[1], origin[2], 0.];
+        self.radius_gradient = [gradient[0], gradient[1], gradient[2], radius_per_depth];
+        Ok(())
+    }
 }
 
 /// 只拥有初始化时生成的派发序列和缓存布局。GPU 工作区由录制渲染的会话独占。
@@ -35,7 +62,6 @@ impl Cache {
     pub fn new(
         light_paths: u32,
         path_vertices: u32,
-        initial_radius: f32,
         positions: impl IntoIterator<Item = [f32; 3]>,
     ) -> Result<Self> {
         if light_paths < SORT_TILE {
@@ -46,14 +72,6 @@ impl Cache {
                 "VCM path vertex capacity must be a power of two up to 256",
             ));
         }
-        let eta = std::f32::consts::PI * initial_radius * initial_radius * light_paths as f32;
-        if !(initial_radius > 0.
-            && (initial_radius * initial_radius).is_normal()
-            && (eta * eta).is_normal())
-        {
-            return Err(Error::InvalidInput("invalid VCM initial merging radius"));
-        }
-
         let mut low = [f32::INFINITY; 3];
         let mut high = [f32::NEG_INFINITY; 3];
         for position in positions {
@@ -73,7 +91,7 @@ impl Cache {
                 return Err(Error::InvalidInput("invalid VCM scene bounds"));
             }
             origin[axis] = low[axis];
-            scale[axis] = 1024. / extent.max(initial_radius);
+            scale[axis] = 1024. / extent.max(MIN_MORTON_EXTENT);
         }
         let vertex_slots = light_paths
             .checked_mul(path_vertices)
@@ -93,9 +111,10 @@ impl Cache {
         Ok(Self {
             iteration: Iteration {
                 frame: [0; 4],
-                cache: [light_paths, sorted, initial_radius.to_bits(), vertex_slots],
+                cache: [light_paths, sorted, vertex_slots, 0],
                 morton_origin: origin,
                 morton_scale: scale,
+                ..Default::default()
             },
             bounds_offset,
             leaf_capacity,
@@ -109,7 +128,7 @@ impl Cache {
         self.workspace_bytes
     }
 
-    /// 返回缓存配置固定后的参数。每轮由渲染会话填写 `frame`。
+    /// 返回缓存配置固定后的参数。渲染会话在提交前填写 `frame` 和相机投影。
     pub fn iteration(&self) -> Iteration {
         self.iteration
     }

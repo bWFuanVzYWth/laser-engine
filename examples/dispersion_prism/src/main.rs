@@ -88,7 +88,7 @@ struct Options {
     #[arg(long, value_enum, default_value = "pt")]
     technique: Technique,
     /// VCM 每轮发射的光路数，默认 524288。
-    #[arg(long, value_parser = clap::value_parser!(u32).range(256..=1048576))]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(256..=4_194_304))]
     vcm_photons: Option<u32>,
     /// 每条 VCM 光路的顶点缓存槽数。必须为 2 的幂，默认 4。
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(vcm::MAX_BOUNCES)))]
@@ -96,9 +96,9 @@ struct Options {
     /// 输出每轮发射、构建索引和相机派发的 GPU 毫秒数。
     #[arg(long, requires = "headless", conflicts_with = "budget_ms")]
     vcm_profile: bool,
-    /// VCM 初始合并半径，默认 0.004。
-    #[arg(long, alias = "sppm-radius")]
-    vcm_radius: Option<f32>,
+    /// VCM 首轮投影收集半径（默认 1 像素），随累积渐进收缩。
+    #[arg(long)]
+    vcm_radius_pixels: Option<f32>,
     /// 三棱镜视图，overview 为全景，screen 为屏幕特写，direct 透过棱镜看灯条。
     #[arg(long)]
     view: Option<View>,

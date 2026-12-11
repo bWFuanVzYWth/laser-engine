@@ -22,10 +22,32 @@ public func vcm_bounds_base(uint sorted_count, uint vertex_slots) -> uint {
     return vcm_query_base(sorted_count, vertex_slots) + VCM_QUERY_BYTES * vertex_slots;
 }
 
-public func vcm_radius(uint4 frame, uint4 cache) -> float {
-    let iteration = float(frame.x) + 4294967296. * float(frame.z) + 1.;
-    return asfloat(cache.z) * pow(iteration, -1. / 6.);
-}
+/// 光侧与相机侧按同一相机投影计算局部半径。
+public struct RadiusField {
+    private float3 origin, gradient;
+    private float slope, minimum, maximum;
+
+    public __init(Iteration iteration) {
+        let frame = iteration.frame;
+        let samples = float(frame.x) + 4294967296. * float(frame.z) + 1.;
+        let scale = pow(samples, -1. / 6.);
+        origin = iteration.radius_origin.xyz;
+        gradient = iteration.radius_gradient.xyz * scale;
+        slope = iteration.radius_gradient.w * scale;
+        minimum = 0.00025 * scale;
+        maximum = 0.064 * scale;
+    }
+
+    public func at(float3 position) -> float {
+        return clamp(dot(gradient, position - origin), minimum, maximum);
+    }
+
+    public func bounds_padding(float3 low, float3 high) -> float {
+        let furthest = select(gradient >= 0., high, low);
+        // d <= r(receiver) <= r(photon) + slope * d。
+        return min(maximum, at(furthest) / max(1. - slope, 1e-6));
+    }
+};
 
 func vcm_morton_lane(uint value) -> uint {
     value = (value | (value << 16u)) & 0x030000ffu;

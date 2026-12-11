@@ -10,7 +10,8 @@ public static const uint MAX_BOUNCES = 256u;
 /// 位于绑定 5 首部，由发射、建索引及相机 pass 共享。
 public struct Iteration {
     public uint4 frame; // 样本低字、最大深度、样本高字、种子。
-    public uint4 cache; // 光路数、排序槽数、初始半径位模式、顶点槽数。
+    public uint4 cache; // 光路数、排序槽数、顶点槽数、对齐填充。
     public float4 morton_origin, morton_scale;
+    public float4 radius_origin, radius_gradient;
 };
 } // namespace vcm

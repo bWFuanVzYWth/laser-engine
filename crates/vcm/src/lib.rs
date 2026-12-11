@@ -20,7 +20,5 @@ pub const SHADER_SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shader
 pub const DEFAULT_LIGHT_PATHS: u32 = 524_288;
 /// 默认每条光路的对齐槽数。
 pub const DEFAULT_PATH_VERTICES: u32 = 4;
-/// 默认初始合并半径，使用场景的世界单位。
-pub const DEFAULT_RADIUS: f32 = 0.004;
 /// 限制单条 GPU 路径的工作量，与 Slang 的安全上限保持一致。
 pub const MAX_BOUNCES: u32 = 256;

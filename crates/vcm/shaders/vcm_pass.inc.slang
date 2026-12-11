@@ -16,8 +16,8 @@ func vcm_address(uint slot) -> uint {
 struct MergeDisk {
     float radius, radius_squared, full_eta;
 
-    __init() {
-        radius = vcm_radius(params.iteration.frame, params.iteration.cache);
+    __init(float local_radius) {
+        radius = local_radius;
         radius_squared = radius * radius;
         full_eta = math::PI * radius_squared * float(params.iteration.cache.x);
     }
@@ -48,7 +48,7 @@ func vcm_prefix(vcm::Prefix prefix, End previous, End next, Wavelength wave, flo
 
 #if defined(VCM_EMIT)
 func cache_light_vertex(uint slot, uint info, End light, vcm::Prefix prefix, uint patch,
-                        float eta_squared, MergeDisk disk) {
+                        float eta_squared) {
     let point = light.point;
     let address = vcm_address(slot);
     workspace.Store4(address, asuint(float4(point.position, light.beta)));
@@ -62,7 +62,7 @@ func cache_light_vertex(uint slot, uint info, End light, vcm::Prefix prefix, uin
     workspace.Store2(VCM_KEY_BYTES * slot, uint2(key, slot));
 }
 
-func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDisk disk) {
+func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusField radius) {
     let rng = offline_pt::PathSampler(uint2(path & 1023u, path >> 10u), params.iteration.frame.xz,
                                       params.iteration.frame.w ^ 0xe825a4d7u, 64u);
     var light = start_light(rng, light_area, wave);
@@ -70,7 +70,7 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
     if (light.material != MISS)
         prefix = vcm::Prefix.from_light(light.pdf, light.previous_jacobian, light_area);
 
-    let capacity = params.iteration.cache.w / params.iteration.cache.x;
+    let capacity = params.iteration.cache.z / params.iteration.cache.x;
     let base = path * capacity;
     let tail_slots = min(4u, capacity);
     let head_slots = capacity - tail_slots;
@@ -85,6 +85,7 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
                 ++depth) {
         var eta_squared = 0.;
         if (light.material < LIGHT && reflectance(light.material, wave) > 0.) {
+            let disk = MergeDisk(radius.at(light.point.position));
             var surface = merge_surface(light.primitive);
             if (!merge_near_boundary(surface, light.point.position, disk.radius))
                 surface.end = surface.first;
@@ -112,8 +113,7 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
                 let info = ((depth - 1u) << 8u) | light.material;
                 if (slot == 0u)
                     first_info = info;
-                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared,
-                                   disk);
+                cache_light_vertex(base + slot, info, light, prefix, surface.patch, eta_squared);
                 used = min(used + 1u, capacity);
             }
         }
@@ -146,12 +146,12 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, MergeDis
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
-    let disk = MergeDisk();
+    let radius = RadiusField(params.iteration);
     let wave = pass_wavelength().material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
     for (uint path = pixel.y * size.x + pixel.x; path < params.iteration.cache.x;
          path += size.x * size.y)
-        trace_light_vertices(path, wave, area, disk);
+        trace_light_vertices(path, wave, area, radius);
 }
 #else
 func square_pdf(float value) -> float {
@@ -252,7 +252,7 @@ func vcm_lower_bound(uint key, uint lo, uint hi) -> uint {
 
 func vcm_merge_range(End eye, float eye_competitors, float3 eye_normal, uint max_depth,
                      Wavelength wave, MergeSurface surface, MergeDisk disk, uint2 range) -> float {
-    let query_base = vcm_query_base(params.iteration.cache.y, params.iteration.cache.w);
+    let query_base = vcm_query_base(params.iteration.cache.y, params.iteration.cache.z);
     var sum = 0.;
     [loop] for (uint i = range.x; i < range.y; ++i) {
         let position_beta = asfloat(workspace.Load4(query_base + VCM_QUERY_BYTES * i));
@@ -295,7 +295,7 @@ func vcm_merge_range(End eye, float eye_competitors, float3 eye_normal, uint max
 func vcm_merge_leaf(End eye, float eye_competitors, float3 eye_normal, uint leaf, uint max_depth,
                     Wavelength wave, MergeSurface surface, MergeDisk disk) -> float {
     let lo = leaf * VCM_LEAF_WIDTH;
-    var hi = min(lo + VCM_LEAF_WIDTH, params.iteration.cache.w);
+    var hi = min(lo + VCM_LEAF_WIDTH, params.iteration.cache.z);
     // 只有最后一个有效叶可能同时包含光子和空槽。
     if (hi > lo && workspace.Load(VCM_KEY_BYTES * (hi - 1u)) >= VCM_KEY_LIMIT)
         hi = vcm_lower_bound(VCM_KEY_LIMIT, lo, hi);
@@ -326,7 +326,7 @@ func vcm_merge(End eye, vcm::Prefix prefix, uint max_depth, Wavelength wave, Mer
     return eye.beta * reflectance(eye.material, wave) * math::FRAC_1_PI * sum;
 }
 
-func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk) -> float3 {
+func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField radius) -> float3 {
     let index = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
     let rng = offline_pt::PathSampler(pixel, index, seed, 64u);
@@ -343,7 +343,7 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk
     let wave = spectral.material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
     let limit = min(params.iteration.frame.y, vcm::MAX_BOUNCES) + 2u;
-    let light_base = light_path * (params.iteration.cache.w / params.iteration.cache.x);
+    let light_base = light_path * (params.iteration.cache.z / params.iteration.cache.x);
     let light_info = workspace.Load(vcm_address(light_base) + 44u);
     let light_count = light_info == MISS ? 0u : light_info >> 16u;
     var L : Radiance = {};
@@ -357,10 +357,12 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk
         if (t >= limit)
             break;
         var surface : MergeSurface = {};
+        var disk = MergeDisk(0.);
         if (eye.material < GLASS) {
             if (!(reflectance(eye.material, wave) > 0.))
                 break;
             let remaining = limit - t;
+            disk = MergeDisk(radius.at(eye.point.position));
             surface = merge_surface(eye.primitive);
             if (!merge_near_boundary(surface, eye.point.position, disk.radius))
                 surface.end = surface.first;
@@ -391,8 +393,9 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, MergeDisk disk
 
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
-    let xyz = params.light_emission.z *
-              vcm_camera(pixel, DispatchRaysDimensions().xy, pass_wavelength(), MergeDisk());
+    let xyz =
+        params.light_emission.z * vcm_camera(pixel, DispatchRaysDimensions().xy, pass_wavelength(),
+                                             RadiusField(params.iteration));
     let rgb = float3(dot(xyz, float3(3.24097, -1.53738, -0.49861)),
                      dot(xyz, float3(-0.96924, 1.87597, 0.04156)),
                      dot(xyz, float3(0.05563, -0.20398, 1.05697)));
