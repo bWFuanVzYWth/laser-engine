@@ -271,6 +271,7 @@ impl<'a> ExactSizeIterator for PackedIter<'a> {
     }
 }
 
+#[cfg(any(test, verus_only))]
 /// 方向枚举。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
@@ -279,6 +280,7 @@ pub enum Orientation {
     Vertical,
 }
 
+#[cfg(any(test, verus_only))]
 /// 有效 chord（矩形边片段），用于 chord 提取和匹配阶段。
 ///
 /// 水平 chord 覆盖 `x1..x2`，垂直 chord 覆盖 `y1..y2`。
@@ -292,6 +294,7 @@ pub struct EffectiveChord {
     pub(crate) y2: u8,
 }
 
+#[cfg(any(test, verus_only))]
 /// 有效前缀中的带标签 chord；填充槽可以为零，读取由生产者证明标签非零。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(verus_only, derive(StructuralEq))]
@@ -300,6 +303,7 @@ pub(crate) struct ValuedChord {
     pub(crate) chord: EffectiveChord,
 }
 
+#[cfg(any(test, verus_only))]
 impl ValuedChord {
     #[inline]
     pub(crate) const fn on_axis<const HORIZONTAL: bool>(
@@ -348,55 +352,6 @@ impl ValuedChord {
     {
         debug_assert!(self.value != 0);
         self.chord
-    }
-}
-
-/// 单行上的水平连续段，`x_start..x_end`。
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-#[cfg_attr(verus_only, derive(StructuralEq))]
-pub struct Run {
-    pub(crate) value: u16,
-    pub(crate) x_start: u8,
-    pub(crate) x_end: u8,
-}
-
-impl Run {
-    pub(crate) const fn match_key(self) -> (result: u32)
-        ensures
-            result == (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32)
-                << 24),
-    {
-        (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)
-    }
-}
-
-/// 向下延伸中的活跃矩形，`x_start..x_end`。
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-#[cfg_attr(verus_only, derive(StructuralEq))]
-pub struct ActiveRect {
-    pub(crate) value: u16,
-    pub(crate) x_start: u8,
-    pub(crate) x_end: u8,
-    pub(crate) y_start: u8,
-}
-
-impl ActiveRect {
-    pub(crate) const fn new(value: u16, x_start: u8, x_end: u8, y_start: u8) -> (result: Self)
-        ensures
-            result.value == value,
-            result.x_start == x_start,
-            result.x_end == x_end,
-            result.y_start == y_start,
-    {
-        Self { value, x_start, x_end, y_start }
-    }
-
-    pub(crate) const fn match_key(self) -> (result: u32)
-        ensures
-            result == (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32)
-                << 24),
-    {
-        (self.value as u32) | ((self.x_start as u32) << 16) | ((self.x_end as u32) << 24)
     }
 }
 

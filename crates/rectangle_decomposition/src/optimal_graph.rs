@@ -710,6 +710,7 @@ fn horizontal_event<const START: bool>(
     }
 }
 
+#[cfg_attr(test, expect(clippy::too_many_arguments, reason = "three runtime arguments and five Verus ghost arguments"))]
 fn emit_conflict(
     scratch: &mut ConflictFinalizeScratch,
     remaining: &mut u64,

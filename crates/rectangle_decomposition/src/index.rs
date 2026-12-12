@@ -17,6 +17,7 @@ pub(crate) fn invariant_failed() -> !
     panic!("内部不变量失败");
 }
 
+#[cfg(any(test, verus_only))]
 pub(crate) fn get<T>(values: &[T], index: usize) -> (result: &T)
     requires
         index < values@.len(),
@@ -45,6 +46,7 @@ pub(crate) fn get_mut<T>(values: &mut [T], index: usize) -> (result: &mut T)
     &mut values[index]
 }
 
+#[cfg(any(test, verus_only))]
 pub(crate) fn copy<T: Copy>(values: &[T], index: usize) -> (result: T)
     requires
         index < values@.len(),
@@ -54,6 +56,7 @@ pub(crate) fn copy<T: Copy>(values: &[T], index: usize) -> (result: T)
     *get(values, index)
 }
 
+#[cfg(any(test, verus_only))]
 #[inline]
 pub(crate) fn slice<T>(values: &[T], range: std::ops::Range<usize>) -> (result: &[T])
     requires
@@ -68,6 +71,7 @@ pub(crate) fn slice<T>(values: &[T], range: std::ops::Range<usize>) -> (result: 
     }
 }
 
+#[cfg(any(test, verus_only))]
 #[inline]
 pub(crate) fn slice_mut<T>(values: &mut [T], range: std::ops::Range<usize>) -> (result: &mut [T])
     requires
@@ -86,6 +90,7 @@ pub(crate) fn slice_mut<T>(values: &mut [T], range: std::ops::Range<usize>) -> (
     }
 }
 
+#[cfg(any(test, verus_only))]
 pub(crate) fn u16_index(index: usize) -> (result: u16)
     requires
         index <= u16::MAX,
@@ -98,6 +103,7 @@ pub(crate) fn u16_index(index: usize) -> (result: u16)
     }
 }
 
+#[cfg(any(test, verus_only))]
 pub(crate) fn u32_index(index: usize) -> (result: u32)
     requires
         index <= u32::MAX,

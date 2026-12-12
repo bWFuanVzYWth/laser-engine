@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, verus_only))]
 mod chord_graph;
 mod error;
 mod geometry;
