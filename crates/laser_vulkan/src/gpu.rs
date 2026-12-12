@@ -149,8 +149,8 @@ impl Gpu {
                 khr::deferred_host_operations::NAME,
             ];
             let mut queue_flags = vk::QueueFlags::COMPUTE;
-            if surface_owner.is_some() {
-                // 呈现路径上的 vkCmdBlitImage 需要图形队列。
+            if surface_owner.is_some() || cfg!(feature = "egui") {
+                // 窗口 blit 和离屏 egui 绘制都需要图形队列。
                 queue_flags |= vk::QueueFlags::GRAPHICS;
             }
             let mut selected = None;
@@ -580,6 +580,8 @@ impl Drop for Gpu {
 
 pub struct Buffer {
     device: ash::Device,
+    pub(crate) usage: vk::BufferUsageFlags,
+    pub(crate) capacity: u64,
     pub raw: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: u64,
@@ -602,6 +604,8 @@ impl Buffer {
                 None,
             )?;
             let mut buffer = Self {
+                usage,
+                capacity: size,
                 device: gpu.device.clone(),
                 raw,
                 memory: vk::DeviceMemory::null(),

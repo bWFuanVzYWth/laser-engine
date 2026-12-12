@@ -106,7 +106,7 @@ impl Builder {
             return Err(Error::InvalidInput("light selector capacity exceeded"));
         }
         let count = count as u32;
-        let source = Buffer::upload(gpu, records, USAGE)?;
+        let source = gpu.scene_upload(records, USAGE)?;
         let n = u64::from(count);
         let lookup = 32 * n;
         let span = u64::from(ids[1]) - u64::from(ids[0]) + 1;
@@ -125,11 +125,9 @@ impl Builder {
         };
         let payload = (lookup + lookup_bytes).next_multiple_of(64);
         let payload_bytes = if upper { records.len() as u64 } else { 64 * n };
-        let storage = Buffer::new(
-            gpu,
+        let storage = gpu.scene_buffer(
             63 + payload + payload_bytes,
             USAGE | vk::BufferUsageFlags::TRANSFER_DST,
-            false,
         )?;
         // 查询端按 16 B 向量读取，64 B 对齐使四个顶点同处一个连续的记录。
         let base = storage.address().next_multiple_of(64);
@@ -142,7 +140,7 @@ impl Builder {
             leaves_and_lookup: leaves | (lookup_kind << 30),
         };
         let scratch = if count > 1 {
-            Some(Buffer::new(gpu, 32 * u64::from(count), USAGE, false)?)
+            Some(gpu.scene_buffer(32 * u64::from(count), USAGE)?)
         } else {
             None
         };
@@ -227,7 +225,12 @@ impl Builder {
                 pass(2, level, 1 << level, input, output);
             }
         })?;
-        gpu.retire((source, scratch));
+        gpu.after_frame(move |s| {
+            s.put(source);
+            if let Some(b) = scratch {
+                s.put(b);
+            }
+        });
         Ok(Tree {
             header,
             _storage: storage,
@@ -240,7 +243,18 @@ pub(crate) struct World {
     tree: Tree,
     leaves: u32,
 }
+impl Tree {
+    pub(crate) fn recycle(self, s: &mut crate::submission::Spares) {
+        s.put(self._storage);
+    }
+}
+
 impl World {
+    pub(crate) fn recycle(self, s: &mut crate::submission::Spares) {
+        s.put(self.binding);
+        self.tree.recycle(s);
+    }
+
     pub(crate) fn build(
         gpu: &mut Gpu,
         builder: Option<&Builder>,
@@ -275,8 +289,7 @@ impl World {
         let headers = prefix.map_or([tree.header, Header::default()], |p| {
             [p.tree.header, tree.header]
         });
-        let binding = Buffer::upload(
-            gpu,
+        let binding = gpu.scene_upload(
             bytemuck::cast_slice(&headers),
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;

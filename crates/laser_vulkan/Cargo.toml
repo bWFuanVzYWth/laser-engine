@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+egui = { version = "0.36", optional = true, default-features = false }
+egui-ash-renderer = { version = "0.13", optional = true }
 circular_bloom = { path = "../circular_bloom", optional = true }
 atmosphere = {path="../atmosphere", optional=true}
 streamline = { path = "../streamline", features = ["dlss-rr"], optional = true }
@@ -32,6 +34,7 @@ name = "light_tree"
 harness = false
 
 [features]
+egui = ["dep:egui", "dep:egui-ash-renderer"]
 circular-bloom = ["dep:circular_bloom"]
 frame-timing = []
 display-tests = []

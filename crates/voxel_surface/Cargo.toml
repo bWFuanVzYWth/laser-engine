@@ -1,0 +1,21 @@
+[package]
+name = "voxel_surface"
+version = "0.1.0"
+edition = "2024"
+
+[[test]]
+name = "labpbr_surface"
+required-features = ["build"]
+
+[features]
+build = ["dep:laser_engine"]
+geometry = ["dep:laser_vulkan", "dep:glam", "dep:rayon", "dep:bytemuck"]
+upload-bench = ["geometry"]
+
+[dependencies]
+bytemuck = { workspace = true, optional = true }
+voxel_material = { path = "../voxel_material" }
+laser_engine = { path = "../..", features = ["shader-build"], optional = true }
+laser_vulkan = { path = "../laser_vulkan", optional = true }
+glam = { version = "0.30", optional = true }
+rayon = { version = "1.11", optional = true }

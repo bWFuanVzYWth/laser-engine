@@ -1,0 +1,12 @@
+[package]
+name = "voxel_mesh"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+rectangle_decomposition = { path = "../rectangle_decomposition" }
+svdag_view = { path = "../svdag_view" }
+
+[dev-dependencies]
+svdag = { path = "../svdag" }

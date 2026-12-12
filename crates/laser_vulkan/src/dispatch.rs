@@ -53,7 +53,13 @@ impl Film {
                     gpu,
                     extent,
                     vk::Format::R8G8B8A8_UNORM,
-                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                    vk::ImageUsageFlags::STORAGE
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | if cfg!(feature = "egui") {
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        } else {
+                            vk::ImageUsageFlags::empty()
+                        },
                 )
             })
             .transpose()?;
@@ -469,6 +475,9 @@ pub struct RayDispatch {
     params: Buffer,
     pre_trace_storage: Option<Buffer>,
     pre_trace_enabled: bool,
+    single_pass: bool,
+    #[cfg(feature = "egui")]
+    overlay: Option<crate::overlay::Overlay>,
     film: Film,
     atlas: Option<Image>,
     dynamic_geometry: Option<RayGeometry>,
@@ -739,13 +748,9 @@ impl RayDispatch {
             return Err(Error::InvalidInput("empty uniform block"));
         }
         let rr = matches!(output, crate::RayOutput::Reconstruction(_));
-        if rr
-            && (program.guides.is_none()
-                || gpu.window.is_some()
-                || !cfg!(all(windows, feature = "streamline")))
-        {
+        if rr && (program.guides.is_none() || !cfg!(all(windows, feature = "streamline"))) {
             return Err(Error::InvalidInput(
-                "RR requires offscreen guide stages and Streamline",
+                "RR requires guide stages and Streamline",
             ));
         }
         let (format, display_program) = match output {
@@ -781,6 +786,10 @@ impl RayDispatch {
         {
             let mut required =
                 vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
+            if cfg!(feature = "egui") && use_display && format == vk::Format::R8G8B8A8_UNORM {
+                required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+            }
             if gpu.window.is_some() && format == vk::Format::R8G8B8A8_UNORM {
                 required |= vk::FormatFeatureFlags::BLIT_SRC;
             }
@@ -856,6 +865,9 @@ impl RayDispatch {
             params,
             pre_trace_storage: None,
             pre_trace_enabled: true,
+            single_pass: false,
+            #[cfg(feature = "egui")]
+            overlay: None,
             film,
             atlas: None,
             dynamic_geometry: None,
@@ -961,7 +973,7 @@ impl RayDispatch {
             self.gpu.retire(old);
         }
         if let Some(old) = std::mem::replace(&mut self.static_lights, world) {
-            self.gpu.retire(old);
+            self.gpu.after_frame(move |s| old.recycle(s));
         }
         self.bindings_dirty = true;
     }
@@ -1253,7 +1265,7 @@ impl RayDispatch {
             .geometries
             .remove(&id)
             .ok_or(Error::InvalidInput("unknown geometry"))?;
-        self.gpu.retire(retired);
+        self.gpu.after_frame(move |s| retired.recycle(s));
         Ok(())
     }
     /// 为本会话创建实例展开计算管线。加载时可提前调用，之后所有实例发布复用该管线。
@@ -1348,7 +1360,10 @@ impl RayDispatch {
             this.dynamic_lights = dynamic_world;
             this.bind_scene(scene, transforms.len() != 0);
             if let Some(old) = std::mem::replace(&mut this.prefix, prefix) {
-                this.gpu.retire(old);
+                this.gpu.after_frame(move |s| {
+                    s.put(old.instances);
+                    s.put(old.hits);
+                });
             }
             this.prefix_ids = templates.iter().map(|id| **id).collect();
             Ok(())
@@ -1471,7 +1486,8 @@ impl RayDispatch {
     fn bind_scene(&mut self, scene: RtScene, uses_templates: bool) {
         self.scene_uses_templates = uses_templates;
         self.bindings_dirty = true;
-        self.gpu.retire(std::mem::replace(&mut self.scene, scene));
+        let old = std::mem::replace(&mut self.scene, scene);
+        self.gpu.after_frame(move |s| old.recycle(s));
     }
 
     /// 返回渲染器是否因窗口尺寸为零而暂停绘制。
@@ -1638,7 +1654,8 @@ impl RayDispatch {
         std::mem::take(&mut self.fence_wait)
     }
 
-    fn complete_frame(&mut self) -> Result<()> {
+    /// 等待上一帧并回收其提交资源。已通过 fence 的资源在返回前释放，尚未提交的工作保持不变。
+    pub fn complete_frame(&mut self) -> Result<()> {
         if self.in_flight {
             #[cfg(feature = "frame-timing")]
             let start = std::time::Instant::now();
@@ -1918,6 +1935,11 @@ impl RayDispatch {
                     this.gpu.device.queue_wait_idle(this.gpu.queue)?;
                 }
             }
+            #[cfg(feature = "egui")]
+            if this.swapchain.is_none() && this.overlay.is_some() {
+                // 离屏目标没有上面的呈现队列等待，拆下帧缓冲前必须完成旧绘制。
+                this.complete_frame()?;
+            }
             // 先移除旧 swapchain，避免在同一 surface 上留两个未 retired 的 swapchain。
             this.swapchain = None;
             let windowed = this.gpu.window.is_some();
@@ -1928,6 +1950,10 @@ impl RayDispatch {
                 this.film.format,
                 this.film.display.is_some(),
             )?;
+            #[cfg(feature = "egui")]
+            if let Some(overlay) = &mut this.overlay {
+                overlay.detach();
+            }
             this.gpu.retire(std::mem::replace(&mut this.film, film));
             this.swapchain = swap;
             this.bindings_dirty = true;
@@ -1978,6 +2004,16 @@ impl RayDispatch {
         if let Some(meter) = &mut self.meter {
             meter.frozen = frozen;
         }
+    }
+
+    /// 从下一次录制起改用单次派发，或恢复完整序列。失败时原选择不变。
+    /// 已提交的命令继续使用原管线。调用方负责重置历史，并在恢复多次派发前准备工作区。
+    pub fn set_single_pass(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.pipeline.single.is_none() {
+            return Err(Error::InvalidInput("single-pass alternative unavailable"));
+        }
+        self.single_pass = enabled;
+        Ok(())
     }
 
     /// 启停 Guide 后的独立光追通道，不清空应用的累积或 RR 历史。
@@ -2238,7 +2274,8 @@ impl RayDispatch {
         if self.minimized {
             return self.skip_frame();
         }
-        if !self.pipeline.following.is_empty() && self.shader_history.is_none() {
+        if !self.single_pass && !self.pipeline.following.is_empty() && self.shader_history.is_none()
+        {
             return Err(Error::InvalidInput(
                 "multi-pass ray program requires shader history",
             ));
@@ -2426,16 +2463,22 @@ impl RayDispatch {
                 timer.stamp(gpu, cmd, 3);
                 timer.stamp(gpu, cmd, 4);
             }
-            self.pipeline
-                .main
-                .trace(gpu, cmd, self.pipeline.main_extent.unwrap_or(trace_extent));
+            let (main, following) = if self.single_pass {
+                (
+                    self.pipeline.single.as_ref().expect("selected at setup"),
+                    &[][..],
+                )
+            } else {
+                (&self.pipeline.main, self.pipeline.following.as_slice())
+            };
+            main.trace(gpu, cmd, self.pipeline.main_extent.unwrap_or(trace_extent));
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 8);
-                if self.pipeline.following.is_empty() {
+                if following.is_empty() {
                     timer.stamp(gpu, cmd, 9);
                 }
             }
-            for (index, pass) in self.pipeline.following.iter().enumerate() {
+            for (index, pass) in following.iter().enumerate() {
                 let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
                 let dependency = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -2539,6 +2582,14 @@ impl RayDispatch {
                     self.film.display.as_ref().expect("metered display"),
                     Some(&push),
                 );
+            }
+            #[cfg(feature = "egui")]
+            if let Some(overlay) = &mut self.overlay {
+                overlay.record(
+                    cmd,
+                    self.film.extent,
+                    self.film.display.as_ref().expect("metered display").view,
+                )?;
             }
             if let Some((swapchain, index)) = image_index {
                 let display = self.output_image(cmd);
@@ -3013,6 +3064,33 @@ impl RayDispatch {
     /// 按 RGBA8 格式读回显示转换后的图像。
     pub fn read_display(&mut self) -> Result<Vec<u8>> {
         self.read_image(self.film.format != vk::Format::R8G8B8A8_UNORM, 4)
+    }
+}
+
+#[cfg(feature = "egui")]
+impl RayDispatch {
+    /// 将本帧 egui 网格绘制到自有设备的自动曝光显示目标。截图包含叠层，HDR 保持原样。
+    /// 接收同一上下文的连续纹理增量，等待上一帧后回收已释放的纹理。上传失败需重建会话。
+    pub fn set_egui(
+        &mut self,
+        scale: f32,
+        delta: egui::TexturesDelta,
+        jobs: Vec<egui::ClippedPrimitive>,
+    ) -> Result<()> {
+        let mut delta = scopeguard::guard(delta, |mut pending| pending.clear());
+        if self.meter.is_none() || !self.gpu.owns_device() || !scale.is_finite() || scale <= 0. {
+            return Err(Error::InvalidInput(
+                "egui requires owned metered output and positive scale",
+            ));
+        }
+        self.complete_frame()?;
+        if self.overlay.is_none() {
+            self.overlay = Some(crate::overlay::Overlay::new(&self.gpu)?);
+        }
+        self.overlay
+            .as_mut()
+            .unwrap()
+            .update(&self.gpu, scale, &mut delta, jobs)
     }
 }
 

@@ -1,0 +1,182 @@
+//! 为同一帧选择匹配的主光追、导引、视距雾和覆盖率程序。
+use crate::Params;
+use laser_vulkan::{RayDispatch, RayFeatures, RayProgram, RayProgramVariants, Result};
+use voxel_surface::DecodeKey;
+
+/// 主光追的样本与输出契约。只有双路径模式使用绑定 10 作为临时辐射缓冲。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameMode {
+    Single,
+    Accumulate,
+    PrimarySplit,
+}
+
+impl FrameMode {
+    /// 创建管线和输出尺寸变化后调用。RR 的输入不大于输出，切换质量时复用该缓冲。
+    /// 失败时不可用新尺寸提交。宿主应重试或销毁会话。
+    pub fn prepare_extent(self, gpu: &mut RayDispatch) -> Result<()> {
+        if self == Self::PrimarySplit {
+            let (width, height) = gpu.extent();
+            let bytes = (width as u64)
+                .checked_mul(height as u64)
+                .and_then(|n| n.checked_mul(16))
+                .ok_or(laser_vulkan::Error::InvalidInput(
+                    "primary radiance extent overflow",
+                ))?;
+            gpu.allocate_shader_history(bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// 程序字节码及特化常量仅借用至管线创建完成。离屏探针可按相同 ABI 替换阶段。
+pub struct Stages<'a> {
+    pub program: RayProgram<'a>,
+    pub any_hit: &'a [u8],
+    pub following: &'a [&'a [u8]],
+    pub guides: Option<[&'a [u8]; 3]>,
+    pub fog: Option<[&'a [u8]; 3]>,
+}
+
+impl<'a> Stages<'a> {
+    /// 按设备实际启用的特性选取变体。累积模式使用 HDR 命中载荷，允许同时输出 RR 导引。
+    pub fn path_trace(features: RayFeatures, mode: FrameMode, rr: bool, fog: bool) -> Self {
+        let RayFeatures {
+            opacity_micromap: omm,
+            shader_reorder: ser,
+        } = features;
+        let accumulate = mode == FrameMode::Accumulate || (mode == FrameMode::PrimarySplit && !rr);
+        let mut program = crate::program(omm, ser);
+        if accumulate {
+            program.closest_hit = crate::ACCUMULATED_HIT;
+            program.raygen = crate::accumulated_raygen(omm, ser);
+        }
+        if rr {
+            program.raygen = crate::rr_raygen(omm, ser, accumulate);
+        }
+        let following = if mode == FrameMode::PrimarySplit {
+            let pair = crate::primary_raygens(omm, ser, rr);
+            program.raygen = pair[0];
+            &pair[1..]
+        } else {
+            &[][..]
+        };
+        Self {
+            program,
+            following,
+            any_hit: if omm {
+                crate::ANY_HIT_OMM
+            } else {
+                crate::ANY_HIT
+            },
+            guides: rr.then(|| crate::optical_guides(omm)),
+            fog: fog.then(|| crate::view_fog(omm, accumulate, rr)),
+        }
+    }
+
+    /// 为实时窗口同时准备双路径和单路径入口。单路径复用相同的命中、导引和雾阶段。
+    /// 无 RR 时两者均用 HDR 载荷，单路径直接显示须将 history_frames 置零。
+    /// 默认执行双路径，提交前使用 FrameMode::PrimarySplit.prepare_extent 准备临时辐射缓冲。
+    pub fn interactive(
+        features: RayFeatures,
+        rr: bool,
+        sampling: &'a [u32; 4],
+        keys: &'a [[u32; 4]],
+    ) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
+        let mut stages = Self::path_trace(features, FrameMode::PrimarySplit, rr, true);
+        stages.program.specialization = sampling;
+        let single = if rr {
+            crate::rr_raygen(features.opacity_micromap, features.shader_reorder, false)
+        } else {
+            crate::accumulated_raygen(features.opacity_micromap, features.shader_reorder)
+        };
+        let (program, any_hit) = stages.specialize(keys);
+        (program.with_single_pass(single), any_hit)
+    }
+
+    /// 一行常量对应一个 SBT 槽位。miss 仅使用 MIS 常量，any-hit 仅使用 UV 前缀。
+    pub fn specialize(self, keys: &'a [[u32; 4]]) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
+        let miss = self.program.specialization.get(..1).unwrap_or_default();
+        (
+            self.program
+                .with_hit_constants(keys)
+                .with_ray_passes(self.following)
+                .with_miss_constants(miss)
+                .with_guide_stages(self.guides)
+                .with_pre_trace_pass(self.fog)
+                .specialize_any_hit_prefix(DecodeKey::UV_CONSTANTS),
+            Some(self.any_hit),
+        )
+    }
+}
+
+/// 将材质目录和发光采样表一次性提交。返回设备地址和表的字偏移，零偏移保留给空表。
+/// 地址归 dispatch 所有，只可用于下次成功替换之前提交的帧。
+pub fn upload_materials(
+    dispatch: &mut RayDispatch,
+    atlas: Option<&voxel_material::Atlas>,
+    aliases: &[u32],
+) -> Result<(u64, u32)> {
+    let mut words = atlas.map_or_else(|| vec![0], voxel_material::Atlas::gpu_words);
+    let offset = if aliases.is_empty() {
+        0
+    } else {
+        u32::try_from(words.len())
+            .map_err(|_| laser_vulkan::Error::InvalidInput("material offset overflow"))?
+    };
+    words.extend_from_slice(aliases);
+    let address = dispatch.replace_shader_resources(bytemuck::cast_slice(&words))?;
+    Ok((address, offset))
+}
+
+impl Params {
+    /// 从无历史的单样本帧开始。首帧前由宿主绑定场景材质和大气。
+    pub fn new(camera: voxel_surface::Camera, sun: [f32; 3], frame: u32) -> Self {
+        use bytemuck::Zeroable;
+        Self {
+            camera,
+            previous_camera: camera,
+            sun,
+            frame,
+            sample_group: 256,
+            roulette_start: 2,
+            ..Self::zeroed()
+        }
+    }
+
+    /// 在确定本帧输入尺寸后绑定临时雾记录。没有雾通道时清除地址与开关。
+    pub fn prepare_fog(&mut self, dispatch: &mut RayDispatch) -> Result<()> {
+        self.view_fog = dispatch.prepare_pre_trace_storage(crate::VIEW_FOG_BYTES_PER_PIXEL)?;
+        self.view_fog_enabled = u32::from(self.view_fog != 0);
+        Ok(())
+    }
+
+    /// 为当前相机和上次成功提交的相机设置 RR。采样固定时仍使用独立递增的提交序号。
+    /// 失败时放弃本帧，在再次准备之前不得提交。
+    /// # Safety
+    /// 调用者独占进程 Streamline 生命周期，借入设备必须启用 SDK 所需扩展和特性。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub unsafe fn prepare_rr(
+        &mut self,
+        dispatch: &mut RayDispatch,
+        application: laser_engine::streamline::Application<'_>,
+        quality: laser_engine::streamline::Quality,
+        serial: u32,
+        fixed_jitter: Option<[f32; 2]>,
+    ) -> Result<()> {
+        let input = unsafe { dispatch.prepare_reconstruction(application, quality)? };
+        let (frame, jitter) = laser_engine::streamline::perspective_frame(
+            self.camera,
+            self.previous_camera,
+            serial,
+            self.history_frames == 0,
+            dispatch.extent().0 as u32,
+            input[0],
+            fixed_jitter,
+        )
+        .ok_or(laser_vulkan::Error::InvalidInput("invalid RR camera"))?;
+        dispatch.set_reconstruction_frame(frame)?;
+        self.rr_jitter = jitter;
+        Ok(())
+    }
+}

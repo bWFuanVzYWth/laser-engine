@@ -14,6 +14,8 @@ mod evidence;
 mod gpu;
 mod instances;
 mod micromap;
+#[cfg(feature = "egui")]
+mod overlay;
 mod shader_tables;
 #[cfg(feature = "atmosphere")]
 mod sky;
@@ -98,6 +100,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) aabb_query: Option<(u64, u32)>,
     pub(crate) following: &'a [&'a [u8]],
+    pub(crate) single: Option<&'a [u8]>,
     pub(crate) guides: Option<[&'a [u8]; 3]>,
     pub(crate) pre_trace: Option<[&'a [u8]; 3]>,
     pub(crate) any_hit_constants: usize,
@@ -123,6 +126,7 @@ impl<'a> RayProgram<'a> {
             program: self,
             miss_constants: &[],
             following: &[],
+            single: None,
             main_extent: None,
             pre_trace_extent: None,
             compute_before: None,
@@ -169,6 +173,13 @@ impl<'a> RayProgramVariants<'a> {
     /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
     pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
         self.following = following;
+        self
+    }
+
+    /// 为多次派发提供一次派发的替代入口。它必须沿用相同的命中布局、特化常量和输出，
+    /// 不得读取绑定 10。导引和前置通道保持不变，切换时无需重新上传场景。
+    pub fn with_single_pass(mut self, raygen: &'a [u8]) -> Self {
+        self.single = Some(raygen);
         self
     }
 

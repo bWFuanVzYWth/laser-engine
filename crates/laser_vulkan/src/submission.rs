@@ -16,8 +16,51 @@ pub(crate) struct Submission {
     uploads: Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>,
     pages: Vec<UploadPage>,
     page: usize,
-    resources: Vec<Box<dyn std::any::Any + Send>>,
+    resources: Vec<Retirement>,
+    spares: Spares,
     commands: Vec<vk::CommandBuffer>,
+}
+
+type Retirement = Box<dyn FnOnce(&mut Spares) + Send>;
+
+/// 每个提交槽独占，只有栅栏完成后才回收到这里。仅复用设备本地、用途相同的完整缓冲。
+/// 限制总容量和扫描长度，避免首次整图载入撑大常驻缓存。
+#[derive(Default)]
+pub(crate) struct Spares {
+    buffers: Vec<Buffer>,
+    bytes: u64,
+}
+
+impl Spares {
+    pub(crate) fn put(&mut self, b: Buffer) {
+        if b.capacity > 4 << 20 {
+            return;
+        }
+        if self.buffers.len() >= 96 || self.bytes + b.capacity > 32 << 20 {
+            self.bytes -= self.buffers.remove(0).capacity;
+            if self.bytes + b.capacity > 32 << 20 {
+                return;
+            }
+        }
+        self.bytes += b.capacity;
+        self.buffers.push(b);
+    }
+
+    fn take(&mut self, size: u64, usage: vk::BufferUsageFlags) -> Option<Buffer> {
+        let i = self
+            .buffers
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.usage == usage && (size..=size.saturating_mul(2)).contains(&b.capacity)
+            })
+            .min_by_key(|(_, b)| b.capacity)?
+            .0;
+        let mut b = self.buffers.swap_remove(i);
+        self.bytes -= b.capacity;
+        b.size = size;
+        Some(b)
+    }
 }
 
 const PAGE_BYTES: u64 = 4 << 20;
@@ -101,7 +144,9 @@ impl Submission {
         }
         self.failed = false;
         self.commands.clear();
-        self.resources.clear();
+        for release in self.resources.drain(..) {
+            release(&mut self.spares);
+        }
         let mut budget = RETAINED_BYTES;
         self.pages.retain_mut(|page| {
             if page.buffer.size > budget {
@@ -282,7 +327,42 @@ impl Gpu {
     }
 
     pub(crate) fn retire<T: Send + 'static>(&mut self, value: T) {
-        self.pending.resources.push(Box::new(value));
+        self.after_frame(move |_| drop(value));
+    }
+
+    pub(crate) fn after_frame(&mut self, release: impl FnOnce(&mut Spares) + Send + 'static) {
+        self.pending.resources.push(Box::new(release));
+    }
+
+    pub(crate) fn scene_upload(
+        &mut self,
+        data: &[u8],
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer> {
+        let buffer = self.scene_buffer(
+            data.len() as u64,
+            usage | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        self.stage(&buffer, data)?;
+        Ok(buffer)
+    }
+
+    pub(crate) fn scene_buffer(
+        &mut self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Buffer> {
+        if let Some(b) = self.pending.spares.take(size, usage) {
+            return Ok(b);
+        }
+        let capacity = match size {
+            1..=16384 => size.next_power_of_two(),
+            16385..=4194304 => size.next_multiple_of(16384),
+            _ => size,
+        };
+        let mut b = Buffer::new(self, capacity, usage, false)?;
+        b.size = size;
+        Ok(b)
     }
 
     pub(crate) fn input(&mut self, bytes: &[u8], alignment: u64) -> Result<Input> {

@@ -93,13 +93,11 @@ impl Expansion {
 
         let count = base + transforms.len() as u32;
         let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let instances = Buffer::new(
-            gpu,
+        let instances = gpu.scene_buffer(
             64 * u64::from(count),
             usage | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-            false,
         )?;
-        let hits = Buffer::new(gpu, 8 * u64::from(count), usage, false)?;
+        let hits = gpu.scene_buffer(8 * u64::from(count), usage)?;
         Ok(InstanceBuffers {
             source,
 

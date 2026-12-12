@@ -64,6 +64,9 @@ impl Evidence {
             entry["entry"] = json!(callable.entry.to_string_lossy());
             stages[format!("callable_{i}")] = entry;
         }
+        if let Some(bytes) = variants.single {
+            stages["singleRaygen"] = shader(&dir, "single", bytes)?;
+        }
         for (i, bytes) in variants.following.iter().enumerate() {
             stages[format!("followingRaygen{i}")] = shader(&dir, &format!("following_{i}"), bytes)?;
         }

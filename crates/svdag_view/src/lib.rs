@@ -26,6 +26,7 @@ mod morton;
 pub mod node;
 mod raycast;
 mod view;
+mod visit;
 pub mod wide;
 
 pub use layout::{DAG_DEPTH, NODE_FANOUT, ROOT_LOD};

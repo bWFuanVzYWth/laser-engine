@@ -50,7 +50,7 @@ struct Targets {
 }
 impl Reconstruction {
     pub(crate) unsafe fn new(gpu: &Gpu, app: streamline::Application<'_>) -> Result<Self> {
-        if gpu.window.is_some() || gpu.owns_device() && !gpu.rr_capable {
+        if gpu.owns_device() && !gpu.rr_capable {
             return Err(Error::InvalidInput("device does not support RR"));
         }
         let process = unsafe { streamline::Process::new(app, streamline::Hooking::Manual)? };

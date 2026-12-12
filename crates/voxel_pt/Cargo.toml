@@ -1,0 +1,26 @@
+[package]
+name = "voxel_pt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+laser_vulkan = {path="../laser_vulkan",features=["atmosphere"]}
+atmosphere = { path = "../atmosphere" }
+bytemuck.workspace = true
+voxel_surface = { path = "../voxel_surface" }
+laser_engine = { path = "../..", features = ["vulkan"] }
+color = { path = "../color", features = ["spectrum"] }
+
+voxel_material = { path = "../voxel_material" }
+
+[features]
+streamline = ["laser_engine/streamline"]
+vcm = ["dep:vcm"]
+
+[build-dependencies]
+vcm = { path = "../vcm", optional = true }
+atmosphere = { path = "../atmosphere" }
+offline_pt = { path = "../offline_pt" }
+voxel_material = { path = "../voxel_material" }
+laser_engine = { path = "../..", features = ["shader-build"] }
+voxel_surface = { path = "../voxel_surface", features = ["build"] }

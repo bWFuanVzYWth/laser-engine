@@ -5,6 +5,8 @@ mod runtime;
 #[cfg(all(windows, target_arch = "x86_64", feature = "dlss-rr"))]
 pub use runtime::{Hooking, Process, Runtime};
 
+mod camera;
+pub use camera::perspective_frame;
 use std::ffi::CStr;
 
 /// 宿主的 Streamline 身份；字符串仅在本次初始化调用期间借用。
@@ -211,6 +213,37 @@ pub fn is_ngx_clear_sync_diagnostic(message: &str) -> bool {
     message.contains("vkCmdClearColorImage(): WRITE_AFTER_WRITE")
         && message.contains("[nv.ngx.dlssd.resource]")
         && message.contains("vkCmdPipelineBarrier[nv.ngx.dlssd.Evaluate]")
+}
+
+/// 将构建脚本部署到当前 profile 目录的签名库放到 Cargo 测试程序旁。
+/// 测试进程须在首次创建 Streamline 会话之前调用，发布程序不需要此步骤。
+#[cfg(all(windows, feature = "dlss-rr"))]
+pub fn deploy_test_runtime() -> std::io::Result<()> {
+    // Cargo 的独立测试可执行文件有时位于 build/<crate>/<hash>/out。
+    // Streamline 按模块位置加载签名 DLL；复用构建脚本已部署到 profile 的副本。
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().unwrap();
+    let profile = dir
+        .ancestors()
+        .skip(1)
+        .find(|p| p.join("sl.interposer.dll").is_file())
+        .unwrap_or(dir);
+    if profile != dir {
+        // SDK 更新后旧测试目录仍可能含 DLL；每次使用当前构建部署的版本。
+        for name in [
+            "sl.common.dll",
+            "sl.dlss_d.dll",
+            "nvngx_dlssd.dll",
+            "sl.interposer.dll",
+        ] {
+            let source = profile.join(name);
+            let target = dir.join(name);
+            if std::fs::read(&source)? != std::fs::read(&target).unwrap_or_default() {
+                std::fs::copy(source, target)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

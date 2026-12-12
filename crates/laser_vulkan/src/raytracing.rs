@@ -12,10 +12,15 @@ pub struct AccelerationStructure {
     accel: ash::khr::acceleration_structure::Device,
     pub raw: vk::AccelerationStructureKHR,
     instance_flags: vk::GeometryInstanceFlagsKHR,
-    _storage: Buffer,
+    storage: Option<Buffer>,
 }
 
 impl AccelerationStructure {
+    fn recycle(mut self, spares: &mut crate::submission::Spares) {
+        let storage = self.storage.take().unwrap();
+        drop(self);
+        spares.put(storage);
+    }
     /// 取得加速结构的设备地址。
     pub fn address(&self) -> u64 {
         unsafe {
@@ -36,16 +41,14 @@ impl Drop for AccelerationStructure {
 }
 
 fn allocate_acceleration_structure(
-    gpu: &Gpu,
+    gpu: &mut Gpu,
     ty: vk::AccelerationStructureTypeKHR,
     size: u64,
 ) -> Result<AccelerationStructure> {
-    let storage = Buffer::new(
-        gpu,
+    let storage = gpu.scene_buffer(
         size,
         vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-        false,
     )?;
     let raw = unsafe {
         gpu.accel.create_acceleration_structure(
@@ -59,7 +62,7 @@ fn allocate_acceleration_structure(
     Ok(AccelerationStructure {
         accel: gpu.accel.clone(),
         raw,
-        _storage: storage,
+        storage: Some(storage),
         instance_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE,
     })
 }
@@ -176,7 +179,7 @@ impl AabbQuery {
         {
             return Err(Error::InvalidInput("invalid AABB query table"));
         }
-        let allocate = |ty, geometry, count| -> Result<_> {
+        let mut allocate = |ty, geometry, count| -> Result<_> {
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             let geometries = [geometry];
             unsafe {
@@ -239,7 +242,10 @@ impl AabbQuery {
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.blas._storage.size + self.tlas._storage.size + self.instance.size + self.scratch.size
+        self.blas.storage.as_ref().unwrap().size
+            + self.tlas.storage.as_ref().unwrap().size
+            + self.instance.size
+            + self.scratch.size
     }
 
     pub(crate) fn workspace_end(&self) -> u64 {
@@ -351,14 +357,20 @@ impl TemplateCatalog {
     }
 }
 fn address_table(gpu: &mut Gpu, addresses: &[[u64; 3]]) -> Result<Buffer> {
-    Buffer::upload(
-        gpu,
+    gpu.scene_upload(
         bytemuck::cast_slice(addresses),
         vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
     )
 }
 /// 设备内部唯一拥有的 BLAS 与着色属性。
 impl QuadTemplate {
+    pub(crate) fn recycle(self, s: &mut crate::submission::Spares) {
+        self.blas.recycle(s);
+        s.put(self.attributes);
+        if let Some(tree) = self.lights {
+            tree.recycle(s);
+        }
+    }
     fn table_entry(&self) -> [u64; 3] {
         [
             self.blas.address(),
@@ -402,6 +414,14 @@ pub struct RtScene {
 }
 
 impl RtScene {
+    pub(crate) fn recycle(self, s: &mut crate::submission::Spares) {
+        self.tlas.recycle(s);
+        s.put(self.vertices);
+        if let Some(b) = self._storage {
+            s.put(b);
+        }
+    }
+
     /// 上传三角形场景并构建底层与顶层加速结构。
     pub fn new(
         gpu: &mut Gpu,
@@ -589,8 +609,7 @@ impl RtScene {
             counts.push(2 * n);
             first += u64::from(n);
         }
-        let attributes = Buffer::upload(
-            gpu,
+        let attributes = gpu.scene_upload(
             attributes,
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
@@ -693,7 +712,7 @@ impl RtScene {
             0,
         )?;
         gpu.record(|_, cmd| expand.record(cmd, &buffers, None))?;
-        gpu.retire(table);
+        gpu.after_frame(move |s| s.put(table));
         Ok(Some(crate::instances::Prefix {
             instances: buffers.instances,
             hits: buffers.hits,
@@ -740,7 +759,7 @@ impl RtScene {
 
                 _blas: Vec::new(),
 
-                vertices: Buffer::upload(gpu, &[0; 16], vk::BufferUsageFlags::STORAGE_BUFFER)?,
+                vertices: gpu.scene_upload(&[0; 16], vk::BufferUsageFlags::STORAGE_BUFFER)?,
             });
         }
         let extended = if let Some((_, geometry)) = extra {
@@ -765,7 +784,7 @@ impl RtScene {
             (base + transforms.len()) as u32,
             |cmd| expand.record(cmd, &buffers, prefix),
         )?;
-        gpu.retire(buffers.instances);
+        gpu.after_frame(move |s| s.put(buffers.instances));
         if let Some(extended) = extended {
             gpu.retire(extended);
         }
@@ -874,6 +893,7 @@ pub struct RtPipeline {
     pub(crate) evidence: Option<crate::evidence::Evidence>,
     device: ash::Device,
     pub(crate) main: RayPass,
+    pub(crate) single: Option<RayPass>,
     pub(crate) main_extent: Option<vk::Extent2D>,
     pub(crate) pre_trace_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
@@ -951,6 +971,15 @@ impl RtPipeline {
                 {
                     return Err(Error::InvalidInput("invalid ray dispatch extent"));
                 }
+            }
+            if variants.single.is_some()
+                && (!multipass
+                    || variants.aabb_query.is_some()
+                    || variants.compute_before.is_some())
+            {
+                return Err(Error::InvalidInput(
+                    "single-pass alternative requires a pure ray sequence",
+                ));
             }
             if variants.aabb_query.is_some() && !multipass {
                 return Err(Error::InvalidInput(
@@ -1185,29 +1214,24 @@ impl RtPipeline {
             )?;
 
             let layout = scopeguard::guard(layout, |v| device.destroy_pipeline_layout(v, None));
-            let main = RayPass::new(
-                gpu,
-                *layout,
-                variants,
-                any_hit,
-                [program.raygen, program.miss, program.closest_hit],
-                program.callables,
-                variants.miss_constants,
-            )?;
+            let mut build = |raygen: &[u8]| {
+                RayPass::new(
+                    gpu,
+                    *layout,
+                    variants,
+                    any_hit,
+                    [raygen, program.miss, program.closest_hit],
+                    program.callables,
+                    variants.miss_constants,
+                )
+            };
+            let main = build(program.raygen)?;
+            let single = variants.single.map(&mut build).transpose()?;
             let following = variants
                 .following
                 .iter()
-                .map(|raygen| {
-                    RayPass::new(
-                        gpu,
-                        *layout,
-                        variants,
-                        any_hit,
-                        [raygen, program.miss, program.closest_hit],
-                        program.callables,
-                        variants.miss_constants,
-                    )
-                })
+                .copied()
+                .map(build)
                 .collect::<Result<Vec<_>>>()?;
             let guides = variants
                 .guides
@@ -1238,6 +1262,7 @@ impl RtPipeline {
                 any_hit,
                 serde_json::json!({
                     "main":format!("0x{:x}", main.raw.as_raw()),
+                    "single":single.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                     "groupStackBytes": {
                         "main": crate::evidence::group_stack_sizes(gpu,main.raw,hit_count,any_hit.is_some(),program.callables.len()),
                         "guides": guides.as_ref().map(|p|crate::evidence::group_stack_sizes(gpu,p.raw,hit_count,any_hit.is_some(),0)),
@@ -1260,6 +1285,7 @@ impl RtPipeline {
                 evidence,
                 device: gpu.device.clone(),
                 main,
+                single,
                 pre_trace_extent: variants
                     .pre_trace_extent
                     .map(|[width, height]| vk::Extent2D { width, height }),

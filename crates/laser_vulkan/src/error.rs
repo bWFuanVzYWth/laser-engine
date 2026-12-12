@@ -2,6 +2,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "egui")]
+    #[error(transparent)]
+    Overlay(#[from] egui_ash_renderer::RendererError),
     #[cfg(all(windows, feature = "streamline"))]
     #[error(transparent)]
     Streamline(#[from] streamline::Error),
