@@ -1,7 +1,6 @@
 //! 稀疏 chord 匹配后端。
 //!
-//! 对全部水平/垂直 chord 构建二分冲突图 CSR，再用
-//! 预增广和分层搜索求最大独立集。
+//! 先检查端点计数上界，再按需构造单向或双向冲突图，取规范最大独立集。
 use crate::optimal::fixed::FixedVec;
 use crate::optimal::types::ValuedChord;
 
@@ -339,9 +338,9 @@ impl MatchingScratch {
             final(self).selected_horizontal_view().len() <= 1953,
             final(self).selected_vertical_view().len() <= 1953,
     {
-        self.selected_horizontal.clear();
-        self.selected_vertical.clear();
         if horizontal_edges.is_empty() || vertical_edges.is_empty() {
+            self.selected_horizontal.clear();
+            self.selected_vertical.clear();
             select_full_independent_set(
                 horizontal_edges.len(),
                 vertical_edges.len(),
@@ -349,59 +348,148 @@ impl MatchingScratch {
                 &mut self.selected_vertical,
             );
             proof {
-                proof::full_selection_canonical(horizontal_edges@, vertical_edges@);
+                proof::unopposed(horizontal_edges@, vertical_edges@);
             }
             return;
         }
-        {
-            use crate::optimal::graph::build;
-            build::<true>(horizontal_edges, vertical_edges, &mut self.offsets, &mut self.edges);
-            build::<false>(
-                vertical_edges,
-                horizontal_edges,
-                &mut self.hk.transpose_offsets,
-                &mut self.hk.transpose_edges,
-            );
-            let sparse_adjacency = SparseAdjacencyRef {
-                offsets: self.offsets.as_slice(),
-                edges: self.edges.as_slice(),
-            };
+        use crate::optimal::graph::Sweep;
+        let horizontal = Sweep::prepare::<false>(horizontal_edges);
+        let vertical = Sweep::prepare::<true>(vertical_edges);
+        if vertical.count::<true>(horizontal_edges, vertical_edges) < horizontal.count::<false>(
+            vertical_edges,
+            horizontal_edges,
+        ) {
+            self.solve::<true>(horizontal_edges, vertical_edges, &vertical);
+        } else {
+            self.solve::<false>(vertical_edges, horizontal_edges, &horizontal);
             proof {
-                crate::optimal::graph::proof::dual(
+                proof::vertical_first(
                     horizontal_edges@,
                     vertical_edges@,
-                    self.offsets@,
-                    self.edges@,
-                    self.hk.transpose_offsets@,
-                    self.hk.transpose_edges@,
+                    self.selected_horizontal@,
+                    self.selected_vertical@,
                 );
             }
-            if sparse_adjacency.edges.is_empty() {
-                select_full_independent_set(
-                    horizontal_edges.len(),
-                    vertical_edges.len(),
-                    &mut self.selected_horizontal,
-                    &mut self.selected_vertical,
-                );
-                proof {
-                    proof::empty_graph(
-                        horizontal_edges@,
-                        vertical_edges@,
-                        sparse_adjacency.offsets@,
-                        sparse_adjacency.edges@,
-                    );
-                    proof::full_selection_canonical(horizontal_edges@, vertical_edges@);
-                }
+        }
+    }
+
+    // a 为搜索根侧。工作区的 right 始终表示根侧。
+    fn solve<const H: bool>(
+        &mut self,
+        a: &[ValuedChord],
+        b: &[ValuedChord],
+        sweep: &crate::optimal::graph::Sweep,
+    )
+        requires
+            old(self).selection_ready(),
+            sweep.ready(b@),
+            crate::optimal::graph::proof::chords_valid(a@, !H),
+            crate::optimal::graph::proof::chords_valid(b@, H),
+        ensures
+            final(self).selection_ready(),
+            final(self).selected_horizontal_view().len() <= 1953,
+            final(self).selected_vertical_view().len() <= 1953,
+            if H {
+                proof::preferred(
+                    a@,
+                    b@,
+                    final(self).selected_horizontal_view(),
+                    final(self).selected_vertical_view(),
+                )
             } else {
-                select_from_graph(
-                    horizontal_edges,
-                    vertical_edges,
-                    &sparse_adjacency,
-                    &mut self.hk,
-                    &mut self.selected_horizontal,
-                    &mut self.selected_vertical,
+                proof::preferred(
+                    a@,
+                    b@,
+                    final(self).selected_vertical_view(),
+                    final(self).selected_horizontal_view(),
+                )
+            },
+    {
+        let (x, y) = if H {
+            (&mut self.selected_horizontal, &mut self.selected_vertical)
+        } else {
+            (&mut self.selected_vertical, &mut self.selected_horizontal)
+        };
+        use crate::optimal::graph::build;
+        x.clear();
+        y.clear();
+        if sweep.covered::<H>(a, b, x) {
+            fill_indices(b.len(), y);
+            return;
+        }
+        x.clear();
+        let hk = &mut self.hk;
+        crate::optimal::graph::build_from::<H>(
+            a,
+            b,
+            sweep,
+            &mut hk.transpose_offsets,
+            &mut hk.transpose_edges,
+        );
+        hk.pair_right.clear();
+        hk.pair_right.resize(a.len(), u16::MAX);
+        hk.pair_left.clear();
+        hk.pair_left.resize(b.len(), u16::MAX);
+        let adj = SparseAdjacencyRef {
+            offsets: hk.transpose_offsets.as_slice(),
+            edges: hk.transpose_edges.as_slice(),
+        };
+        if crate::optimal::greedy::solve(
+            &adj,
+            hk.pair_right.as_mut_slice(),
+            hk.pair_left.as_mut_slice(),
+            &mut hk.queue,
+            x,
+            y,
+        ) {
+            proof {
+                proof::finish_one_way(
+                    a@,
+                    b@,
+                    adj.offsets@,
+                    adj.edges@,
+                    hk.pair_right@,
+                    hk.pair_left@,
+                    x@,
+                    y@,
                 );
+                crate::optimal::hk::levels_proof::ids_bound(x@, a@.len());
+                crate::optimal::hk::levels_proof::ids_bound(y@, b@.len());
             }
+            return;
+        }
+        // 只在搜索超预算时才需要反向邻接。保留已经完成的配对。
+
+        if H {
+            build::<false>(b, a, &mut self.offsets, &mut self.edges);
+        } else {
+            build::<true>(b, a, &mut self.offsets, &mut self.edges);
+        }
+        let rev = SparseAdjacencyRef {
+            offsets: self.offsets.as_slice(),
+            edges: self.edges.as_slice(),
+        };
+        proof {
+            crate::optimal::graph::proof::dual(
+                b@,
+                a@,
+                rev.offsets@,
+                rev.edges@,
+                hk.transpose_offsets@,
+                hk.transpose_edges@,
+            );
+            proof::resume(
+                rev.offsets@,
+                rev.edges@,
+                hk.transpose_offsets@,
+                hk.transpose_edges@,
+                hk.pair_left@,
+                hk.pair_right@,
+            );
+        }
+        select_from_graph(b, a, &rev, hk, y, x);
+        proof {
+            proof::normalize(a@, b@, x@, y@);
         }
     }
 }
@@ -446,20 +534,19 @@ fn select_full_independent_set(
         final(horizontal_out)@ == Seq::new(horizontal_len as nat, |i: int| i as u16),
         final(vertical_out)@ == Seq::new(vertical_len as nat, |i: int| i as u16),
 {
-    let mut index = 0;
-    while index < horizontal_len
-        invariant
-            index <= horizontal_len <= 1953,
-            horizontal_out.valid(),
-            horizontal_out@ == Seq::new(index as nat, |i: int| i as u16),
-        decreases horizontal_len - index,
-    {
-        horizontal_out.push(crate::optimal::u16_index(index));
-        proof {
-            assert(horizontal_out@ =~= Seq::new(index as nat + 1, |i: int| i as u16));
-        }
-        index += 1;
-    }
+    fill_indices(horizontal_len, horizontal_out);
+    fill_indices(vertical_len, vertical_out);
+}
+
+fn fill_indices(vertical_len: usize, vertical_out: &mut ChordBuffer<u16>)
+    requires
+        vertical_len <= 1953,
+        old(vertical_out).valid(),
+        old(vertical_out)@.len() == 0,
+    ensures
+        final(vertical_out).valid(),
+        final(vertical_out)@ == Seq::new(vertical_len as nat, |i: int| i as u16),
+{
     let mut index = 0;
     while index < vertical_len
         invariant
@@ -497,6 +584,13 @@ fn select_from_graph(
             adjacency.edges@,
         ),
         proof::adjacency_valid(adjacency, vertical@.len()),
+        old(scratch).pair_right@.len() == vertical@.len(),
+        proof::matching_valid(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).pair_left@,
+            old(scratch).pair_right@,
+        ),
         proof::transposed(
             adjacency.offsets@,
             adjacency.edges@,
@@ -514,7 +608,7 @@ fn select_from_graph(
             final(horizontal_out)@,
             final(vertical_out)@,
         ),
-        proof::canonical_selection(
+        proof::layered_selection(
             _horizontal@,
             vertical@,
             final(horizontal_out)@,
@@ -641,26 +735,15 @@ pub(crate) open spec fn index_maximum(
             + other_right.len() <= left.len() + right.len()
 }
 
-/// 与具体最大匹配无关的实际选择：全 V 已最优时取全 V，否则取所有最优解 V 部分的下界。
-pub(crate) open spec fn canonical_selection(
+pub(crate) open spec fn layered_selection(
     horizontal: Seq<ValuedChord>,
     vertical: Seq<ValuedChord>,
     left: Seq<u16>,
     right: Seq<u16>,
 ) -> bool {
-    maximum_selection(horizontal, vertical, left, right) && if index_maximum(
-        horizontal,
-        vertical,
-        Set::empty(),
-        index_domain(vertical.len()),
-    ) {
-        left.len() == 0 && index_set(right) == index_domain(vertical.len())
-    } else {
-        forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
-            index_maximum(horizontal, vertical, other_left, other_right) ==> index_set(
-                right,
-            ).subset_of(other_right)
-    }
+    maximum_selection(horizontal, vertical, left, right) && forall|u: Set<int>, v: Set<int>|
+     #[trigger]
+        index_maximum(horizontal, vertical, u, v) ==> index_set(right).subset_of(v)
 }
 
 pub(crate) proof fn maximum_sets(
@@ -883,54 +966,222 @@ pub(crate) proof fn full_selection(horizontal: Seq<ValuedChord>, vertical: Seq<V
     }
 }
 
-pub(crate) proof fn full_selection_canonical(
-    horizontal: Seq<ValuedChord>,
-    vertical: Seq<ValuedChord>,
-)
+pub(super) proof fn unopposed(h: Seq<ValuedChord>, v: Seq<ValuedChord>)
     requires
-        horizontal.len() <= 1953,
-        vertical.len() <= 1953,
-        forall|h: int, v: int|
-            0 <= h < horizontal.len() && 0 <= v < vertical.len()
-                ==> !crate::optimal::graph::proof::closed_conflict(
-                #[trigger] horizontal[h],
-                #[trigger] vertical[v],
-            ),
+        h.len() <= 1953,
+        v.len() <= 1953,
+        h.len() == 0 || v.len() == 0,
     ensures
         canonical_selection(
-            horizontal,
-            vertical,
-            Seq::new(horizontal.len(), |i: int| i as u16),
-            Seq::new(vertical.len(), |i: int| i as u16),
+            h,
+            v,
+            Seq::new(h.len(), |i: int| i as u16),
+            Seq::new(v.len(), |i: int| i as u16),
         ),
 {
-    full_selection(horizontal, vertical);
-    full_indices(horizontal.len());
-    full_indices(vertical.len());
-    crate::optimal::hk::cover_proof::vertices_view(horizontal.len());
-    crate::optimal::hk::cover_proof::vertices_view(vertical.len());
-    let left = index_domain(horizontal.len());
-    let right = index_domain(vertical.len());
-    maximum_sets(
-        horizontal,
-        vertical,
-        Seq::new(horizontal.len(), |i: int| i as u16),
-        Seq::new(vertical.len(), |i: int| i as u16),
-    );
-    if index_maximum(horizontal, vertical, Set::empty(), right) {
-        assert(horizontal.len() == 0);
-    } else {
-        assert forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
-            index_maximum(horizontal, vertical, other_left, other_right) implies right.subset_of(
-            other_right,
-        ) by {
-            assert(other_left.subset_of(left));
-            assert(other_right.subset_of(right));
-            vstd::set_lib::lemma_len_subset(other_left, left);
-            vstd::set_lib::lemma_len_subset(other_right, right);
-            assert(other_right.len() == right.len());
-            vstd::set_lib::lemma_subset_equality(other_right, right);
+    full_selection(h, v);
+    full_indices(h.len());
+    full_indices(v.len());
+    crate::optimal::hk::cover_proof::vertices_view(h.len());
+    crate::optimal::hk::cover_proof::vertices_view(v.len());
+    let x = index_domain(h.len());
+    let y = index_domain(v.len());
+    assert(index_independent(h, v, x, y));
+    assert forall|a: Set<int>, b: Set<int>| #[trigger] index_maximum(h, v, a, b) implies a == x && b
+        == y by {
+        assert(a.subset_of(x) && b.subset_of(y));
+        vstd::set_lib::lemma_len_subset(a, x);
+        vstd::set_lib::lemma_len_subset(b, y);
+        vstd::set_lib::lemma_subset_equality(a, x);
+        vstd::set_lib::lemma_subset_equality(b, y);
+    }
+}
+
+pub(crate) open spec fn preferred(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+) -> bool {
+    maximum_selection(a, b, x, y) && forall|u: Set<int>, v: Set<int>| #[trigger]
+        index_maximum(a, b, u, v) ==> index_set(x).subset_of(u)
+}
+
+pub(crate) open spec fn canonical_selection(
+    h: Seq<ValuedChord>,
+    v: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+) -> bool {
+    maximum_selection(h, v, x, y) && forall|u: Set<int>, w: Set<int>| #[trigger]
+        index_maximum(h, v, u, w) ==> if crate::optimal::graph::proof::horizontal_first(h, v) {
+            index_set(x).subset_of(u)
+        } else {
+            index_set(y).subset_of(w)
         }
+}
+
+proof fn swap_independent(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Set<int>, y: Set<int>)
+    requires
+        index_independent(a, b, x, y),
+    ensures
+        index_independent(b, a, y, x),
+{
+    assert forall|i: int, j: int|
+        y.contains(i) && x.contains(j) implies !crate::optimal::graph::proof::closed_conflict(
+        b[i],
+        a[j],
+    ) by {
+        assert(!crate::optimal::graph::proof::closed_conflict(a[j], b[i]));
+    }
+}
+
+proof fn swap_optimum(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Set<int>, y: Set<int>)
+    requires
+        index_maximum(a, b, x, y),
+    ensures
+        index_maximum(b, a, y, x),
+{
+    swap_independent(a, b, x, y);
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_independent(b, a, u, v) implies u.len()
+        + v.len() <= x.len() + y.len() by {
+        swap_independent(b, a, u, v);
+    }
+}
+
+pub(super) proof fn swap_selection(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        maximum_selection(a, b, x, y),
+    ensures
+        maximum_selection(b, a, y, x),
+{
+    swap_independent(a, b, index_set(x), index_set(y));
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_independent(b, a, u, v) implies u.len()
+        + v.len() <= x.len() + y.len() by {
+        swap_independent(b, a, u, v);
+    }
+}
+
+pub(super) proof fn vertical_first(
+    h: Seq<ValuedChord>,
+    v: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        !crate::optimal::graph::proof::horizontal_first(h, v),
+        preferred(v, h, y, x),
+    ensures
+        canonical_selection(h, v, x, y),
+{
+    swap_selection(v, h, y, x);
+    assert forall|u: Set<int>, w: Set<int>| #[trigger] index_maximum(h, v, u, w) implies index_set(
+        y,
+    ).subset_of(w) by {
+        swap_optimum(h, v, u, w);
+    }
+}
+
+pub(super) proof fn finish_one_way(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        crate::optimal::graph::proof::graph_exact(a, b, o, e),
+        a.len() == l.len(),
+        b.len() == r.len(),
+        crate::optimal::greedy::solved(o, e, l, r, x, y),
+    ensures
+        preferred(a, b, x, y),
+{
+    use crate::optimal::hk::cover_proof::*;
+    let (s, t) = choose|s: Seq<bool>, t: Seq<bool>| #[trigger]
+        marks_certificate(o, e, l, r, s, t) && crate::optimal::greedy::forced_choice(o, e, l, r, t)
+            && x == flag_ids(s, true, s.len() as int) && y == flag_ids(t, false, t.len() as int);
+    maximum_from_marks(a, b, o, e, l, r, s, t);
+    maximum_sets(a, b, x, y);
+    flags_set(s, true);
+    flags_set(t, false);
+    index_set_view(x);
+    index_set_view(y);
+    vertices_view(l.len());
+    vertices_view(r.len());
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_maximum(a, b, u, v) implies index_set(
+        x,
+    ).subset_of(u) by {
+        assert(u.len() + v.len() == index_set(x).len() + index_set(y).len());
+        assert(u.subset_of(vertices(l.len())));
+        assert(v.subset_of(vertices(r.len())));
+        assert forall|i: int, j: int| #[trigger] edge_in(o, e, i, j) implies !(u.contains(i)
+            && v.contains(j)) by {
+            if u.contains(i) && v.contains(j) {
+                assert(crate::optimal::graph::proof::closed_conflict(a[i], b[j]));
+            }
+        }
+        assert forall|i: int| 0 <= i < l.len() && l[i] != u16::MAX implies !(u.contains(i)
+            && v.contains(#[trigger] l[i] as int)) by {
+            assert(edge_in(o, e, i, l[i] as int));
+        }
+        equal_selection_saturated(o, e, l, r, s, t, u, v);
+        assert forall|j: int| 0 <= j < r.len() && #[trigger] t[j] implies !v.contains(j) by {}
+        assert forall|i: int| index_set(x).contains(i) implies #[trigger] u.contains(i) by {
+            assert(0 <= i < l.len() && s[i]);
+            if l[i] != u16::MAX {
+                assert(t[l[i] as int]);
+                assert(!v.contains(l[i] as int));
+            }
+        }
+    }
+}
+
+pub(super) proof fn resume(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    t: Seq<u16>,
+    u: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+)
+    requires
+        transposed(o, e, t, u, r.len()),
+        matching_valid(t, u, r, l),
+        l.len() + 1 == o.len(),
+    ensures
+        matching_valid(o, e, l, r),
+{
+    assert forall|i: int| 0 <= i < l.len() && #[trigger] l[i] != u16::MAX implies edge_in(
+        o,
+        e,
+        i,
+        l[i] as int,
+    ) by {
+        assert(r[l[i] as int] == i);
+        assert(edge_in(t, u, l[i] as int, i));
+    }
+}
+
+pub(super) proof fn normalize(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Seq<u16>, y: Seq<u16>)
+    requires
+        layered_selection(b, a, y, x),
+    ensures
+        preferred(a, b, x, y),
+{
+    swap_selection(b, a, y, x);
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_maximum(a, b, u, v) implies index_set(
+        x,
+    ).subset_of(u) by {
+        swap_optimum(a, b, u, v);
     }
 }
 
@@ -1890,6 +2141,10 @@ fn real_single_conflict_selection() {
     scratch.transpose_offsets.push(0);
     scratch.transpose_offsets.push(1);
     scratch.transpose_edges.push(0);
+    scratch.pair_left.clear();
+    scratch.pair_right.clear();
+    scratch.pair_right.resize(vertical.len(), u16::MAX);
+    scratch.pair_left.resize(horizontal.len(), u16::MAX);
     select_from_graph(&horizontal, &vertical, &adjacency, &mut scratch, &mut left, &mut right);
     proof {
         crate::optimal::hk::levels_proof::ids_bound(left@, 1nat);
@@ -1908,13 +2163,16 @@ fn real_single_conflict_selection() {
         assert(index_independent(horizontal@, vertical@, Set::empty(), index_domain(1)));
         crate::optimal::hk::cover_proof::vertices_view(1);
         assert(index_maximum(horizontal@, vertical@, Set::empty(), index_domain(1)));
-        assert(left@.len() == 0 && right@.len() == 1);
+        assert(index_maximum(horizontal@, vertical@, set![0int], Set::empty()));
+        assert(index_set(right@).subset_of(Set::empty()));
+        assert(index_set(right@) =~= Set::<int>::empty());
+        assert(left@.len() == 1 && right@.len() == 0);
         #[cfg(reject_maximum_empty)]
         assert(left@.len() + right@.len() == 0);
         #[cfg(reject_maximum_conflict)]
         assert(left@.len() + right@.len() == 2);
         #[cfg(reject_canonical_left_tie)]
-        assert(left@.len() == 1);
+        assert(left@.len() == 0);
     }
 }
 
@@ -1936,6 +2194,10 @@ fn real_incomplete_left_chooses_minimum_right() {
     scratch.transpose_offsets.push(0);
     scratch.transpose_offsets.push(1);
     scratch.transpose_edges.push(0);
+    scratch.pair_left.clear();
+    scratch.pair_right.clear();
+    scratch.pair_right.resize(vertical.len(), u16::MAX);
+    scratch.pair_left.resize(horizontal.len(), u16::MAX);
     select_from_graph(&horizontal, &vertical, &adjacency, &mut scratch, &mut left, &mut right);
     proof {
         crate::optimal::hk::cover_proof::vertices_view(2);
@@ -1968,6 +2230,7 @@ fn real_incomplete_left_chooses_minimum_right() {
         }
         assert(index_maximum(horizontal@, vertical@, index_domain(2), Set::empty()));
         assert(index_set(right@).subset_of(Set::empty()));
+        assert(index_set(right@) =~= Set::<int>::empty());
         if right@.len() > 0 {
             assert(index_set(right@).contains(right@[0] as int));
             assert(false);

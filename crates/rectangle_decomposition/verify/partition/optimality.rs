@@ -18,22 +18,29 @@ pub(crate) open spec fn neighbors(labels: Seq<u16>, verticals: Set<int>) -> Set<
     )
 }
 
-/// 左侧可完全匹配时选择全部 V；否则选择所有最大独立集共有的 V。
-pub(crate) open spec fn canonical_choice(labels: Seq<u16>, selected: Set<int>) -> bool {
-    good::maximum_independent(labels, selected) && if good::maximum_independent(
-        labels,
-        good::chords(labels, true),
-    ) {
-        selected == good::chords(labels, true)
-    } else {
-        forall|other: Set<int>| #[trigger]
-            good::maximum_independent(labels, other) ==> vertical_part(selected).subset_of(
-                vertical_part(other),
-            )
-    }
+pub(crate) open spec fn involved(labels: Seq<u16>, v: bool) -> Set<int> {
+    good::chords(labels, v).filter(
+        |id: int|
+            exists|p: int|
+                good::chords(labels, !v).contains(p) && #[trigger] good::intersects(id, p),
+    )
 }
 
-/// 固定 tie 规则确定选线集合；不要求匹配边或内部搜索轨迹相同。
+pub(crate) open spec fn horizontal_first(labels: Seq<u16>) -> bool {
+    involved(labels, false).len() < involved(labels, true).len()
+}
+
+/// 根侧仅取所有最大独立集的公共部分，方向由弦数确定。
+pub(crate) open spec fn canonical_choice(labels: Seq<u16>, selected: Set<int>) -> bool {
+    good::maximum_independent(labels, selected) && forall|other: Set<int>| #[trigger]
+        good::maximum_independent(labels, other) ==> if horizontal_first(labels) {
+            horizontal_part(selected).subset_of(horizontal_part(other))
+        } else {
+            vertical_part(selected).subset_of(vertical_part(other))
+        }
+}
+
+/// 两个最优解若在一侧相同，则并集仍独立；最大性迫使它们相等。
 pub(crate) proof fn canonical_unique(labels: Seq<u16>, first: Set<int>, second: Set<int>)
     requires
         canonical_choice(labels, first),
@@ -41,18 +48,35 @@ pub(crate) proof fn canonical_unique(labels: Seq<u16>, first: Set<int>, second: 
     ensures
         first == second,
 {
+    hide(good::chords);
+    hide(good::good);
+    hide(good::intersects);
     broadcast use vstd::set_lib::group_set_properties;
 
-    if !good::maximum_independent(labels, good::chords(labels, true)) {
-        assert(vertical_part(first).subset_of(vertical_part(second)));
-        assert(vertical_part(second).subset_of(vertical_part(first)));
+    if horizontal_first(labels) {
+        assert(horizontal_part(first) =~= horizontal_part(second));
+    } else {
         assert(vertical_part(first) =~= vertical_part(second));
-        maximal_horizontal(labels, first);
-        maximal_horizontal(labels, second);
-        assert(horizontal_part(first) == horizontal_part(second));
-        assert(first =~= horizontal_part(first).union(vertical_part(first)));
-        assert(second =~= horizontal_part(second).union(vertical_part(second)));
     }
+    let both = first.union(second);
+    assert(good::independent(labels, both)) by {
+        assert forall|a: int, b: int| #[trigger]
+            both.contains(a) && #[trigger] both.contains(b) && !good::vertical(a) && good::vertical(
+                b,
+            ) implies !good::intersects(a, b) by {
+            if horizontal_part(first) == horizontal_part(second) {
+                assert(horizontal_part(first).contains(a) && horizontal_part(second).contains(a));
+            } else {
+                assert(vertical_part(first).contains(b) && vertical_part(second).contains(b));
+            }
+        }
+    }
+    assert(first.subset_of(both) && second.subset_of(both));
+    vstd::set_lib::lemma_len_subset(first, both);
+    vstd::set_lib::lemma_len_subset(second, both);
+    assert(both.len() == first.len() && both.len() == second.len());
+    vstd::set_lib::lemma_subset_equality(first, both);
+    vstd::set_lib::lemma_subset_equality(second, both);
 }
 
 pub(crate) open spec fn selected_for(labels: Seq<u16>) -> Set<int> {

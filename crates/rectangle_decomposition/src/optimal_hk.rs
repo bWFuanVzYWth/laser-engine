@@ -1,4 +1,4 @@
-//! 先从较小一侧做有限轮不限层增广，再用反向 BFS 和最短路 DFS 完成匹配。
+//! 单向搜索超出预算后，使用反向 BFS 和最短路 DFS 完成匹配。
 //! 预增广的每次改配都保持匹配合法，最终从固定方向恢复规范覆盖。
 use crate::optimal::fixed::FixedVec;
 use crate::optimal::matching::{
@@ -22,23 +22,30 @@ verus! {
 /// 单轮 DFS 每左点至多入栈一次，queue 每右点至多一次，允许重复的 shortest_roots 至多 |E|。
 pub(super) fn maximum_matching(
     adjacency: &SparseAdjacencyRef<'_>,
-    right_size: usize,
+    _right_size: usize,
     scratch: &mut HkScratch,
 )
     requires
         proof::buffers_valid(old(scratch)),
-        proof::adjacency_valid(adjacency, right_size as nat),
+        old(scratch).pair_right@.len() == _right_size,
+        proof::matching_valid(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).pair_left@,
+            old(scratch).pair_right@,
+        ),
+        proof::adjacency_valid(adjacency, _right_size as nat),
         proof::transposed(
             adjacency.offsets@,
             adjacency.edges@,
             old(scratch).transpose_offsets@,
             old(scratch).transpose_edges@,
-            right_size as nat,
+            _right_size as nat,
         ),
     ensures
         phase_proof::completed(adjacency, final(scratch)),
         proof::buffers_valid(final(scratch)),
-        final(scratch).pair_right@.len() == right_size,
+        final(scratch).pair_right@.len() == _right_size,
         proof::marks_certificate(
             adjacency.offsets@,
             adjacency.edges@,
@@ -50,20 +57,20 @@ pub(super) fn maximum_matching(
         crate::chord_graph::proof::marks_match(
             final(scratch).pair_left@,
             final(scratch).right_distance@,
-            final(scratch).unmatched_lefts@.len() == 0,
+            false,
             final(scratch).reachable_left@,
             final(scratch).reachable_right@,
         ),
 {
-    initialize_matching(adjacency, right_size, scratch);
-    let rev = SparseAdjacencyRef {
-        offsets: scratch.transpose_offsets.as_slice(),
-        edges: scratch.transpose_edges.as_slice(),
-    };
-    if scratch.pair_right.len() <= scratch.pair_left.len() {
-        prepass(&rev, scratch.pair_right.as_mut_slice(), scratch.pair_left.as_mut_slice());
-    } else {
-        prepass(adjacency, scratch.pair_left.as_mut_slice(), scratch.pair_right.as_mut_slice());
+    proof {
+        proof::reverse_from_transpose(
+            adjacency.offsets@,
+            adjacency.edges@,
+            scratch.pair_left@,
+            scratch.pair_right@,
+            scratch.transpose_offsets@,
+            scratch.transpose_edges@,
+        );
     }
     initialize_search(scratch);
     augment_until_complete(adjacency, scratch);
@@ -73,7 +80,7 @@ pub(super) fn maximum_matching(
 // 预增广只交接合法匹配。每一步把一个左点改配到空闲右点，释放原配偶。
 // 即使搜索预算耗尽，当前配对仍对称，分层阶段可从此处继续。
 #[inline]
-fn rotate(
+pub(super) fn rotate(
     Ghost(graph): Ghost<(Seq<u16>, Seq<u16>)>,
     left: &mut [u16],
     right: &mut [u16],
@@ -110,7 +117,7 @@ fn rotate(
     prev
 }
 
-spec fn parents(
+pub(super) open spec fn parents(
     o: Seq<u16>,
     e: Seq<u16>,
     seen: Seq<u8>,
@@ -129,7 +136,7 @@ spec fn parents(
 
 #[allow(clippy::too_many_arguments, reason = "两侧匹配分别独占借用，图参数仅供验证器读取")]
 #[inline]
-fn flip(
+pub(super) fn flip(
     Ghost(graph): Ghost<(Seq<u16>, Seq<u16>)>,
     left: &mut [u16],
     right: &mut [u16],
@@ -149,6 +156,9 @@ fn flip(
         final(left)@.len() == old(left)@.len(),
         final(right)@.len() == old(right)@.len(),
         *final(fuel) <= *old(fuel),
+        forall|i: int|
+            0 <= i < old(left)@.len() && #[trigger] final(left)@[i] == u16::MAX ==> old(left)@[i]
+                == u16::MAX,
 {
     let mut y = terminal;
     while *fuel > 0 && seen[y] == round
@@ -160,6 +170,9 @@ fn flip(
             y < right@.len(),
             right@[y as int] == u16::MAX,
             *fuel <= *old(fuel),
+            forall|i: int|
+                0 <= i < old(left)@.len() && #[trigger] left@[i] == u16::MAX ==> old(left)@[i]
+                    == u16::MAX,
         decreases *fuel,
     {
         *fuel -= 1;
@@ -169,136 +182,6 @@ fn flip(
             return;
         }
         y = usize::from(prev);
-    }
-}
-
-/// 同轮所有根共用右点访问标记。栈只存待展开的匹配左点，父指针按右点索引。
-fn prepass(adj: &SparseAdjacencyRef<'_>, left: &mut [u16], right: &mut [u16])
-    requires
-        proof::matching_valid(adj.offsets@, adj.edges@, old(left)@, old(right)@),
-        proof::adjacency_valid(adj, old(right)@.len()),
-    ensures
-        proof::matching_valid(adj.offsets@, adj.edges@, final(left)@, final(right)@),
-        final(left)@.len() == old(left)@.len(),
-        final(right)@.len() == old(right)@.len(),
-{
-    let mut seen = [0u8;1953];
-    let mut parent = [0u16;1953];
-    let mut stack = [0u16;1953];
-    let mut round = 0u8;
-    while round < 6
-        invariant
-            proof::matching_valid(adj.offsets@, adj.edges@, left@, right@),
-            left@.len() == old(left)@.len(),
-            right@.len() == old(right)@.len(),
-            proof::adjacency_valid(adj, right@.len()),
-            forall|y: int| 0 <= y < right@.len() ==> #[trigger] seen@[y] <= round,
-        decreases 6 - round,
-    {
-        round += 1;
-        let mut root = 0;
-        let mut found = false;
-        // 每轮对展开和改配分别扣一次预算。标记与父指针只在本轮有效。
-        let mut fuel = 3906usize;
-        while root < left.len()
-            invariant
-                proof::matching_valid(adj.offsets@, adj.edges@, left@, right@),
-                left@.len() == old(left)@.len(),
-                right@.len() == old(right)@.len(),
-                proof::adjacency_valid(adj, right@.len()),
-                root <= left@.len(),
-                parents(adj.offsets@, adj.edges@, seen@, parent@, round, right@.len()),
-                forall|y: int| 0 <= y < right@.len() ==> #[trigger] seen@[y] <= round,
-            decreases left@.len() - root,
-        {
-            let mut i = root;
-            root += 1;
-            if left[i] != u16::MAX || adj.offsets[i] == adj.offsets[i + 1] {
-                continue;
-            }
-            let mut n = 0usize;
-            loop
-                invariant
-                    proof::matching_valid(adj.offsets@, adj.edges@, left@, right@),
-                    left@.len() == old(left)@.len(),
-                    right@.len() == old(right)@.len(),
-                    proof::adjacency_valid(adj, right@.len()),
-                    parents(adj.offsets@, adj.edges@, seen@, parent@, round, right@.len()),
-                    forall|y: int| 0 <= y < right@.len() ==> #[trigger] seen@[y] <= round,
-                    n <= 1953,
-                    i < left@.len(),
-                    forall|k: int| 0 <= k < n ==> #[trigger] stack@[k] < left@.len(),
-                decreases fuel,
-            {
-                if fuel == 0 {
-                    return;
-                }
-                fuel -= 1;
-                let mut k = usize::from(adj.offsets[i]);
-                let end = usize::from(adj.offsets[i + 1]);
-                proof {
-                    proof::row_bounds(adj.offsets@, adj.edges@.len(), i as int);
-                }
-                let mut terminal = u16::MAX;
-                while k < end
-                    invariant
-                        proof::matching_valid(adj.offsets@, adj.edges@, left@, right@),
-                        proof::adjacency_valid(adj, right@.len()),
-                        i < left@.len(),
-                        parents(adj.offsets@, adj.edges@, seen@, parent@, round, right@.len()),
-                        forall|y: int| 0 <= y < right@.len() ==> #[trigger] seen@[y] <= round,
-                        n <= 1953,
-                        forall|p: int| 0 <= p < n ==> #[trigger] stack@[p] < left@.len(),
-                        adj.offsets@[i as int] <= k <= end == adj.offsets@[i as int + 1],
-                        end <= adj.edges@.len(),
-                        terminal == u16::MAX || (terminal < right@.len() && right@[terminal as int]
-                            == u16::MAX),
-                    decreases end - k,
-                {
-                    let y = usize::from(adj.edges[k]);
-                    proof {
-                        proof::edge_at(adj.offsets@, adj.edges@, i as int, k as int);
-                    }
-                    k += 1;
-                    if seen[y] == round {
-                        continue;
-                    }
-                    seen[y] = round;
-                    parent[y] = i as u16;
-                    let x = right[y];
-                    if x == u16::MAX {
-                        terminal = y as u16;
-                        break;
-                    }
-                    if n < 1953 {
-                        stack[n] = x;
-                        n += 1;
-                    }
-                }
-                if terminal != u16::MAX {
-                    flip(
-                        Ghost((adj.offsets@, adj.edges@)),
-                        left,
-                        right,
-                        &seen,
-                        &parent,
-                        round,
-                        terminal as usize,
-                        &mut fuel,
-                    );
-                    found = true;
-                    break;
-                }
-                if n == 0 {
-                    break;
-                }
-                n -= 1;
-                i = stack[n] as usize;
-            }
-        }
-        if !found {
-            break;
-        }
     }
 }
 
@@ -316,7 +199,7 @@ fn augment_until_complete(adjacency: &SparseAdjacencyRef<'_>, scratch: &mut HkSc
     proof {
         phase_proof::count_bound(scratch.pair_left@, scratch.pair_left@.len() as int);
     }
-    while !scratch.unmatched_lefts.is_empty()
+    loop
         invariant
             phase_proof::ready(adjacency, scratch),
             scratch.pair_left@.len() == old(scratch).pair_left@.len(),
@@ -350,81 +233,6 @@ fn augment_until_complete(adjacency: &SparseAdjacencyRef<'_>, scratch: &mut HkSc
             );
             phase_proof::count_bound(scratch.pair_left@, scratch.pair_left@.len() as int);
         }
-    }
-    proof {
-        reveal(phase_proof::completed);
-    }
-}
-
-fn initialize_matching(
-    adjacency: &SparseAdjacencyRef<'_>,
-    right_size: usize,
-    scratch: &mut HkScratch,
-)
-    requires
-        proof::buffers_valid(old(scratch)),
-        proof::adjacency_valid(adjacency, right_size as nat),
-        proof::transposed(
-            adjacency.offsets@,
-            adjacency.edges@,
-            old(scratch).transpose_offsets@,
-            old(scratch).transpose_edges@,
-            right_size as nat,
-        ),
-    ensures
-        proof::buffers_valid(final(scratch)),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).pair_left@,
-            final(scratch).pair_right@,
-        ),
-        final(scratch).pair_right@.len() == right_size,
-        proof::transposed(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).transpose_offsets@,
-            final(scratch).transpose_edges@,
-            right_size as nat,
-        ),
-        levels_proof::reverse_arrays(
-            final(scratch).transpose_offsets@,
-            final(scratch).transpose_edges@,
-            final(scratch).pair_left@,
-            final(scratch).pair_right@,
-        ),
-        final(scratch).right_distance == old(scratch).right_distance,
-        final(scratch).queue == old(scratch).queue,
-        final(scratch).unmatched_lefts == old(scratch).unmatched_lefts,
-        final(scratch).shortest_roots == old(scratch).shortest_roots,
-        final(scratch).reachable_left == old(scratch).reachable_left,
-        final(scratch).reachable_right == old(scratch).reachable_right,
-        final(scratch).dfs_stack == old(scratch).dfs_stack,
-{
-    let left_size = adjacency.offsets.len().saturating_sub(1);
-    scratch.pair_left.clear();
-    scratch.pair_left.resize(left_size, UNMATCHED_U16);
-    scratch.pair_right.clear();
-    scratch.pair_right.resize(right_size, UNMATCHED_U16);
-    let rev = SparseAdjacencyRef {
-        offsets: scratch.transpose_offsets.as_slice(),
-        edges: scratch.transpose_edges.as_slice(),
-    };
-    crate::optimal::greedy::greedy_pairs(
-        adjacency,
-        &rev,
-        scratch.pair_left.as_mut_slice(),
-        scratch.pair_right.as_mut_slice(),
-    );
-    proof {
-        proof::reverse_from_transpose(
-            adjacency.offsets@,
-            adjacency.edges@,
-            scratch.pair_left@,
-            scratch.pair_right@,
-            scratch.transpose_offsets@,
-            scratch.transpose_edges@,
-        );
     }
 }
 
@@ -1704,26 +1512,13 @@ fn collect_independent_set_marks(_adjacency: &SparseAdjacencyRef<'_>, scratch: &
         crate::chord_graph::proof::marks_match(
             final(scratch).pair_left@,
             final(scratch).right_distance@,
-            final(scratch).unmatched_lefts@.len() == 0,
+            false,
             final(scratch).reachable_left@,
             final(scratch).reachable_right@,
         ),
 {
     proof {
         reveal(phase_proof::completed);
-    }
-    if scratch.unmatched_lefts.is_empty() {
-        fill_search(scratch.reachable_left.as_mut_slice(), false);
-        fill_search(scratch.reachable_right.as_mut_slice(), false);
-        proof {
-            cover_proof::collect_certificate(
-                _adjacency,
-                scratch,
-                scratch.reachable_left@,
-                scratch.reachable_right@,
-            );
-        }
-        return;
     }
     crate::chord_graph::mark_independent_set(
         scratch.pair_left.as_slice(),
@@ -4612,8 +4407,7 @@ pub(in crate::optimal) open spec fn completed(
     adjacency: &SparseAdjacencyRef,
     scratch: &HkScratch,
 ) -> bool {
-    ready(adjacency, scratch) && (scratch.unmatched_lefts@.len() == 0
-        || levels_proof::global_closed(
+    ready(adjacency, scratch) && (levels_proof::global_closed(
         scratch.transpose_offsets@,
         scratch.transpose_edges@,
         scratch.pair_left@,
@@ -4988,7 +4782,7 @@ pub(in crate::optimal) proof fn collect_certificate(
         crate::chord_graph::proof::marks_match(
             scratch.pair_left@,
             scratch.right_distance@,
-            scratch.unmatched_lefts@.len() == 0,
+            false,
             selected,
             excluded,
         ),
@@ -5008,18 +4802,11 @@ pub(in crate::optimal) proof fn collect_certificate(
     let lefts = scratch.pair_left@;
     let rights = scratch.pair_right@;
     let distance = scratch.right_distance@;
-    let complete = scratch.unmatched_lefts@.len() == 0;
-    assert forall|left: int|
-        0 <= left < lefts.len() && lefts[left] == u16::MAX implies #[trigger] selected[left] by {
-        if complete {
-            assert(scratch.unmatched_lefts@.contains(left as u16));
-        }
-    }
     assert forall|left: int, right: int| #[trigger]
         proof::edge_in(adjacency.offsets@, adjacency.edges@, left, right) implies !(selected[left]
         && !excluded[right]) by {
         proof::adjacency_edge(adjacency, rights.len(), left, right);
-        if !complete && selected[left] && !excluded[right] {
+        if selected[left] && !excluded[right] {
             proof::transpose_edge(
                 adjacency.offsets@,
                 adjacency.edges@,
@@ -5418,7 +5205,7 @@ proof fn walk_forced(
     }
 }
 
-/// 当前实现的全 V 特例与失败 BFS 极端闭包共同给出规范化选择。
+/// 分层搜索结束时，所有最优解都包含从自由根可达的根侧顶点。
 pub(in crate::optimal) proof fn from_completed(
     horizontal: Seq<crate::optimal::types::ValuedChord>,
     vertical: Seq<crate::optimal::types::ValuedChord>,
@@ -5445,12 +5232,12 @@ pub(in crate::optimal) proof fn from_completed(
         crate::chord_graph::proof::marks_match(
             scratch.pair_left@,
             scratch.right_distance@,
-            scratch.unmatched_lefts@.len() == 0,
+            false,
             scratch.reachable_left@,
             scratch.reachable_right@,
         ),
     ensures
-        proof::canonical_selection(
+        proof::layered_selection(
             horizontal,
             vertical,
             proof::flag_ids(scratch.reachable_left@, true, scratch.reachable_left@.len() as int),
@@ -5459,7 +5246,7 @@ pub(in crate::optimal) proof fn from_completed(
 {
     hide(proof::rows_valid);
     hide(proof::edge_in);
-    hide(cover_proof::native_pairs);
+
     reveal(phase_proof::completed);
     let lefts = scratch.pair_left@;
     let rights = scratch.pair_right@;
@@ -5487,31 +5274,7 @@ pub(in crate::optimal) proof fn from_completed(
     cover_proof::vertices_view(rights.len());
     let chosen_left = proof::index_set(left_ids);
     let chosen_right = proof::index_set(right_ids);
-    if scratch.unmatched_lefts@.len() == 0 {
-        assert(chosen_left =~= Set::<int>::empty());
-        assert(chosen_right =~= cover_proof::vertices(rights.len()));
-        assert(left_ids.len() == 0);
-    } else {
-        cover_proof::dual_certificate(
-            adjacency.offsets@,
-            adjacency.edges@,
-            lefts,
-            rights,
-            selected,
-            excluded,
-        );
-        let unmatched = scratch.unmatched_lefts@[0] as int;
-        let matched_left = cover_proof::matched_lefts(lefts);
-        assert(matched_left.subset_of(cover_proof::vertices(lefts.len())));
-        assert(!matched_left.contains(unmatched));
-        matched_left.lemma_subset_not_in_lt(cover_proof::vertices(lefts.len()), unmatched);
-        assert(chosen_left.len() + chosen_right.len() > vertical.len());
-        assert(!proof::index_maximum(
-            horizontal,
-            vertical,
-            Set::empty(),
-            proof::index_domain(vertical.len()),
-        ));
+    {
         assert forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
             proof::index_maximum(
                 horizontal,
@@ -6330,15 +6093,36 @@ mod tests {
             s.transpose_offsets.extend_from_slice(&to);
             s.transpose_edges.clear();
             s.transpose_edges.extend_from_slice(&te);
-            for warm in [false, true] {
-                if warm {
-                    maximum_matching(&adj, 4, &mut s);
-                } else {
-                    initialize_matching(&adj, 4, &mut s);
-                    initialize_search(&mut s);
-                    augment_until_complete(&adj, &mut s);
-                    collect_independent_set_marks(&adj, &mut s);
+            s.pair_left.clear();
+            s.pair_left.resize(4, u16::MAX);
+            s.pair_right.clear();
+            s.pair_right.resize(4, u16::MAX);
+            let mut chosen = ChordBuffer::new(0);
+            let mut other = ChordBuffer::new(0);
+            assert!(crate::optimal::greedy::solve(
+                &adj,
+                s.pair_left.as_mut_slice(),
+                s.pair_right.as_mut_slice(),
+                &mut s.queue,
+                &mut chosen,
+                &mut other
+            ));
+            let h = chosen.as_slice().iter().fold(0u16, |m, i| m | (1 << i));
+            let v = other.as_slice().iter().fold(0u16, |m, i| m | (1 << i));
+            assert_eq!(neighbours(graph, h) & v, 0, "graph={graph:#x}");
+            assert_eq!(h.count_ones() + v.count_ones(), optimum, "graph={graph:#x}");
+            let forced = (0u16..16)
+                .filter(|&mask| {
+                    mask.count_ones() + 4 - neighbours(graph, mask).count_ones() == optimum
+                })
+                .fold(15, |a, b| a & b);
+            assert_eq!(h, forced, "graph={graph:#x}");
+            for warm in [true, false] {
+                if !warm {
+                    s.pair_left.as_mut_slice().fill(u16::MAX);
+                    s.pair_right.as_mut_slice().fill(u16::MAX);
                 }
+                maximum_matching(&adj, 4, &mut s);
                 let h = (0..4).fold(0u16, |mask, i| mask | (u16::from(s.reachable_left[i]) << i));
                 let v = (0..4).fold(0u16, |mask, i| {
                     mask | (u16::from(!s.reachable_right[i]) << i)

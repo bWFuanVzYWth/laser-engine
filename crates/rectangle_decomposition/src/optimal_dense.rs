@@ -1596,12 +1596,185 @@ proof fn boundary_bits(
     }
 }
 
-pub(super) fn masks(labels: &DenseLabels64, rows: &mut [u64; 64], cols: &mut [u64; 64]) -> (dirty:
-    u64)
+// 横弦起点需要左右换色方式相异、当前上下相等。竖弦把同样的条件转置，
+// 只把候选起点散写到列，避免稍后逐点读取两份标签。
+proof fn candidate_bits(
+    labels: &DenseLabels64,
+    y: int,
+    full: u64,
+    previous: u64,
+    delta: u64,
+    occ: u64,
+    h: u64,
+    v: u64,
+)
+    requires
+        0 <= y < 64,
+        labels@.len() == 4096,
+        tips::boundary(labels@, false, y, full),
+        y > 0 ==> tips::boundary(labels@, false, y - 1, previous),
+        forall|x: int|
+            0 <= x < 64 ==> (#[trigger] axis_owner::bit(delta, x as u64) <==> tips::changes(
+                labels@,
+                true,
+                x,
+                y,
+            )),
+        forall|x: u64|
+            x < 64 ==> (#[trigger] axis_owner::bit(occ, x) <==> labels@[64 * y + x] != 0),
+        h == (full ^ previous) & !delta & occ & !1u64,
+        v == (delta ^ (delta << 1u64)) & !full & occ & !1u64,
+    ensures
+        y > 0 ==> tips::starts(labels@, false, y, h),
+        forall|x: int|
+            0 < x < 64 && y > 0 ==> (#[trigger] axis_owner::bit(v, x as u64) <==> tips::candidate(
+                labels@,
+                true,
+                x,
+                y,
+            )),
+{
+    assert forall|x: u64| x < 64 && y > 0 implies (#[trigger] axis_owner::bit(h, x)
+        <==> tips::candidate(labels@, false, y, x as int)) by {
+        assert(axis_owner::bit(h, x) <==> x > 0 && (axis_owner::bit(full, x) != axis_owner::bit(
+            previous,
+            x,
+        )) && !axis_owner::bit(delta, x) && axis_owner::bit(occ, x)) by (bit_vector)
+            requires
+                x < 64,
+                h == (full ^ previous) & !delta & occ & !1u64,
+        ;
+        let z = x as int;
+        assert(axis_owner::bit(delta, z as u64) == tips::changes(labels@, true, z, y));
+    }
+    assert forall|x: int| 0 < x < 64 && y > 0 implies (#[trigger] axis_owner::bit(v, x as u64)
+        <==> tips::candidate(labels@, true, x, y)) by {
+        let p = x as u64;
+        assert(axis_owner::bit(v, p) <==> (axis_owner::bit(delta, p) != axis_owner::bit(
+            delta,
+            (p - 1) as u64,
+        )) && !axis_owner::bit(full, p) && axis_owner::bit(occ, p)) by (bit_vector)
+            requires
+                0 < p < 64,
+                v == (delta ^ (delta << 1u64)) & !full & occ & !1u64,
+        ;
+        assert(axis_owner::bit(delta, p) == tips::changes(labels@, true, x, y));
+        assert(axis_owner::bit(delta, (x - 1) as u64) == tips::changes(labels@, true, x - 1, y));
+    }
+}
+
+proof fn scattered(l: Seq<u16>, y: int, prev: Seq<u64>, after: Seq<u64>, v: u64)
+    requires
+        0 <= y < 64,
+        forall|x: int, p: u64|
+            0 < x < 64 && 0 < p < 64 ==> (#[trigger] axis_owner::bit(prev[x], p) <==> p < y
+                && tips::candidate(l, true, x, p as int)),
+        forall|x: int|
+            0 < x < 64 && y > 0 ==> (#[trigger] axis_owner::bit(v, x as u64) <==> tips::candidate(
+                l,
+                true,
+                x,
+                y,
+            )),
+        forall|x: int, p: u64|
+            0 < x < 64 && 0 < p < 64 ==> (#[trigger] axis_owner::bit(after[x], p)
+                <==> axis_owner::bit(prev[x], p) || p == y && axis_owner::bit(v, x as u64)),
+    ensures
+        forall|x: int, p: u64|
+            0 < x < 64 && 0 < p < 64 ==> (#[trigger] axis_owner::bit(after[x], p) <==> p <= y
+                && tips::candidate(l, true, x, p as int)),
+{
+    assert forall|x: int, p: u64| 0 < x < 64 && 0 < p < 64 implies (#[trigger] axis_owner::bit(
+        after[x],
+        p,
+    ) <==> p <= y && tips::candidate(l, true, x, p as int)) by {
+        if p == y {
+            assert(axis_owner::bit(v, x as u64) == tips::candidate(l, true, x, y));
+        }
+    }
+}
+
+// 重复行没有起弦事件；沿用上一行分段，不必再比较行内标签。
+proof fn repeat(labels: &DenseLabels64, y: int, row: &[u16; 64], prev: &[u16; 64], base: u64)
+    requires
+        0 <= y < 64,
+        row == &labels.rows@[y],
+        y > 0 ==> prev == &labels.rows@[y - 1],
+        y == 0 ==> forall|x: int| 0 <= x < 64 ==> #[trigger] prev@[x] == 0,
+        proof::between_rows(row@, prev@, 0),
+        y == 0 ==> base == 0,
+        y > 0 ==> tips::boundary(labels@, false, y - 1, base),
+    ensures
+        tips::boundary(labels@, false, y, base),
+        y > 0 ==> tips::starts(labels@, false, y, 0),
+        forall|x: int| 0 <= x < 64 ==> !#[trigger] tips::changes(labels@, true, x, y),
+        forall|x: int| 0 < x < 64 && y > 0 ==> !#[trigger] tips::candidate(labels@, true, x, y),
+        y > 0 ==> labels@.subrange(64 * y, 64 * y + 64) == labels@.subrange(64 * y - 64, 64 * y),
+{
+    proof::label_layout(labels);
+    same_row(row@, prev@, 0);
+    if y > 0 {
+        proof::label_row(labels, y);
+        proof::label_row(labels, y - 1);
+    }
+    assert forall|x: int| 0 <= x < 64 implies !#[trigger] tips::changes(labels@, true, x, y) by {
+        assert(row@[x] == prev@[x]);
+    }
+    assert forall|p: u64| p < 64 implies (#[trigger] axis_owner::bit(base, p) <==> tips::changes(
+        labels@,
+        false,
+        y,
+        p as int,
+    )) by {
+        if y == 0 {
+            assert(!axis_owner::bit(0, p)) by (bit_vector)
+                requires
+                    p < 64,
+            ;
+        } else {
+            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y - 1, p as int));
+            assert(row@[p as int] == prev@[p as int]);
+            if p > 0 {
+                assert(row@[p as int - 1] == prev@[p as int - 1]);
+            }
+        }
+    }
+    assert forall|x: int| 0 < x < 64 && y > 0 implies !#[trigger] tips::candidate(
+        labels@,
+        true,
+        x,
+        y,
+    ) by {
+        assert(!tips::changes(labels@, true, x - 1, y));
+        assert(!tips::changes(labels@, true, x, y));
+    }
+    if y > 0 {
+        assert forall|p: u64| 0 < p < 64 implies (#[trigger] axis_owner::bit(0, p)
+            <==> tips::candidate(labels@, false, y, p as int)) by {
+            assert(!axis_owner::bit(0, p)) by (bit_vector)
+                requires
+                    p < 64,
+            ;
+            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y - 1, p as int));
+            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y, p as int));
+        }
+    }
+}
+
+pub(super) fn masks(
+    labels: &DenseLabels64,
+    rows: &mut [u64; 64],
+    cols: &mut [u64; 64],
+    hs: &mut [u64; 64],
+    vs: &mut [u64; 64],
+) -> (dirty: u64)
     requires
         forall|x: int| 0 <= x < 64 ==> #[trigger] old(cols)@[x] == 0,
+        forall|x: int| 0 <= x < 64 ==> #[trigger] old(vs)@[x] == 0,
     ensures
         labels@.len() == 4096,
+        forall|i: int| 0 < i < 64 ==> tips::starts(labels@, false, i, #[trigger] final(hs)@[i]),
+        forall|i: int| 0 < i < 64 ==> tips::starts(labels@, true, i, #[trigger] final(vs)@[i]),
         forall|i: int|
             0 <= i < 64 ==> tips::boundary(labels@, false, i, #[trigger] final(rows)@[i]),
         forall|i: int| 0 <= i < 64 ==> tips::boundary(labels@, true, i, #[trigger] final(cols)@[i]),
@@ -1628,6 +1801,10 @@ pub(super) fn masks(labels: &DenseLabels64, rows: &mut [u64; 64], cols: &mut [u6
                 0 <= i < 64 && 0 <= x < 64 ==> #[trigger] labels.rows@[i]@[x] == labels@[i * 64
                     + x],
             forall|i: int| 0 <= i < 64 ==> #[trigger] empty@[i] == 0,
+            forall|i: int| 0 < i < y ==> tips::starts(labels@, false, i, #[trigger] hs@[i]),
+            forall|x: int, p: u64|
+                0 < x < 64 && 0 < p < 64 ==> (#[trigger] axis_owner::bit(vs@[x], p) <==> p < y
+                    && tips::candidate(labels@, true, x, p as int)),
             forall|i: int| 0 <= i < y ==> tips::boundary(labels@, false, i, #[trigger] rows@[i]),
             forall|x: int, p: u64|
                 0 <= x < 64 && p < 64 ==> (#[trigger] axis_owner::bit(cols@[x], p) <==> p < y
@@ -1646,6 +1823,42 @@ pub(super) fn masks(labels: &DenseLabels64, rows: &mut [u64; 64], cols: &mut [u6
             &labels.rows[y - 1]
         };
         let delta = row_changes(row, prev);
+        let prev_breaks = if y > 0 {
+            rows[y - 1]
+        } else {
+            0
+        };
+        if delta == 0 {
+            proof {
+                repeat(labels, y as int, row, prev, prev_breaks);
+                assert forall|x: int, p: u64| 0 <= x < 64 && p < 64 implies (
+                #[trigger] axis_owner::bit(cols@[x], p) <==> p <= y && tips::changes(
+                    labels@,
+                    true,
+                    x,
+                    p as int,
+                )) by {
+                    if p == y {
+                        assert(!tips::changes(labels@, true, x, y as int));
+                    }
+                }
+                assert forall|x: int, p: u64| 0 < x < 64 && 0 < p < 64 implies (
+                #[trigger] axis_owner::bit(vs@[x], p) <==> p <= y && tips::candidate(
+                    labels@,
+                    true,
+                    x,
+                    p as int,
+                )) by {
+                    if p == y {
+                        assert(!tips::candidate(labels@, true, x, y as int));
+                    }
+                }
+            }
+            rows[y] = prev_breaks;
+            hs[y] = 0;
+            y += 1;
+            continue;
+        }
         let breaks = row_boundaries(row);
         let start = if row[0] != 0 {
             1u64
@@ -1657,8 +1870,24 @@ pub(super) fn masks(labels: &DenseLabels64, rows: &mut [u64; 64], cols: &mut [u6
         proof {
             boundary_bits(labels, y as int, row, prev, delta, breaks, start, full);
         }
+        let occ = row_changes(row, &empty);
+        let h = (full ^ prev_breaks) & !delta & occ & !1u64;
+        let v = (delta ^ (delta << 1)) & !full & occ & !1u64;
+        proof {
+            assert forall|x: u64| x < 64 implies (#[trigger] axis_owner::bit(occ, x) <==> labels@[64
+                * y + x] != 0) by {
+                assert(axis_owner::bit(occ, x) == (row@[x as int] != empty@[x as int]));
+            }
+            candidate_bits(labels, y as int, full, prev_breaks, delta, occ, h, v);
+        }
+        hs[y] = h;
+        let ghost prior = vs@;
+        scatter(vs, v, y as u64);
+        proof {
+            scattered(labels@, y as int, prior, vs@, v);
+        }
         let ghost before = cols@;
-        if delta != 0 {
+        {
             let new = marked | (1u64 << y);
             proof {
                 let k = y as u64;
@@ -1675,15 +1904,6 @@ pub(super) fn masks(labels: &DenseLabels64, rows: &mut [u64; 64], cols: &mut [u6
             }
             marked = new;
             scatter(cols, delta, y as u64);
-        } else {
-            proof {
-                assert forall|p: u64| p < 64 implies !#[trigger] axis_owner::bit(delta, p) by {
-                    assert(!axis_owner::bit(delta, p)) by (bit_vector)
-                        requires
-                            delta == 0,
-                    ;
-                }
-            }
         }
         proof {
             progression(labels@, y as int, before, cols@, delta);
@@ -1704,7 +1924,9 @@ fn reject_axis_row_label(l: &DenseLabels64)
 {
     let mut rows = [0u64;64];
     let mut cols = [0u64;64];
-    masks(l, &mut rows, &mut cols);
+    let mut h = [0u64;64];
+    let mut v = [0u64;64];
+    masks(l, &mut rows, &mut cols, &mut h, &mut v);
     assert(!axis_owner::bit(rows@[0], 63));
 }
 
@@ -1715,7 +1937,9 @@ fn reject_axis_column_overlap(l: &DenseLabels64)
 {
     let mut rows = [0u64;64];
     let mut cols = [0u64;64];
-    masks(l, &mut rows, &mut cols);
+    let mut h = [0u64;64];
+    let mut v = [0u64;64];
+    masks(l, &mut rows, &mut cols, &mut h, &mut v);
     assert(!axis_owner::bit(cols@[63], 63));
 }
 

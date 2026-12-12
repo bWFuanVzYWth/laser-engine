@@ -118,7 +118,7 @@ proof fn span_unique(l: Seq<u16>, v: bool, i: int, a: int, b: int, id: int)
 
 spec fn front(l: Seq<u16>, v: bool, i: int, t: u64, out: Seq<ValuedChord>) -> bool {
     all_good(l, v, out) && ordered(out) && ids(out).no_duplicates() && (forall|x: u64|
-        x < 64 && #[trigger] bit(t, x) ==> tip(l, v, i, x as int)) && (forall|k: int|
+        x < 64 && #[trigger] bit(t, x) ==> candidate(l, v, i, x as int)) && (forall|k: int|
         0 <= k < out.len() ==> (#[trigger] out[k]).line() <= i && (out[k].line() == i ==> forall|
             x: u64,
         |
@@ -128,30 +128,30 @@ spec fn front(l: Seq<u16>, v: bool, i: int, t: u64, out: Seq<ValuedChord>) -> bo
         ).contains(id) ==> good::line(id) == i && bit(t, good::start(id) as u64))
 }
 
-proof fn begin(l: Seq<u16>, v: bool, i: int, a: u64, b: u64, t: u64, out: Seq<ValuedChord>)
+pub(super) open spec fn candidate(l: Seq<u16>, v: bool, i: int, p: int) -> bool {
+    tip(l, v, i, p) && cell(l, v, i, p) == cell(l, v, i - 1, p) && cell(l, v, i, p) != 0
+}
+
+pub(super) open spec fn starts(l: Seq<u16>, v: bool, i: int, t: u64) -> bool {
+    forall|p: u64| 0 < p < 64 ==> (#[trigger] bit(t, p) <==> candidate(l, v, i, p as int))
+}
+
+proof fn begin(l: Seq<u16>, v: bool, i: int, t: u64, out: Seq<ValuedChord>)
     requires
         1 <= i < 64,
-        boundary(l, v, i - 1, a),
-        boundary(l, v, i, b),
-        t == (a ^ b) & !1u64,
+        starts(l, v, i, t),
+        !bit(t, 0),
         axis_collected(l, v, out, i),
     ensures
         front(l, v, i, t, out),
 {
-    assert forall|x: u64| x < 64 implies (#[trigger] bit(t, x) <==> tip(l, v, i, x as int)) by {
-        assert(bit(t, x) <==> x > 0 && (bit(a, x) != bit(b, x))) by (bit_vector)
-            requires
-                t == (a ^ b) & !1u64,
-                x < 64,
-        ;
-        assert(bit(a, x) == changes(l, v, i - 1, x as int));
-        assert(bit(b, x) == changes(l, v, i, x as int));
-    }
     assert forall|id: int|
         good::good(l, id) && good::vertical(id) == v && good::line(id) <= i && !#[trigger] ids(
             out,
         ).contains(id) implies good::line(id) == i && bit(t, good::start(id) as u64) by {
         chord_ends(l, v, i, good::start(id), good::end(id), good::value(l, id));
+        assert(good::unit_inside(l, v, i, good::start(id), good::value(l, id)));
+        assert(candidate(l, v, i, good::start(id)));
     }
 }
 
@@ -322,20 +322,32 @@ fn line<const H: bool>(
     a: u64,
     b: u64,
     out: &mut ChordBuffer<ValuedChord>,
+    initial: u64,
 )
     requires
         1 <= i < 64,
         boundary(labels@, !H, i as int - 1, a),
         boundary(labels@, !H, i as int, b),
+        starts(labels@, !H, i as int, initial),
         old(out).valid(),
         axis_collected(labels@, !H, old(out)@, i as int),
     ensures
         final(out).valid(),
         axis_collected(labels@, !H, final(out)@, i as int + 1),
 {
-    let mut pending = (a ^ b) & !1u64;
+    let mut pending = initial & !1u64;
     proof {
-        begin(labels@, !H, i as int, a, b, pending, out@);
+        assert forall|p: u64| p < 64 implies (#[trigger] bit(pending, p) <==> p > 0 && bit(
+            initial,
+            p,
+        )) by {
+            assert(bit(pending, p) <==> p > 0 && bit(initial, p)) by (bit_vector)
+                requires
+                    p < 64,
+                    pending == initial & !1u64,
+            ;
+        }
+        begin(labels@, !H, i as int, pending, out@);
     }
     let rows = labels.rows();
     while pending != 0
@@ -353,6 +365,7 @@ fn line<const H: bool>(
         let ghost prior = out@;
         let start = pending.trailing_zeros() as u64;
         let rest = pending & (pending - 1);
+
         proof {
             cleared_lowest(pending, start, rest);
             assert(tip(labels@, !H, i as int, start as int));
@@ -365,16 +378,16 @@ fn line<const H: bool>(
         }
         if right {
             let x = start as usize;
-            let (u, w) = if H {
-                (rows[i - 1][x], rows[i][x])
+            let w = if H {
+                rows[i][x]
             } else {
-                (rows[x][i - 1], rows[x][i])
+                rows[x][i]
             };
             proof {
-                assert(cell(labels@, !H, i as int - 1, start as int) == u);
                 assert(cell(labels@, !H, i as int, start as int) == w);
+                assert(candidate(labels@, !H, i as int, start as int));
             }
-            if u == w && w != 0 {
+            {
                 let item = ValuedChord::on_axis::<H>(i as u8, start as u8, end as u8, w);
                 proof {
                     span_chord(labels@, !H, i as int, start as int, end as int, w);
@@ -408,11 +421,13 @@ fn line<const H: bool>(
 pub(super) fn extract<const H: bool>(
     labels: &DenseLabels64,
     masks: &[u64; 64],
+    start_masks: &[u64; 64],
     out: &mut ChordBuffer<ValuedChord>,
 )
     requires
         old(out).valid(),
         forall|i: int| 0 <= i < 64 ==> boundary(labels@, !H, i, #[trigger] masks@[i]),
+        forall|i: int| 0 < i < 64 ==> starts(labels@, !H, i, #[trigger] start_masks@[i]),
     ensures
         final(out).valid(),
         axis_collected(labels@, !H, final(out)@, 64),
@@ -424,10 +439,11 @@ pub(super) fn extract<const H: bool>(
             out.valid(),
             1 <= i <= 64,
             axis_collected(labels@, !H, out@, i as int),
+            forall|p: int| 0 < p < 64 ==> starts(labels@, !H, p, #[trigger] start_masks@[p]),
             forall|j: int| 0 <= j < 64 ==> boundary(labels@, !H, j, #[trigger] masks@[j]),
         decreases 64 - i,
     {
-        line::<H>(labels, i, masks[i - 1], masks[i], out);
+        line::<H>(labels, i, masks[i - 1], masks[i], out, start_masks[i]);
         i += 1;
     }
 }

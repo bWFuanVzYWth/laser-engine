@@ -540,9 +540,17 @@ impl SparseOptimalScratch64 {
     {
         let mut columns = [0u64;64];
         let rows = &mut self.rows;
-        rows.boundaries = dense::masks(&rows.grid, &mut rows.breaks, &mut columns);
-        tips::extract::<true>(&rows.grid, &rows.breaks, &mut self.chord_groups.horizontal);
-        tips::extract::<false>(&rows.grid, &columns, &mut self.chord_groups.vertical);
+        let mut hs = [0u64;64];
+        let mut vs = [0u64;64];
+        rows.boundaries = dense::masks(
+            &rows.grid,
+            &mut rows.breaks,
+            &mut columns,
+            &mut hs,
+            &mut vs,
+        );
+        tips::extract::<true>(&rows.grid, &rows.breaks, &hs, &mut self.chord_groups.horizontal);
+        tips::extract::<false>(&rows.grid, &columns, &vs, &mut self.chord_groups.vertical);
         proof {
             chord_proof::extraction_complete(rows.labels(), false, self.chord_groups.horizontal@);
             chord_proof::extraction_complete(rows.labels(), true, self.chord_groups.vertical@);
@@ -2528,47 +2536,49 @@ proof fn preimage_maximum(
     }
 }
 
-proof fn all_vertical(labels: Seq<u16>, horizontal: Seq<ValuedChord>, vertical: Seq<ValuedChord>)
+proof fn live_count(labels: Seq<u16>, v: bool, a: Seq<ValuedChord>, b: Seq<ValuedChord>)
     requires
-        complete(labels, horizontal, vertical),
+        chords::ids(a).no_duplicates(),
+        chords::all_good(labels, v, a),
+        chords::all_good(labels, !v, b),
+        chords::ids(a).to_set() == good::chords(labels, v),
+        chords::ids(b).to_set() == good::chords(labels, !v),
     ensures
-        preimage(horizontal, optimality::horizontal_part(good::chords(labels, true))) == Set::<
-            int,
-        >::empty(),
-        preimage(vertical, optimality::vertical_part(good::chords(labels, true)))
-            == matching::index_domain(vertical.len()),
-        image(horizontal, Set::<int>::empty()).union(
-            image(vertical, matching::index_domain(vertical.len())),
-        ) == good::chords(labels, true),
+        graph::involved(a, b, a.len() as int).len() == optimality::involved(labels, v).len(),
 {
     broadcast use vstd::set_lib::group_set_properties;
-    broadcast use vstd::seq_lib::group_seq_properties;
+    broadcast use Set::lemma_map_contains;
 
-    let domain = matching::index_domain(vertical.len());
-    let sequence = Seq::new(vertical.len(), |i: int| i);
-    assert forall|i: int| #[trigger] domain.contains(i) <==> 0 <= i < vertical.len() by {
-        if domain.contains(i) {
-            let j = choose|j: int| 0 <= j < sequence.len() && #[trigger] sequence[j] == i;
-        }
-        if 0 <= i < vertical.len() {
-            assert(sequence[i] == i);
-        }
+    let active = graph::involved(a, b, a.len() as int);
+    let ids = optimality::involved(labels, v);
+    crate::optimal::hk::cover_proof::vertices_view(a.len());
+    assert(bounded(a, active));
+    image_size(a, active);
+    image_good(labels, v, a, active);
+    assert forall|id: int| #[trigger] image(a, active).contains(id) implies ids.contains(id) by {
+        let i = choose|i: int| active.contains(i) && #[trigger] a[i].id() == id;
+        assert(graph::adjacent(a[i], b));
+        let j = choose|j: int| 0 <= j < b.len() && #[trigger] graph::closed_conflict(a[i], b[j]);
+        chords::native_id(labels, v, a[i]);
+        chords::native_id(labels, !v, b[j]);
+        assert(good::intersects(id, b[j].id()));
+        assert(good::chords(labels, !v).contains(b[j].id()));
     }
-    assert(preimage(horizontal, optimality::horizontal_part(good::chords(labels, true))) =~= Set::<
-        int,
-    >::empty());
-    assert forall|i: int| 0 <= i < vertical.len() implies optimality::vertical_part(
-        good::chords(labels, true),
-    ).contains((#[trigger] vertical[i]).id()) by {
-        chords::native_id(labels, true, vertical[i]);
+    assert forall|id: int| #[trigger] ids.contains(id) implies image(a, active).contains(id) by {
+        let other = choose|p: int|
+            good::chords(labels, !v).contains(p) && #[trigger] good::intersects(id, p);
+        assert(chords::ids(a).contains(id));
+        assert(chords::ids(b).contains(other));
+        let i = choose|i: int| 0 <= i < chords::ids(a).len() && chords::ids(a)[i] == id;
+        let j = choose|j: int| 0 <= j < chords::ids(b).len() && chords::ids(b)[j] == other;
+        chords::native_id(labels, v, a[i]);
+        chords::native_id(labels, !v, b[j]);
+        assert(graph::closed_conflict(a[i], b[j]));
+        assert(active.contains(i));
     }
-    assert(preimage(vertical, optimality::vertical_part(good::chords(labels, true))) =~= domain);
-    preimage_exact(vertical, good::chords(labels, true));
-    assert(preimage(vertical, good::chords(labels, true)) =~= domain);
-    assert(image(horizontal, Set::<int>::empty()) =~= Set::<int>::empty());
+    assert(image(a, active) =~= ids);
 }
 
-/// Kőnig 极值选择经完整 chord 双射映射为同一标签图的唯一规范选线。
 pub(super) proof fn canonical(
     labels: Seq<u16>,
     horizontal: Seq<ValuedChord>,
@@ -2587,39 +2597,31 @@ pub(super) proof fn canonical(
     broadcast use Set::lemma_map_contains;
 
     maximum(labels, horizontal, vertical, left, right);
-    all_vertical(labels, horizontal, vertical);
     let result = selected(horizontal, vertical, left, right);
-    let all = good::chords(labels, true);
-    if good::maximum_independent(labels, all) {
-        preimage_maximum(labels, horizontal, vertical, all);
-        assert(matching::index_maximum(
-            horizontal,
-            vertical,
-            Set::empty(),
-            matching::index_domain(vertical.len()),
-        ));
-        assert(matching::index_set(left) =~= Set::<int>::empty());
-        assert(result == all);
+    live_count(labels, false, horizontal, vertical);
+    live_count(labels, true, vertical, horizontal);
+    assert(optimality::horizontal_first(labels) == graph::horizontal_first(horizontal, vertical));
+    assert forall|other: Set<int>| #[trigger]
+        good::maximum_independent(labels, other) implies if graph::horizontal_first(
+        horizontal,
+        vertical,
+    ) {
+        optimality::horizontal_part(result).subset_of(optimality::horizontal_part(other))
     } else {
-        if matching::index_maximum(
-            horizontal,
-            vertical,
-            Set::empty(),
-            matching::index_domain(vertical.len()),
-        ) {
-            image_maximum(
-                labels,
-                horizontal,
-                vertical,
-                Set::empty(),
-                matching::index_domain(vertical.len()),
-            );
-        }
-        assert forall|other: Set<int>| #[trigger]
-            good::maximum_independent(labels, other) implies optimality::vertical_part(
-            result,
-        ).subset_of(optimality::vertical_part(other)) by {
-            preimage_maximum(labels, horizontal, vertical, other);
+        optimality::vertical_part(result).subset_of(optimality::vertical_part(other))
+    } by {
+        preimage_maximum(labels, horizontal, vertical, other);
+        if graph::horizontal_first(horizontal, vertical) {
+            let hs = optimality::horizontal_part(other);
+            let indices = preimage(horizontal, hs);
+            assert(matching::index_set(left).subset_of(indices));
+            assert forall|id: int| #[trigger]
+                optimality::horizontal_part(result).contains(id) implies hs.contains(id) by {
+                let i = choose|i: int|
+                    matching::index_set(left).contains(i) && #[trigger] horizontal[i].id() == id;
+                assert(indices.contains(i));
+            }
+        } else {
             let vs = optimality::vertical_part(other);
             let indices = preimage(vertical, vs);
             assert(matching::index_set(right).subset_of(indices));

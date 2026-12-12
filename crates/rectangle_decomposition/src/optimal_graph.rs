@@ -1,4 +1,4 @@
-//! 两次同向扫线分别构造水平和竖直邻接表。
+//! 闭弦扫线事件可用于统计非孤立弦、检查端点覆盖和生成邻接表。
 #[cfg(verus_only)]
 use super::matching::proof::{edge_in, rows_valid, transposed};
 use super::{
@@ -34,6 +34,41 @@ pub(crate) open spec fn graph_chords_valid(
 pub(crate) open spec fn closed_conflict(horizontal: ValuedChord, vertical: ValuedChord) -> bool {
     horizontal.start() <= vertical.line() <= horizontal.end() && vertical.start()
         <= horizontal.line() <= vertical.end()
+}
+
+pub(crate) open spec fn adjacent(c: ValuedChord, b: Seq<ValuedChord>) -> bool {
+    exists|j: int| 0 <= j < b.len() && #[trigger] closed_conflict(c, b[j])
+}
+
+pub(crate) open spec fn involved(a: Seq<ValuedChord>, b: Seq<ValuedChord>, n: int) -> Set<int> {
+    crate::optimal::matching::proof::index_domain(n as nat).filter(|i: int| adjacent(a[i], b))
+}
+
+pub(crate) open spec fn horizontal_first(h: Seq<ValuedChord>, v: Seq<ValuedChord>) -> bool {
+    involved(h, v, h.len() as int).len() < involved(v, h, v.len() as int).len()
+}
+
+pub(super) proof fn count_step(a: Seq<ValuedChord>, b: Seq<ValuedChord>, i: int)
+    requires
+        0 <= i < a.len(),
+    ensures
+        involved(a, b, i + 1).len() == involved(a, b, i).len() + if adjacent(a[i], b) {
+            1int
+        } else {
+            0int
+        },
+{
+    broadcast use vstd::set_lib::group_set_properties;
+
+    crate::optimal::hk::cover_proof::vertices_view(i as nat);
+    crate::optimal::hk::cover_proof::vertices_view((i + 1) as nat);
+    let prev = involved(a, b, i);
+    if adjacent(a[i], b) {
+        assert(!prev.contains(i));
+        assert(involved(a, b, i + 1) =~= prev.insert(i));
+    } else {
+        assert(involved(a, b, i + 1) =~= prev);
+    }
 }
 
 pub(crate) open spec fn graph_exact(
@@ -167,6 +202,144 @@ proof fn complete(a: Seq<ValuedChord>, b: Seq<ValuedChord>, v: bool, o: Seq<u16>
     }
 }
 
+// 判别根侧时只需要知道有没有邻点，无需逐个枚举交点。
+pub(super) struct Sweep {
+    open: [u64; 64],
+    close: [u64; 64],
+    owner: [u16; 64],
+}
+
+impl Sweep {
+    pub(super) closed spec fn ready(&self, b: Seq<ValuedChord>) -> bool {
+        events(b, 0, self.open@, self.close@) && cursor(b, 0, 0, self.owner@)
+    }
+
+    #[inline]
+    pub(super) fn prepare<const V: bool>(b: &[ValuedChord]) -> (result: Self)
+        requires
+            chords_valid(b@, V),
+        ensures
+            result.ready(b@),
+    {
+        let mut result = Self { open: [0u64;64], close: [0u64;64], owner: [0u16;64] };
+        init::<V>(b, &mut result.open, &mut result.close, &mut result.owner);
+        result
+    }
+
+    #[inline]
+    pub(super) fn count<const H: bool>(&self, a: &[ValuedChord], _b: &[ValuedChord]) -> (result:
+        usize)
+        requires
+            chords_valid(a@, !H),
+            chords_valid(_b@, H),
+            self.ready(_b@),
+        ensures
+            result == involved(a@, _b@, a@.len() as int).len(),
+    {
+        let mut planes = [0u64;64];
+        let mut pos = 0usize;
+        let mut m = 0u64;
+        proof {
+            assert forall|y: int| 0 <= y < 64 implies !#[trigger] bit(0, y) by {
+                let p = y as u64;
+                assert((0u64 >> p) & 1 == 0) by (bit_vector);
+            }
+        }
+        while pos < 63
+            invariant
+                pos < 64,
+                active(_b@, pos as int, m),
+                chords_valid(_b@, H),
+                self.ready(_b@),
+                forall|x: int| 0 < x <= pos ==> active(_b@, x, #[trigger] planes@[x]),
+            decreases 63 - pos,
+        {
+            proof {
+                advance_mask(_b@, H, pos as int, m, self.open@, self.close@);
+            }
+            m = (m & !self.close[pos]) | self.open[pos + 1];
+            pos += 1;
+            planes[pos] = m;
+        }
+        proof {
+            crate::optimal::hk::cover_proof::vertices_view(0);
+            assert(involved(a@, _b@, 0) =~= Set::<int>::empty());
+        }
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < a.len()
+            invariant
+                i <= a@.len(),
+                chords_valid(a@, !H),
+                chords_valid(_b@, H),
+                forall|x: int| 0 < x < 64 ==> active(_b@, x, #[trigger] planes@[x]),
+                n == involved(a@, _b@, i as int).len(),
+                n <= i,
+            decreases a@.len() - i,
+        {
+            let c = a[i].chord;
+            let (l, r, k) = if H {
+                (c.x1, c.x2, c.y1)
+            } else {
+                (c.y1, c.y2, c.x1)
+            };
+            let m = planes[k as usize];
+            let hits = m & (u64::MAX << l) & (u64::MAX >> (63 - r));
+            proof {
+                has_neighbor(a@[i as int], _b@, H, m, hits);
+                count_step(a@, _b@, i as int);
+            }
+            n += (hits != 0) as usize;
+            i += 1;
+        }
+        n
+    }
+}
+
+proof fn has_neighbor(c: ValuedChord, b: Seq<ValuedChord>, v: bool, m: u64, hits: u64)
+    requires
+        c.well_formed(!v),
+        chords_valid(b, v),
+        active(b, c.line(), m),
+        hits == m & (u64::MAX << (c.start() as u8)) & (u64::MAX >> ((63 - c.end()) as u8)),
+    ensures
+        hits != 0 <==> adjacent(c, b),
+{
+    let s = c.start() as u8;
+    let e = c.end() as u8;
+    assert forall|y: int| 0 <= y < 64 implies (#[trigger] bit(hits, y) <==> s <= y <= e && live(
+        b,
+        c.line(),
+        y,
+    )) by {
+        let p = y as u64;
+        assert(((hits >> p) & 1 == 1) == (s <= p <= e && (m >> p) & 1 == 1)) by (bit_vector)
+            requires
+                hits == m & (u64::MAX << s) & (u64::MAX >> ((63 - e) as u8)),
+                p < 64,
+                s <= e < 64,
+        ;
+        assert(bit(m, y) == live(b, c.line(), y));
+    }
+    if hits != 0 {
+        let y = vstd::std_specs::bits::u64_trailing_zeros(hits) as u64;
+        clear(hits, y, hits & ((hits - 1) as u64));
+        assert(live(b, c.line(), y as int));
+        let j = choose|j: int|
+            0 <= j < b.len() && (#[trigger] b[j]).line() == y && b[j].start() <= c.line()
+                <= b[j].end();
+        assert(closed_conflict(c, b[j]));
+    } else if adjacent(c, b) {
+        let j = choose|j: int| 0 <= j < b.len() && #[trigger] closed_conflict(c, b[j]);
+        let y = b[j].line();
+        assert(b[j].well_formed(v));
+        assert(live(b, c.line(), y));
+        assert(bit(hits, y));
+        let p = y as u64;
+        assert(((0u64 >> p) & 1) == 0) by (bit_vector);
+    }
+}
+
 /// 两端都计入邻接。按格线和起点递增处理，同向互斥保证每个交点仅写一次。
 pub(super) fn build<const H: bool>(
     a: &[ValuedChord],
@@ -184,10 +357,32 @@ pub(super) fn build<const H: bool>(
         final(edges).valid(),
         built(a@, b@, final(offsets)@, final(edges)@),
 {
-    let mut open = [0u64;64];
-    let mut close = [0u64;64];
-    let mut owner = [0u16;64];
-    init::<H>(b, &mut open, &mut close, &mut owner);
+    let initial = Sweep::prepare::<H>(b);
+    build_from::<H>(a, b, &initial, offsets, edges);
+}
+
+/// 两端都计入邻接。按格线和起点递增处理，同向互斥保证每个交点仅写一次。
+pub(super) fn build_from<const H: bool>(
+    a: &[ValuedChord],
+    _b: &[ValuedChord],
+    initial: &Sweep,
+    offsets: &mut FixedVec<u16, OFFSET_COUNT>,
+    edges: &mut FixedVec<u16, IMAGE64_MAX_CONFLICT_EDGES>,
+)
+    requires
+        initial.ready(_b@),
+        chords_valid(a@, !H),
+        chords_valid(_b@, H),
+        old(offsets).valid(),
+        old(edges).valid(),
+    ensures
+        final(offsets).valid(),
+        final(edges).valid(),
+        built(a@, _b@, final(offsets)@, final(edges)@),
+{
+    let mut owner = initial.owner;
+    let open = &initial.open;
+    let close = &initial.close;
     edges.clear();
     offsets.clear();
     offsets.push(0);
@@ -206,15 +401,15 @@ pub(super) fn build<const H: bool>(
     while i < a.len()
         invariant
             chords_valid(a@, !H),
-            chords_valid(b@, H),
-            events(b@, 0, open@, close@),
-            cursor(b@, 0, pos as int, owner@),
-            active(b@, pos as int, mask),
+            chords_valid(_b@, H),
+            events(_b@, 0, open@, close@),
+            cursor(_b@, 0, pos as int, owner@),
+            active(_b@, pos as int, mask),
             i <= a@.len(),
             i < a@.len() ==> pos <= a@[i as int].line(),
             edges.valid(),
             offsets.valid(),
-            prefix(a@, b@, i as int, offsets@, edges@),
+            prefix(a@, _b@, i as int, offsets@, edges@),
         decreases a@.len() - i,
     {
         let c = a[i];
@@ -226,31 +421,31 @@ pub(super) fn build<const H: bool>(
         while pos < line as usize
             invariant
                 pos <= line <= 63,
-                chords_valid(b@, H),
-                events(b@, 0, open@, close@),
-                cursor(b@, 0, pos as int, owner@),
-                active(b@, pos as int, mask),
+                chords_valid(_b@, H),
+                events(_b@, 0, open@, close@),
+                cursor(_b@, 0, pos as int, owner@),
+                active(_b@, pos as int, mask),
             decreases line - pos,
         {
             let done = close[pos];
             let ghost prior = owner@;
             expire(&mut owner, done);
             proof {
-                forward(b@, H, pos as int, prior, owner@, mask, open@, close@);
+                forward(_b@, H, pos as int, prior, owner@, mask, open@, close@);
             }
             pos += 1;
             mask = (mask & !done) | open[pos];
         }
         let ghost prev = edges@;
-        emit::<H>(c, Ghost(b@), &owner, mask, edges);
+        emit::<H>(c, Ghost(_b@), &owner, mask, edges);
         proof {
-            add_row(a@, b@, H, i as int, offsets@, prev, edges@);
+            add_row(a@, _b@, H, i as int, offsets@, prev, edges@);
         }
         offsets.push(edges.len() as u16);
         i += 1;
     }
     proof {
-        complete(a@, b@, H, offsets@, edges@);
+        complete(a@, _b@, H, offsets@, edges@);
     }
 }
 
@@ -474,29 +669,12 @@ fn expire(owner: &mut [u16; 64], mask: u64)
     }
 }
 
-proof fn advance_mask(
-    b: Seq<ValuedChord>,
-    v: bool,
-    x: int,
-    owner: Seq<u16>,
-    new: Seq<u16>,
-    m: u64,
-    op: Seq<u64>,
-    cl: Seq<u64>,
-)
+proof fn advance_mask(b: Seq<ValuedChord>, v: bool, x: int, m: u64, op: Seq<u64>, cl: Seq<u64>)
     requires
         chords_valid(b, v),
         0 <= x < 63,
-        cursor(b, 0, x, owner),
         active(b, x, m),
         events(b, 0, op, cl),
-        new.len() == 64,
-        forall|y: int|
-            0 <= y < 64 && owner[y] < 1953 ==> #[trigger] new[y] == owner[y] + if bit(cl[x], y) {
-                1int
-            } else {
-                0int
-            },
     ensures
         active(b, x + 1, (m & !cl[x]) | op[x + 1]),
 {
@@ -570,7 +748,7 @@ proof fn forward(
 {
     let c = cl[x];
     let s = op[x + 1];
-    advance_mask(b, v, x, owner, new, m, op, cl);
+    advance_mask(b, v, x, m, op, cl);
     assert forall|k: int| #[trigger] first_at(b, 0, x + 1, k) implies new[b[k].line()] == k by {
         let y = b[k].line();
         assert(bit(c, y) == event(b, 0, x, y, false));
@@ -848,3 +1026,354 @@ proof fn reject_prefix(a: Seq<ValuedChord>, b: Seq<ValuedChord>, o: Seq<u16>, e:
 
 } // verus!
 }
+
+verus! {
+
+// 同向闭弦互不相交，所以任意一组选中弦恰有两倍于弦数的不同端点。
+spec fn tips(a: Seq<ValuedChord>, s: Set<int>, v: bool, end: bool) -> Set<(int, int)> {
+    s.map(|i: int| point(a[i], v, end))
+}
+
+spec fn point(c: ValuedChord, v: bool, end: bool) -> (int, int) {
+    let p = if end {
+        c.end()
+    } else {
+        c.start()
+    };
+    if v {
+        (p, c.line())
+    } else {
+        (c.line(), p)
+    }
+}
+
+spec fn endpoints(a: Seq<ValuedChord>, s: Set<int>, v: bool) -> Set<(int, int)> {
+    tips(a, s, v, false).union(tips(a, s, v, true))
+}
+
+proof fn distinct(a: Seq<ValuedChord>, s: Set<int>, v: bool)
+    requires
+        chords_valid(a, v),
+        forall|i: int| #[trigger] s.contains(i) ==> 0 <= i < a.len(),
+    ensures
+        endpoints(a, s, v).len() == 2 * s.len(),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+    broadcast use Set::lemma_map_contains;
+
+    let f = |i: int| point(a[i], v, false);
+    let g = |i: int| point(a[i], v, true);
+
+    assert forall|i: int, j: int| #[trigger] s.contains(i) && #[trigger] s.contains(j) implies f(i)
+        != g(j) && (i == j || f(i) != f(j) && g(i) != g(j)) by {
+        assert(a[i].well_formed(v));
+        assert(a[j].well_formed(v));
+    }
+    assert(s.injective_on(f));
+    assert(s.injective_on(g));
+    let first = tips(a, s, v, false);
+    let last = tips(a, s, v, true);
+    vstd::set_lib::lemma_map_size(s, first, f);
+    vstd::set_lib::lemma_map_size(s, last, g);
+    assert(first.disjoint(last)) by {
+        assert forall|p: (int, int)| #[trigger] first.contains(p) implies !last.contains(p) by {
+            let i = choose|i: int| s.contains(i) && #[trigger] f(i) == p;
+            if last.contains(p) {
+                let j = choose|j: int| s.contains(j) && #[trigger] g(j) == p;
+            }
+        }
+    }
+    vstd::set_lib::lemma_set_disjoint_lens(first, last);
+}
+
+spec fn shared(c: ValuedChord, b: Seq<ValuedChord>, v: bool) -> bool {
+    forall|end: bool| #[trigger] shared_at(c, b, v, end)
+}
+
+spec fn shared_at(c: ValuedChord, b: Seq<ValuedChord>, v: bool, end: bool) -> bool {
+    exists|j: int|
+        0 <= j < b.len() && #[trigger] closed_conflict(c, b[j]) && (point(c, v, end) == point(
+            b[j],
+            !v,
+            false,
+        ) || point(c, v, end) == point(b[j], !v, true))
+}
+
+proof fn shared_event(
+    c: ValuedChord,
+    b: Seq<ValuedChord>,
+    v: bool,
+    op: Seq<u64>,
+    cl: Seq<u64>,
+    x: u8,
+    y: u8,
+    k: u8,
+    p: u64,
+)
+    requires
+        c.well_formed(v),
+        chords_valid(b, !v),
+        events(b, 0, op, cl),
+        x == c.start(),
+        y == c.end(),
+        k == c.line(),
+        p == (1u64 << x) | (1u64 << y),
+        (op[k as int] | cl[k as int]) & p == p,
+    ensures
+        shared(c, b, v),
+{
+    let o = op[k as int];
+    let t = cl[k as int];
+    assert forall|end: bool| #[trigger] shared_at(c, b, v, end) by {
+        let z = if end {
+            y
+        } else {
+            x
+        };
+        assert(bit(o, z as int) || bit(t, z as int)) by (bit_vector)
+            requires
+                (o | t) & p == p,
+                p == (1u64 << x) | (1u64 << y),
+                x < 64,
+                y < 64,
+                z == x || z == y,
+        ;
+        if bit(o, z as int) {
+            assert(event(b, 0, k as int, z as int, true));
+            let j = choose|j: int|
+                0 <= j < b.len() && (#[trigger] b[j]).line() == z && b[j].start() == k;
+            assert(b[j].well_formed(!v));
+            assert(closed_conflict(c, b[j]));
+        } else {
+            assert(event(b, 0, k as int, z as int, false));
+            let j = choose|j: int|
+                0 <= j < b.len() && (#[trigger] b[j]).line() == z && b[j].end() == k;
+            assert(b[j].well_formed(!v));
+            assert(closed_conflict(c, b[j]));
+        }
+    }
+}
+
+proof fn tip_budget(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    v: bool,
+    u: Set<int>,
+    w: Set<int>,
+    isolated: Set<int>,
+)
+    requires
+        chords_valid(a, v),
+        chords_valid(b, !v),
+        crate::optimal::matching::proof::index_independent(a, b, u, w),
+        forall|i: int| 0 <= i < a.len() && !#[trigger] isolated.contains(i) ==> shared(a[i], b, v),
+    ensures
+        u.len() + w.len() <= isolated.len() + b.len(),
+        u.len() + w.len() == isolated.len() + b.len() ==> isolated.subset_of(u),
+{
+    broadcast use vstd::set_lib::group_set_properties;
+    broadcast use Set::lemma_map_contains;
+
+    let d = crate::optimal::matching::proof::index_domain(b.len());
+    crate::optimal::hk::cover_proof::vertices_view(b.len());
+    let omitted = d.difference(w);
+    let taken = u.difference(isolated);
+    distinct(a, taken, v);
+    distinct(b, omitted, !v);
+    let p = endpoints(a, taken, v);
+    let q = endpoints(b, omitted, !v);
+    assert forall|t: (int, int)| #[trigger] p.contains(t) implies q.contains(t) by {
+        let end = tips(a, taken, v, true).contains(t);
+        assert(tips(a, taken, v, end).contains(t));
+        let i = choose|i: int| taken.contains(i) && #[trigger] point(a[i], v, end) == t;
+        assert(shared(a[i], b, v));
+        assert(shared_at(a[i], b, v, end));
+        let j = choose|j: int|
+            0 <= j < b.len() && #[trigger] closed_conflict(a[i], b[j]) && (point(a[i], v, end)
+                == point(b[j], !v, false) || point(a[i], v, end) == point(b[j], !v, true));
+        assert(omitted.contains(j));
+        if point(b[j], !v, false) == t {
+            assert(tips(b, omitted, !v, false).contains(t));
+        } else {
+            assert(tips(b, omitted, !v, true).contains(t));
+        }
+    }
+    vstd::set_lib::lemma_len_subset(p, q);
+    vstd::set_lib::lemma_set_difference_len(d, w);
+    vstd::set_lib::lemma_set_difference_len(u, isolated);
+    assert(d.intersect(w) =~= w);
+    vstd::set_lib::lemma_len_subset(u.intersect(isolated), isolated);
+    if u.len() + w.len() == isolated.len() + b.len() {
+        vstd::set_lib::lemma_subset_equality(u.intersect(isolated), isolated);
+    }
+}
+
+proof fn endpoint_choice(a: Seq<ValuedChord>, b: Seq<ValuedChord>, v: bool, x: Seq<u16>)
+    requires
+        chords_valid(a, v),
+        chords_valid(b, !v),
+        x.no_duplicates(),
+        forall|p: int|
+            0 <= p < x.len() ==> #[trigger] x[p] < a.len() && !adjacent(a[x[p] as int], b),
+        forall|i: int| 0 <= i < a.len() && !#[trigger] x.contains(i as u16) ==> shared(a[i], b, v),
+    ensures
+        crate::optimal::matching::proof::preferred(a, b, x, Seq::new(b.len(), |i: int| i as u16)),
+{
+    use crate::optimal::matching::proof::*;
+    let s = index_set(x);
+    let d = index_domain(b.len());
+    index_set_view(x);
+    full_indices(b.len());
+    crate::optimal::hk::cover_proof::vertices_view(b.len());
+    assert forall|i: int| #[trigger] s.contains(i) implies 0 <= i < a.len() && !adjacent(
+        a[i],
+        b,
+    ) by {
+        let p = choose|p: int| 0 <= p < x.len() && x[p] == i;
+    }
+    assert(index_independent(a, b, s, d));
+    assert forall|i: int| 0 <= i < a.len() && !#[trigger] s.contains(i) implies shared(
+        a[i],
+        b,
+        v,
+    ) by {
+        if x.contains(i as u16) {
+            let p = choose|p: int| 0 <= p < x.len() && x[p] == i as u16;
+            assert(s.contains(x[p] as int));
+        }
+    }
+    assert forall|u: Set<int>, w: Set<int>| #[trigger] index_independent(a, b, u, w) implies u.len()
+        + w.len() <= s.len() + b.len() && (u.len() + w.len() == s.len() + b.len() ==> s.subset_of(
+        u,
+    )) by {
+        tip_budget(a, b, v, u, w, s);
+    }
+    assert forall|u: Set<int>, w: Set<int>| #[trigger]
+        index_maximum(a, b, u, w) implies s.subset_of(u) by {
+        assert(s.len() + d.len() <= u.len() + w.len());
+    }
+}
+
+impl Sweep {
+    // 两个端点都接到对侧端点的根弦若被选中，必占用对侧两个端点。
+    // 每条被排除的对侧弦至多提供两个端点，因此取全对侧和孤立根弦已最优。
+    pub(super) fn covered<const H: bool>(
+        &self,
+        a: &[ValuedChord],
+        _b: &[ValuedChord],
+        out: &mut crate::optimal::matching::ChordBuffer<u16>,
+    ) -> (ok: bool)
+        requires
+            self.ready(_b@),
+            chords_valid(a@, !H),
+            chords_valid(_b@, H),
+            old(out).valid(),
+            old(out)@.len() == 0,
+        ensures
+            final(out).valid(),
+            final(out)@.len() <= a@.len(),
+            ok ==> crate::optimal::matching::proof::preferred(
+                a@,
+                _b@,
+                final(out)@,
+                Seq::new(_b@.len(), |i: int| i as u16),
+            ),
+    {
+        let mut m = 0u64;
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        proof {
+            assert forall|y: int| 0 <= y < 64 implies !#[trigger] bit(0, y) by {
+                let p = y as u64;
+                assert((0u64 >> p) & 1 == 0) by (bit_vector);
+            }
+            if a@.len() > 0 {
+                assert(a@[0].well_formed(!H));
+            }
+        }
+        while i < a.len()
+            invariant
+                self.ready(_b@),
+                chords_valid(a@, !H),
+                chords_valid(_b@, H),
+                i <= a@.len(),
+                i < a@.len() ==> pos <= a@[i as int].line(),
+                active(_b@, pos as int, m),
+                out.valid(),
+                out@.len() <= i,
+                out@.no_duplicates(),
+                forall|p: int|
+                    0 <= p < out@.len() ==> #[trigger] out@[p] < i && !adjacent(
+                        a@[out@[p] as int],
+                        _b@,
+                    ),
+                forall|q: int|
+                    0 <= q < i && !#[trigger] out@.contains(q as u16) ==> shared(a@[q], _b@, !H),
+            decreases a@.len() - i,
+        {
+            let c = a[i].chord;
+            let (l, r, k) = if H {
+                (c.x1, c.x2, c.y1)
+            } else {
+                (c.y1, c.y2, c.x1)
+            };
+            let points = (1u64 << l) | (1u64 << r);
+            if (self.open[k as usize] | self.close[k as usize]) & points == points {
+                proof {
+                    shared_event(a@[i as int], _b@, !H, self.open@, self.close@, l, r, k, points);
+                }
+            } else {
+                while pos < k as usize
+                    invariant
+                        pos <= k < 64,
+                        self.ready(_b@),
+                        chords_valid(_b@, H),
+                        active(_b@, pos as int, m),
+                    decreases k - pos,
+                {
+                    proof {
+                        advance_mask(_b@, H, pos as int, m, self.open@, self.close@);
+                    }
+                    m = (m & !self.close[pos]) | self.open[pos + 1];
+                    pos += 1;
+                }
+                let hits = m & (u64::MAX << l) & (u64::MAX >> (63 - r));
+                if hits != 0 {
+                    return false;
+                }
+                let ghost prior = out@;
+                proof {
+                    has_neighbor(a@[i as int], _b@, H, m, hits);
+                }
+                out.push(i as u16);
+                proof {
+                    assert(out@[prior.len() as int] == i);
+                    assert(out@.contains(i as u16));
+                    assert forall|q: int|
+                        0 <= q < i && !#[trigger] out@.contains(q as u16) implies shared(
+                        a@[q],
+                        _b@,
+                        !H,
+                    ) by {
+                        if prior.contains(q as u16) {
+                            let p = choose|p: int| 0 <= p < prior.len() && prior[p] == q as u16;
+                            assert(out@[p] == q);
+                        }
+                    }
+                }
+            }
+            proof {
+                if i + 1 < a@.len() {
+                    assert(a@[i as int + 1].well_formed(!H));
+                }
+            }
+            i += 1;
+        }
+        proof {
+            endpoint_choice(a@, _b@, !H, out@);
+        }
+        true
+    }
+}
+
+} // verus!

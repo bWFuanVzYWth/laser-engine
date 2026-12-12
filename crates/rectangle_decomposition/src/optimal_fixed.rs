@@ -125,6 +125,24 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.len += 1;
     }
 
+    // 过滤连续编号时无条件写槽，仅在选中时延长有效前缀。
+    #[inline]
+    pub(crate) fn push_if(&mut self, value: T, take: bool)
+        requires
+            old(self).valid(),
+            old(self)@.len() < N,
+        ensures
+            final(self).valid(),
+            final(self)@ == if take {
+                old(self)@.push(value)
+            } else {
+                old(self)@
+            },
+    {
+        self.items[self.len] = value;
+        self.len += take as usize;
+    }
+
     pub(crate) fn pop(&mut self) -> (result: Option<T>)
         requires
             old(self).valid(),
