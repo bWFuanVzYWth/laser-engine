@@ -1,7 +1,9 @@
 //! 全部元素已初始化的固定容量缓冲；清空仅重置长度，不调用分配器。
+#[cfg(any(test, verus_only))]
+use crate::optimal::slice_mut;
 use core::ops::{Deref, DerefMut};
 
-use crate::optimal::{copy, get_mut, invariant_failed, slice_mut};
+use crate::optimal::{copy, get_mut, invariant_failed};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -110,40 +112,6 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.items.split_at_mut(self.len).0
     }
 
-    /// 原位替换一个有效槽，不改变长度或其它槽。
-    pub(crate) const fn set(&mut self, index: usize, value: T)
-        requires
-            old(self).valid(),
-            index < old(self)@.len(),
-        ensures
-            final(self).valid(),
-            final(self)@ == old(self)@.update(index as int, value),
-            final(self).storage() == old(self).storage().update(index as int, value),
-        no_unwind
-    {
-        assert!(index < self.len);
-        self.items[index] = value;
-    }
-
-    /// 只借出一个有效槽；未来写入只影响该槽，长度与尾部均保持。
-    pub(crate) fn slot_mut(&mut self, index: usize) -> (result: &mut T)
-        requires
-            old(self).valid(),
-            index < old(self)@.len(),
-        ensures
-            *result == old(self)@[index as int],
-            final(self).valid(),
-            final(self)@ == old(self)@.update(index as int, *final(result)),
-            final(self).storage() == old(self).storage().update(index as int, *final(result)),
-        no_unwind
-    {
-        debug_assert!(index < self.len);
-        if index >= self.len {
-            invariant_failed();
-        }
-        get_mut(&mut self.items, index)
-    }
-
     pub(crate) fn push(&mut self, value: T)
         requires
             old(self).valid(),
@@ -155,6 +123,24 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
     {
         *get_mut(&mut self.items, self.len) = value;
         self.len += 1;
+    }
+
+    // 过滤连续编号时无条件写槽，仅在选中时延长有效前缀。
+    #[inline]
+    pub(crate) fn push_if(&mut self, value: T, take: bool)
+        requires
+            old(self).valid(),
+            old(self)@.len() < N,
+        ensures
+            final(self).valid(),
+            final(self)@ == if take {
+                old(self)@.push(value)
+            } else {
+                old(self)@
+            },
+    {
+        self.items[self.len] = value;
+        self.len += take as usize;
     }
 
     pub(crate) fn pop(&mut self) -> (result: Option<T>)
@@ -212,6 +198,7 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.len = len;
     }
 
+    #[cfg(any(test,verus_only))]
     pub(crate) fn extend_from_slice(&mut self, values: &[T])
         requires
             old(self).valid(),

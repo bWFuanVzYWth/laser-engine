@@ -1,7 +1,6 @@
 //! 稀疏 chord 匹配后端。
 //!
-//! 对全部水平/垂直 chord 构建二分冲突图 CSR，再用
-//! HKDW 的分层及追加增广阶段求最大独立集。
+//! 先检查端点计数上界，再按需构造单向或双向冲突图，取规范最大独立集。
 use crate::optimal::fixed::FixedVec;
 use crate::optimal::types::ValuedChord;
 
@@ -17,8 +16,6 @@ verus! {
 
 pub const IMAGE64_AXIS_LIMIT: usize = 64;
 
-pub const IMAGE64_AXIS_LEN: usize = IMAGE64_AXIS_LIMIT + 1;
-
 #[verifier::nonlinear]
 pub const IMAGE64_MAX_CONFLICT_EDGES: usize = (IMAGE64_AXIS_LIMIT - 1) * (IMAGE64_AXIS_LIMIT - 1);
 
@@ -26,82 +23,14 @@ pub const IMAGE64_MAX_CONFLICT_EDGES: usize = (IMAGE64_AXIS_LIMIT - 1) * (IMAGE6
 /// 验证义务：每条 chord 占用至少两个互异内部端点，同线闭段互不相交，故每向至多 1953 条。
 pub const IMAGE64_MAX_CHORDS: usize = (IMAGE64_AXIS_LIMIT - 1) * ((IMAGE64_AXIS_LIMIT - 1) / 2);
 
-const RIGHT_LAYOUT_LEN: usize = 2 * IMAGE64_MAX_CHORDS;
-
 pub(super) const OFFSET_COUNT: usize = IMAGE64_MAX_CHORDS + 1;
 
 pub type ChordBuffer<T> = FixedVec<T, IMAGE64_MAX_CHORDS>;
-
-pub use crate::chord_graph::SparseEdge;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SparseAdjacencyRef<'a> {
     pub(super) offsets: &'a [u16],
     pub(super) edges: &'a [u16],
-}
-
-#[derive(Clone, Debug)]
-pub struct ConflictFinalizeScratch {
-    /// 构图时暂存横向起止事件的 next 和纵向查询的 next；CSR 阶段复用为
-    /// 右顶点的边段起点及按 (度数, 编号) 排序的右顶点。
-    pub(super) right_layout: FixedVec<u32, RIGHT_LAYOUT_LEN>,
-    pub(super) next_offsets: ChordBuffer<u16>,
-    pub(super) edge_buffer: [SparseEdge; IMAGE64_MAX_CONFLICT_EDGES],
-    pub(super) edge_count: usize,
-    pub(super) right_degrees: ChordBuffer<u8>,
-    pub(super) adjacency_offsets: FixedVec<u16, OFFSET_COUNT>,
-    pub(super) adjacency_edges: FixedVec<u16, IMAGE64_MAX_CONFLICT_EDGES>,
-    pub(super) horizontal_start_heads: [u16; IMAGE64_AXIS_LEN],
-    pub(super) horizontal_end_heads: [u16; IMAGE64_AXIS_LEN],
-    pub(super) vertical_query_heads: [u16; IMAGE64_AXIS_LEN],
-    /// 活跃 y 位由扫线的局部 u64 保存，只读取活跃行的水平 chord 编号。
-    pub(super) active_horizontal: [u16; IMAGE64_AXIS_LEN],
-}
-
-impl Default for ConflictFinalizeScratch {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-impl ConflictFinalizeScratch {
-    exec const EMPTY: Self = Self::new();
-
-    pub(super) const fn new() -> (result: Self)
-        ensures
-            result.edge_count == 0,
-            result.right_degrees.valid(),
-            result.right_degrees@ == Seq::<u8>::empty(),
-            result.adjacency_offsets.valid(),
-            result.adjacency_offsets@ == Seq::<u16>::empty(),
-            result.adjacency_edges.valid(),
-            result.adjacency_edges@ == Seq::<u16>::empty(),
-            result.right_layout.valid(),
-            result.right_layout@ == Seq::<u32>::empty(),
-            result.next_offsets.valid(),
-            result.next_offsets@ == Seq::<u16>::empty(),
-    {
-        Self {
-            right_layout: FixedVec::new(0),
-            next_offsets: FixedVec::new(0),
-            edge_buffer: [SparseEdge { left: 0, right: 0 };IMAGE64_MAX_CONFLICT_EDGES],
-            edge_count: 0,
-            right_degrees: FixedVec::new(0),
-            adjacency_offsets: FixedVec::new(0),
-            adjacency_edges: FixedVec::new(0),
-            // 事件头在每轮构图时重置；仅通过活跃位读取 owner。
-            // 全零初值使整个栈 scratch 可由一次 memset 初始化。
-            horizontal_start_heads: [0;IMAGE64_AXIS_LEN],
-            horizontal_end_heads: [0;IMAGE64_AXIS_LEN],
-            vertical_query_heads: [0;IMAGE64_AXIS_LEN],
-            active_horizontal: [0;IMAGE64_AXIS_LEN],
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ConflictScratch {
-    pub(super) finalize: ConflictFinalizeScratch,
 }
 
 /// Hopcroft-Karp 阶段的复用 scratch。
@@ -127,10 +56,6 @@ pub struct HkScratch {
     pub(super) reachable_right: ChordBuffer<bool>,
     pub(super) transpose_offsets: FixedVec<u16, OFFSET_COUNT>,
     pub(super) transpose_edges: FixedVec<u16, IMAGE64_MAX_CONFLICT_EDGES>,
-    /// 转置 CSR 写入游标；构造完成后复用为长度 3 增广的左邻接扫描游标。
-    pub(super) write_offsets: ChordBuffer<u16>,
-    pub(super) right_order: ChordBuffer<u16>,
-    pub(super) right_degree_counts: FixedVec<usize, IMAGE64_AXIS_LIMIT>,
     pub(super) dfs_stack: ChordBuffer<DfsFrame>,
 }
 
@@ -152,9 +77,6 @@ impl HkScratch {
             reachable_right: FixedVec::new(false),
             transpose_offsets: FixedVec::new(0),
             transpose_edges: FixedVec::new(0),
-            write_offsets: FixedVec::new(0),
-            right_order: FixedVec::new(0),
-            right_degree_counts: FixedVec::new(0),
             dfs_stack: FixedVec::new(DfsFrame { left: 0, next_edge: 0 }),
         }
     }
@@ -169,7 +91,8 @@ impl Default for HkScratch {
 #[derive(Clone, Debug)]
 pub struct MatchingScratch {
     pub(super) hk: HkScratch,
-    pub(super) conflict: ConflictScratch,
+    offsets: FixedVec<u16, OFFSET_COUNT>,
+    edges: FixedVec<u16, IMAGE64_MAX_CONFLICT_EDGES>,
     selected_horizontal: ChordBuffer<u16>,
     selected_vertical: ChordBuffer<u16>,
 }
@@ -227,71 +150,6 @@ pub(super) fn match_free(
             old(pair_right)@,
             left as int,
             right as int,
-        );
-    }
-}
-
-/// 翻转长度 3 的交替路径，原有已匹配顶点仍匹配。
-#[inline]
-pub(super) fn match_three(
-    _adjacency: &SparseAdjacencyRef<'_>,
-    left: usize,
-    right: usize,
-    middle: usize,
-    alternate: usize,
-    pair_left: &mut [u16],
-    pair_right: &mut [u16],
-)
-    requires
-        proof::matching_valid(
-            _adjacency.offsets@,
-            _adjacency.edges@,
-            old(pair_left)@,
-            old(pair_right)@,
-        ),
-        left < old(pair_left)@.len(),
-        middle < old(pair_left)@.len(),
-        right < old(pair_right)@.len(),
-        alternate < old(pair_right)@.len(),
-        old(pair_left)@[left as int] == u16::MAX,
-        old(pair_right)@[right as int] == middle,
-        old(pair_right)@[alternate as int] == u16::MAX,
-        proof::edge_in(_adjacency.offsets@, _adjacency.edges@, left as int, right as int),
-        proof::edge_in(_adjacency.offsets@, _adjacency.edges@, middle as int, alternate as int),
-    ensures
-        proof::matching_valid(
-            _adjacency.offsets@,
-            _adjacency.edges@,
-            final(pair_left)@,
-            final(pair_right)@,
-        ),
-        proof::matched_preserved(old(pair_left)@, final(pair_left)@),
-        proof::matched_preserved(old(pair_right)@, final(pair_right)@),
-        final(pair_left)@ == old(pair_left)@.update(middle as int, alternate as u16).update(
-            left as int,
-            right as u16,
-        ),
-        final(pair_right)@ == old(pair_right)@.update(alternate as int, middle as u16).update(
-            right as int,
-            left as u16,
-        ),
-        proof::matched_count(final(pair_left)@, final(pair_left)@.len() as int)
-            == proof::matched_count(old(pair_left)@, old(pair_left)@.len() as int) + 1,
-{
-    *crate::optimal::get_mut(pair_left, middle) = crate::optimal::u16_index(alternate);
-    *crate::optimal::get_mut(pair_right, alternate) = crate::optimal::u16_index(middle);
-    *crate::optimal::get_mut(pair_left, left) = crate::optimal::u16_index(right);
-    *crate::optimal::get_mut(pair_right, right) = crate::optimal::u16_index(left);
-    proof {
-        proof::three_matched(
-            _adjacency.offsets@,
-            _adjacency.edges@,
-            old(pair_left)@,
-            old(pair_right)@,
-            left as int,
-            right as int,
-            middle as int,
-            alternate as int,
         );
     }
 }
@@ -442,7 +300,8 @@ impl MatchingScratch {
     {
         Self {
             hk: HkScratch::new(),
-            conflict: ConflictScratch { finalize: ConflictFinalizeScratch::new() },
+            offsets: FixedVec::new(0),
+            edges: FixedVec::new(0),
             selected_horizontal: FixedVec::new(0),
             selected_vertical: FixedVec::new(0),
         }
@@ -479,13 +338,9 @@ impl MatchingScratch {
             final(self).selected_horizontal_view().len() <= 1953,
             final(self).selected_vertical_view().len() <= 1953,
     {
-        proof {
-            crate::optimal::graph::sweep::chord_capacity(horizontal_edges@, false);
-            crate::optimal::graph::sweep::chord_capacity(vertical_edges@, true);
-        }
-        self.selected_horizontal.clear();
-        self.selected_vertical.clear();
         if horizontal_edges.is_empty() || vertical_edges.is_empty() {
+            self.selected_horizontal.clear();
+            self.selected_vertical.clear();
             select_full_independent_set(
                 horizontal_edges.len(),
                 vertical_edges.len(),
@@ -493,49 +348,154 @@ impl MatchingScratch {
                 &mut self.selected_vertical,
             );
             proof {
-                proof::full_selection_canonical(horizontal_edges@, vertical_edges@);
+                proof::unopposed(horizontal_edges@, vertical_edges@);
             }
             return;
         }
-        {
-            let (sparse_adjacency, right_degrees) =
-                crate::optimal::graph::build_sparse_conflict_graph_csr(
-                horizontal_edges,
-                vertical_edges,
-                &mut self.conflict,
-            );
-            if sparse_adjacency.edges.is_empty() {
-                select_full_independent_set(
-                    horizontal_edges.len(),
-                    vertical_edges.len(),
-                    &mut self.selected_horizontal,
-                    &mut self.selected_vertical,
-                );
-                proof {
-                    proof::empty_graph(
-                        horizontal_edges@,
-                        vertical_edges@,
-                        sparse_adjacency.offsets@,
-                        sparse_adjacency.edges@,
-                    );
-                    proof::full_selection_canonical(horizontal_edges@, vertical_edges@);
-                }
-            } else {
-                select_from_graph(
-                    horizontal_edges,
-                    vertical_edges,
-                    &sparse_adjacency,
-                    right_degrees,
-                    &mut self.hk,
-                    &mut self.selected_horizontal,
-                    &mut self.selected_vertical,
+        use crate::optimal::graph::Sweep;
+        let horizontal = Sweep::prepare::<false>(horizontal_edges);
+        let vertical = Sweep::prepare::<true>(vertical_edges);
+        if vertical.count::<true>(horizontal_edges, vertical_edges) < horizontal.count::<false>(
+            vertical_edges,
+            horizontal_edges,
+        ) {
+            self.solve::<true>(horizontal_edges, vertical_edges, &vertical);
+        } else {
+            self.solve::<false>(vertical_edges, horizontal_edges, &horizontal);
+            proof {
+                proof::vertical_first(
+                    horizontal_edges@,
+                    vertical_edges@,
+                    self.selected_horizontal@,
+                    self.selected_vertical@,
                 );
             }
+        }
+    }
+
+    // a 为搜索根侧。工作区的 right 始终表示根侧。
+    fn solve<const H: bool>(
+        &mut self,
+        a: &[ValuedChord],
+        b: &[ValuedChord],
+        sweep: &crate::optimal::graph::Sweep,
+    )
+        requires
+            old(self).selection_ready(),
+            sweep.ready(b@),
+            crate::optimal::graph::proof::chords_valid(a@, !H),
+            crate::optimal::graph::proof::chords_valid(b@, H),
+        ensures
+            final(self).selection_ready(),
+            final(self).selected_horizontal_view().len() <= 1953,
+            final(self).selected_vertical_view().len() <= 1953,
+            if H {
+                proof::preferred(
+                    a@,
+                    b@,
+                    final(self).selected_horizontal_view(),
+                    final(self).selected_vertical_view(),
+                )
+            } else {
+                proof::preferred(
+                    a@,
+                    b@,
+                    final(self).selected_vertical_view(),
+                    final(self).selected_horizontal_view(),
+                )
+            },
+    {
+        let (x, y) = if H {
+            (&mut self.selected_horizontal, &mut self.selected_vertical)
+        } else {
+            (&mut self.selected_vertical, &mut self.selected_horizontal)
+        };
+        use crate::optimal::graph::build;
+        x.clear();
+        y.clear();
+        if sweep.covered::<H>(a, b, x) {
+            fill_indices(b.len(), y);
+            return;
+        }
+        x.clear();
+        let hk = &mut self.hk;
+        crate::optimal::graph::build_from::<H>(
+            a,
+            b,
+            sweep,
+            &mut hk.transpose_offsets,
+            &mut hk.transpose_edges,
+        );
+        hk.pair_right.clear();
+        hk.pair_right.resize(a.len(), u16::MAX);
+        hk.pair_left.clear();
+        hk.pair_left.resize(b.len(), u16::MAX);
+        let adj = SparseAdjacencyRef {
+            offsets: hk.transpose_offsets.as_slice(),
+            edges: hk.transpose_edges.as_slice(),
+        };
+        if crate::optimal::greedy::solve(
+            &adj,
+            hk.pair_right.as_mut_slice(),
+            hk.pair_left.as_mut_slice(),
+            &mut hk.queue,
+            x,
+            y,
+        ) {
+            proof {
+                proof::finish_one_way(
+                    a@,
+                    b@,
+                    adj.offsets@,
+                    adj.edges@,
+                    hk.pair_right@,
+                    hk.pair_left@,
+                    x@,
+                    y@,
+                );
+                crate::optimal::hk::levels_proof::ids_bound(x@, a@.len());
+                crate::optimal::hk::levels_proof::ids_bound(y@, b@.len());
+            }
+            return;
+        }
+        // 只在搜索超预算时才需要反向邻接。保留已经完成的配对。
+
+        if H {
+            build::<false>(b, a, &mut self.offsets, &mut self.edges);
+        } else {
+            build::<true>(b, a, &mut self.offsets, &mut self.edges);
+        }
+        let rev = SparseAdjacencyRef {
+            offsets: self.offsets.as_slice(),
+            edges: self.edges.as_slice(),
+        };
+        proof {
+            crate::optimal::graph::proof::dual(
+                b@,
+                a@,
+                rev.offsets@,
+                rev.edges@,
+                hk.transpose_offsets@,
+                hk.transpose_edges@,
+            );
+            proof::resume(
+                rev.offsets@,
+                rev.edges@,
+                hk.transpose_offsets@,
+                hk.transpose_edges@,
+                hk.pair_left@,
+                hk.pair_right@,
+            );
+        }
+        select_from_graph(b, a, &rev, hk, y, x);
+        proof {
+            proof::normalize(a@, b@, x@, y@);
         }
     }
 }
 
 impl MatchingScratch {
+    #[cfg(test)]
     pub(crate) const fn selected_horizontal(&self) -> (result: &[u16])
         requires
             self.selection_ready(),
@@ -574,20 +534,19 @@ fn select_full_independent_set(
         final(horizontal_out)@ == Seq::new(horizontal_len as nat, |i: int| i as u16),
         final(vertical_out)@ == Seq::new(vertical_len as nat, |i: int| i as u16),
 {
-    let mut index = 0;
-    while index < horizontal_len
-        invariant
-            index <= horizontal_len <= 1953,
-            horizontal_out.valid(),
-            horizontal_out@ == Seq::new(index as nat, |i: int| i as u16),
-        decreases horizontal_len - index,
-    {
-        horizontal_out.push(crate::optimal::u16_index(index));
-        proof {
-            assert(horizontal_out@ =~= Seq::new(index as nat + 1, |i: int| i as u16));
-        }
-        index += 1;
-    }
+    fill_indices(horizontal_len, horizontal_out);
+    fill_indices(vertical_len, vertical_out);
+}
+
+fn fill_indices(vertical_len: usize, vertical_out: &mut ChordBuffer<u16>)
+    requires
+        vertical_len <= 1953,
+        old(vertical_out).valid(),
+        old(vertical_out)@.len() == 0,
+    ensures
+        final(vertical_out).valid(),
+        final(vertical_out)@ == Seq::new(vertical_len as nat, |i: int| i as u16),
+{
     let mut index = 0;
     while index < vertical_len
         invariant
@@ -608,7 +567,6 @@ fn select_from_graph(
     _horizontal: &[ValuedChord],
     vertical: &[ValuedChord],
     adjacency: &SparseAdjacencyRef<'_>,
-    right_degrees: &[u8],
     scratch: &mut HkScratch,
     horizontal_out: &mut ChordBuffer<u16>,
     vertical_out: &mut ChordBuffer<u16>,
@@ -626,8 +584,20 @@ fn select_from_graph(
             adjacency.edges@,
         ),
         proof::adjacency_valid(adjacency, vertical@.len()),
-        right_degrees@.len() == vertical@.len(),
-        proof::degrees_exact(adjacency.edges@, right_degrees@),
+        old(scratch).pair_right@.len() == vertical@.len(),
+        proof::matching_valid(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).pair_left@,
+            old(scratch).pair_right@,
+        ),
+        proof::transposed(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).transpose_offsets@,
+            old(scratch).transpose_edges@,
+            vertical@.len(),
+        ),
     ensures
         proof::buffers_valid(final(scratch)),
         final(horizontal_out).valid(),
@@ -638,7 +608,7 @@ fn select_from_graph(
             final(horizontal_out)@,
             final(vertical_out)@,
         ),
-        proof::canonical_selection(
+        proof::layered_selection(
             _horizontal@,
             vertical@,
             final(horizontal_out)@,
@@ -647,12 +617,7 @@ fn select_from_graph(
         final(horizontal_out)@.len() <= 1953,
         final(vertical_out)@.len() <= 1953,
 {
-    crate::optimal::hk::hopcroft_karp_dw_sparse_csr_u16(
-        adjacency,
-        vertical.len(),
-        right_degrees,
-        scratch,
-    );
+    crate::optimal::hk::maximum_matching(adjacency, vertical.len(), scratch);
     collect_flags(scratch.reachable_left.as_slice(), true, horizontal_out);
     collect_flags(scratch.reachable_right.as_slice(), false, vertical_out);
     proof {
@@ -770,26 +735,15 @@ pub(crate) open spec fn index_maximum(
             + other_right.len() <= left.len() + right.len()
 }
 
-/// 与具体最大匹配无关的实际选择：全 V 已最优时取全 V，否则取所有最优解 V 部分的下界。
-pub(crate) open spec fn canonical_selection(
+pub(crate) open spec fn layered_selection(
     horizontal: Seq<ValuedChord>,
     vertical: Seq<ValuedChord>,
     left: Seq<u16>,
     right: Seq<u16>,
 ) -> bool {
-    maximum_selection(horizontal, vertical, left, right) && if index_maximum(
-        horizontal,
-        vertical,
-        Set::empty(),
-        index_domain(vertical.len()),
-    ) {
-        left.len() == 0 && index_set(right) == index_domain(vertical.len())
-    } else {
-        forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
-            index_maximum(horizontal, vertical, other_left, other_right) ==> index_set(
-                right,
-            ).subset_of(other_right)
-    }
+    maximum_selection(horizontal, vertical, left, right) && forall|u: Set<int>, v: Set<int>|
+     #[trigger]
+        index_maximum(horizontal, vertical, u, v) ==> index_set(right).subset_of(v)
 }
 
 pub(crate) proof fn maximum_sets(
@@ -1012,54 +966,222 @@ pub(crate) proof fn full_selection(horizontal: Seq<ValuedChord>, vertical: Seq<V
     }
 }
 
-pub(crate) proof fn full_selection_canonical(
-    horizontal: Seq<ValuedChord>,
-    vertical: Seq<ValuedChord>,
-)
+pub(super) proof fn unopposed(h: Seq<ValuedChord>, v: Seq<ValuedChord>)
     requires
-        horizontal.len() <= 1953,
-        vertical.len() <= 1953,
-        forall|h: int, v: int|
-            0 <= h < horizontal.len() && 0 <= v < vertical.len()
-                ==> !crate::optimal::graph::proof::closed_conflict(
-                #[trigger] horizontal[h],
-                #[trigger] vertical[v],
-            ),
+        h.len() <= 1953,
+        v.len() <= 1953,
+        h.len() == 0 || v.len() == 0,
     ensures
         canonical_selection(
-            horizontal,
-            vertical,
-            Seq::new(horizontal.len(), |i: int| i as u16),
-            Seq::new(vertical.len(), |i: int| i as u16),
+            h,
+            v,
+            Seq::new(h.len(), |i: int| i as u16),
+            Seq::new(v.len(), |i: int| i as u16),
         ),
 {
-    full_selection(horizontal, vertical);
-    full_indices(horizontal.len());
-    full_indices(vertical.len());
-    crate::optimal::hk::cover_proof::vertices_view(horizontal.len());
-    crate::optimal::hk::cover_proof::vertices_view(vertical.len());
-    let left = index_domain(horizontal.len());
-    let right = index_domain(vertical.len());
-    maximum_sets(
-        horizontal,
-        vertical,
-        Seq::new(horizontal.len(), |i: int| i as u16),
-        Seq::new(vertical.len(), |i: int| i as u16),
-    );
-    if index_maximum(horizontal, vertical, Set::empty(), right) {
-        assert(horizontal.len() == 0);
-    } else {
-        assert forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
-            index_maximum(horizontal, vertical, other_left, other_right) implies right.subset_of(
-            other_right,
-        ) by {
-            assert(other_left.subset_of(left));
-            assert(other_right.subset_of(right));
-            vstd::set_lib::lemma_len_subset(other_left, left);
-            vstd::set_lib::lemma_len_subset(other_right, right);
-            assert(other_right.len() == right.len());
-            vstd::set_lib::lemma_subset_equality(other_right, right);
+    full_selection(h, v);
+    full_indices(h.len());
+    full_indices(v.len());
+    crate::optimal::hk::cover_proof::vertices_view(h.len());
+    crate::optimal::hk::cover_proof::vertices_view(v.len());
+    let x = index_domain(h.len());
+    let y = index_domain(v.len());
+    assert(index_independent(h, v, x, y));
+    assert forall|a: Set<int>, b: Set<int>| #[trigger] index_maximum(h, v, a, b) implies a == x && b
+        == y by {
+        assert(a.subset_of(x) && b.subset_of(y));
+        vstd::set_lib::lemma_len_subset(a, x);
+        vstd::set_lib::lemma_len_subset(b, y);
+        vstd::set_lib::lemma_subset_equality(a, x);
+        vstd::set_lib::lemma_subset_equality(b, y);
+    }
+}
+
+pub(crate) open spec fn preferred(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+) -> bool {
+    maximum_selection(a, b, x, y) && forall|u: Set<int>, v: Set<int>| #[trigger]
+        index_maximum(a, b, u, v) ==> index_set(x).subset_of(u)
+}
+
+pub(crate) open spec fn canonical_selection(
+    h: Seq<ValuedChord>,
+    v: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+) -> bool {
+    maximum_selection(h, v, x, y) && forall|u: Set<int>, w: Set<int>| #[trigger]
+        index_maximum(h, v, u, w) ==> if crate::optimal::graph::proof::horizontal_first(h, v) {
+            index_set(x).subset_of(u)
+        } else {
+            index_set(y).subset_of(w)
         }
+}
+
+proof fn swap_independent(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Set<int>, y: Set<int>)
+    requires
+        index_independent(a, b, x, y),
+    ensures
+        index_independent(b, a, y, x),
+{
+    assert forall|i: int, j: int|
+        y.contains(i) && x.contains(j) implies !crate::optimal::graph::proof::closed_conflict(
+        b[i],
+        a[j],
+    ) by {
+        assert(!crate::optimal::graph::proof::closed_conflict(a[j], b[i]));
+    }
+}
+
+proof fn swap_optimum(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Set<int>, y: Set<int>)
+    requires
+        index_maximum(a, b, x, y),
+    ensures
+        index_maximum(b, a, y, x),
+{
+    swap_independent(a, b, x, y);
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_independent(b, a, u, v) implies u.len()
+        + v.len() <= x.len() + y.len() by {
+        swap_independent(b, a, u, v);
+    }
+}
+
+pub(super) proof fn swap_selection(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        maximum_selection(a, b, x, y),
+    ensures
+        maximum_selection(b, a, y, x),
+{
+    swap_independent(a, b, index_set(x), index_set(y));
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_independent(b, a, u, v) implies u.len()
+        + v.len() <= x.len() + y.len() by {
+        swap_independent(b, a, u, v);
+    }
+}
+
+pub(super) proof fn vertical_first(
+    h: Seq<ValuedChord>,
+    v: Seq<ValuedChord>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        !crate::optimal::graph::proof::horizontal_first(h, v),
+        preferred(v, h, y, x),
+    ensures
+        canonical_selection(h, v, x, y),
+{
+    swap_selection(v, h, y, x);
+    assert forall|u: Set<int>, w: Set<int>| #[trigger] index_maximum(h, v, u, w) implies index_set(
+        y,
+    ).subset_of(w) by {
+        swap_optimum(h, v, u, w);
+    }
+}
+
+pub(super) proof fn finish_one_way(
+    a: Seq<ValuedChord>,
+    b: Seq<ValuedChord>,
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+)
+    requires
+        crate::optimal::graph::proof::graph_exact(a, b, o, e),
+        a.len() == l.len(),
+        b.len() == r.len(),
+        crate::optimal::greedy::solved(o, e, l, r, x, y),
+    ensures
+        preferred(a, b, x, y),
+{
+    use crate::optimal::hk::cover_proof::*;
+    let (s, t) = choose|s: Seq<bool>, t: Seq<bool>| #[trigger]
+        marks_certificate(o, e, l, r, s, t) && crate::optimal::greedy::forced_choice(o, e, l, r, t)
+            && x == flag_ids(s, true, s.len() as int) && y == flag_ids(t, false, t.len() as int);
+    maximum_from_marks(a, b, o, e, l, r, s, t);
+    maximum_sets(a, b, x, y);
+    flags_set(s, true);
+    flags_set(t, false);
+    index_set_view(x);
+    index_set_view(y);
+    vertices_view(l.len());
+    vertices_view(r.len());
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_maximum(a, b, u, v) implies index_set(
+        x,
+    ).subset_of(u) by {
+        assert(u.len() + v.len() == index_set(x).len() + index_set(y).len());
+        assert(u.subset_of(vertices(l.len())));
+        assert(v.subset_of(vertices(r.len())));
+        assert forall|i: int, j: int| #[trigger] edge_in(o, e, i, j) implies !(u.contains(i)
+            && v.contains(j)) by {
+            if u.contains(i) && v.contains(j) {
+                assert(crate::optimal::graph::proof::closed_conflict(a[i], b[j]));
+            }
+        }
+        assert forall|i: int| 0 <= i < l.len() && l[i] != u16::MAX implies !(u.contains(i)
+            && v.contains(#[trigger] l[i] as int)) by {
+            assert(edge_in(o, e, i, l[i] as int));
+        }
+        equal_selection_saturated(o, e, l, r, s, t, u, v);
+        assert forall|j: int| 0 <= j < r.len() && #[trigger] t[j] implies !v.contains(j) by {}
+        assert forall|i: int| index_set(x).contains(i) implies #[trigger] u.contains(i) by {
+            assert(0 <= i < l.len() && s[i]);
+            if l[i] != u16::MAX {
+                assert(t[l[i] as int]);
+                assert(!v.contains(l[i] as int));
+            }
+        }
+    }
+}
+
+pub(super) proof fn resume(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    t: Seq<u16>,
+    u: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+)
+    requires
+        transposed(o, e, t, u, r.len()),
+        matching_valid(t, u, r, l),
+        l.len() + 1 == o.len(),
+    ensures
+        matching_valid(o, e, l, r),
+{
+    assert forall|i: int| 0 <= i < l.len() && #[trigger] l[i] != u16::MAX implies edge_in(
+        o,
+        e,
+        i,
+        l[i] as int,
+    ) by {
+        assert(r[l[i] as int] == i);
+        assert(edge_in(t, u, l[i] as int, i));
+    }
+}
+
+pub(super) proof fn normalize(a: Seq<ValuedChord>, b: Seq<ValuedChord>, x: Seq<u16>, y: Seq<u16>)
+    requires
+        layered_selection(b, a, y, x),
+    ensures
+        preferred(a, b, x, y),
+{
+    swap_selection(b, a, y, x);
+    assert forall|u: Set<int>, v: Set<int>| #[trigger] index_maximum(a, b, u, v) implies index_set(
+        x,
+    ).subset_of(u) by {
+        swap_optimum(a, b, u, v);
     }
 }
 
@@ -1173,9 +1295,8 @@ pub(crate) proof fn maximum_from_marks(
 
 impl MatchingScratch {
     pub(crate) open(super) spec fn selection_ready(&self) -> bool {
-        buffers_valid(&self.hk) && crate::optimal::graph::proof::conflict_buffers_valid(
-            &self.conflict.finalize,
-        ) && self.selected_horizontal.valid() && self.selected_vertical.valid()
+        buffers_valid(&self.hk) && self.offsets.valid() && self.edges.valid()
+            && self.selected_horizontal.valid() && self.selected_vertical.valid()
     }
 
     pub(crate) open(super) spec fn selected_horizontal_view(&self) -> Seq<u16> {
@@ -1191,11 +1312,8 @@ impl MatchingScratch {
             value.selection_ready(),
     {
         HkScratch::establish(&value.hk);
-        FixedVec::establish(&value.conflict.finalize.right_degrees);
-        FixedVec::establish(&value.conflict.finalize.adjacency_offsets);
-        FixedVec::establish(&value.conflict.finalize.adjacency_edges);
-        FixedVec::establish(&value.conflict.finalize.right_layout);
-        FixedVec::establish(&value.conflict.finalize.next_offsets);
+        FixedVec::establish(&value.offsets);
+        FixedVec::establish(&value.edges);
         FixedVec::establish(&value.selected_horizontal);
         FixedVec::establish(&value.selected_vertical);
     }
@@ -1216,9 +1334,6 @@ impl HkScratch {
         FixedVec::establish(&value.reachable_right);
         FixedVec::establish(&value.transpose_offsets);
         FixedVec::establish(&value.transpose_edges);
-        FixedVec::establish(&value.write_offsets);
-        FixedVec::establish(&value.right_order);
-        FixedVec::establish(&value.right_degree_counts);
         FixedVec::establish(&value.dfs_stack);
     }
 }
@@ -1242,670 +1357,23 @@ pub(crate) open(in crate::optimal) spec fn buffers_valid(scratch: &HkScratch) ->
         && scratch.queue.valid() && scratch.unmatched_lefts.valid()
         && scratch.shortest_roots.valid() && scratch.reachable_left.valid()
         && scratch.reachable_right.valid() && scratch.transpose_offsets.valid()
-        && scratch.transpose_edges.valid() && scratch.write_offsets.valid()
-        && scratch.right_order.valid() && scratch.right_degree_counts.valid()
-        && scratch.dfs_stack.valid()
+        && scratch.transpose_edges.valid() && scratch.dfs_stack.valid()
 }
 
-pub(crate) open spec fn value_count(values: Seq<u16>, end: int, value: int) -> int
-    recommends
-        0 <= end <= values.len(),
-{
-    crate::optimal::graph::proof::row_count(values, 0, end, value)
-}
-
-pub(crate) open spec fn degrees_exact(values: Seq<u16>, degrees: Seq<u8>) -> bool {
-    crate::optimal::graph::proof::degree_domain(degrees) && forall|right: int|
-        0 <= right < degrees.len() ==> #[trigger] degrees[right] == value_count(
-            values,
-            values.len() as int,
-            right,
-        )
-}
-
-pub(crate) proof fn value_monotone(values: Seq<u16>, first: int, last: int, value: int)
-    requires
-        0 <= first <= last <= values.len(),
-    ensures
-        0 <= value_count(values, first, value) <= value_count(values, last, value) <= last,
-    decreases last,
-{
-    if last > 0 {
-        if last > first {
-            value_monotone(values, first, last - 1, value);
-        } else {
-            value_monotone(values, first - 1, first - 1, value);
-        }
-    }
-}
-
-pub(crate) open spec fn owner(offsets: Seq<u16>, edge: int) -> int {
-    choose|left: int|
-        0 <= left < offsets.len() - 1 && (#[trigger] offsets[left]) <= edge < offsets[left + 1]
-}
-
-pub(crate) proof fn row_exists(offsets: Seq<u16>, length: nat, edge: int, limit: int)
-    requires
-        rows_valid(offsets, length),
-        0 <= limit < offsets.len(),
-        0 <= edge < offsets[limit],
-    ensures
-        exists|left: int|
-            0 <= left < limit && (#[trigger] offsets[left]) <= edge < offsets[left + 1],
-    decreases limit,
-{
-    assert(limit > 0);
-    if edge < offsets[limit - 1] {
-        row_exists(offsets, length, edge, limit - 1);
-    }
-}
-
-pub(crate) proof fn owner_of_row(offsets: Seq<u16>, length: nat, edge: int, left: int)
-    requires
-        rows_valid(offsets, length),
-        0 <= left < offsets.len() - 1,
-        offsets[left] <= edge < offsets[left + 1],
-    ensures
-        owner(offsets, edge) == left,
-        0 <= owner(offsets, edge) < offsets.len() - 1,
-{
-    let found = owner(offsets, edge);
-    assert(exists|l: int|
-        0 <= l < offsets.len() - 1 && (#[trigger] offsets[l]) <= edge < offsets[l + 1]);
-    if found < left {
-        assert(offsets[found + 1] <= offsets[left]);
-    } else if left < found {
-        assert(offsets[left + 1] <= offsets[found]);
-    }
-}
-
-pub(crate) proof fn owner_bound(offsets: Seq<u16>, length: nat, edge: int)
-    requires
-        rows_valid(offsets, length),
-        0 <= edge < length,
-    ensures
-        0 <= owner(offsets, edge) < offsets.len() - 1,
-        offsets[owner(offsets, edge)] <= edge < offsets[owner(offsets, edge) + 1],
-{
-    hide(owner);
-    row_exists(offsets, length, edge, offsets.len() as int - 1);
-    let left = choose|left: int|
-        0 <= left < offsets.len() - 1 && (#[trigger] offsets[left]) <= edge < offsets[left + 1];
-    owner_of_row(offsets, length, edge, left);
-}
-
-pub(crate) open spec fn transpose_prefix(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    end: int,
-    right: int,
-) -> Seq<u16>
-    recommends
-        rows_valid(offsets, edges.len()),
-        0 <= end <= edges.len(),
-    decreases end,
-{
-    if end <= 0 {
-        Seq::empty()
-    } else {
-        let before = transpose_prefix(offsets, edges, end - 1, right);
-        if edges[end - 1] == right {
-            before.push(owner(offsets, end - 1) as u16)
-        } else {
-            before
-        }
-    }
-}
-
-pub(crate) proof fn transpose_length(offsets: Seq<u16>, edges: Seq<u16>, end: int, right: int)
-    requires
-        rows_valid(offsets, edges.len()),
-        0 <= end <= edges.len(),
-    ensures
-        transpose_prefix(offsets, edges, end, right).len() == value_count(edges, end, right),
-    decreases end,
-{
-    if end > 0 {
-        transpose_length(offsets, edges, end - 1, right);
-    }
-}
-
-pub(crate) proof fn transpose_contains(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    end: int,
-    right: int,
-    left: u16,
-)
-    requires
-        rows_valid(offsets, edges.len()),
-        0 <= end <= edges.len(),
-    ensures
-        transpose_prefix(offsets, edges, end, right).contains(left) <==> exists|i: int|
-            0 <= i < end && (#[trigger] edges[i]) == right && owner(offsets, i) as u16 == left,
-    decreases end,
-{
-    hide(owner);
-    if end > 0 {
-        transpose_contains(offsets, edges, end - 1, right, left);
-        if transpose_prefix(offsets, edges, end, right).contains(left) {
-            if transpose_prefix(offsets, edges, end - 1, right).contains(left) {
-                let i = choose|i: int|
-                    0 <= i < end - 1 && (#[trigger] edges[i]) == right && owner(offsets, i) as u16
-                        == left;
-                assert(exists|j: int|
-                    0 <= j < end && (#[trigger] edges[j]) == right && owner(offsets, j) as u16
-                        == left);
-            } else {
-                assert(edges[end - 1] == right && owner(offsets, end - 1) as u16 == left);
-            }
-        }
-        if exists|i: int|
-            0 <= i < end && (#[trigger] edges[i]) == right && owner(offsets, i) as u16 == left {
-            let i = choose|i: int|
-                0 <= i < end && (#[trigger] edges[i]) == right && owner(offsets, i) as u16 == left;
-            if i < end - 1 {
-                assert(transpose_prefix(offsets, edges, end - 1, right).contains(left));
-            }
-        }
-    }
-}
-
-pub(crate) open spec fn counted_offsets(degrees: Seq<u8>, offsets: Seq<u16>, next: int) -> bool {
-    offsets.len() == degrees.len() + 1 && 0 <= next <= degrees.len() && (forall|i: int|
-        0 <= i <= next ==> #[trigger] offsets[i] == crate::optimal::graph::proof::degree_sum(
-            degrees,
-            i,
-        )) && (forall|i: int| next < i < offsets.len() ==> #[trigger] offsets[i] == 0)
-}
-
-pub(crate) open spec fn transpose_progress(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    degrees: Seq<u8>,
-    transpose_offsets: Seq<u16>,
-    transpose_edges: Seq<u16>,
-    cursors: Seq<u16>,
-    end: int,
-) -> bool {
-    rows_valid(offsets, edges.len()) && rows_valid(transpose_offsets, edges.len()) && cursors.len()
-        == degrees.len() && transpose_edges.len() == edges.len() && 0 <= end <= edges.len()
-        && counted_offsets(degrees, transpose_offsets, degrees.len() as int) && forall|right: int|
-        0 <= right < degrees.len() ==> transpose_offsets[right] <= #[trigger] cursors[right]
-            <= transpose_offsets[right + 1] && cursors[right] as int
-            == transpose_offsets[right] as int + value_count(edges, end, right)
-            && transpose_edges.subrange(transpose_offsets[right] as int, cursors[right] as int)
-            == transpose_prefix(offsets, edges, end, right)
-}
-
+/// 两个 CSR 的邻接关系互为逆关系，行内顺序不参与匹配正确性。
 pub(crate) open spec fn transposed(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    transpose_offsets: Seq<u16>,
-    transpose_edges: Seq<u16>,
-    right_size: nat,
+    o: Seq<u16>,
+    e: Seq<u16>,
+    t: Seq<u16>,
+    u: Seq<u16>,
+    size: nat,
 ) -> bool {
-    rows_valid(offsets, edges.len()) && rows_valid(transpose_offsets, transpose_edges.len())
-        && transpose_offsets.len() == right_size + 1 && transpose_edges.len() == edges.len()
-        && forall|right: int|
-        0 <= right < right_size ==> transpose_edges.subrange(
-            (#[trigger] transpose_offsets[right]) as int,
-            transpose_offsets[right + 1] as int,
-        ) == transpose_prefix(offsets, edges, edges.len() as int, right)
-}
-
-pub(crate) open spec fn value_pairs(values: Seq<u16>) -> Seq<SparseEdge> {
-    Seq::new(values.len(), |i: int| SparseEdge { left: 0, right: values[i] })
-}
-
-pub(crate) proof fn mapped_count(values: Seq<u16>, end: int, right: int)
-    requires
-        0 <= end <= values.len(),
-    ensures
-        crate::optimal::graph::proof::right_count(value_pairs(values), end, right) == value_count(
-            values,
-            end,
-            right,
-        ),
-    decreases end,
-{
-    if end > 0 {
-        mapped_count(values, end - 1, right);
-    }
-}
-
-pub(crate) proof fn sum_counts(values: Seq<u16>, degrees: Seq<u8>, end: int)
-    requires
-        degrees_exact(values, degrees),
-        0 <= end <= degrees.len(),
-    ensures
-        crate::optimal::graph::proof::degree_sum(degrees, end)
-            == crate::optimal::graph::proof::right_sum(
-            value_pairs(values),
-            values.len() as int,
-            end,
-        ),
-    decreases end,
-{
-    if end > 0 {
-        sum_counts(values, degrees, end - 1);
-        mapped_count(values, values.len() as int, end - 1);
-    }
-}
-
-pub(crate) proof fn degrees_total(values: Seq<u16>, degrees: Seq<u8>)
-    requires
-        degrees_exact(values, degrees),
-        forall|i: int| 0 <= i < values.len() ==> #[trigger] values[i] < degrees.len(),
-    ensures
-        crate::optimal::graph::proof::degree_sum(degrees, degrees.len() as int) == values.len(),
-{
-    sum_counts(values, degrees, degrees.len() as int);
-    crate::optimal::graph::proof::right_sum_all(
-        value_pairs(values),
-        values.len() as int,
-        degrees.len() as int,
-    );
-}
-
-pub(crate) proof fn degree_sum_monotone(degrees: Seq<u8>, first: int, last: int)
-    requires
-        0 <= first <= last <= degrees.len(),
-    ensures
-        0 <= crate::optimal::graph::proof::degree_sum(degrees, first)
-            <= crate::optimal::graph::proof::degree_sum(degrees, last),
-    decreases last,
-{
-    if last > 0 {
-        if last > first {
-            degree_sum_monotone(degrees, first, last - 1);
-        } else {
-            degree_sum_monotone(degrees, first - 1, first - 1);
-        }
-    }
-}
-
-pub(crate) proof fn transpose_offset_step(
-    degrees: Seq<u8>,
-    before: Seq<u16>,
-    after: Seq<u16>,
-    next: int,
-)
-    requires
-        counted_offsets(degrees, before, next),
-        next < degrees.len(),
-        crate::optimal::graph::proof::degree_sum(degrees, next + 1) <= 3969,
-        after == before.update(next + 1, (before[next] + degrees[next]) as u16),
-    ensures
-        counted_offsets(degrees, after, next + 1),
-{
-}
-
-pub(crate) proof fn transpose_offsets_valid(values: Seq<u16>, degrees: Seq<u8>, offsets: Seq<u16>)
-    requires
-        degrees_exact(values, degrees),
-        values.len() <= 3969,
-        forall|i: int| 0 <= i < values.len() ==> #[trigger] values[i] < degrees.len(),
-        counted_offsets(degrees, offsets, degrees.len() as int),
-    ensures
-        rows_valid(offsets, values.len()),
-{
-    degrees_total(values, degrees);
-    assert forall|i: int, j: int| 0 <= i <= j < offsets.len() implies #[trigger] offsets[i]
-        <= #[trigger] offsets[j] by {
-        degree_sum_monotone(degrees, i, j);
-    }
-}
-
-pub(crate) proof fn transpose_start(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    degrees: Seq<u8>,
-    transpose_offsets: Seq<u16>,
-    transpose_edges: Seq<u16>,
-    cursors: Seq<u16>,
-)
-    requires
-        rows_valid(offsets, edges.len()),
-        degrees_exact(edges, degrees),
-        forall|i: int| 0 <= i < edges.len() ==> #[trigger] edges[i] < degrees.len(),
-        counted_offsets(degrees, transpose_offsets, degrees.len() as int),
-        transpose_edges.len() == edges.len(),
-        cursors == transpose_offsets.take(degrees.len() as int),
-    ensures
-        transpose_progress(offsets, edges, degrees, transpose_offsets, transpose_edges, cursors, 0),
-{
-    transpose_offsets_valid(edges, degrees, transpose_offsets);
-    assert forall|right: int| 0 <= right < degrees.len() implies transpose_edges.subrange(
-        transpose_offsets[right] as int,
-        (#[trigger] cursors[right]) as int,
-    ) == transpose_prefix(offsets, edges, 0, right) by {
-        assert(transpose_edges.subrange(transpose_offsets[right] as int, cursors[right] as int)
-            =~= Seq::<u16>::empty());
-    }
-}
-
-pub(crate) proof fn transpose_ready(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    degrees: Seq<u8>,
-    transpose_offsets: Seq<u16>,
-    transpose_edges: Seq<u16>,
-    cursors: Seq<u16>,
-    edge: int,
-)
-    requires
-        degrees_exact(edges, degrees),
-        transpose_progress(
-            offsets,
-            edges,
-            degrees,
-            transpose_offsets,
-            transpose_edges,
-            cursors,
-            edge,
-        ),
-        edge < edges.len(),
-        edges[edge] < degrees.len(),
-    ensures
-        transpose_offsets[edges[edge] as int] <= cursors[edges[edge] as int]
-            < transpose_offsets[edges[edge] as int + 1] <= transpose_edges.len(),
-        cursors[edges[edge] as int] < 3969,
-{
-    let right = edges[edge] as int;
-    value_monotone(edges, edge + 1, edges.len() as int, right);
-    reveal_with_fuel(crate::optimal::graph::proof::row_count, 1);
-}
-
-pub(crate) proof fn transpose_step(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    degrees: Seq<u8>,
-    transpose_offsets: Seq<u16>,
-    previous: Seq<u16>,
-    before: Seq<u16>,
-    output: Seq<u16>,
-    cursors: Seq<u16>,
-    edge: int,
-    left: int,
-)
-    requires
-        degrees_exact(edges, degrees),
-        transpose_progress(offsets, edges, degrees, transpose_offsets, previous, before, edge),
-        edge < edges.len(),
-        edges[edge] < degrees.len(),
-        0 <= left < offsets.len() - 1,
-        offsets[left] <= edge < offsets[left + 1],
-        output == previous.update(before[edges[edge] as int] as int, left as u16),
-        cursors == before.update(edges[edge] as int, (before[edges[edge] as int] + 1) as u16),
-        before[edges[edge] as int] < 3969,
-    ensures
-        transpose_progress(offsets, edges, degrees, transpose_offsets, output, cursors, edge + 1),
-{
-    let changed = edges[edge] as int;
-    let written = before[changed] as int;
-    transpose_ready(offsets, edges, degrees, transpose_offsets, previous, before, edge);
-    owner_of_row(offsets, edges.len(), edge, left);
-    assert forall|right: int| 0 <= right < degrees.len() implies transpose_offsets[right]
-        <= #[trigger] cursors[right] <= transpose_offsets[right + 1] && cursors[right] as int
-        == transpose_offsets[right] as int + value_count(edges, edge + 1, right) && output.subrange(
-        transpose_offsets[right] as int,
-        cursors[right] as int,
-    ) == transpose_prefix(offsets, edges, edge + 1, right) by {
-        if right == changed {
-            assert(output.subrange(transpose_offsets[right] as int, cursors[right] as int)
-                =~= previous.subrange(transpose_offsets[right] as int, before[right] as int).push(
-                left as u16,
-            ));
-        } else {
-            if right < changed {
-                assert(before[right] <= transpose_offsets[changed]);
-            } else {
-                assert(written < transpose_offsets[right]);
-            }
-            assert(output.subrange(transpose_offsets[right] as int, cursors[right] as int)
-                =~= previous.subrange(transpose_offsets[right] as int, before[right] as int));
-        }
-    }
-}
-
-pub(crate) proof fn transpose_complete(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    degrees: Seq<u8>,
-    transpose_offsets: Seq<u16>,
-    transpose_edges: Seq<u16>,
-    cursors: Seq<u16>,
-)
-    requires
-        degrees_exact(edges, degrees),
-        transpose_progress(
-            offsets,
-            edges,
-            degrees,
-            transpose_offsets,
-            transpose_edges,
-            cursors,
-            edges.len() as int,
-        ),
-    ensures
-        transposed(offsets, edges, transpose_offsets, transpose_edges, degrees.len()),
-{
-    assert forall|right: int| 0 <= right < degrees.len() implies #[trigger] cursors[right]
-        == transpose_offsets[right + 1] by {}
-    assert forall|right: int| 0 <= right < degrees.len() implies transpose_edges.subrange(
-        (#[trigger] transpose_offsets[right]) as int,
-        transpose_offsets[right + 1] as int,
-    ) == transpose_prefix(offsets, edges, edges.len() as int, right) by {
-        assert(cursors[right] == transpose_offsets[right + 1]);
-    }
-}
-
-pub(crate) open spec fn pair_sum(source: Seq<SparseEdge>, end: int, limit: int, right: int) -> int
-    recommends
-        0 <= end <= source.len(),
-        0 <= limit,
-    decreases limit,
-{
-    if limit <= 0 {
-        0
-    } else {
-        pair_sum(source, end, limit - 1, right) + crate::optimal::graph::proof::pair_count(
-            source,
-            end,
-            limit - 1,
-            right,
-        )
-    }
-}
-
-pub(crate) proof fn pair_sum_step(source: Seq<SparseEdge>, end: int, limit: int, right: int)
-    requires
-        0 <= end < source.len(),
-        0 <= limit,
-    ensures
-        pair_sum(source, end + 1, limit, right) == pair_sum(source, end, limit, right)
-            + if source[end].left < limit && source[end].right == right {
-            1int
-        } else {
-            0int
-        },
-    decreases limit,
-{
-    if limit > 0 {
-        pair_sum_step(source, end, limit - 1, right);
-    }
-}
-
-pub(crate) proof fn pair_sum_zero(source: Seq<SparseEdge>, limit: int, right: int)
-    requires
-        0 <= limit,
-    ensures
-        pair_sum(source, 0, limit, right) == 0,
-    decreases limit,
-{
-    if limit > 0 {
-        pair_sum_zero(source, limit - 1, right);
-    }
-}
-
-pub(crate) proof fn pair_sum_all(source: Seq<SparseEdge>, end: int, limit: int, right: int)
-    requires
-        0 <= end <= source.len(),
-        0 <= limit,
-        forall|i: int| 0 <= i < end ==> (#[trigger] source[i]).left < limit,
-    ensures
-        pair_sum(source, end, limit, right) == crate::optimal::graph::proof::right_count(
-            source,
-            end,
-            right,
-        ),
-    decreases end,
-{
-    if end > 0 {
-        pair_sum_all(source, end - 1, limit, right);
-        pair_sum_step(source, end - 1, limit, right);
-    } else {
-        pair_sum_zero(source, limit, right);
-    }
-}
-
-pub(crate) open spec fn row_sum(offsets: Seq<u16>, edges: Seq<u16>, limit: int, right: int) -> int
-    recommends
-        0 <= limit < offsets.len(),
-    decreases limit,
-{
-    if limit <= 0 {
-        0
-    } else {
-        row_sum(offsets, edges, limit - 1, right) + crate::optimal::graph::proof::row_count(
-            edges,
-            offsets[limit - 1] as int,
-            offsets[limit] as int,
-            right,
-        )
-    }
-}
-
-pub(crate) proof fn row_split(values: Seq<u16>, begin: int, middle: int, end: int, right: int)
-    requires
-        0 <= begin <= middle <= end <= values.len(),
-    ensures
-        crate::optimal::graph::proof::row_count(values, begin, end, right)
-            == crate::optimal::graph::proof::row_count(values, begin, middle, right)
-            + crate::optimal::graph::proof::row_count(values, middle, end, right),
-    decreases end - middle,
-{
-    if end > middle {
-        row_split(values, begin, middle, end - 1, right);
-    }
-}
-
-pub(crate) proof fn row_sum_all(offsets: Seq<u16>, edges: Seq<u16>, limit: int, right: int)
-    requires
-        rows_valid(offsets, edges.len()),
-        0 <= limit < offsets.len(),
-    ensures
-        row_sum(offsets, edges, limit, right) == crate::optimal::graph::proof::row_count(
-            edges,
-            0,
-            offsets[limit] as int,
-            right,
-        ),
-    decreases limit,
-{
-    if limit > 0 {
-        row_sum_all(offsets, edges, limit - 1, right);
-        row_split(edges, 0, offsets[limit - 1] as int, offsets[limit] as int, right);
-    }
-}
-
-pub(crate) proof fn csr_rows(
-    source: Seq<SparseEdge>,
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    right_size: nat,
-)
-    requires
-        crate::optimal::graph::proof::csr_exact(source, offsets, edges, right_size),
-        offsets.len() <= 1954,
-        source.len() <= 3969,
-    ensures
-        rows_valid(offsets, edges.len()),
-        forall|i: int| 0 <= i < edges.len() ==> #[trigger] edges[i] < right_size,
-{
-    assert forall|i: int, j: int| 0 <= i <= j < offsets.len() implies #[trigger] offsets[i]
-        <= #[trigger] offsets[j] by {
-        crate::chord_graph::proof::count_monotone(source, source.len() as int, i, j);
-    }
-    assert forall|i: int| 0 <= i < edges.len() implies #[trigger] edges[i] < right_size by {
-        owner_bound(offsets, edges.len(), i);
-        let left = owner(offsets, i);
-        assert(offsets[left] <= i < offsets[left + 1]);
-    }
-}
-
-pub(crate) proof fn csr_row_sum(
-    source: Seq<SparseEdge>,
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    right_size: nat,
-    limit: int,
-    right: int,
-)
-    requires
-        crate::optimal::graph::proof::csr_exact(source, offsets, edges, right_size),
-        0 <= limit < offsets.len(),
-        0 <= right < right_size,
-    ensures
-        row_sum(offsets, edges, limit, right) == pair_sum(
-            source,
-            source.len() as int,
-            limit,
-            right,
-        ),
-    decreases limit,
-{
-    if limit > 0 {
-        csr_row_sum(source, offsets, edges, right_size, limit - 1, right);
-    }
-}
-
-pub(crate) proof fn csr_degrees(
-    source: Seq<SparseEdge>,
-    degrees: Seq<u8>,
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-)
-    requires
-        crate::optimal::graph::proof::source_groups(source, degrees),
-        crate::optimal::graph::proof::csr_exact(source, offsets, edges, degrees.len()),
-        offsets.len() <= 1954,
-        source.len() <= 3969,
-        forall|i: int|
-            0 <= i < source.len() ==> (#[trigger] source[i]).left as int + 1 < offsets.len(),
-    ensures
-        degrees_exact(edges, degrees),
-        rows_valid(offsets, edges.len()),
-        forall|i: int| 0 <= i < edges.len() ==> #[trigger] edges[i] < degrees.len(),
-{
-    csr_rows(source, offsets, edges, degrees.len());
-    assert forall|right: int| 0 <= right < degrees.len() implies #[trigger] degrees[right]
-        == value_count(edges, edges.len() as int, right) by {
-        crate::optimal::graph::proof::group_at(source, degrees, right);
-        let start = choose|start: int|
-            crate::optimal::graph::proof::source_run(source, right, start, degrees[right] as int);
-        crate::optimal::graph::proof::run_count(
-            source,
-            right,
-            start,
-            degrees[right] as int,
-            source.len() as int,
-        );
-        pair_sum_all(source, source.len() as int, offsets.len() as int - 1, right);
-        csr_row_sum(source, offsets, edges, degrees.len(), offsets.len() as int - 1, right);
-        row_sum_all(offsets, edges, offsets.len() as int - 1, right);
-    }
+    rows_valid(o, e.len()) && rows_valid(t, u.len()) && t.len() == size + 1 && (forall|i: int|
+        0 <= i < e.len() ==> #[trigger] e[i] < size) && (forall|i: int|
+        0 <= i < u.len() ==> #[trigger] u[i] < o.len() - 1) && (forall|x: int, y: int|
+        #![trigger edge_in(o,e,x,y)]
+        #![trigger edge_in(t,u,y,x)]
+        0 <= x < o.len() - 1 && 0 <= y < size ==> (edge_in(o, e, x, y) <==> edge_in(t, u, y, x)))
 }
 
 pub(crate) open spec fn edge_in(offsets: Seq<u16>, edges: Seq<u16>, left: int, right: int) -> bool {
@@ -1947,26 +1415,6 @@ pub(in crate::optimal) proof fn adjacency_edge(
     assert(graph.edges@[i + graph.offsets@[left]] == right);
 }
 
-pub(crate) proof fn transpose_member(offsets: Seq<u16>, edges: Seq<u16>, right: int, left: u16)
-    requires
-        rows_valid(offsets, edges.len()),
-        0 <= right < 1953,
-        transpose_prefix(offsets, edges, edges.len() as int, right).contains(left),
-    ensures
-        left < offsets.len() - 1,
-        edge_in(offsets, edges, left as int, right),
-{
-    hide(owner);
-    transpose_contains(offsets, edges, edges.len() as int, right, left);
-    let edge = choose|edge: int|
-        0 <= edge < edges.len() && (#[trigger] edges[edge]) == right && owner(offsets, edge) as u16
-            == left;
-    owner_bound(offsets, edges.len(), edge);
-    let found = owner(offsets, edge);
-    assert(found == left);
-    edge_at(offsets, edges, found, edge);
-}
-
 pub(crate) proof fn row_bounds(offsets: Seq<u16>, length: nat, row: int)
     requires
         rows_valid(offsets, length),
@@ -2004,19 +1452,9 @@ pub(crate) proof fn transpose_at(
         transpose_edges[slot] < offsets.len() - 1,
         edge_in(offsets, edges, transpose_edges[slot] as int, right),
 {
-    hide(owner);
-    hide(transpose_prefix);
-    hide(edge_in);
-    hide(rows_valid);
-    let left = transpose_edges[slot];
-    row_bounds(transpose_offsets, transpose_edges.len(), right);
-    subrange_member(
-        transpose_edges,
-        transpose_offsets[right] as int,
-        transpose_offsets[right + 1] as int,
-        slot,
-    );
-    transpose_member(offsets, edges, right, left);
+    let left = transpose_edges[slot] as int;
+    edge_at(transpose_offsets, transpose_edges, right, slot);
+    assert(edge_in(transpose_offsets, transpose_edges, right, left));
 }
 
 pub(crate) proof fn transpose_edge(
@@ -2038,22 +1476,13 @@ pub(crate) proof fn transpose_edge(
             transpose_offsets[right] <= slot < transpose_offsets[right + 1] && (
             #[trigger] transpose_edges[slot]) == left,
 {
-    hide(owner);
-    hide(transpose_prefix);
-    row_bounds(offsets, edges.len(), left);
-    let row = edges.subrange(offsets[left] as int, offsets[left + 1] as int);
-    let i = choose|i: int| 0 <= i < row.len() && row[i] == right as u16;
-    let slot = i + offsets[left];
-    assert(edges[slot] == right);
-    owner_of_row(offsets, edges.len(), slot, left);
-    transpose_contains(offsets, edges, edges.len() as int, right, left as u16);
-    let reverse_row = transpose_edges.subrange(
+    assert(edge_in(transpose_offsets, transpose_edges, right, left));
+    let row = transpose_edges.subrange(
         transpose_offsets[right] as int,
         transpose_offsets[right + 1] as int,
     );
-    assert(reverse_row.contains(left as u16));
-    let j = choose|j: int| 0 <= j < reverse_row.len() && reverse_row[j] == left as u16;
-    assert(transpose_edges[j + transpose_offsets[right]] == left);
+    let k = choose|k: int| 0 <= k < row.len() && row[k] == left;
+    assert(transpose_edges[k + transpose_offsets[right]] == left);
 }
 
 pub(crate) proof fn reverse_from_transpose(
@@ -2075,14 +1504,6 @@ pub(crate) proof fn reverse_from_transpose(
             rights,
         ),
 {
-    hide(owner);
-    hide(transpose_prefix);
-    assert forall|i: int| 0 <= i < transpose_edges.len() implies #[trigger] transpose_edges[i]
-        < lefts.len() by {
-        owner_bound(transpose_offsets, transpose_edges.len(), i);
-        let right = owner(transpose_offsets, i);
-        transpose_at(offsets, edges, transpose_offsets, transpose_edges, rights.len(), right, i);
-    }
 }
 
 pub(crate) open spec fn matching_valid(
@@ -2133,11 +1554,6 @@ pub(crate) open spec fn free_lefts(pairs: Seq<u16>, ids: Seq<u16>) -> bool {
             left as u16,
         ))) && (forall|i: int, j: int|
         0 <= i < j < ids.len() ==> #[trigger] ids[i] < #[trigger] ids[j])
-}
-
-pub(crate) open spec fn cursors_valid(offsets: Seq<u16>, cursors: Seq<u16>) -> bool {
-    offsets.len() == cursors.len() + 1 && forall|left: int|
-        0 <= left < cursors.len() ==> offsets[left] <= #[trigger] cursors[left] <= offsets[left + 1]
 }
 
 pub(crate) proof fn matched_added(
@@ -2213,155 +1629,6 @@ pub(crate) proof fn free_matched(
         }
     }
     matched_added(lefts, new_lefts, left, right as u16, lefts.len() as int);
-}
-
-pub(crate) proof fn matched_kept(before: Seq<u16>, changed: int, value: u16, end: int)
-    requires
-        0 <= changed < before.len(),
-        before[changed] != u16::MAX,
-        value != u16::MAX,
-        0 <= end <= before.len(),
-    ensures
-        matched_count(before.update(changed, value), end) == matched_count(before, end),
-    decreases end,
-{
-    if end > 0 {
-        matched_kept(before, changed, value, end - 1);
-    }
-}
-
-pub(crate) proof fn three_matched(
-    offsets: Seq<u16>,
-    edges: Seq<u16>,
-    lefts: Seq<u16>,
-    rights: Seq<u16>,
-    left: int,
-    right: int,
-    middle: int,
-    alternate: int,
-)
-    requires
-        matching_valid(offsets, edges, lefts, rights),
-        0 <= left < lefts.len(),
-        0 <= right < rights.len(),
-        0 <= middle < lefts.len(),
-        0 <= alternate < rights.len(),
-        lefts[left] == u16::MAX,
-        rights[right] == middle,
-        rights[alternate] == u16::MAX,
-        edge_in(offsets, edges, left, right),
-        edge_in(offsets, edges, middle, alternate),
-    ensures
-        matching_valid(
-            offsets,
-            edges,
-            lefts.update(middle, alternate as u16).update(left, right as u16),
-            rights.update(alternate, middle as u16).update(right, left as u16),
-        ),
-        matched_count(
-            lefts.update(middle, alternate as u16).update(left, right as u16),
-            lefts.len() as int,
-        ) == matched_count(lefts, lefts.len() as int) + 1,
-{
-    assert(left != middle);
-    assert(right != alternate);
-    assert(lefts[middle] == right);
-    let new_lefts = lefts.update(middle, alternate as u16).update(left, right as u16);
-    let new_rights = rights.update(alternate, middle as u16).update(right, left as u16);
-    assert forall|l: int| 0 <= l < lefts.len() implies #[trigger] new_lefts[l] == u16::MAX
-        || new_lefts[l] < rights.len() && new_rights[new_lefts[l] as int] == l && edge_in(
-        offsets,
-        edges,
-        l,
-        new_lefts[l] as int,
-    ) by {
-        if l != left && l != middle && lefts[l] != u16::MAX {
-            assert(lefts[l] != right);
-            assert(lefts[l] != alternate);
-        }
-    }
-    assert forall|r: int| 0 <= r < rights.len() implies #[trigger] new_rights[r] == u16::MAX
-        || new_rights[r] < lefts.len() && new_lefts[new_rights[r] as int] == r by {
-        if r != right && r != alternate && rights[r] != u16::MAX {
-            assert(rights[r] != left);
-            assert(rights[r] != middle);
-        }
-    }
-    matched_kept(lefts, middle, alternate as u16, lefts.len() as int);
-    matched_added(
-        lefts.update(middle, alternate as u16),
-        new_lefts,
-        left,
-        right as u16,
-        lefts.len() as int,
-    );
-}
-
-pub(crate) open spec fn order_u32(order: Seq<u16>) -> Seq<u32> {
-    Seq::new(order.len(), |i: int| order[i] as u32)
-}
-
-pub(crate) open spec fn sorted_rights(degrees: Seq<u8>, order: Seq<u16>) -> bool {
-    crate::optimal::graph::proof::ordered(degrees, order_u32(order)) && order.no_duplicates()
-        && forall|i: int| 0 <= i < order.len() ==> #[trigger] order[i] < degrees.len()
-}
-
-pub(crate) proof fn order_u16_step(
-    degrees: Seq<u8>,
-    before: Seq<usize>,
-    after: Seq<usize>,
-    order_before: Seq<u16>,
-    order_after: Seq<u16>,
-    right: int,
-)
-    requires
-        crate::optimal::graph::proof::degree_domain(degrees),
-        crate::optimal::graph::proof::scatter_counters(degrees, before, right),
-        crate::optimal::graph::proof::order_prefix(degrees, order_u32(order_before), right),
-        right < degrees.len(),
-        degrees[right] < before.len(),
-        after == before.update(degrees[right] as int, (before[degrees[right] as int] + 1) as usize),
-        order_after == order_before.update(
-            crate::optimal::graph::proof::rank(degrees, right),
-            right as u16,
-        ),
-        before[degrees[right] as int] < usize::MAX,
-    ensures
-        crate::optimal::graph::proof::scatter_counters(degrees, after, right + 1),
-        crate::optimal::graph::proof::order_prefix(degrees, order_u32(order_after), right + 1),
-{
-    crate::optimal::graph::proof::rank_bound(degrees, right);
-    assert(order_u32(order_after) =~= order_u32(order_before).update(
-        crate::optimal::graph::proof::rank(degrees, right),
-        right as u32,
-    ));
-    crate::optimal::graph::proof::scatter_step(
-        degrees,
-        before,
-        after,
-        order_u32(order_before),
-        order_u32(order_after),
-        right,
-    );
-}
-
-pub(crate) proof fn complete_u16_order(degrees: Seq<u8>, order: Seq<u16>)
-    requires
-        crate::optimal::graph::proof::degree_domain(degrees),
-        crate::optimal::graph::proof::order_prefix(degrees, order_u32(order), degrees.len() as int),
-    ensures
-        sorted_rights(degrees, order),
-{
-    crate::optimal::graph::proof::complete_order(degrees, order_u32(order));
-    assert(order.no_duplicates()) by {
-        assert forall|i: int, j: int| 0 <= i < j < order.len() implies #[trigger] order[i]
-            != #[trigger] order[j] by {
-            assert(order_u32(order)[i] != order_u32(order)[j]);
-        }
-    }
-    assert forall|i: int| 0 <= i < order.len() implies #[trigger] order[i] < degrees.len() by {
-        assert(order_u32(order)[i] < degrees.len());
-    }
 }
 
 pub(crate) open(in crate::optimal) spec fn path_right(
@@ -2479,8 +1746,7 @@ pub(crate) proof fn complete_path_links(
     hide(edge_in);
     hide(rows_valid);
     hide(path_right);
-    hide(value_count);
-    hide(crate::optimal::graph::proof::row_count);
+
     assert forall|i: int| 0 <= i < stack.len() implies stack[i].left < lefts.len()
         && #[trigger] path_right(edges, stack, terminal, i) < rights.len() && edge_in(
         offsets,
@@ -2801,59 +2067,6 @@ pub(crate) proof fn path_complete(
     matched_one_new(initial_left, lefts, root, lefts.len() as int);
 }
 
-proof fn transpose_fixture_result(target_offsets: Seq<u16>, target_edges: Seq<u16>)
-    requires
-        transposed(seq![0u16, 2, 3], seq![1u16, 0, 1], target_offsets, target_edges, 3),
-    ensures
-        target_offsets.len() == 4,
-        target_offsets[2] == 3,
-        target_edges[2] == 1,
-{
-    let offsets = seq![0u16, 2, 3];
-    let edges = seq![1u16, 0, 1];
-    owner_of_row(offsets, 3, 0, 0);
-    owner_of_row(offsets, 3, 1, 0);
-    owner_of_row(offsets, 3, 2, 1);
-    reveal_with_fuel(transpose_prefix, 4);
-    assert(target_offsets.len() == 4);
-    assert(target_offsets[0] == 0);
-    assert(target_edges.subrange(target_offsets[0] as int, target_offsets[1] as int) == seq![0u16]);
-    assert(target_offsets[1] == 1);
-    assert(target_edges.subrange(target_offsets[1] as int, target_offsets[2] as int) == seq![
-        0u16,
-        1,
-    ]);
-}
-
-fn transpose_three_edges_with_unused_right() {
-    let offsets = [0u16, 2, 3];
-    let edges = [1u16, 0, 1];
-    let mut degrees = [1u8, 2, 0];
-    #[cfg(reject_transpose_degree)]
-    {
-        degrees[1] = 1;
-    }
-    let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
-    let mut target_offsets = FixedVec::<u16, 1954>::new(0);
-    let mut target_edges = FixedVec::<u16, 3969>::new(0);
-    let mut cursors = FixedVec::<u16, 1953>::new(0);
-    reveal_with_fuel(crate::optimal::graph::proof::row_count, 4);
-    crate::optimal::greedy::build_transpose(
-        &adjacency,
-        &degrees,
-        &mut target_offsets,
-        &mut target_edges,
-        &mut cursors,
-    );
-    proof {
-        transpose_fixture_result(target_offsets@, target_edges@);
-    }
-    #[cfg(reject_transpose_row_start)]
-    assert(target_offsets@[2] == 2);
-    #[cfg(reject_transpose_edge)]
-    assert(target_edges@[2] == 0);
-}
-
 fn matching_three_edges_preserves_unvisited_left() {
     let offsets = [0u16, 1, 3, 3];
     let edges = [0u16, 0, 1];
@@ -2865,7 +2078,10 @@ fn matching_three_edges_preserves_unvisited_left() {
     match_free(&adjacency, 1, 0, &mut lefts, &mut rights);
     #[cfg(reject_match_occupied)]
     match_free(&adjacency, 0, 0, &mut lefts, &mut rights);
-    match_three(&adjacency, 0, 0, 1, 1, &mut lefts, &mut rights);
+    let stack = [DfsFrame { left: 0, next_edge: 1 }, DfsFrame { left: 1, next_edge: 2 }];
+    commit_path(&adjacency, &stack, 1, &mut lefts, &mut rights);
+    assert(lefts@[stack@[0].left as int] == path_right(edges@, stack@, 1, 0));
+    assert(lefts@[stack@[1].left as int] == path_right(edges@, stack@, 1, 1));
     assert(lefts@ =~= seq![0u16, 1, u16::MAX]);
     assert(rights@ =~= seq![0u16, 1]);
     reveal_with_fuel(matched_count, 4);
@@ -2876,23 +2092,13 @@ fn matching_three_edges_preserves_unvisited_left() {
     assert(lefts[2] != u16::MAX);
 }
 
-#[cfg(reject_right_order_duplicate)]
-fn reject_right_order_duplicate() {
-    let degrees = [2u8, 1, 2];
-    let mut order = FixedVec::<u16, 1953>::new(0);
-    let mut counts = FixedVec::<usize, 64>::new(0);
-    crate::optimal::greedy::counting_sort_right_order_u16(&degrees, &mut order, &mut counts);
-    assert(order@[0] == order@[1]);
-}
-
+#[verifier::spinoff_prover]
 fn commit_five_edge_path_preserves_other_left() {
     let offsets = [0u16, 1, 3, 5, 5];
     let edges = [0u16, 0, 1, 1, 2];
     let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
-    let mut lefts = [u16::MAX;4];
-    let mut rights = [u16::MAX;3];
-    match_free(&adjacency, 1, 0, &mut lefts, &mut rights);
-    match_free(&adjacency, 2, 1, &mut lefts, &mut rights);
+    let mut lefts = [u16::MAX, 0, 1, u16::MAX];
+    let mut rights = [1u16, 2, u16::MAX];
     let mut stack = [
         DfsFrame { left: 0, next_edge: 1 },
         DfsFrame { left: 1, next_edge: 3 },
@@ -2903,9 +2109,9 @@ fn commit_five_edge_path_preserves_other_left() {
         stack[1].next_edge = 2;
     }
     commit_path(&adjacency, &stack, 2, &mut lefts, &mut rights);
-    assert(lefts[0] == path_right(edges@, stack@, 2, 0));
-    assert(lefts[1] == path_right(edges@, stack@, 2, 1));
-    assert(lefts[2] == path_right(edges@, stack@, 2, 2));
+    assert(lefts@[stack@[0].left as int] == path_right(edges@, stack@, 2, 0));
+    assert(lefts@[stack@[1].left as int] == path_right(edges@, stack@, 2, 1));
+    assert(lefts@[stack@[2].left as int] == path_right(edges@, stack@, 2, 2));
     assert(!path_has_left(stack@, 0, 3));
     assert(lefts@ =~= seq![0u16, 1, 2, u16::MAX]);
     assert(rights@ =~= seq![0u16, 1, 2]);
@@ -2925,21 +2131,21 @@ fn real_single_conflict_selection() {
     let vertical = [ValuedChord::on_axis::<false>(2, 1, 3, 1)];
     let offsets = [0u16, 1];
     let edges = [0u16];
-    let degrees = [1u8];
+
     let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
     let mut scratch = HkScratch::new();
     let mut left = ChordBuffer::<u16>::new(0);
     let mut right = ChordBuffer::<u16>::new(0);
-    reveal_with_fuel(crate::optimal::graph::proof::row_count, 2);
-    select_from_graph(
-        &horizontal,
-        &vertical,
-        &adjacency,
-        &degrees,
-        &mut scratch,
-        &mut left,
-        &mut right,
-    );
+    scratch.transpose_offsets.clear();
+    scratch.transpose_edges.clear();
+    scratch.transpose_offsets.push(0);
+    scratch.transpose_offsets.push(1);
+    scratch.transpose_edges.push(0);
+    scratch.pair_left.clear();
+    scratch.pair_right.clear();
+    scratch.pair_right.resize(vertical.len(), u16::MAX);
+    scratch.pair_left.resize(horizontal.len(), u16::MAX);
+    select_from_graph(&horizontal, &vertical, &adjacency, &mut scratch, &mut left, &mut right);
     proof {
         crate::optimal::hk::levels_proof::ids_bound(left@, 1nat);
         crate::optimal::hk::levels_proof::ids_bound(right@, 1nat);
@@ -2957,13 +2163,16 @@ fn real_single_conflict_selection() {
         assert(index_independent(horizontal@, vertical@, Set::empty(), index_domain(1)));
         crate::optimal::hk::cover_proof::vertices_view(1);
         assert(index_maximum(horizontal@, vertical@, Set::empty(), index_domain(1)));
-        assert(left@.len() == 0 && right@.len() == 1);
+        assert(index_maximum(horizontal@, vertical@, set![0int], Set::empty()));
+        assert(index_set(right@).subset_of(Set::empty()));
+        assert(index_set(right@) =~= Set::<int>::empty());
+        assert(left@.len() == 1 && right@.len() == 0);
         #[cfg(reject_maximum_empty)]
         assert(left@.len() + right@.len() == 0);
         #[cfg(reject_maximum_conflict)]
         assert(left@.len() + right@.len() == 2);
         #[cfg(reject_canonical_left_tie)]
-        assert(left@.len() == 1);
+        assert(left@.len() == 0);
     }
 }
 
@@ -2975,21 +2184,21 @@ fn real_incomplete_left_chooses_minimum_right() {
     let vertical = [ValuedChord::on_axis::<false>(2, 1, 3, 1)];
     let offsets = [0u16, 1, 1];
     let edges = [0u16];
-    let degrees = [1u8];
+
     let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
     let mut scratch = HkScratch::new();
     let mut left = ChordBuffer::<u16>::new(0);
     let mut right = ChordBuffer::<u16>::new(0);
-    reveal_with_fuel(crate::optimal::graph::proof::row_count, 2);
-    select_from_graph(
-        &horizontal,
-        &vertical,
-        &adjacency,
-        &degrees,
-        &mut scratch,
-        &mut left,
-        &mut right,
-    );
+    scratch.transpose_offsets.clear();
+    scratch.transpose_edges.clear();
+    scratch.transpose_offsets.push(0);
+    scratch.transpose_offsets.push(1);
+    scratch.transpose_edges.push(0);
+    scratch.pair_left.clear();
+    scratch.pair_right.clear();
+    scratch.pair_right.resize(vertical.len(), u16::MAX);
+    scratch.pair_left.resize(horizontal.len(), u16::MAX);
+    select_from_graph(&horizontal, &vertical, &adjacency, &mut scratch, &mut left, &mut right);
     proof {
         crate::optimal::hk::cover_proof::vertices_view(2);
         crate::optimal::hk::cover_proof::vertices_view(1);
@@ -3021,6 +2230,7 @@ fn real_incomplete_left_chooses_minimum_right() {
         }
         assert(index_maximum(horizontal@, vertical@, index_domain(2), Set::empty()));
         assert(index_set(right@).subset_of(Set::empty()));
+        assert(index_set(right@) =~= Set::<int>::empty());
         if right@.len() > 0 {
             assert(index_set(right@).contains(right@[0] as int));
             assert(false);
@@ -3029,6 +2239,58 @@ fn real_incomplete_left_chooses_minimum_right() {
         #[cfg(reject_canonical_extra_right)]
         assert(right@.len() > 0);
     }
+}
+
+} // verus!
+}
+#[cfg(verus_only)]
+mod negative_checks {
+    use super::proof::*;
+    use super::*;
+    verus! {
+
+proof fn transpose_example() {
+    broadcast use vstd::seq_lib::group_seq_properties;
+
+    let o = seq![0u16, 2, 3];
+    let e = seq![1u16, 0, 1];
+    let t = seq![0u16, 1, 3, 3];
+    let u = seq![0u16, 0, 1];
+    assert(rows_valid(o, 3));
+    assert(rows_valid(t, 3));
+    assert forall|i: int, j: int|
+        #![trigger edge_in(o,e,i,j)]
+        #![trigger edge_in(t,u,j,i)]
+        0 <= i < 2 && 0 <= j < 3 implies (edge_in(o, e, i, j) <==> edge_in(t, u, j, i)) by {
+        if i == 0 {
+            assert(e.subrange(o[i] as int, o[i + 1] as int) =~= seq![1u16, 0]);
+        } else {
+            assert(e.subrange(o[i] as int, o[i + 1] as int) =~= seq![1u16]);
+        }
+        if j == 0 {
+            assert(u.subrange(t[j] as int, t[j + 1] as int) =~= seq![0u16]);
+        } else if j == 1 {
+            assert(u.subrange(t[j] as int, t[j + 1] as int) =~= seq![0u16, 1]);
+        } else {
+            assert(u.subrange(t[j] as int, t[j + 1] as int) =~= Seq::<u16>::empty());
+        }
+    }
+    assert(transposed(o, e, t, u, 3));
+    #[cfg(reject_transpose_degree)]
+    assert(transposed(o, e, seq![0u16, 1, 2, 3], u, 3));
+    #[cfg(reject_transpose_row_start)]
+    assert(transposed(o, e, seq![0u16, 0, 3, 3], u, 3));
+    #[cfg(reject_transpose_edge)]
+    assert(transposed(o, e, t, seq![0u16, 0, 0], 3));
+}
+
+#[cfg(reject_right_order_duplicate)]
+proof fn reject_right_order_duplicate(ids: Seq<u16>)
+    requires
+        valid_indices(ids, 1953),
+        ids.len() >= 2,
+{
+    assert(ids[0] == ids[1]);
 }
 
 } // verus!

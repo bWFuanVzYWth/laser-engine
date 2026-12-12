@@ -55,20 +55,6 @@ pub(crate) fn copy<T: Copy>(values: &[T], index: usize) -> (result: T)
 }
 
 #[inline]
-pub(crate) fn slice<T>(values: &[T], range: std::ops::Range<usize>) -> (result: &[T])
-    requires
-        range.start <= range.end <= values@.len(),
-    ensures
-        result@ == values@.subrange(range.start as int, range.end as int),
-{
-    debug_assert!(range.start <= range.end && range.end <= values.len());
-    match values.get(range) {
-        Some(value) => value,
-        None => invariant_failed(),
-    }
-}
-
-#[inline]
 pub(crate) fn slice_mut<T>(values: &mut [T], range: std::ops::Range<usize>) -> (result: &mut [T])
     requires
         range.start <= range.end <= old(values)@.len(),
@@ -93,18 +79,6 @@ pub(crate) fn u16_index(index: usize) -> (result: u16)
         result as int == index as int,
 {
     match u16::try_from(index) {
-        Ok(value) => value,
-        Err(_) => invariant_failed(),
-    }
-}
-
-pub(crate) fn u32_index(index: usize) -> (result: u32)
-    requires
-        index <= u32::MAX,
-    ensures
-        result as int == index as int,
-{
-    match u32::try_from(index) {
         Ok(value) => value,
         Err(_) => invariant_failed(),
     }

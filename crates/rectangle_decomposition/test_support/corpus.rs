@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU16;
 
-use rectangle_decomposition::QuadLeaf64;
+use rectangle_decomposition::{DenseLabels64, QuadLeaf64};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Case {
@@ -32,7 +32,24 @@ pub const CASES: [Case; 10] = [
     Case::MixedLod,
 ];
 
+/// 将合法的测试叶子逐格展开。越界或重叠说明样本构造有误。
+pub fn dense_labels(leaves: &[QuadLeaf64]) -> DenseLabels64 {
+    let mut labels = DenseLabels64::new();
+    for leaf in leaves {
+        let x = usize::from(leaf.u);
+        let y = usize::from(leaf.v);
+        let side = 1 << leaf.lod;
+        for row in &mut labels.rows_mut()[y..y + side] {
+            let cells = &mut row[x..x + side];
+            assert!(cells.iter().all(|&cell| cell == 0), "overlapping leaves");
+            cells.fill(leaf.value.get());
+        }
+    }
+    labels
+}
+
 impl Case {
+    /// 基准名称，供跨版本比较。
     pub const fn name(self) -> &'static str {
         match self {
             Self::Solid => "solid",
@@ -48,6 +65,7 @@ impl Case {
         }
     }
 
+    /// 样本预期的矩形数，用于检测回归。
     pub const fn count(self) -> usize {
         match self {
             Self::Solid => 1,
@@ -63,6 +81,7 @@ impl Case {
         }
     }
 
+    /// 生成指定样本的非零叶子。
     pub fn leaves(self) -> Result<Vec<QuadLeaf64>, String> {
         if matches!(self, Self::MixedLod) {
             return [(0, 5), (32, 4), (48, 3), (56, 2), (60, 1), (62, 0)]

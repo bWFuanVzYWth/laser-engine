@@ -1,10 +1,6 @@
-//! 稀疏 HKDW：反向 BFS 后先找最短增广路，再用共享访问标记追加不限层搜索。
-//! 依据 Duff–Kaya–Uçar §3.3.2：<https://doi.org/10.1145/2049673.2049677>。
-//! 终止由匹配数严格增加保证；追加搜索后不假定阶段最短距离单调。
+//! 单向搜索超出预算后，使用反向 BFS 和最短路 DFS 完成匹配。
+//! 预增广的每次改配都保持匹配合法，最终从固定方向恢复规范覆盖。
 use crate::optimal::fixed::FixedVec;
-use crate::optimal::greedy::{
-    greedy_augment_len3_sparse_csr_u16, greedy_initialize_sparse_matching_csr_u16,
-};
 use crate::optimal::matching::{
     ChordBuffer, DfsFrame, HkScratch, IMAGE64_MAX_CONFLICT_EDGES, SparseAdjacencyRef, UNMATCHED_U16,
 };
@@ -17,30 +13,39 @@ use vstd::prelude::*;
 
 verus! {
 
-/// 验证目标：对有效 CSR（每侧至多 1953 点、3969 边、右度数至多 63），
-/// 要求右顶点域为 `0..right_size`，`right_degrees.len() = right_size` 且逐项等于实际右度数；
-/// 初始化构造的转置满足 `r ∈ neighbors(l) ⇔ l ∈ transpose_neighbors(r)`。
+/// 输入为有效 CSR，每侧至多 1953 点，全图至多 3969 边。
+/// 两次扫线给出的邻接表满足 `r ∈ neighbors(l) ⇔ l ∈ transpose_neighbors(r)`。
 /// pair 数组长度等于对应顶点数；`pair_left[l] = r` 当且仅当 `pair_right[r] = l`，
 /// 每对都是输入边，未匹配项为 `UNMATCHED_U16`。初始化及增广均保持此不变量。
 /// 结束时由最终标记生成的独立集补集是与匹配等大的顶点覆盖，给出最优性证书。
 /// 每次成功 BFS 后至少增广一次，匹配数严格增加且至多为两侧较小顶点数；
 /// 单轮 DFS 每左点至多入栈一次，queue 每右点至多一次，允许重复的 shortest_roots 至多 |E|。
-/// 这些进展与容量结论须在生产循环上证明，不能只验证抽象 HK 算法。
-pub(super) fn hopcroft_karp_dw_sparse_csr_u16(
+pub(super) fn maximum_matching(
     adjacency: &SparseAdjacencyRef<'_>,
-    right_size: usize,
-    right_degrees: &[u8],
+    _right_size: usize,
     scratch: &mut HkScratch,
 )
     requires
         proof::buffers_valid(old(scratch)),
-        right_size == right_degrees@.len(),
-        proof::adjacency_valid(adjacency, right_size as nat),
-        proof::degrees_exact(adjacency.edges@, right_degrees@),
+        old(scratch).pair_right@.len() == _right_size,
+        proof::matching_valid(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).pair_left@,
+            old(scratch).pair_right@,
+        ),
+        proof::adjacency_valid(adjacency, _right_size as nat),
+        proof::transposed(
+            adjacency.offsets@,
+            adjacency.edges@,
+            old(scratch).transpose_offsets@,
+            old(scratch).transpose_edges@,
+            _right_size as nat,
+        ),
     ensures
         phase_proof::completed(adjacency, final(scratch)),
         proof::buffers_valid(final(scratch)),
-        final(scratch).pair_right@.len() == right_size,
+        final(scratch).pair_right@.len() == _right_size,
         proof::marks_certificate(
             adjacency.offsets@,
             adjacency.edges@,
@@ -52,15 +57,132 @@ pub(super) fn hopcroft_karp_dw_sparse_csr_u16(
         crate::chord_graph::proof::marks_match(
             final(scratch).pair_left@,
             final(scratch).right_distance@,
-            final(scratch).unmatched_lefts@.len() == 0,
+            false,
             final(scratch).reachable_left@,
             final(scratch).reachable_right@,
         ),
 {
-    initialize_matching(adjacency, right_size, right_degrees, scratch);
+    proof {
+        proof::reverse_from_transpose(
+            adjacency.offsets@,
+            adjacency.edges@,
+            scratch.pair_left@,
+            scratch.pair_right@,
+            scratch.transpose_offsets@,
+            scratch.transpose_edges@,
+        );
+    }
     initialize_search(scratch);
     augment_until_complete(adjacency, scratch);
     collect_independent_set_marks(adjacency, scratch);
+}
+
+// 预增广只交接合法匹配。每一步把一个左点改配到空闲右点，释放原配偶。
+// 即使搜索预算耗尽，当前配对仍对称，分层阶段可从此处继续。
+#[inline]
+pub(super) fn rotate(
+    Ghost(graph): Ghost<(Seq<u16>, Seq<u16>)>,
+    left: &mut [u16],
+    right: &mut [u16],
+    x: usize,
+    y: usize,
+) -> (old_y: u16)
+    requires
+        proof::matching_valid(graph.0, graph.1, old(left)@, old(right)@),
+        x < old(left)@.len(),
+        y < old(right)@.len(),
+        old(right)@[y as int] == u16::MAX,
+        proof::edge_in(graph.0, graph.1, x as int, y as int),
+    ensures
+        proof::matching_valid(graph.0, graph.1, final(left)@, final(right)@),
+        final(left)@.len() == old(left)@.len(),
+        final(right)@.len() == old(right)@.len(),
+        forall|i: int|
+            0 <= i < old(left)@.len() && i != x ==> #[trigger] final(left)@[i] == old(left)@[i],
+        old_y == old(left)@[x as int],
+        final(left)@[x as int] == y,
+        final(right)@[y as int] == x,
+        old_y != u16::MAX ==> old_y < final(right)@.len() && final(right)@[old_y as int]
+            == u16::MAX,
+{
+    let prev = left[x];
+    if prev != u16::MAX {
+        proof {
+            assert(right@[prev as int] == x);
+        }
+        right[prev as usize] = u16::MAX;
+    }
+    left[x] = y as u16;
+    right[y] = x as u16;
+    prev
+}
+
+pub(super) open spec fn parents(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    seen: Seq<u8>,
+    parent: Seq<u16>,
+    round: u8,
+    size: nat,
+) -> bool {
+    forall|y: int|
+        0 <= y < size && #[trigger] seen[y] == round ==> parent[y] < o.len() - 1 && proof::edge_in(
+            o,
+            e,
+            parent[y] as int,
+            y,
+        )
+}
+
+#[allow(clippy::too_many_arguments, reason = "两侧匹配分别独占借用，图参数仅供验证器读取")]
+#[inline]
+pub(super) fn flip(
+    Ghost(graph): Ghost<(Seq<u16>, Seq<u16>)>,
+    left: &mut [u16],
+    right: &mut [u16],
+    seen: &[u8; 1953],
+    parent: &[u16; 1953],
+    round: u8,
+    terminal: usize,
+    fuel: &mut usize,
+)
+    requires
+        proof::matching_valid(graph.0, graph.1, old(left)@, old(right)@),
+        parents(graph.0, graph.1, seen@, parent@, round, old(right)@.len()),
+        terminal < old(right)@.len(),
+        old(right)@[terminal as int] == u16::MAX,
+    ensures
+        proof::matching_valid(graph.0, graph.1, final(left)@, final(right)@),
+        final(left)@.len() == old(left)@.len(),
+        final(right)@.len() == old(right)@.len(),
+        *final(fuel) <= *old(fuel),
+        forall|i: int|
+            0 <= i < old(left)@.len() && #[trigger] final(left)@[i] == u16::MAX ==> old(left)@[i]
+                == u16::MAX,
+{
+    let mut y = terminal;
+    while *fuel > 0 && seen[y] == round
+        invariant
+            proof::matching_valid(graph.0, graph.1, left@, right@),
+            parents(graph.0, graph.1, seen@, parent@, round, right@.len()),
+            left@.len() == old(left)@.len(),
+            right@.len() == old(right)@.len(),
+            y < right@.len(),
+            right@[y as int] == u16::MAX,
+            *fuel <= *old(fuel),
+            forall|i: int|
+                0 <= i < old(left)@.len() && #[trigger] left@[i] == u16::MAX ==> old(left)@[i]
+                    == u16::MAX,
+        decreases *fuel,
+    {
+        *fuel -= 1;
+        let x = usize::from(parent[y]);
+        let prev = rotate(Ghost(graph), left, right, x, y);
+        if prev == u16::MAX {
+            return;
+        }
+        y = usize::from(prev);
+    }
 }
 
 fn augment_until_complete(adjacency: &SparseAdjacencyRef<'_>, scratch: &mut HkScratch)
@@ -77,7 +199,7 @@ fn augment_until_complete(adjacency: &SparseAdjacencyRef<'_>, scratch: &mut HkSc
     proof {
         phase_proof::count_bound(scratch.pair_left@, scratch.pair_left@.len() as int);
     }
-    while !scratch.unmatched_lefts.is_empty()
+    loop
         invariant
             phase_proof::ready(adjacency, scratch),
             scratch.pair_left@.len() == old(scratch).pair_left@.len(),
@@ -112,79 +234,6 @@ fn augment_until_complete(adjacency: &SparseAdjacencyRef<'_>, scratch: &mut HkSc
             phase_proof::count_bound(scratch.pair_left@, scratch.pair_left@.len() as int);
         }
     }
-    proof {
-        reveal(phase_proof::completed);
-    }
-}
-
-fn initialize_matching(
-    adjacency: &SparseAdjacencyRef<'_>,
-    right_size: usize,
-    right_degrees: &[u8],
-    scratch: &mut HkScratch,
-)
-    requires
-        proof::buffers_valid(old(scratch)),
-        right_size == right_degrees@.len(),
-        proof::adjacency_valid(adjacency, right_size as nat),
-        proof::degrees_exact(adjacency.edges@, right_degrees@),
-    ensures
-        proof::buffers_valid(final(scratch)),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).pair_left@,
-            final(scratch).pair_right@,
-        ),
-        final(scratch).pair_right@.len() == right_size,
-        proof::transposed(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).transpose_offsets@,
-            final(scratch).transpose_edges@,
-            right_size as nat,
-        ),
-        levels_proof::reverse_arrays(
-            final(scratch).transpose_offsets@,
-            final(scratch).transpose_edges@,
-            final(scratch).pair_left@,
-            final(scratch).pair_right@,
-        ),
-        final(scratch).right_distance == old(scratch).right_distance,
-        final(scratch).queue == old(scratch).queue,
-        final(scratch).unmatched_lefts == old(scratch).unmatched_lefts,
-        final(scratch).shortest_roots == old(scratch).shortest_roots,
-        final(scratch).reachable_left == old(scratch).reachable_left,
-        final(scratch).reachable_right == old(scratch).reachable_right,
-        final(scratch).dfs_stack == old(scratch).dfs_stack,
-{
-    let left_size = adjacency.offsets.len().saturating_sub(1);
-    scratch.pair_left.clear();
-    scratch.pair_left.resize(left_size, UNMATCHED_U16);
-    scratch.pair_right.clear();
-    scratch.pair_right.resize(right_size, UNMATCHED_U16);
-    // 初始化同时构造转置 CSR，反向 BFS 直接复用它。
-    greedy_initialize_sparse_matching_csr_u16(adjacency, right_degrees, scratch);
-    {
-        let pair_left = scratch.pair_left.as_mut_slice();
-        let pair_right = scratch.pair_right.as_mut_slice();
-        greedy_augment_len3_sparse_csr_u16(
-            adjacency,
-            pair_left,
-            pair_right,
-            &mut scratch.write_offsets,
-        );
-    }
-    proof {
-        proof::reverse_from_transpose(
-            adjacency.offsets@,
-            adjacency.edges@,
-            scratch.pair_left@,
-            scratch.pair_right@,
-            scratch.transpose_offsets@,
-            scratch.transpose_edges@,
-        );
-    }
 }
 
 fn initialize_search(scratch: &mut HkScratch)
@@ -207,9 +256,6 @@ fn initialize_search(scratch: &mut HkScratch)
         final(scratch).shortest_roots == old(scratch).shortest_roots,
         final(scratch).transpose_offsets == old(scratch).transpose_offsets,
         final(scratch).transpose_edges == old(scratch).transpose_edges,
-        final(scratch).write_offsets == old(scratch).write_offsets,
-        final(scratch).right_order == old(scratch).right_order,
-        final(scratch).right_degree_counts == old(scratch).right_degree_counts,
         final(scratch).dfs_stack == old(scratch).dfs_stack,
 {
     crate::optimal::search::initialize(
@@ -763,9 +809,6 @@ fn build_reverse_levels(scratch: &mut HkScratch) -> (result: Option<u16>)
         final(scratch).transpose_edges == old(scratch).transpose_edges,
         final(scratch).unmatched_lefts == old(scratch).unmatched_lefts,
         final(scratch).reachable_right == old(scratch).reachable_right,
-        final(scratch).write_offsets == old(scratch).write_offsets,
-        final(scratch).right_order == old(scratch).right_order,
-        final(scratch).right_degree_counts == old(scratch).right_degree_counts,
         final(scratch).dfs_stack == old(scratch).dfs_stack,
 {
     {
@@ -827,9 +870,6 @@ fn augment_phase(
         final(scratch).queue == old(scratch).queue,
         final(scratch).shortest_roots == old(scratch).shortest_roots,
         final(scratch).reachable_right == old(scratch).reachable_right,
-        final(scratch).write_offsets == old(scratch).write_offsets,
-        final(scratch).right_order == old(scratch).right_order,
-        final(scratch).right_degree_counts == old(scratch).right_degree_counts,
 {
     let augmentations = augment_roots(
         adjacency,
@@ -843,37 +883,7 @@ fn augment_phase(
         Ghost(scratch.transpose_offsets@),
         Ghost(scratch.transpose_edges@),
     );
-    let ghost roots_left = scratch.pair_left@;
-    let ghost roots_right = scratch.pair_right@;
     proof {
-        path_proof::bounds(
-            adjacency.offsets@,
-            adjacency.edges@,
-            scratch.pair_left@,
-            scratch.pair_right@,
-            scratch.right_distance@,
-            shortest_depth,
-        );
-        levels_proof::ids_bound(scratch.unmatched_lefts@, old(scratch).pair_left@.len());
-    }
-    let additional = augment_additional(
-        adjacency,
-        scratch.pair_left.as_mut_slice(),
-        scratch.pair_right.as_mut_slice(),
-        scratch.right_distance.as_slice(),
-        scratch.unmatched_lefts.as_slice(),
-        shortest_depth,
-        scratch.reachable_left.as_mut_slice(),
-        &mut scratch.dfs_stack,
-    );
-    proof {
-        phase_proof::preserved_transitive(old(scratch).pair_left@, roots_left, scratch.pair_left@);
-        phase_proof::preserved_transitive(
-            old(scratch).pair_right@,
-            roots_right,
-            scratch.pair_right@,
-        );
-        phase_proof::count_bound(scratch.pair_left@, scratch.pair_left@.len() as int);
         phase_proof::filtered_free(
             old(scratch).pair_left@,
             scratch.pair_left@,
@@ -881,123 +891,6 @@ fn augment_phase(
         );
     }
     crate::optimal::search::remove_matched(&scratch.pair_left, &mut scratch.unmatched_lefts);
-    augmentations + additional
-}
-
-/// 复用最短阶段的访问集，追加搜索尚未访问的空闲左顶点。
-#[allow(clippy::too_many_arguments, reason = "图、匹配与搜索缓冲分别借用")]
-fn augment_additional(
-    adjacency: &SparseAdjacencyRef<'_>,
-    pair_left: &mut [u16],
-    pair_right: &mut [u16],
-    distance: &[u16],
-    roots: &[u16],
-    shortest_depth: u16,
-    seen: &mut [bool],
-    stack: &mut ChordBuffer<DfsFrame>,
-) -> (result: usize)
-    requires
-        path_proof::domain(
-            adjacency.offsets@,
-            adjacency.edges@,
-            old(pair_left)@,
-            old(pair_right)@,
-            distance@,
-            shortest_depth,
-        ),
-        old(seen)@.len() == old(pair_left)@.len(),
-        old(stack).valid(),
-        roots@.len() <= 1953,
-        forall|i: int| 0 <= i < roots@.len() ==> #[trigger] roots@[i] < old(pair_left)@.len(),
-    ensures
-        final(stack).valid(),
-        result <= old(pair_left)@.len(),
-        final(seen)@.len() == old(seen)@.len(),
-        path_proof::domain(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(pair_left)@,
-            final(pair_right)@,
-            distance@,
-            shortest_depth,
-        ),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(pair_left)@,
-            final(pair_right)@,
-        ),
-        proof::matched_preserved(old(pair_left)@, final(pair_left)@),
-        proof::matched_preserved(old(pair_right)@, final(pair_right)@),
-        proof::matched_count(final(pair_left)@, final(pair_left)@.len() as int)
-            == proof::matched_count(old(pair_left)@, old(pair_left)@.len() as int) + result,
-{
-    proof {
-        path_proof::bounds(
-            adjacency.offsets@,
-            adjacency.edges@,
-            pair_left@,
-            pair_right@,
-            distance@,
-            shortest_depth,
-        );
-    }
-    let mut augmentations = 0usize;
-    let mut index = 0;
-    while index < roots.len()
-        invariant
-            index <= roots@.len(),
-            roots@.len() <= 1953,
-            stack.valid(),
-            old(pair_left)@.len() <= 1953,
-            seen@.len() == old(pair_left)@.len(),
-            forall|i: int| 0 <= i < roots@.len() ==> #[trigger] roots@[i] < old(pair_left)@.len(),
-            path_proof::domain(
-                adjacency.offsets@,
-                adjacency.edges@,
-                pair_left@,
-                pair_right@,
-                distance@,
-                shortest_depth,
-            ),
-            proof::matched_preserved(old(pair_left)@, pair_left@),
-            proof::matched_preserved(old(pair_right)@, pair_right@),
-            proof::matched_count(pair_left@, pair_left@.len() as int) == proof::matched_count(
-                old(pair_left)@,
-                old(pair_left)@.len() as int,
-            ) + augmentations,
-            augmentations <= index,
-        decreases roots@.len() - index,
-    {
-        let left = usize::from(copy(roots, index));
-        if !copy(seen, left) && copy(pair_left, left) == UNMATCHED_U16 && dfs(
-            left,
-            adjacency,
-            pair_left,
-            pair_right,
-            distance,
-            shortest_depth,
-            seen,
-            stack,
-            false,
-        ) {
-            augmentations += 1;
-        }
-        index += 1;
-    }
-    proof {
-        path_proof::unmodified(
-            adjacency.offsets@,
-            adjacency.edges@,
-            pair_left@,
-            pair_right@,
-            distance@,
-            shortest_depth,
-        );
-    }
-    proof {
-        phase_proof::count_bound(pair_left@, pair_left@.len() as int);
-    }
     augmentations
 }
 
@@ -1118,7 +1011,6 @@ fn augment_roots(
                 shortest_depth,
                 seen,
                 stack,
-                true,
             );
             if found {
                 augmentations += 1;
@@ -1166,7 +1058,6 @@ fn dfs(
     shortest_depth: u16,
     seen: &mut [bool],
     stack: &mut ChordBuffer<DfsFrame>,
-    layered: bool,
 ) -> (result: bool)
     requires
         path_proof::domain(
@@ -1195,7 +1086,6 @@ fn dfs(
             final(seen)@,
             final(stack)@,
             start_left as int,
-            layered,
         ),
         path_proof::domain(
             adjacency.offsets@,
@@ -1240,7 +1130,7 @@ fn dfs(
             old(pair_right)@,
             final(stack)@,
             final(pair_left)@[final(stack)@.last().left as int],
-        ) && (layered ==> final(stack)@.len() == shortest_depth as int + 1),
+        ) && (final(stack)@.len() == shortest_depth as int + 1),
 {
     let terminal = find_path(
         start_left,
@@ -1250,7 +1140,6 @@ fn dfs(
         shortest_depth,
         seen,
         stack,
-        layered,
         Ghost(pair_left@),
     );
     proof {
@@ -1265,7 +1154,6 @@ fn dfs(
             seen@,
             stack@,
             start_left as int,
-            layered,
         );
     }
     if let Some(right) = terminal {
@@ -1313,7 +1201,7 @@ fn dfs(
     }
 }
 
-/// 在只读匹配上找交替路径；`layered` 限定本轮最短层，成功的栈直接交给配对提交核。
+/// 在只读匹配上找交替路径；只走本轮最短层，成功的栈直接交给配对提交核。
 #[allow(
     clippy::too_many_arguments,
     reason = "只读图、匹配及分层参数与搜索缓冲分别借用"
@@ -1327,7 +1215,6 @@ fn find_path(
     shortest_depth: u16,
     seen: &mut [bool],
     stack: &mut ChordBuffer<DfsFrame>,
-    layered: bool,
     Ghost(pair_left): Ghost<Seq<u16>>,
 ) -> (result: Option<u16>)
     requires
@@ -1357,7 +1244,6 @@ fn find_path(
             final(seen)@,
             final(stack)@,
             start_left as int,
-            layered,
         ),
         match result {
             Some(right) => proof::path_links(
@@ -1367,7 +1253,7 @@ fn find_path(
                 pair_right@,
                 final(stack)@,
                 right,
-            ) && (layered ==> final(stack)@.len() == shortest_depth as int + 1),
+            ) && (final(stack)@.len() == shortest_depth as int + 1),
             None => final(stack)@.len() == 0,
         },
 {
@@ -1389,7 +1275,6 @@ fn find_path(
             shortest_depth,
             seen@,
             start_left as int,
-            layered,
         );
     }
     stack.clear();
@@ -1412,7 +1297,6 @@ fn find_path(
                 seen@,
                 stack@,
                 start_left as int,
-                layered,
             ),
         decreases path_proof::work(seen@, stack@),
     {
@@ -1428,7 +1312,6 @@ fn find_path(
                 seen@,
                 stack@,
                 start_left as int,
-                layered,
             );
         }
         let ghost prior_work = path_proof::work(seen@, stack@);
@@ -1454,7 +1337,6 @@ fn find_path(
                     seen@,
                     stack@,
                     start_left as int,
-                    layered,
                 ),
                 path_proof::domain(
                     adjacency.offsets@,
@@ -1487,13 +1369,8 @@ fn find_path(
                     seen@,
                     left as int,
                     edge as int,
-                    layered,
-                ) && (layered ==> path_proof::rank(
-                    pair_left,
-                    distance@,
-                    shortest_depth,
-                    left as int,
-                ) == shortest_depth as int + 2 - stack@.len()),
+                ) && (path_proof::rank(pair_left, distance@, shortest_depth, left as int)
+                    == shortest_depth as int + 2 - stack@.len()),
             decreases end - edge,
         {
             proof {
@@ -1511,9 +1388,7 @@ fn find_path(
             let current = edge;
             let right = usize::from(copy(adjacency.edges, usize::from(current)));
             edge += 1;
-            if layered && usize::from(copy(distance, right)) + stack.len() != usize::from(
-                shortest_depth,
-            ) + 1 {
+            if usize::from(copy(distance, right)) + stack.len() != usize::from(shortest_depth) + 1 {
                 proof {
                     path_proof::scan(
                         adjacency.offsets@,
@@ -1525,7 +1400,6 @@ fn find_path(
                         seen@,
                         left as int,
                         current as int,
-                        layered,
                     );
                 }
                 continue;
@@ -1545,7 +1419,6 @@ fn find_path(
                         stack@,
                         start_left as int,
                         current as int,
-                        layered,
                     );
                 }
                 return Some(u16_index(right));
@@ -1563,7 +1436,6 @@ fn find_path(
                         seen@,
                         left as int,
                         current as int,
-                        layered,
                     );
                 }
             }
@@ -1581,7 +1453,6 @@ fn find_path(
                         stack@,
                         start_left as int,
                         current as int,
-                        layered,
                     );
                 }
                 {
@@ -1607,7 +1478,6 @@ fn find_path(
                     seen@,
                     stack@,
                     start_left as int,
-                    layered,
                 );
             }
             stack.pop();
@@ -1642,26 +1512,13 @@ fn collect_independent_set_marks(_adjacency: &SparseAdjacencyRef<'_>, scratch: &
         crate::chord_graph::proof::marks_match(
             final(scratch).pair_left@,
             final(scratch).right_distance@,
-            final(scratch).unmatched_lefts@.len() == 0,
+            false,
             final(scratch).reachable_left@,
             final(scratch).reachable_right@,
         ),
 {
     proof {
         reveal(phase_proof::completed);
-    }
-    if scratch.unmatched_lefts.is_empty() {
-        fill_search(scratch.reachable_left.as_mut_slice(), false);
-        fill_search(scratch.reachable_right.as_mut_slice(), false);
-        proof {
-            cover_proof::collect_certificate(
-                _adjacency,
-                scratch,
-                scratch.reachable_left@,
-                scratch.reachable_right@,
-            );
-        }
-        return;
     }
     crate::chord_graph::mark_independent_set(
         scratch.pair_left.as_slice(),
@@ -3295,7 +3152,7 @@ fn bfs_one_edge_keeps_seed_and_finds_root() {
 
 #[cfg(verus_only)]
 pub(super) mod path_proof {
-    //! 分层及追加 DFS 的栈所有权、逐边耗尽与路径见证。
+    //! 分层 DFS 的栈所有权、逐边耗尽与路径见证。
     use super::*;
 
     verus! {
@@ -3355,17 +3212,6 @@ pub(in crate::optimal) open spec fn contains(stack: Seq<DfsFrame>, left: int) ->
     nodes(stack).contains(left as u16)
 }
 
-pub(in crate::optimal) open spec fn traversable(
-    lefts: Seq<u16>,
-    distance: Seq<u16>,
-    depth: u16,
-    left: int,
-    right: int,
-    layered: bool,
-) -> bool {
-    !layered || allowed(lefts, distance, depth, left, right)
-}
-
 #[verifier::opaque]
 pub(in crate::optimal) open spec fn closed(
     offsets: Seq<u16>,
@@ -3377,16 +3223,14 @@ pub(in crate::optimal) open spec fn closed(
     seen: Seq<bool>,
     left: int,
     end: int,
-    layered: bool,
 ) -> bool {
     forall|e: int|
-        offsets[left] <= e < end && traversable(
+        offsets[left] <= e < end && allowed(
             lefts,
             distance,
             depth,
             left,
             #[trigger] edges[e] as int,
-            layered,
         ) ==> rights[edges[e] as int] != u16::MAX && seen[rights[edges[e] as int] as int]
 }
 
@@ -3400,7 +3244,6 @@ pub(in crate::optimal) open spec fn exhausted(
     before: Seq<bool>,
     seen: Seq<bool>,
     stack: Seq<DfsFrame>,
-    layered: bool,
 ) -> bool {
     forall|l: int|
         0 <= l < seen.len() && seen[l] && !before[l] && !contains(stack, l) ==> closed(
@@ -3413,7 +3256,6 @@ pub(in crate::optimal) open spec fn exhausted(
             seen,
             l,
             offsets[l + 1] as int,
-            layered,
         )
 }
 
@@ -3429,7 +3271,6 @@ pub(in crate::optimal) open spec fn state(
     seen: Seq<bool>,
     stack: Seq<DfsFrame>,
     start: int,
-    layered: bool,
 ) -> bool {
     domain(offsets, edges, lefts, rights, distance, depth) && before.len() == lefts.len()
         && increased(before, seen) && 0 <= start < lefts.len() && lefts[start] == u16::MAX
@@ -3438,8 +3279,8 @@ pub(in crate::optimal) open spec fn state(
         0 <= i < stack.len() ==> (#[trigger] stack[i]).left < lefts.len()
             && seen[stack[i].left as int] && !before[stack[i].left as int]
             && offsets[stack[i].left as int] <= stack[i].next_edge <= offsets[stack[i].left as int
-            + 1] && (layered ==> rank(lefts, distance, depth, stack[i].left as int) == depth as int
-            + 1 - i) && closed(
+            + 1] && (rank(lefts, distance, depth, stack[i].left as int) == depth as int + 1 - i)
+            && closed(
             offsets,
             edges,
             lefts,
@@ -3449,11 +3290,10 @@ pub(in crate::optimal) open spec fn state(
             seen,
             stack[i].left as int,
             stack[i].next_edge as int,
-            layered,
         )) && (forall|i: int|
         0 <= i < stack.len() - 1 ==> offsets[(#[trigger] stack[i]).left as int] < stack[i].next_edge
             && rights[edges[stack[i].next_edge as int - 1] as int] == stack[i + 1].left)
-        && exhausted(offsets, edges, lefts, rights, distance, depth, before, seen, stack, layered)
+        && exhausted(offsets, edges, lefts, rights, distance, depth, before, seen, stack)
 }
 
 pub(in crate::optimal) open spec fn unseen(seen: Seq<bool>, end: int) -> nat
@@ -3565,10 +3405,9 @@ pub(in crate::optimal) proof fn observed(
     seen: Seq<bool>,
     stack: Seq<DfsFrame>,
     start: int,
-    layered: bool,
 )
     requires
-        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered),
+        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start),
     ensures
         increased(before, seen),
         seen[start],
@@ -3604,7 +3443,6 @@ pub(in crate::optimal) proof fn start(
     depth: u16,
     before: Seq<bool>,
     left: int,
-    layered: bool,
 )
     requires
         domain(offsets, edges, lefts, rights, distance, depth),
@@ -3624,7 +3462,6 @@ pub(in crate::optimal) proof fn start(
             before.update(left, true),
             seq![DfsFrame { left: left as u16, next_edge: offsets[left] }],
             left,
-            layered,
         ),
 {
     reveal(state);
@@ -3645,10 +3482,9 @@ pub(in crate::optimal) proof fn at(
     seen: Seq<bool>,
     stack: Seq<DfsFrame>,
     start: int,
-    layered: bool,
 )
     requires
-        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered),
+        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start),
         stack.len() > 0,
     ensures
         stack.last().left < lefts.len(),
@@ -3661,8 +3497,7 @@ pub(in crate::optimal) proof fn at(
         offsets.len() == lefts.len() + 1,
         offsets[stack.last().left as int] <= stack.last().next_edge
             <= offsets[stack.last().left as int + 1] <= edges.len(),
-        layered ==> rank(lefts, distance, depth, stack.last().left as int) == depth as int + 2
-            - stack.len(),
+        rank(lefts, distance, depth, stack.last().left as int) == depth as int + 2 - stack.len(),
         closed(
             offsets,
             edges,
@@ -3673,7 +3508,6 @@ pub(in crate::optimal) proof fn at(
             seen,
             stack.last().left as int,
             stack.last().next_edge as int,
-            layered,
         ),
 {
     reveal(state);
@@ -3690,21 +3524,9 @@ proof fn closed_empty(
     depth: u16,
     seen: Seq<bool>,
     left: int,
-    layered: bool,
 )
     ensures
-        closed(
-            offsets,
-            edges,
-            lefts,
-            rights,
-            distance,
-            depth,
-            seen,
-            left,
-            offsets[left] as int,
-            layered,
-        ),
+        closed(offsets, edges, lefts, rights, distance, depth, seen, left, offsets[left] as int),
 {
     reveal(closed);
 }
@@ -3767,18 +3589,17 @@ pub(in crate::optimal) proof fn scan(
     seen: Seq<bool>,
     left: int,
     edge: int,
-    layered: bool,
 )
     requires
         domain(offsets, edges, lefts, rights, distance, depth),
         seen.len() == lefts.len(),
         0 <= left < lefts.len(),
         offsets[left] <= edge < offsets[left + 1],
-        closed(offsets, edges, lefts, rights, distance, depth, seen, left, edge, layered),
-        !traversable(lefts, distance, depth, left, edges[edge] as int, layered)
-            || rights[edges[edge] as int] != u16::MAX && seen[rights[edges[edge] as int] as int],
+        closed(offsets, edges, lefts, rights, distance, depth, seen, left, edge),
+        !allowed(lefts, distance, depth, left, edges[edge] as int) || rights[edges[edge] as int]
+            != u16::MAX && seen[rights[edges[edge] as int] as int],
     ensures
-        closed(offsets, edges, lefts, rights, distance, depth, seen, left, edge + 1, layered),
+        closed(offsets, edges, lefts, rights, distance, depth, seen, left, edge + 1),
 {
     reveal(domain);
     reveal(closed);
@@ -3796,21 +3617,20 @@ pub(in crate::optimal) proof fn found(
     stack: Seq<DfsFrame>,
     start: int,
     edge: int,
-    layered: bool,
 )
     requires
-        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered),
+        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start),
         stack.len() > 0,
         offsets[stack.last().left as int] <= edge < offsets[stack.last().left as int + 1],
         rights[edges[edge] as int] == u16::MAX,
-        layered ==> distance[edges[edge] as int] as int + stack.len() == depth as int + 1,
+        distance[edges[edge] as int] as int + stack.len() == depth as int + 1,
     ensures
         proof::path_links(offsets, edges, lefts, rights, stack, edges[edge]),
-        layered ==> stack.len() == depth as int + 1,
+        stack.len() == depth as int + 1,
 {
     reveal(state);
     reveal(domain);
-    at(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered);
+    at(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start);
     proof::edge_at(offsets, edges, stack.last().left as int, edge);
     assert forall|i: int, j: int| #![auto] 0 <= i < j < stack.len() implies stack[i].left
         != stack[j].left by {
@@ -3830,7 +3650,6 @@ proof fn closed_grows(
     after: Seq<bool>,
     left: int,
     end: int,
-    layered: bool,
 )
     requires
         domain(offsets, edges, lefts, rights, distance, depth),
@@ -3838,20 +3657,19 @@ proof fn closed_grows(
         increased(before, after),
         0 <= left < lefts.len(),
         offsets[left] <= end <= offsets[left + 1],
-        closed(offsets, edges, lefts, rights, distance, depth, before, left, end, layered),
+        closed(offsets, edges, lefts, rights, distance, depth, before, left, end),
     ensures
-        closed(offsets, edges, lefts, rights, distance, depth, after, left, end, layered),
+        closed(offsets, edges, lefts, rights, distance, depth, after, left, end),
 {
     reveal(domain);
     reveal(closed);
     assert forall|e: int|
-        offsets[left] <= e < end && traversable(
+        offsets[left] <= e < end && allowed(
             lefts,
             distance,
             depth,
             left,
             #[trigger] edges[e] as int,
-            layered,
         ) implies rights[edges[e] as int] != u16::MAX && after[rights[edges[e] as int] as int] by {
         let r = edges[e] as int;
         assert(before[rights[r] as int]);
@@ -3883,10 +3701,9 @@ pub(in crate::optimal) proof fn descend(
     stack: Seq<DfsFrame>,
     start: int,
     edge: int,
-    layered: bool,
 )
     requires
-        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered),
+        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start),
         stack.len() > 0,
         offsets[stack.last().left as int] <= edge < offsets[stack.last().left as int + 1],
         closed(
@@ -3899,9 +3716,8 @@ pub(in crate::optimal) proof fn descend(
             seen,
             stack.last().left as int,
             edge,
-            layered,
         ),
-        layered ==> distance[edges[edge] as int] as int + stack.len() == depth as int + 1,
+        distance[edges[edge] as int] as int + stack.len() == depth as int + 1,
         rights[edges[edge] as int] != u16::MAX,
         !seen[rights[edges[edge] as int] as int],
     ensures
@@ -3922,7 +3738,6 @@ pub(in crate::optimal) proof fn descend(
                 offsets[rights[edges[edge] as int] as int],
             ),
             start,
-            layered,
         ),
         work(
             seen.update(rights[edges[edge] as int] as int, true),
@@ -3939,7 +3754,7 @@ pub(in crate::optimal) proof fn descend(
     hide(closed);
     reveal(state);
     reveal(domain);
-    at(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered);
+    at(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start);
     let right = edges[edge] as int;
     let next = rights[right] as int;
     let after = seen.update(next, true);
@@ -3967,26 +3782,14 @@ pub(in crate::optimal) proof fn descend(
         after,
         stack.last().left as int,
         edge,
-        layered,
     );
-    scan(
-        offsets,
-        edges,
-        lefts,
-        rights,
-        distance,
-        depth,
-        after,
-        stack.last().left as int,
-        edge,
-        layered,
-    );
-    closed_empty(offsets, edges, lefts, rights, distance, depth, after, next, layered);
+    scan(offsets, edges, lefts, rights, distance, depth, after, stack.last().left as int, edge);
+    closed_empty(offsets, edges, lefts, rights, distance, depth, after, next);
     assert forall|i: int| 0 <= i < result.len() implies (#[trigger] result[i]).left < lefts.len()
         && after[result[i].left as int] && !before[result[i].left as int]
         && offsets[result[i].left as int] <= result[i].next_edge <= offsets[result[i].left as int
-        + 1] && (layered ==> rank(lefts, distance, depth, result[i].left as int) == depth as int + 1
-        - i) && closed(
+        + 1] && (rank(lefts, distance, depth, result[i].left as int) == depth as int + 1 - i)
+        && closed(
         offsets,
         edges,
         lefts,
@@ -3996,7 +3799,6 @@ pub(in crate::optimal) proof fn descend(
         after,
         result[i].left as int,
         result[i].next_edge as int,
-        layered,
     ) by {
         if i < stack.len() - 1 {
             assert(result[i] == stack[i]);
@@ -4011,7 +3813,6 @@ pub(in crate::optimal) proof fn descend(
                 after,
                 stack[i].left as int,
                 stack[i].next_edge as int,
-                layered,
             );
         } else if i == stack.len() - 1 {
             assert(result[i].left == stack.last().left);
@@ -4035,7 +3836,6 @@ pub(in crate::optimal) proof fn descend(
         after,
         l,
         offsets[l + 1] as int,
-        layered,
     ) by {
         assert(l != next);
         assert(!contains(stack, l));
@@ -4051,7 +3851,6 @@ pub(in crate::optimal) proof fn descend(
             after,
             l,
             offsets[l + 1] as int,
-            layered,
         );
     }
     newly_seen(seen, next, seen.len() as int);
@@ -4068,10 +3867,9 @@ pub(in crate::optimal) proof fn ascend(
     seen: Seq<bool>,
     stack: Seq<DfsFrame>,
     start: int,
-    layered: bool,
 )
     requires
-        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start, layered),
+        state(offsets, edges, lefts, rights, distance, depth, before, seen, stack, start),
         stack.len() > 0,
         closed(
             offsets,
@@ -4083,7 +3881,6 @@ pub(in crate::optimal) proof fn ascend(
             seen,
             stack.last().left as int,
             offsets[stack.last().left as int + 1] as int,
-            layered,
         ),
     ensures
         state(
@@ -4097,7 +3894,6 @@ pub(in crate::optimal) proof fn ascend(
             seen,
             stack.drop_last(),
             start,
-            layered,
         ),
         work(seen, stack.drop_last()) < work(seen, stack),
 {
@@ -4116,7 +3912,6 @@ pub(in crate::optimal) proof fn ascend(
         seen,
         l,
         offsets[l + 1] as int,
-        layered,
     ) by {
         if contains(stack, l) {
             let i = choose|i: int| 0 <= i < stack.len() && nodes(stack)[i] == l as u16;
@@ -4155,7 +3950,6 @@ pub(in crate::optimal) proof fn closed_neighbor(
             seen,
             left,
             offsets[left + 1] as int,
-            true,
         ),
     ensures
         0 <= right < rights.len(),
@@ -4256,8 +4050,6 @@ proof fn previous_arc(
 {
     hide(proof::edge_in);
     hide(proof::rows_valid);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     reveal(domain);
     let slot = choose|slot: int|
         transpose_offsets[from] <= slot < transpose_offsets[from + 1] && (
@@ -4315,7 +4107,6 @@ proof fn exhausted_walk(
                 seen,
                 l,
                 offsets[l + 1] as int,
-                true,
             ),
         0 <= end < path.len(),
         0 <= left < lefts.len(),
@@ -4328,8 +4119,6 @@ proof fn exhausted_walk(
 {
     hide(proof::edge_in);
     hide(proof::rows_valid);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     hide(proof::transposed);
     hide(levels_proof::reverse_arc);
     closed_neighbor(offsets, edges, lefts, rights, distance, depth, seen, left, path[end]);
@@ -4417,15 +4206,12 @@ pub(in crate::optimal) proof fn first_root_succeeds(
             seen,
             Seq::empty(),
             start,
-            true,
         ),
     ensures
         false,
 {
     hide(proof::edge_in);
     hide(proof::rows_valid);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     reveal(domain);
     reveal(state);
     let index = choose|i: int| 0 <= i < roots.len() && roots[i] == start as u16;
@@ -4498,7 +4284,6 @@ pub(in crate::optimal) proof fn first_root_succeeds(
         seen,
         l,
         offsets[l + 1] as int,
-        true,
     ) by {
         assert(!contains(Seq::empty(), l));
     }
@@ -4522,10 +4307,8 @@ fn real_five_edge_search() {
     let offsets = [0u16, 1, 3, 5];
     let edges = [0u16, 0, 1, 1, 2];
     let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
-    let mut lefts = [u16::MAX;3];
-    let mut rights = [u16::MAX;3];
-    crate::optimal::matching::match_free(&adjacency, 1, 0, &mut lefts, &mut rights);
-    crate::optimal::matching::match_free(&adjacency, 2, 1, &mut lefts, &mut rights);
+    let mut lefts = [u16::MAX, 0, 1];
+    let mut rights = [1u16, 2, u16::MAX];
     let distance = [2u16, 1, 0];
     let mut seen = [false;3];
     let mut stack = ChordBuffer::<DfsFrame>::new(DfsFrame { left: 0, next_edge: 0 });
@@ -4539,33 +4322,20 @@ fn real_five_edge_search() {
         2,
         &mut seen,
         &mut stack,
-        true,
         Ghost(lefts@),
     );
     proof {
-        observed(
-            offsets@,
-            edges@,
-            lefts@,
-            rights@,
-            distance@,
-            2,
-            before_seen,
-            seen@,
-            stack@,
-            0,
-            true,
-        );
+        observed(offsets@, edges@, lefts@, rights@, distance@, 2, before_seen, seen@, stack@, 0);
     }
     if result.is_none() {
         reveal(state);
         reveal(closed);
         assert(stack@ =~= Seq::<DfsFrame>::empty());
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 0, 1, true));
+        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 0, 1));
         assert(seen[1]);
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 1, 3, true));
+        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 1, 3));
         assert(seen[2]);
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 2, 5, true));
+        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 2, seen@, 2, 5));
         assert(false);
     }
     assert(result == Some(2));
@@ -4577,49 +4347,20 @@ fn real_five_edge_search() {
     assert(!seen[0]);
 }
 
-/// 追加搜索必须允许超过旧最短层的真实五边增广路。
+/// 从路径末端开始逐步改配，任意一步均可交回分层阶段。
 fn real_unrestricted_search() {
-    let offsets = [0u16, 1, 3, 5];
-    let edges = [0u16, 0, 1, 1, 2];
-    let adjacency = SparseAdjacencyRef { offsets: &offsets, edges: &edges };
-    let mut lefts = [u16::MAX;3];
-    let mut rights = [u16::MAX;3];
-    crate::optimal::matching::match_free(&adjacency, 1, 0, &mut lefts, &mut rights);
-    crate::optimal::matching::match_free(&adjacency, 2, 1, &mut lefts, &mut rights);
-    let distance = [2u16, 1, 0];
-    let mut seen = [false;3];
-    let mut stack = ChordBuffer::<DfsFrame>::new(DfsFrame { left: 0, next_edge: 0 });
-    reveal(domain);
-    let result = find_path(
-        0,
-        &adjacency,
-        &rights,
-        &distance,
-        0,
-        &mut seen,
-        &mut stack,
-        false,
-        Ghost(lefts@),
-    );
-    if result.is_none() {
-        reveal(state);
-        reveal(closed);
-        assert(stack@ =~= Seq::<DfsFrame>::empty());
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 0, seen@, 0, 1, false));
-        assert(seen[1]);
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 0, seen@, 1, 3, false));
-        assert(seen[2]);
-        assert(closed(offsets@, edges@, lefts@, rights@, distance@, 0, seen@, 2, 5, false));
-        assert(false);
-    }
-    assert(result == Some(2));
+    let ghost g = (seq![0u16, 1, 3, 5], seq![0u16, 0, 1, 1, 2]);
+    let mut left = [u16::MAX, 0, 1];
+    let mut right = [1u16, 2, u16::MAX];
+    let y = super::rotate(Ghost(g), &mut left, &mut right, 2, 2);
+    assert(y == 1 && right[1] == u16::MAX);
     #[cfg(reject_dw_lost_path)]
-    assert(result.is_none());
-    reveal_with_fuel(proof::matched_count, 4);
-    crate::optimal::matching::commit_path(&adjacency, stack.as_slice(), 2, &mut lefts, &mut rights);
-    assert(proof::matched_count(lefts@, 3) == 3);
+    assert(y == u16::MAX);
+    let z = super::rotate(Ghost(g), &mut left, &mut right, 1, usize::from(y));
+    let end = super::rotate(Ghost(g), &mut left, &mut right, 0, usize::from(z));
+    assert(end == u16::MAX && left[0] == 0);
     #[cfg(reject_dw_lost_matching)]
-    assert(proof::matched_count(lefts@, 3) == 2);
+    assert(right[0] != 0);
 }
 
 } // verus!
@@ -4666,8 +4407,7 @@ pub(in crate::optimal) open spec fn completed(
     adjacency: &SparseAdjacencyRef,
     scratch: &HkScratch,
 ) -> bool {
-    ready(adjacency, scratch) && (scratch.unmatched_lefts@.len() == 0
-        || levels_proof::global_closed(
+    ready(adjacency, scratch) && (levels_proof::global_closed(
         scratch.transpose_offsets@,
         scratch.transpose_edges@,
         scratch.pair_left@,
@@ -4849,7 +4589,6 @@ pub(in crate::optimal) proof fn first_failure(
             seen,
             Seq::empty(),
             roots[0] as int,
-            true,
         ),
     ensures
         false,
@@ -5043,7 +4782,7 @@ pub(in crate::optimal) proof fn collect_certificate(
         crate::chord_graph::proof::marks_match(
             scratch.pair_left@,
             scratch.right_distance@,
-            scratch.unmatched_lefts@.len() == 0,
+            false,
             selected,
             excluded,
         ),
@@ -5059,24 +4798,15 @@ pub(in crate::optimal) proof fn collect_certificate(
 {
     hide(proof::rows_valid);
     hide(proof::edge_in);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     reveal(phase_proof::completed);
     let lefts = scratch.pair_left@;
     let rights = scratch.pair_right@;
     let distance = scratch.right_distance@;
-    let complete = scratch.unmatched_lefts@.len() == 0;
-    assert forall|left: int|
-        0 <= left < lefts.len() && lefts[left] == u16::MAX implies #[trigger] selected[left] by {
-        if complete {
-            assert(scratch.unmatched_lefts@.contains(left as u16));
-        }
-    }
     assert forall|left: int, right: int| #[trigger]
         proof::edge_in(adjacency.offsets@, adjacency.edges@, left, right) implies !(selected[left]
         && !excluded[right]) by {
         proof::adjacency_edge(adjacency, rights.len(), left, right);
-        if !complete && selected[left] && !excluded[right] {
+        if selected[left] && !excluded[right] {
             proof::transpose_edge(
                 adjacency.offsets@,
                 adjacency.edges@,
@@ -5385,8 +5115,6 @@ proof fn arc_forced(
 {
     hide(proof::rows_valid);
     hide(proof::edge_in);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     let slot = choose|slot: int|
         transpose_offsets[from] <= slot < transpose_offsets[from + 1] && (
         #[trigger] transpose_edges[slot]) < lefts.len() && lefts[transpose_edges[slot] as int]
@@ -5443,8 +5171,6 @@ proof fn walk_forced(
 {
     hide(proof::rows_valid);
     hide(proof::edge_in);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
     hide(proof::transposed);
     hide(levels_proof::reverse_arc);
     if end > 0 {
@@ -5479,7 +5205,7 @@ proof fn walk_forced(
     }
 }
 
-/// 当前实现的全 V 特例与失败 BFS 极端闭包共同给出规范化选择。
+/// 分层搜索结束时，所有最优解都包含从自由根可达的根侧顶点。
 pub(in crate::optimal) proof fn from_completed(
     horizontal: Seq<crate::optimal::types::ValuedChord>,
     vertical: Seq<crate::optimal::types::ValuedChord>,
@@ -5506,12 +5232,12 @@ pub(in crate::optimal) proof fn from_completed(
         crate::chord_graph::proof::marks_match(
             scratch.pair_left@,
             scratch.right_distance@,
-            scratch.unmatched_lefts@.len() == 0,
+            false,
             scratch.reachable_left@,
             scratch.reachable_right@,
         ),
     ensures
-        proof::canonical_selection(
+        proof::layered_selection(
             horizontal,
             vertical,
             proof::flag_ids(scratch.reachable_left@, true, scratch.reachable_left@.len() as int),
@@ -5520,9 +5246,7 @@ pub(in crate::optimal) proof fn from_completed(
 {
     hide(proof::rows_valid);
     hide(proof::edge_in);
-    hide(proof::owner);
-    hide(proof::transpose_prefix);
-    hide(cover_proof::native_pairs);
+
     reveal(phase_proof::completed);
     let lefts = scratch.pair_left@;
     let rights = scratch.pair_right@;
@@ -5550,31 +5274,7 @@ pub(in crate::optimal) proof fn from_completed(
     cover_proof::vertices_view(rights.len());
     let chosen_left = proof::index_set(left_ids);
     let chosen_right = proof::index_set(right_ids);
-    if scratch.unmatched_lefts@.len() == 0 {
-        assert(chosen_left =~= Set::<int>::empty());
-        assert(chosen_right =~= cover_proof::vertices(rights.len()));
-        assert(left_ids.len() == 0);
-    } else {
-        cover_proof::dual_certificate(
-            adjacency.offsets@,
-            adjacency.edges@,
-            lefts,
-            rights,
-            selected,
-            excluded,
-        );
-        let unmatched = scratch.unmatched_lefts@[0] as int;
-        let matched_left = cover_proof::matched_lefts(lefts);
-        assert(matched_left.subset_of(cover_proof::vertices(lefts.len())));
-        assert(!matched_left.contains(unmatched));
-        matched_left.lemma_subset_not_in_lt(cover_proof::vertices(lefts.len()), unmatched);
-        assert(chosen_left.len() + chosen_right.len() > vertical.len());
-        assert(!proof::index_maximum(
-            horizontal,
-            vertical,
-            Set::empty(),
-            proof::index_domain(vertical.len()),
-        ));
+    {
         assert forall|other_left: Set<int>, other_right: Set<int>| #[trigger]
             proof::index_maximum(
                 horizontal,
@@ -5779,7 +5479,6 @@ pub(in crate::optimal) proof fn path_fresh(
             seen,
             stack,
             start,
-            true,
         ),
         proof::path_links(offsets, edges, lefts, rights, stack, terminal),
         stack.len() == depth as int + 1,
@@ -5862,7 +5561,6 @@ pub(in crate::optimal) proof fn failed(
             seen,
             Seq::empty(),
             start,
-            true,
         ),
     ensures
         relation(offsets, edges, initial_left, initial_right, lefts, rights, distance, depth, seen),
@@ -5898,7 +5596,6 @@ pub(in crate::optimal) proof fn failed(
                 seen,
                 left,
                 offsets[left + 1] as int,
-                true,
             ));
             path_proof::closed_neighbor(
                 offsets,
@@ -5974,7 +5671,6 @@ proof fn changed_slots(
             seen,
             stack,
             start,
-            true,
         ),
         proof::path_links(offsets, edges, lefts, rights, stack, terminal),
         stack.len() == depth as int + 1,
@@ -6093,7 +5789,6 @@ pub(in crate::optimal) proof fn committed(
             seen,
             stack,
             start,
-            true,
         ),
         proof::path_links(offsets, edges, lefts, rights, stack, terminal),
         stack.len() == depth as int + 1,
@@ -6254,7 +5949,6 @@ pub(in crate::optimal) proof fn dead_committed(
             seen,
             stack,
             start,
-            true,
         ),
         proof::path_links(offsets, edges, lefts, rights, stack, terminal),
         stack.len() == depth as int + 1,
@@ -6335,7 +6029,6 @@ pub(in crate::optimal) proof fn dead_committed(
                     seen,
                     left,
                     offsets[left + 1] as int,
-                    true,
                 ));
                 path_proof::closed_neighbor(
                     offsets,
@@ -6354,4 +6047,162 @@ pub(in crate::optimal) proof fn dead_committed(
 }
 
 } // verus!
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimal::matching::MatchingScratch;
+    use crate::optimal::types::ValuedChord;
+
+    fn csr(graph: u16, reverse: bool) -> ([u16; 5], Vec<u16>) {
+        let mut offsets = [0; 5];
+        let mut edges = Vec::new();
+        for i in 0..4 {
+            for j in 0..4 {
+                let bit = if reverse { j * 4 + i } else { i * 4 + j };
+                if graph & (1 << bit) != 0 {
+                    edges.push(j as u16);
+                }
+            }
+            offsets[i + 1] = edges.len() as u16;
+        }
+        (offsets, edges)
+    }
+
+    fn neighbours(graph: u16, h: u16) -> u16 {
+        (0..4)
+            .filter(|i| h & (1 << i) != 0)
+            .fold(0, |m, i| m | ((graph >> (i * 4)) & 15))
+    }
+
+    #[test]
+    fn all_four_by_four_graphs_match_subset_oracle_with_both_searches() {
+        let mut s = HkScratch::new();
+        for graph in 0..=u16::MAX {
+            let optimum = (0u16..16)
+                .map(|h| h.count_ones() + 4 - neighbours(graph, h).count_ones())
+                .max()
+                .unwrap();
+            let (offsets, edges) = csr(graph, false);
+            let adj = SparseAdjacencyRef {
+                offsets: &offsets,
+                edges: &edges,
+            };
+            let (to, te) = csr(graph, true);
+            s.transpose_offsets.clear();
+            s.transpose_offsets.extend_from_slice(&to);
+            s.transpose_edges.clear();
+            s.transpose_edges.extend_from_slice(&te);
+            s.pair_left.clear();
+            s.pair_left.resize(4, u16::MAX);
+            s.pair_right.clear();
+            s.pair_right.resize(4, u16::MAX);
+            let mut chosen = ChordBuffer::new(0);
+            let mut other = ChordBuffer::new(0);
+            assert!(crate::optimal::greedy::solve(
+                &adj,
+                s.pair_left.as_mut_slice(),
+                s.pair_right.as_mut_slice(),
+                &mut s.queue,
+                &mut chosen,
+                &mut other
+            ));
+            let h = chosen.as_slice().iter().fold(0u16, |m, i| m | (1 << i));
+            let v = other.as_slice().iter().fold(0u16, |m, i| m | (1 << i));
+            assert_eq!(neighbours(graph, h) & v, 0, "graph={graph:#x}");
+            assert_eq!(h.count_ones() + v.count_ones(), optimum, "graph={graph:#x}");
+            let forced = (0u16..16)
+                .filter(|&mask| {
+                    mask.count_ones() + 4 - neighbours(graph, mask).count_ones() == optimum
+                })
+                .fold(15, |a, b| a & b);
+            assert_eq!(h, forced, "graph={graph:#x}");
+            for warm in [true, false] {
+                if !warm {
+                    s.pair_left.as_mut_slice().fill(u16::MAX);
+                    s.pair_right.as_mut_slice().fill(u16::MAX);
+                }
+                maximum_matching(&adj, 4, &mut s);
+                let h = (0..4).fold(0u16, |mask, i| mask | (u16::from(s.reachable_left[i]) << i));
+                let v = (0..4).fold(0u16, |mask, i| {
+                    mask | (u16::from(!s.reachable_right[i]) << i)
+                });
+                assert_eq!(neighbours(graph, h) & v, 0, "graph={graph:#x}");
+                assert_eq!(h.count_ones() + v.count_ones(), optimum, "graph={graph:#x}");
+            }
+        }
+    }
+
+    verus! {
+
+#[test]
+fn budget_exit_during_flip_preserves_matching() {
+    // 五边交替路只翻转最后一对，然后由分层阶段接续。
+    let adj = SparseAdjacencyRef { offsets: &[0, 1, 3, 5], edges: &[0, 0, 1, 1, 2] };
+    let mut s = HkScratch::new();
+    s.transpose_offsets.extend_from_slice(&[0, 2, 4, 5]);
+    s.transpose_edges.extend_from_slice(&[0, 1, 1, 2, 2]);
+    s.pair_left.extend_from_slice(&[u16::MAX, 0, 1]);
+    s.pair_right.extend_from_slice(&[1, 2, u16::MAX]);
+    let mut parent = [0u16;1953];
+    parent[1] = 1;
+    parent[2] = 2;
+    let mut fuel = 1;
+    flip(
+        Ghost((adj.offsets@, adj.edges@)),
+        s.pair_left.as_mut_slice(),
+        s.pair_right.as_mut_slice(),
+        &[1u8;1953],
+        &parent,
+        1,
+        2,
+        &mut fuel,
+    );
+    assert_eq!(s.pair_left.as_slice(), &[u16::MAX,0,2]);
+    assert_eq!(s.pair_right.as_slice(), &[1,u16::MAX,2]);
+    initialize_search(&mut s);
+    augment_until_complete(&adj, &mut s);
+    assert_eq!(s.pair_left.as_slice(), &[0,1,2]);
+    assert_eq!(s.pair_right.as_slice(), &[0,1,2]);
+}
+
+} // verus!
+    #[test]
+    fn layered_search_keeps_completed_augmentations() {
+        let mut s = HkScratch::new();
+        let (offsets, edges) = csr(0x4c13, false);
+        let adj = SparseAdjacencyRef {
+            offsets: &offsets,
+            edges: &edges,
+        };
+        let (to, te) = csr(0x4c13, true);
+        s.transpose_offsets.extend_from_slice(&to);
+        s.transpose_edges.extend_from_slice(&te);
+        // 第一条三边路径已提交，第二条仍待搜索。
+        s.pair_left.extend_from_slice(&[1, 0, 2, u16::MAX]);
+        s.pair_right.extend_from_slice(&[1, 0, 2, u16::MAX]);
+        initialize_search(&mut s);
+        augment_until_complete(&adj, &mut s);
+        for i in 0..4 {
+            assert_eq!(s.pair_right[usize::from(s.pair_left[i])], i as u16);
+        }
+    }
+
+    #[test]
+    fn endpoints_crossings_and_reuse() {
+        let mut s = MatchingScratch::new();
+        let h = [2, 3, 4].map(|y| ValuedChord::on_axis::<true>(y, 2, 4, 1));
+        let mut v = [1, 2, 4].map(|x| ValuedChord::on_axis::<false>(x, 2, 4, 1));
+        s.select_maximum_independent_set(&h, &v);
+        assert_eq!(
+            s.selected_horizontal().len() + s.selected_vertical().len(),
+            4
+        );
+        assert_eq!(s.selected_vertical()[0], 0);
+        let h = [ValuedChord::on_axis::<true>(3, 2, 6, 1)];
+        v[1] = ValuedChord::on_axis::<false>(3, 1, 5, 1);
+        s.select_maximum_independent_set(&h, &v);
+        assert!(s.selected_horizontal().is_empty());
+        assert_eq!(s.selected_vertical(), &[0, 1, 2]);
+    }
 }

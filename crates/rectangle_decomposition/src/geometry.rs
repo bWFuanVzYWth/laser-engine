@@ -44,6 +44,7 @@ const fn quad_size(lod: u8) -> (size: u8)
     1u8 << lod
 }
 
+#[cfg(verus_only)]
 /// 坐标 `start..=end` 对应的 128-bit 位集；倒置范围为空，合法坐标为 `0..=64`。
 #[inline]
 pub(crate) const fn coord_between_mask(start: u8, end: u8) -> (mask: u128)

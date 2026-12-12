@@ -27,7 +27,6 @@ pub(super) fn write_aos(
         final(scanner).valid(),
         final(scanner).emitted() == old(scanner).expected(),
         final(scanner).rows == old(scanner).rows,
-        final(scanner).horizontal@ == old(scanner).horizontal@,
         final(scanner).vertical@ == old(scanner).vertical@,
 {
     let count = scanner.write_all(output)?;
@@ -54,7 +53,6 @@ pub(super) fn write_packed(scanner: &mut RectScan<'_>, output: &mut PackedRectan
         final(scanner).valid(),
         final(scanner).emitted() == old(scanner).expected(),
         final(scanner).rows == old(scanner).rows,
-        final(scanner).horizontal@ == old(scanner).horizontal@,
         final(scanner).vertical@ == old(scanner).vertical@,
 {
     let count = scanner.write_all(output)?;

@@ -1,637 +1,715 @@
-//! 贪心匹配初始化：度 1 匹配、按右部度数排序、3 跳增广。
-use crate::optimal::fixed::FixedVec;
-use crate::optimal::matching::{
-    ChordBuffer, HkScratch, IMAGE64_AXIS_LIMIT, IMAGE64_MAX_CONFLICT_EDGES, OFFSET_COUNT,
-    SparseAdjacencyRef, UNMATCHED_U16,
+//! 单向 CSR 上的贪心匹配和共享标记增广。只在需要收尾时才构造反向邻接。
+use super::matching::{ChordBuffer, SparseAdjacencyRef};
+#[cfg(verus_only)]
+use super::{
+    hk::{cover_proof::saturated, parents},
+    matching::proof::*,
 };
-use crate::optimal::{copy, get_mut, slice, u16_index};
-
-#[cfg(verus_only)]
-use crate::optimal::graph::proof as order_proof;
-#[cfg(verus_only)]
-use crate::optimal::matching::proof;
 use vstd::prelude::*;
 
 verus! {
 
-/// 构造精确转置；右度数由输入边的实际出现次数给出，不要求目标内容正确。
-pub(super) fn build_transpose(
-    adjacency: &SparseAdjacencyRef<'_>,
-    right_degrees: &[u8],
-    transpose_offsets: &mut FixedVec<u16, OFFSET_COUNT>,
-    transpose_edges: &mut FixedVec<u16, IMAGE64_MAX_CONFLICT_EDGES>,
-    write_offsets: &mut ChordBuffer<u16>,
-)
-    requires
-        proof::adjacency_valid(adjacency, right_degrees@.len()),
-        proof::degrees_exact(adjacency.edges@, right_degrees@),
-        old(transpose_offsets).valid(),
-        old(transpose_edges).valid(),
-        old(write_offsets).valid(),
-    ensures
-        final(transpose_offsets).valid(),
-        final(transpose_edges).valid(),
-        final(write_offsets).valid(),
-        proof::transposed(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(transpose_offsets)@,
-            final(transpose_edges)@,
-            right_degrees@.len(),
-        ),
-        final(write_offsets)@.len() == right_degrees@.len(),
-{
-    transpose_offsets.clear();
-    transpose_offsets.resize(right_degrees.len() + 1, 0);
-    let offsets = transpose_offsets.as_mut_slice();
-    proof {
-        proof::degrees_total(adjacency.edges@, right_degrees@);
-    }
-    let mut right = 0;
-    while right < right_degrees.len()
-        invariant
-            proof::adjacency_valid(adjacency, right_degrees@.len()),
-            proof::degrees_exact(adjacency.edges@, right_degrees@),
-            proof::counted_offsets(right_degrees@, offsets@, right as int),
-            crate::optimal::graph::proof::degree_sum(right_degrees@, right_degrees@.len() as int)
-                == adjacency.edges@.len(),
-        decreases right_degrees@.len() - right,
-    {
-        let ghost before = offsets@;
-        proof {
-            proof::degree_sum_monotone(
-                right_degrees@,
-                right as int + 1,
-                right_degrees@.len() as int,
-            );
-        }
-        let offset = copy(offsets, right) + u16::from(copy(right_degrees, right));
-        *get_mut(offsets, right + 1) = offset;
-        right += 1;
-        proof {
-            proof::transpose_offset_step(right_degrees@, before, offsets@, ((right - 1) as int));
-        }
-    }
-    transpose_edges.clear();
-    transpose_edges.resize(adjacency.edges.len(), 0);
-    write_offsets.clear();
-    write_offsets.extend_from_slice(slice(offsets, 0..right_degrees.len()));
-    let output = transpose_edges.as_mut_slice();
-    let cursors = write_offsets.as_mut_slice();
-    proof {
-        proof::transpose_start(
-            adjacency.offsets@,
-            adjacency.edges@,
-            right_degrees@,
-            offsets@,
-            output@,
-            cursors@,
-        );
-    }
-    let mut left = 0;
-    while left + 1 < adjacency.offsets.len()
-        invariant
-            proof::adjacency_valid(adjacency, right_degrees@.len()),
-            proof::degrees_exact(adjacency.edges@, right_degrees@),
-            left + 1 <= adjacency.offsets@.len(),
-            proof::transpose_progress(
-                adjacency.offsets@,
-                adjacency.edges@,
-                right_degrees@,
-                offsets@,
-                output@,
-                cursors@,
-                adjacency.offsets@[left as int] as int,
-            ),
-        decreases adjacency.offsets@.len() - 1 - left,
-    {
-        let mut edge = usize::from(copy(adjacency.offsets, left));
-        let end = usize::from(copy(adjacency.offsets, left + 1));
-        while edge < end
-            invariant
-                proof::adjacency_valid(adjacency, right_degrees@.len()),
-                proof::degrees_exact(adjacency.edges@, right_degrees@),
-                left + 1 < adjacency.offsets@.len(),
-                adjacency.offsets@[left as int] <= edge <= end,
-                end == adjacency.offsets@[left as int + 1],
-                proof::transpose_progress(
-                    adjacency.offsets@,
-                    adjacency.edges@,
-                    right_degrees@,
-                    offsets@,
-                    output@,
-                    cursors@,
-                    edge as int,
-                ),
-            decreases end - edge,
-        {
-            let ghost before = cursors@;
-            let ghost previous = output@;
-            proof {
-                proof::transpose_ready(
-                    adjacency.offsets@,
-                    adjacency.edges@,
-                    right_degrees@,
-                    offsets@,
-                    output@,
-                    cursors@,
-                    edge as int,
-                );
-            }
-            let right = usize::from(copy(adjacency.edges, edge));
-            let slot = copy(cursors, right);
-            *get_mut(output, usize::from(slot)) = u16_index(left);
-            *get_mut(cursors, right) += 1;
-            edge += 1;
-            proof {
-                proof::transpose_step(
-                    adjacency.offsets@,
-                    adjacency.edges@,
-                    right_degrees@,
-                    offsets@,
-                    previous,
-                    before,
-                    output@,
-                    cursors@,
-                    ((edge - 1) as int),
-                    left as int,
-                );
-            }
-        }
-        left += 1;
-    }
-    proof {
-        proof::transpose_complete(
-            adjacency.offsets@,
-            adjacency.edges@,
-            right_degrees@,
-            offsets@,
-            output@,
-            cursors@,
-        );
-    }
-}
-
-/// 扫描一个左点尚未检查的邻接后缀，只前进其复用游标。
+/// 从最后一行向前消去。优先选择尚未处理的邻居较少的列。
+/// 分数只影响候选次序，真正配对前检查两端是否自由。
 #[inline]
-fn find_free_neighbor(
-    adjacency: &SparseAdjacencyRef<'_>,
-    left: usize,
-    pair_right: &[u16],
-    cursors: &mut [u16],
-) -> (result: Option<u16>)
-    requires
-        proof::adjacency_valid(adjacency, pair_right@.len()),
-        proof::cursors_valid(adjacency.offsets@, old(cursors)@),
-        left < old(cursors)@.len(),
-    ensures
-        proof::cursors_valid(adjacency.offsets@, final(cursors)@),
-        final(cursors)@[left as int] >= old(cursors)@[left as int],
-        forall|l: int|
-            0 <= l < old(cursors)@.len() && l != left ==> final(cursors)@[l] == old(cursors)@[l],
-        match result {
-            Some(right) => right < pair_right@.len() && pair_right@[right as int] == u16::MAX
-                && proof::edge_in(adjacency.offsets@, adjacency.edges@, left as int, right as int),
-            None => true,
-        },
-{
-    let end = copy(adjacency.offsets, left + 1);
-    let mut result: Option<u16> = None;
-    {
-        let next = get_mut(cursors, left);
-        while *next < end
-            invariant
-                proof::adjacency_valid(adjacency, pair_right@.len()),
-                left + 1 < adjacency.offsets@.len(),
-                proof::cursors_valid(adjacency.offsets@, old(cursors)@),
-                left < old(cursors)@.len(),
-                adjacency.offsets@[left as int] <= *next <= end,
-                end == adjacency.offsets@[left as int + 1],
-                *next >= old(cursors)@[left as int],
-                match result {
-                    Some(right) => right < pair_right@.len() && pair_right@[right as int]
-                        == u16::MAX && proof::edge_in(
-                        adjacency.offsets@,
-                        adjacency.edges@,
-                        left as int,
-                        right as int,
-                    ),
-                    None => true,
-                },
-            decreases end - *next,
-        {
-            let edge = usize::from(*next);
-            let right = copy(adjacency.edges, edge);
-            *next += 1;
-            if copy(pair_right, usize::from(right)) == UNMATCHED_U16 {
-                proof {
-                    proof::edge_at(adjacency.offsets@, adjacency.edges@, left as int, edge as int);
-                }
-                result = Some(right);
-                break;
-            }
-        }
-    }
-    result
-}
-
-pub(super) fn greedy_augment_len3_sparse_csr_u16(
-    adjacency: &SparseAdjacencyRef<'_>,
-    pair_left: &mut [u16],
-    pair_right: &mut [u16],
-    next_edges: &mut ChordBuffer<u16>,
+fn seed(
+    adj: &SparseAdjacencyRef<'_>,
+    left: &mut [u16],
+    right: &mut [u16],
+    roots: &mut ChordBuffer<u16>,
 )
     requires
-        proof::adjacency_valid(adjacency, old(pair_right)@.len()),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            old(pair_left)@,
-            old(pair_right)@,
-        ),
-        old(next_edges).valid(),
+        adjacency_valid(adj, old(right)@.len()),
+        matching_valid(adj.offsets@, adj.edges@, old(left)@, old(right)@),
+        old(roots).valid(),
+        forall|i: int| 0 <= i < old(left)@.len() ==> #[trigger] old(left)@[i] == u16::MAX,
     ensures
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(pair_left)@,
-            final(pair_right)@,
-        ),
-        proof::matched_preserved(old(pair_left)@, final(pair_left)@),
-        proof::matched_preserved(old(pair_right)@, final(pair_right)@),
-        proof::matched_count(final(pair_left)@, final(pair_left)@.len() as int)
-            >= proof::matched_count(old(pair_left)@, old(pair_left)@.len() as int),
-        final(next_edges).valid(),
-        proof::cursors_valid(adjacency.offsets@, final(next_edges)@),
+        matching_valid(adj.offsets@, adj.edges@, final(left)@, final(right)@),
+        final(roots).valid(),
+        final(left)@.len() == old(left)@.len(),
+        final(right)@.len() == old(right)@.len(),
+        candidates(adj.offsets@, final(left)@, final(roots)@, 0),
 {
-    next_edges.clear();
-    next_edges.extend_from_slice(slice(adjacency.offsets, 0..pair_left.len()));
-    let cursors = next_edges.as_mut_slice();
-    let mut next_left = 0;
-    while next_left < pair_left.len()
+    broadcast use vstd::seq_lib::group_seq_properties;
+
+    let mut degree = [0u16;1953];
+    let mut k = 0;
+    while k < adj.edges.len()
         invariant
-            proof::adjacency_valid(adjacency, pair_right@.len()),
-            proof::matching_valid(adjacency.offsets@, adjacency.edges@, pair_left@, pair_right@),
-            proof::matched_preserved(old(pair_left)@, pair_left@),
-            proof::matched_preserved(old(pair_right)@, pair_right@),
-            proof::matched_count(pair_left@, pair_left@.len() as int) >= proof::matched_count(
-                old(pair_left)@,
-                old(pair_left)@.len() as int,
-            ),
-            proof::cursors_valid(adjacency.offsets@, cursors@),
-            next_left <= pair_left@.len(),
-        decreases pair_left@.len() - next_left,
+            adjacency_valid(adj, old(right)@.len()),
+            k <= adj.edges@.len(),
+        decreases adj.edges@.len() - k,
     {
-        let left = next_left;
-        next_left += 1;
-        if copy(pair_left, left) != UNMATCHED_U16 {
+        let j = adj.edges[k] as usize;
+        degree[j] = degree[j].wrapping_add(1);
+        k += 1;
+    }
+    roots.clear();
+    let mut i = left.len();
+    while i > 0
+        invariant
+            matching_valid(adj.offsets@, adj.edges@, left@, right@),
+            adjacency_valid(adj, right@.len()),
+            left@.len() == old(left)@.len(),
+            right@.len() == old(right)@.len(),
+            i <= left@.len(),
+            roots.valid(),
+            roots@.len() + i <= left@.len(),
+            candidates(adj.offsets@, left@, roots@, i as int),
+            forall|p: int| 0 <= p < i ==> #[trigger] left@[p] == u16::MAX,
+        decreases i,
+    {
+        i -= 1;
+        let mut k = adj.offsets[i] as usize;
+        let end = adj.offsets[i + 1] as usize;
+        proof {
+            row_bounds(adj.offsets@, adj.edges@.len(), i as int);
+        }
+        if k == end {
             continue;
         }
-        let mut edge = usize::from(copy(adjacency.offsets, left));
-        let end = usize::from(copy(adjacency.offsets, left + 1));
-        while edge < end
-            invariant_except_break
-                pair_left@[left as int] == u16::MAX,
+        let mut best = 4096u16;
+        let mut y = u16::MAX;
+        while k < end
             invariant
-                proof::adjacency_valid(adjacency, pair_right@.len()),
-                proof::matching_valid(
-                    adjacency.offsets@,
-                    adjacency.edges@,
-                    pair_left@,
-                    pair_right@,
+                adjacency_valid(adj, right@.len()),
+                i < left@.len(),
+                adj.offsets@.len() == left@.len() + 1,
+                adj.offsets@[i as int] <= k <= end == adj.offsets@[i as int + 1],
+                end <= adj.edges@.len(),
+                y == u16::MAX || y < right@.len() && edge_in(
+                    adj.offsets@,
+                    adj.edges@,
+                    i as int,
+                    y as int,
                 ),
-                proof::matched_preserved(old(pair_left)@, pair_left@),
-                proof::matched_preserved(old(pair_right)@, pair_right@),
-                proof::matched_count(pair_left@, pair_left@.len() as int) >= proof::matched_count(
-                    old(pair_left)@,
-                    old(pair_left)@.len() as int,
-                ),
-                proof::cursors_valid(adjacency.offsets@, cursors@),
-                next_left <= pair_left@.len(),
-                left < pair_left@.len(),
-                adjacency.offsets@[left as int] <= edge <= end,
-                end == adjacency.offsets@[left as int + 1],
-            decreases end - edge,
+            decreases end - k,
         {
+            let x = adj.edges[k];
+            let d = degree[x as usize];
+            degree[x as usize] = d.wrapping_sub(1);
+            if d < best {
+                proof {
+                    edge_at(adj.offsets@, adj.edges@, i as int, k as int);
+                }
+                y = x;
+                best = d;
+            }
+            k += 1;
+        }
+        if y != u16::MAX && right[y as usize] == u16::MAX {
+            super::matching::match_free(adj, i, y as usize, left, right);
+            degree[y as usize] = u16::MAX;
+        } else {
+            let ghost prev = roots@;
+            roots.push(i as u16);
             proof {
-                proof::edge_at(adjacency.offsets@, adjacency.edges@, left as int, edge as int);
-            }
-            let right = usize::from(copy(adjacency.edges, edge));
-            edge += 1;
-            let matched_left = copy(pair_right, right);
-            if matched_left == UNMATCHED_U16 {
-                crate::optimal::matching::match_free(adjacency, left, right, pair_left, pair_right);
-                break;
-            }
-            let matched_left = usize::from(matched_left);
-            // 长度 1/3 的增广只会减少空闲右顶点，已检查的邻居不会再次可用。
-            // 成功选中的右顶点也立即占用，所以每条内层边至多检查一次。
-            if let Some(alternate_right) = find_free_neighbor(
-                adjacency,
-                matched_left,
-                pair_right,
-                cursors,
-            ) {
-                let alternate_right = usize::from(alternate_right);
-                crate::optimal::matching::match_three(
-                    adjacency,
-                    left,
-                    right,
-                    matched_left,
-                    alternate_right,
-                    pair_left,
-                    pair_right,
-                );
-                break;
+                assert(roots@[prev.len() as int] == i);
+                assert(roots@.contains(i as u16));
+                assert forall|j: int|
+                    i <= j < left@.len() && #[trigger] left@[j] == u16::MAX && adj.offsets@[j]
+                        != adj.offsets@[j + 1] implies roots@.contains(j as u16) by {
+                    if j != i {
+                        assert(prev.contains(j as u16));
+                        let k = choose|k: int| 0 <= k < prev.len() && prev[k] == j;
+                        assert(roots@[k] == j);
+                    }
+                }
             }
         }
     }
 }
 
-pub(super) fn greedy_initialize_sparse_matching_csr_u16(
-    adjacency: &SparseAdjacencyRef<'_>,
-    right_degrees: &[u8],
-    scratch: &mut HkScratch,
+spec fn candidates(o: Seq<u16>, l: Seq<u16>, roots: Seq<u16>, start: int) -> bool {
+    (forall|p: int| 0 <= p < roots.len() ==> #[trigger] roots[p] < l.len()) && forall|i: int|
+        start <= i < l.len() && #[trigger] l[i] == u16::MAX && o[i] != o[i + 1] ==> roots.contains(
+            i as u16,
+        )
+}
+
+// 已扫描行的所有邻点都带本轮标记。
+spec fn closed(o: Seq<u16>, e: Seq<u16>, seen: Seq<u8>, stamp: u8, i: int) -> bool {
+    forall|k: int| o[i] <= k < o[i + 1] ==> seen[#[trigger] e[k] as int] == stamp
+}
+
+// 每个访问到的列与一个必选行配对。因此任何达到匹配上界的独立集都不能选这列。
+spec fn forced(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    seen: Seq<u8>,
+    stamp: u8,
+) -> bool {
+    forall|a: Set<int>, b: Set<int>| #[trigger]
+        saturated(l, r, a, b) && (forall|i: int, j: int| #[trigger]
+            edge_in(o, e, i, j) ==> !(a.contains(i) && b.contains(j))) ==> forall|j: int|
+            0 <= j < r.len() && #[trigger] seen[j] == stamp ==> !b.contains(j)
+}
+
+spec fn frontier(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    r: Seq<u16>,
+    seen: Seq<u8>,
+    stamp: u8,
+    stack: Seq<u16>,
+    n: int,
+    current: int,
+) -> bool {
+    forall|j: int|
+        0 <= j < r.len() && #[trigger] seen[j] == stamp ==> r[j] != u16::MAX && (r[j] == current
+            || stack.take(n).contains(r[j]) || closed(o, e, seen, stamp, r[j] as int))
+}
+
+spec fn complete(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    seen: Seq<u8>,
+    stamp: u8,
+) -> bool {
+    forced(o, e, l, r, seen, stamp) && forall|j: int|
+        0 <= j < r.len() && #[trigger] seen[j] == stamp ==> r[j] != u16::MAX && closed(
+            o,
+            e,
+            seen,
+            stamp,
+            r[j] as int,
+        )
+}
+
+proof fn force_neighbor(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    seen: Seq<u8>,
+    stamp: u8,
+    i: int,
+    j: int,
 )
     requires
-        proof::buffers_valid(old(scratch)),
-        proof::adjacency_valid(adjacency, right_degrees@.len()),
-        proof::degrees_exact(adjacency.edges@, right_degrees@),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            old(scratch).pair_left@,
-            old(scratch).pair_right@,
-        ),
-        old(scratch).pair_right@.len() == right_degrees@.len(),
-        forall|left: int|
-            0 <= left < old(scratch).pair_left@.len() ==> old(scratch).pair_left@[left] == u16::MAX,
+        matching_valid(o, e, l, r),
+        forced(o, e, l, r, seen, stamp),
+        0 <= i < l.len(),
+        0 <= j < r.len(),
+        edge_in(o, e, i, j),
+        l[i] == u16::MAX || seen[l[i] as int] == stamp,
     ensures
-        proof::buffers_valid(final(scratch)),
-        proof::matching_valid(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).pair_left@,
-            final(scratch).pair_right@,
-        ),
-        final(scratch).pair_right@.len() == right_degrees@.len(),
-        proof::transposed(
-            adjacency.offsets@,
-            adjacency.edges@,
-            final(scratch).transpose_offsets@,
-            final(scratch).transpose_edges@,
-            right_degrees@.len(),
-        ),
-        proof::sorted_rights(right_degrees@, final(scratch).right_order@),
-        final(scratch).right_distance == old(scratch).right_distance,
-        final(scratch).queue == old(scratch).queue,
-        final(scratch).unmatched_lefts == old(scratch).unmatched_lefts,
-        final(scratch).shortest_roots == old(scratch).shortest_roots,
-        final(scratch).reachable_left == old(scratch).reachable_left,
-        final(scratch).reachable_right == old(scratch).reachable_right,
-        final(scratch).dfs_stack == old(scratch).dfs_stack,
+        forced(o, e, l, r, seen.update(j, stamp), stamp),
 {
-    let pair_left = scratch.pair_left.as_mut_slice();
-    let pair_right = scratch.pair_right.as_mut_slice();
-    let mut left = 0;
-    while left < pair_left.len()
-        invariant
-            proof::adjacency_valid(adjacency, right_degrees@.len()),
-            proof::matching_valid(adjacency.offsets@, adjacency.edges@, pair_left@, pair_right@),
-            left <= pair_left@.len(),
-            pair_right@.len() == right_degrees@.len(),
-            forall|l: int| left <= l < pair_left@.len() ==> pair_left@[l] == u16::MAX,
-        decreases pair_left@.len() - left,
-    {
-        let start = copy(adjacency.offsets, left);
-        if copy(adjacency.offsets, left + 1) - start == 1 {
-            let right = usize::from(copy(adjacency.edges, usize::from(start)));
-            if copy(pair_right, right) == UNMATCHED_U16 {
-                proof {
-                    proof::edge_at(adjacency.offsets@, adjacency.edges@, left as int, start as int);
-                }
-                crate::optimal::matching::match_free(adjacency, left, right, pair_left, pair_right);
-            }
+    let after = seen.update(j, stamp);
+    assert forall|a: Set<int>, b: Set<int>| #[trigger]
+        saturated(l, r, a, b) && (forall|x: int, y: int| #[trigger]
+            edge_in(o, e, x, y) ==> !(a.contains(x) && b.contains(y))) implies forall|k: int|
+        0 <= k < r.len() && #[trigger] after[k] == stamp ==> !b.contains(k) by {
+        if l[i] != u16::MAX {
+            assert(!b.contains(l[i] as int));
         }
-        left += 1;
+        assert(a.contains(i));
+        assert(!b.contains(j));
     }
+}
 
-    build_transpose(
-        adjacency,
-        right_degrees,
-        &mut scratch.transpose_offsets,
-        &mut scratch.transpose_edges,
-        &mut scratch.write_offsets,
-    );
+proof fn still_closed(o: Seq<u16>, e: Seq<u16>, seen: Seq<u8>, after: Seq<u8>, stamp: u8, i: int)
+    requires
+        0 <= i < o.len() - 1,
+        rows_valid(o, e.len()),
+        closed(o, e, seen, stamp, i),
+        forall|j: int| 0 <= j < e.len() ==> #[trigger] e[j] < seen.len(),
+        forall|j: int| 0 <= j < seen.len() && #[trigger] seen[j] == stamp ==> after[j] == stamp,
+    ensures
+        closed(o, e, after, stamp, i),
+{
+    row_bounds(o, e.len(), i);
+}
 
-    counting_sort_right_order_u16(
-        right_degrees,
-        &mut scratch.right_order,
-        &mut scratch.right_degree_counts,
-    );
-    let order = scratch.right_order.as_slice();
-    let transpose_offsets = scratch.transpose_offsets.as_slice();
-    let transpose_edges = scratch.transpose_edges.as_slice();
-    let mut index = 0;
-    while index < order.len()
+// 返回空闲列或无路。预算用尽时返回哨兵，放弃标记，保留合法配对。
+#[allow(clippy::too_many_arguments,reason="匹配只读，父指针和访问标记由本轮独占，搜索栈跨根复用")]
+#[inline]
+fn explore(
+    adj: &SparseAdjacencyRef<'_>,
+    _l: &[u16],
+    r: &[u16],
+    root: usize,
+    seen: &mut [u8; 1953],
+    parent: &mut [u16; 1953],
+    stamp: u8,
+    stack: &mut [u16; 1953],
+    fuel: &mut usize,
+    Ghost(clean): Ghost<bool>,
+) -> (result: Option<u16>)
+    requires
+        matching_valid(adj.offsets@, adj.edges@, _l@, r@),
+        adjacency_valid(adj, r@.len()),
+        root < _l@.len(),
+        _l@[root as int] == u16::MAX,
+        parents(adj.offsets@, adj.edges@, old(seen)@, old(parent)@, stamp, r@.len()),
+        forall|j: int| 0 <= j < 1953 ==> #[trigger] old(seen)@[j] <= stamp,
+        clean ==> complete(adj.offsets@, adj.edges@, _l@, r@, old(seen)@, stamp),
+    ensures
+        parents(adj.offsets@, adj.edges@, final(seen)@, final(parent)@, stamp, r@.len()),
+        forall|j: int|
+            0 <= j < 1953 ==> #[trigger] final(seen)@[j] <= stamp && (old(seen)@[j] == stamp
+                ==> final(seen)@[j] == stamp),
+        result is Some && result->Some_0 != u16::MAX ==> result->Some_0 < r@.len()
+            && r@[result->Some_0 as int] == u16::MAX,
+        result is None && clean ==> complete(adj.offsets@, adj.edges@, _l@, r@, final(seen)@, stamp)
+            && closed(adj.offsets@, adj.edges@, final(seen)@, stamp, root as int),
+{
+    broadcast use vstd::seq_lib::group_seq_properties;
+
+    let ghost o = adj.offsets@;
+    let ghost e = adj.edges@;
+    let mut i = root;
+    let mut n = 0usize;
+    loop
         invariant
-            proof::adjacency_valid(adjacency, right_degrees@.len()),
-            proof::matching_valid(adjacency.offsets@, adjacency.edges@, pair_left@, pair_right@),
-            pair_right@.len() == right_degrees@.len(),
-            proof::transposed(
-                adjacency.offsets@,
-                adjacency.edges@,
-                transpose_offsets@,
-                transpose_edges@,
-                right_degrees@.len(),
+            o == adj.offsets@,
+            e == adj.edges@,
+            matching_valid(o, e, _l@, r@),
+            adjacency_valid(adj, r@.len()),
+            root < _l@.len(),
+            _l@[root as int] == u16::MAX,
+            i < _l@.len(),
+            parents(o, e, seen@, parent@, stamp, r@.len()),
+            forall|j: int|
+                0 <= j < 1953 ==> #[trigger] seen@[j] <= stamp && (old(seen)@[j] == stamp
+                    ==> seen@[j] == stamp),
+            n <= 1953,
+            forall|p: int|
+                0 <= p < n ==> #[trigger] stack@[p] < _l@.len() && _l@[stack@[p] as int] != u16::MAX
+                    && seen@[_l@[stack@[p] as int] as int] == stamp,
+            clean ==> forced(o, e, _l@, r@, seen@, stamp) && frontier(
+                o,
+                e,
+                r@,
+                seen@,
+                stamp,
+                stack@,
+                n as int,
+                i as int,
             ),
-            proof::sorted_rights(right_degrees@, order@),
-            index <= order@.len(),
-        decreases order@.len() - index,
+            clean && root != i ==> closed(o, e, seen@, stamp, root as int),
+            i == root || _l@[i as int] != u16::MAX && seen@[_l@[i as int] as int] == stamp,
+        decreases *fuel,
     {
-        let right = usize::from(copy(order, index));
-        if copy(pair_right, right) == UNMATCHED_U16 {
-            let mut edge = usize::from(copy(transpose_offsets, right));
-            let end = usize::from(copy(transpose_offsets, right + 1));
-            while edge < end
-                invariant_except_break
-                    pair_right@[right as int] == u16::MAX,
-                invariant
-                    proof::matching_valid(
-                        adjacency.offsets@,
-                        adjacency.edges@,
-                        pair_left@,
-                        pair_right@,
-                    ),
-                    proof::transposed(
-                        adjacency.offsets@,
-                        adjacency.edges@,
-                        transpose_offsets@,
-                        transpose_edges@,
-                        right_degrees@.len(),
-                    ),
-                    right < pair_right@.len(),
-                    pair_right@.len() == right_degrees@.len(),
-                    transpose_offsets@[right as int] <= edge <= end,
-                    end == transpose_offsets@[right as int + 1],
-                decreases end - edge,
-            {
-                proof {
-                    proof::transpose_at(
-                        adjacency.offsets@,
-                        adjacency.edges@,
-                        transpose_offsets@,
-                        transpose_edges@,
-                        right_degrees@.len(),
-                        right as int,
-                        edge as int,
-                    );
-                }
-                let left = usize::from(copy(transpose_edges, edge));
-                if copy(pair_left, left) == UNMATCHED_U16 {
-                    crate::optimal::matching::match_free(
-                        adjacency,
-                        left,
-                        right,
-                        pair_left,
-                        pair_right,
-                    );
-                    break;
-                }
-                edge += 1;
-            }
+        if *fuel == 0 {
+            return Some(u16::MAX);
         }
-        index += 1;
+        *fuel -= 1;
+        let mut k = adj.offsets[i] as usize;
+        let end = adj.offsets[i + 1] as usize;
+        proof {
+            row_bounds(o, e.len(), i as int);
+        }
+        while k < end
+            invariant
+                o == adj.offsets@,
+                e == adj.edges@,
+                matching_valid(o, e, _l@, r@),
+                adjacency_valid(adj, r@.len()),
+                root < _l@.len(),
+                _l@[root as int] == u16::MAX,
+                i < _l@.len(),
+                parents(o, e, seen@, parent@, stamp, r@.len()),
+                forall|j: int|
+                    0 <= j < 1953 ==> #[trigger] seen@[j] <= stamp && (old(seen)@[j] == stamp
+                        ==> seen@[j] == stamp),
+                n <= 1953,
+                forall|p: int|
+                    0 <= p < n ==> #[trigger] stack@[p] < _l@.len() && _l@[stack@[p] as int]
+                        != u16::MAX && seen@[_l@[stack@[p] as int] as int] == stamp,
+                clean ==> forced(o, e, _l@, r@, seen@, stamp) && frontier(
+                    o,
+                    e,
+                    r@,
+                    seen@,
+                    stamp,
+                    stack@,
+                    n as int,
+                    i as int,
+                ),
+                clean && root != i ==> closed(o, e, seen@, stamp, root as int),
+                i == root || _l@[i as int] != u16::MAX && seen@[_l@[i as int] as int] == stamp,
+                o[i as int] <= k <= end == o[i as int + 1] <= e.len(),
+                forall|p: int| o[i as int] <= p < k ==> seen@[#[trigger] e[p] as int] == stamp,
+            decreases end - k,
+        {
+            let y = adj.edges[k] as usize;
+            proof {
+                edge_at(o, e, i as int, k as int);
+            }
+            k += 1;
+            if seen[y] == stamp {
+                continue;
+            }
+            let ghost prior = seen@;
+            let ghost prev = stack@;
+            seen[y] = stamp;
+            parent[y] = i as u16;
+            let x = r[y];
+            if x == u16::MAX {
+                return Some(y as u16);
+            }
+            if n == 1953 {
+                return Some(u16::MAX);
+            }
+            stack[n] = x;
+            proof {
+                assert(_l@[x as int] == y);
+                assert(stack@.take(n as int + 1) =~= prev.take(n as int).push(x));
+                if clean {
+                    force_neighbor(o, e, _l@, r@, prior, stamp, i as int, y as int);
+                    if i != root {
+                        still_closed(o, e, prior, seen@, stamp, root as int);
+                    }
+                    assert forall|j: int|
+                        0 <= j < r@.len() && #[trigger] seen@[j] == stamp implies r@[j] != u16::MAX
+                        && (r@[j] == i || stack@.take(n as int + 1).contains(r@[j]) || closed(
+                        o,
+                        e,
+                        seen@,
+                        stamp,
+                        r@[j] as int,
+                    )) by {
+                        if j == y {
+                            assert(stack@.take(n as int + 1)[n as int] == x);
+                        } else if closed(o, e, prior, stamp, r@[j] as int) {
+                            still_closed(o, e, prior, seen@, stamp, r@[j] as int);
+                        } else if r@[j] != i {
+                            assert(prior[j] == stamp);
+                            assert(prev.take(n as int).contains(r@[j]));
+                            let p = choose|p: int| 0 <= p < n && prev.take(n as int)[p] == r@[j];
+                            assert(stack@.take(n as int + 1)[p] == r@[j]);
+                        }
+                    }
+                }
+            }
+            n += 1;
+        }
+        proof {
+            assert(closed(o, e, seen@, stamp, i as int));
+        }
+        if n == 0 {
+            proof {
+                assert(stack@.take(0) == Seq::<u16>::empty());
+            }
+            return None;
+        }
+        n -= 1;
+        proof {
+            assert(stack@.take(n as int + 1) =~= stack@.take(n as int).push(stack@[n as int]));
+        }
+        i = stack[n] as usize;
     }
 }
 
-pub(super) fn counting_sort_right_order_u16(
-    right_degrees: &[u8],
-    right_order: &mut ChordBuffer<u16>,
-    degree_counts: &mut FixedVec<usize, IMAGE64_AXIS_LIMIT>,
+pub(super) open spec fn forced_choice(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    excluded: Seq<bool>,
+) -> bool {
+    forall|a: Set<int>, b: Set<int>| #[trigger]
+        saturated(l, r, a, b) && (forall|i: int, j: int| #[trigger]
+            edge_in(o, e, i, j) ==> !(a.contains(i) && b.contains(j))) ==> forall|j: int|
+            0 <= j < r.len() && #[trigger] excluded[j] ==> !b.contains(j)
+}
+
+spec fn columns(seen: Seq<u8>, stamp: u8, n: nat) -> Seq<bool> {
+    Seq::new(n, |i: int| seen[i] == stamp)
+}
+
+spec fn rows(l: Seq<u16>, seen: Seq<u8>, stamp: u8) -> Seq<bool> {
+    Seq::new(l.len(), |i: int| l[i] == u16::MAX || seen[l[i] as int] == stamp)
+}
+
+proof fn certify(
+    adj: &SparseAdjacencyRef,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    seen: Seq<u8>,
+    stamp: u8,
+    roots: Seq<u16>,
 )
     requires
-        order_proof::degree_domain(right_degrees@),
-        old(right_order).valid(),
-        old(degree_counts).valid(),
+        matching_valid(adj.offsets@, adj.edges@, l, r),
+        adjacency_valid(adj, r.len()),
+        candidates(adj.offsets@, l, roots, 0),
+        complete(adj.offsets@, adj.edges@, l, r, seen, stamp),
+        seen.len() == 1953,
+        forall|p: int|
+            0 <= p < roots.len() && l[#[trigger] roots[p] as int] == u16::MAX ==> closed(
+                adj.offsets@,
+                adj.edges@,
+                seen,
+                stamp,
+                roots[p] as int,
+            ),
     ensures
-        final(right_order).valid(),
-        final(degree_counts).valid(),
-        proof::sorted_rights(right_degrees@, final(right_order)@),
+        marks_certificate(
+            adj.offsets@,
+            adj.edges@,
+            l,
+            r,
+            rows(l, seen, stamp),
+            columns(seen, stamp, r.len()),
+        ),
+        forced_choice(adj.offsets@, adj.edges@, l, r, columns(seen, stamp, r.len())),
 {
-    let mut right = 0;
-    let mut max_degree = 0usize;
-    while right < right_degrees.len()
+    let o = adj.offsets@;
+    let e = adj.edges@;
+    let a = rows(l, seen, stamp);
+    let b = columns(seen, stamp, r.len());
+    assert forall|i: int, j: int| #[trigger] edge_in(o, e, i, j) implies !(a[i] && !b[j]) by {
+        let segment = e.subrange(o[i] as int, o[i + 1] as int);
+        let pos = choose|p: int| 0 <= p < segment.len() && segment[p] == j as u16;
+        let k = o[i] + pos;
+        row_bounds(o, e.len(), i);
+        assert(e[k] == j);
+        if a[i] {
+            if l[i] == u16::MAX {
+                assert(roots.contains(i as u16));
+                let p = choose|p: int| 0 <= p < roots.len() && roots[p] == i as u16;
+                assert(closed(o, e, seen, stamp, roots[p] as int));
+            } else {
+                assert(r[l[i] as int] == i);
+            }
+            assert(closed(o, e, seen, stamp, i));
+            assert(seen[e[k] as int] == stamp);
+        }
+    }
+    assert forall|x: Set<int>, y: Set<int>| #[trigger]
+        saturated(l, r, x, y) && (forall|i: int, j: int| #[trigger]
+            edge_in(o, e, i, j) ==> !(x.contains(i) && y.contains(j))) implies forall|j: int|
+        0 <= j < r.len() && #[trigger] b[j] ==> !y.contains(j) by {
+        assert forall|j: int| 0 <= j < r.len() && #[trigger] b[j] implies !y.contains(j) by {
+            assert(seen[j] == stamp);
+        }
+    }
+}
+
+#[inline]
+fn collect(
+    l: &[u16],
+    r: &[u16],
+    seen: &[u8; 1953],
+    stamp: u8,
+    x: &mut ChordBuffer<u16>,
+    y: &mut ChordBuffer<u16>,
+)
+    requires
+        old(x).valid(),
+        old(y).valid(),
+        old(x)@.len() == 0,
+        old(y)@.len() == 0,
+        l@.len() <= 1953,
+        r@.len() <= 1953,
+        forall|i: int| 0 <= i < l@.len() ==> #[trigger] l@[i] == u16::MAX || l@[i] < 1953,
+    ensures
+        final(x).valid(),
+        final(y).valid(),
+        final(x)@ == flag_ids(rows(l@, seen@, stamp), true, l@.len() as int),
+        final(y)@ == flag_ids(columns(seen@, stamp, r@.len()), false, r@.len() as int),
+{
+    let mut i = 0;
+    while i < l.len()
         invariant
-            order_proof::degree_domain(right_degrees@),
-            right <= right_degrees@.len(),
-            max_degree < 64,
-            forall|i: int| 0 <= i < right ==> right_degrees@[i] <= max_degree,
-        decreases right_degrees@.len() - right,
+            x.valid(),
+            x@.len() <= i <= l@.len() <= 1953,
+            x@ == flag_ids(rows(l@, seen@, stamp), true, i as int),
+            forall|p: int| 0 <= p < l@.len() ==> #[trigger] l@[p] == u16::MAX || l@[p] < 1953,
+        decreases l@.len() - i,
     {
-        let degree = usize::from(copy(right_degrees, right));
-        if max_degree < degree {
-            max_degree = degree;
+        proof {
+            flag_step(rows(l@, seen@, stamp), true, i as int);
         }
-        right += 1;
+        x.push_if(i as u16, l[i] == u16::MAX || seen[l[i] as usize] == stamp);
+        i += 1;
     }
-    degree_counts.clear();
-    degree_counts.resize(max_degree + 1, 0);
-    let counts = degree_counts.as_mut_slice();
-    let mut right = 0;
-    while right < right_degrees.len()
+    let mut j = 0;
+    while j < r.len()
         invariant
-            order_proof::degree_domain(right_degrees@),
-            right <= right_degrees@.len(),
-            counts@.len() == max_degree + 1,
-            max_degree < 64,
-            forall|i: int| 0 <= i < right_degrees@.len() ==> right_degrees@[i] <= max_degree,
-            order_proof::histogram(right_degrees@, counts@, right as int),
-        decreases right_degrees@.len() - right,
+            y.valid(),
+            y@.len() <= j <= r@.len() <= 1953,
+            y@ == flag_ids(columns(seen@, stamp, r@.len()), false, j as int),
+        decreases r@.len() - j,
     {
-        let ghost before = counts@;
-        let degree = usize::from(copy(right_degrees, right));
         proof {
-            order_proof::count_bounds(right_degrees@, right as int, degree as int, degree as int);
+            flag_step(columns(seen@, stamp, r@.len()), false, j as int);
         }
-        *get_mut(counts, degree) += 1;
-        right += 1;
-        proof {
-            order_proof::histogram_step(right_degrees@, before, counts@, ((right - 1) as int));
-        }
+        y.push_if(j as u16, seen[j] != stamp);
+        j += 1;
     }
-    let mut degree = 0;
-    let mut offset = 0usize;
-    proof {
-        order_proof::count_bounds(right_degrees@, right_degrees@.len() as int, 0, 0);
-    }
-    while degree < counts.len()
+}
+
+pub(super) open spec fn solved(
+    o: Seq<u16>,
+    e: Seq<u16>,
+    l: Seq<u16>,
+    r: Seq<u16>,
+    x: Seq<u16>,
+    y: Seq<u16>,
+) -> bool {
+    exists|a: Seq<bool>, b: Seq<bool>| #[trigger]
+        marks_certificate(o, e, l, r, a, b) && forced_choice(o, e, l, r, b) && x == flag_ids(
+            a,
+            true,
+            a.len() as int,
+        ) && y == flag_ids(b, false, b.len() as int)
+}
+
+/// 同轮自由行共用列标记。仅当整轮无改配时，访问闭包才是当前匹配的证书。
+/// 若预算耗尽则交还合法匹配，输出仍为空。
+pub(super) fn solve(
+    adj: &SparseAdjacencyRef<'_>,
+    l: &mut [u16],
+    r: &mut [u16],
+    roots: &mut ChordBuffer<u16>,
+    x: &mut ChordBuffer<u16>,
+    y: &mut ChordBuffer<u16>,
+) -> (success: bool)
+    requires
+        adjacency_valid(adj, old(r)@.len()),
+        matching_valid(adj.offsets@, adj.edges@, old(l)@, old(r)@),
+        old(roots).valid(),
+        old(x).valid(),
+        old(y).valid(),
+        old(x)@.len() == 0,
+        old(y)@.len() == 0,
+        forall|i: int| 0 <= i < old(l)@.len() ==> #[trigger] old(l)@[i] == u16::MAX,
+    ensures
+        matching_valid(adj.offsets@, adj.edges@, final(l)@, final(r)@),
+        final(l)@.len() == old(l)@.len(),
+        final(r)@.len() == old(r)@.len(),
+        final(roots).valid(),
+        final(x).valid(),
+        final(y).valid(),
+        success ==> solved(adj.offsets@, adj.edges@, final(l)@, final(r)@, final(x)@, final(y)@),
+        !success ==> final(x)@.len() == 0 && final(y)@.len() == 0,
+{
+    seed(adj, l, r, roots);
+    let mut seen = [0u8;1953];
+    let mut parent = [0u16;1953];
+    let mut stack = [0u16;1953];
+    let mut stamp = 0u8;
+    let ghost o = adj.offsets@;
+    let ghost e = adj.edges@;
+    while stamp < 48
         invariant
-            order_proof::degree_domain(right_degrees@),
-            degree <= counts@.len(),
-            counts@.len() == max_degree + 1,
-            max_degree < 64,
-            forall|i: int| 0 <= i < right_degrees@.len() ==> right_degrees@[i] <= max_degree,
-            order_proof::prefix_histogram(right_degrees@, counts@, degree as int),
-            offset == order_proof::less(right_degrees@, right_degrees@.len() as int, degree as int),
-        decreases counts@.len() - degree,
+            x.valid(),
+            y.valid(),
+            x@.len() == 0,
+            y@.len() == 0,
+            o == adj.offsets@,
+            e == adj.edges@,
+            matching_valid(o, e, l@, r@),
+            adjacency_valid(adj, r@.len()),
+            l@.len() == old(l)@.len(),
+            r@.len() == old(r)@.len(),
+            roots.valid(),
+            candidates(o, l@, roots@, 0),
+            forall|j: int| 0 <= j < 1953 ==> #[trigger] seen@[j] <= stamp,
+        decreases 48 - stamp,
     {
-        let ghost before = counts@;
-        proof {
-            order_proof::count_bounds(
-                right_degrees@,
-                right_degrees@.len() as int,
-                degree as int,
-                degree as int + 1,
-            );
+        stamp += 1;
+        let mut p = 0;
+        let mut fuel = 3906usize;
+        let mut changed = false;
+        while p < roots.len()
+            invariant
+                x.valid(),
+                y.valid(),
+                x@.len() == 0,
+                y@.len() == 0,
+                o == adj.offsets@,
+                e == adj.edges@,
+                matching_valid(o, e, l@, r@),
+                adjacency_valid(adj, r@.len()),
+                l@.len() == old(l)@.len(),
+                r@.len() == old(r)@.len(),
+                p <= roots@.len(),
+                roots.valid(),
+                candidates(o, l@, roots@, 0),
+                forall|j: int| 0 <= j < 1953 ==> #[trigger] seen@[j] <= stamp,
+                parents(o, e, seen@, parent@, stamp, r@.len()),
+                !changed ==> complete(o, e, l@, r@, seen@, stamp),
+                !changed ==> forall|q: int|
+                    0 <= q < p && l@[#[trigger] roots@[q] as int] == u16::MAX ==> closed(
+                        o,
+                        e,
+                        seen@,
+                        stamp,
+                        roots@[q] as int,
+                    ),
+            decreases roots@.len() - p,
+        {
+            let root = roots.as_slice()[p] as usize;
+            p += 1;
+            if l[root] != u16::MAX {
+                continue;
+            }
+            let ghost prior = seen@;
+            if let Some(j) = explore(
+                adj,
+                l,
+                r,
+                root,
+                &mut seen,
+                &mut parent,
+                stamp,
+                &mut stack,
+                &mut fuel,
+                Ghost(!changed),
+            ) {
+                if j == u16::MAX {
+                    return false;
+                }
+                super::hk::flip(Ghost((o, e)), l, r, &seen, &parent, stamp, j as usize, &mut fuel);
+                changed = true;
+            } else {
+                proof {
+                    if !changed {
+                        assert forall|q: int|
+                            0 <= q < p && l@[#[trigger] roots@[q] as int]
+                                == u16::MAX implies closed(
+                            o,
+                            e,
+                            seen@,
+                            stamp,
+                            roots@[q] as int,
+                        ) by {
+                            if q < p - 1 {
+                                still_closed(o, e, prior, seen@, stamp, roots@[q] as int);
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let current = copy(counts, degree);
-        *get_mut(counts, degree) = offset;
-        proof {
-            order_proof::prefix_step(right_degrees@, before, counts@, degree as int);
+        if !changed {
+            proof {
+                certify(adj, l@, r@, seen@, stamp, roots@);
+            }
+            collect(l, r, &seen, stamp, x, y);
+            proof {
+                assert(marks_certificate(
+                    o,
+                    e,
+                    l@,
+                    r@,
+                    rows(l@, seen@, stamp),
+                    columns(seen@, stamp, r@.len()),
+                ));
+            }
+            return true;
         }
-        offset += current;
-        degree += 1;
     }
-    right_order.clear();
-    right_order.resize(right_degrees.len(), 0);
-    let order = right_order.as_mut_slice();
-    let mut right = 0;
-    while right < right_degrees.len()
-        invariant
-            order_proof::degree_domain(right_degrees@),
-            right <= right_degrees@.len(),
-            counts@.len() == max_degree + 1,
-            max_degree < 64,
-            forall|i: int| 0 <= i < right_degrees@.len() ==> right_degrees@[i] <= max_degree,
-            order_proof::scatter_counters(right_degrees@, counts@, right as int),
-            order_proof::order_prefix(right_degrees@, proof::order_u32(order@), right as int),
-        decreases right_degrees@.len() - right,
-    {
-        let ghost before = counts@;
-        let ghost order_before = order@;
-        let degree = usize::from(copy(right_degrees, right));
-        let slot = get_mut(counts, degree);
-        proof {
-            order_proof::rank_bound(right_degrees@, right as int);
-        }
-        *get_mut(order, *slot) = u16_index(right);
-        *slot += 1;
-        right += 1;
-        proof {
-            proof::order_u16_step(
-                right_degrees@,
-                before,
-                counts@,
-                order_before,
-                order@,
-                ((right - 1) as int),
-            );
-        }
-    }
-    proof {
-        proof::complete_u16_order(right_degrees@, order@);
-    }
+    false
 }
 
 } // verus!

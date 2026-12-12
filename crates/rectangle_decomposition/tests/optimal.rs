@@ -72,14 +72,18 @@ fn check_partition_minima(side: usize, colors: usize) -> Result<(), SparseQuadEr
     let mut pixels = vec![0; area];
     let mut coverage = vec![0; area];
     let mut masks = vec![0; colors];
+    let mut units = Vec::with_capacity(area);
+    let mut expected = Vec::with_capacity(area);
     for code in 0..radix.pow(area as u32) {
+        units.clear();
         let mut remaining = code;
         masks.fill(0);
         for (index, pixel) in pixels.iter_mut().enumerate() {
             *pixel = (remaining % radix) as u16;
             remaining /= radix;
             labels.rows_mut()[index / side][index % side] = *pixel;
-            if *pixel != 0 {
+            if let Some(value) = NonZeroU16::new(*pixel) {
+                units.push(leaf((index % side) as u8, (index / side) as u8, 0, value));
                 masks[usize::from(*pixel - 1)] |= 1 << index;
             }
         }
@@ -90,6 +94,9 @@ fn check_partition_minima(side: usize, colors: usize) -> Result<(), SparseQuadEr
             .sum::<usize>();
         assert_eq!(rectangles.len(), minimum, "{side}×{side} 标签图 {code}");
         assert_coverage(rectangles.iter().copied(), side, &pixels, &mut coverage);
+        expected.clear();
+        expected.extend_from_slice(rectangles);
+        assert_eq!(scratch.decompose_borrowed(&units)?, expected, "code={code}");
     }
     Ok(())
 }
@@ -109,6 +116,17 @@ const fn leaf(u: u8, v: u8, lod: u8, value: NonZeroU16) -> QuadLeaf64 {
     QuadLeaf64 { u, v, lod, value }
 }
 
+fn labels_from_tiles(tiles: &[QuadLeaf64]) -> DenseLabels64 {
+    let mut labels = DenseLabels64::new();
+    for leaf in tiles {
+        let side = 1 << leaf.lod;
+        for row in &mut labels.rows_mut()[usize::from(leaf.v)..usize::from(leaf.v + side)] {
+            row[usize::from(leaf.u)..usize::from(leaf.u + side)].fill(leaf.value.get());
+        }
+    }
+    labels
+}
+
 #[test]
 fn sparse_dyadic_leaves_keep_coverage_across_holes_and_labels() -> Result<(), SparseQuadError> {
     let input = [
@@ -117,13 +135,7 @@ fn sparse_dyadic_leaves_keep_coverage_across_holes_and_labels() -> Result<(), Sp
         leaf(4, 4, 1, NonZeroU16::MAX),
         leaf(6, 6, 1, NonZeroU16::MAX),
     ];
-    let mut labels = DenseLabels64::new();
-    for leaf in input {
-        let side = 1 << leaf.lod;
-        for row in &mut labels.rows_mut()[usize::from(leaf.v)..usize::from(leaf.v + side)] {
-            row[usize::from(leaf.u)..usize::from(leaf.u + side)].fill(leaf.value.get());
-        }
-    }
+    let labels = labels_from_tiles(&input);
     let expected: Vec<_> = labels.rows()[..8]
         .iter()
         .flat_map(|row| row[..8].iter().copied())
@@ -175,12 +187,16 @@ fn full_plane_capacity_and_empty_output_survive_scratch_reuse() -> Result<(), Sp
 #[test]
 fn invalid_sparse_input_never_reaches_sink() {
     let base = leaf(0, 0, 1, NonZeroU16::MIN);
+    let unit = leaf(63, 63, 0, NonZeroU16::MIN);
     let mut scratch = SparseOptimalScratch64::new();
     for (input, expected) in [
         (vec![QuadLeaf64 { lod: 7, ..base }], "lod"),
         (vec![QuadLeaf64 { u: 1, ..base }], "alignment"),
         (vec![QuadLeaf64 { u: 64, ..base }], "bounds"),
         (vec![base, base], "overlap"),
+        (vec![unit, unit], "overlap"),
+        (vec![unit, QuadLeaf64 { u: 64, ..unit }], "bounds"),
+        (vec![unit, QuadLeaf64 { v: 64, ..unit }], "bounds"),
     ] {
         let result = scratch.decompose_into(&input, |_| panic!("非法输入不得交付输出"));
         assert!(matches!(
@@ -250,4 +266,56 @@ fn independent_workers_reuse_fixed_scratch_on_two_mib_stacks() {
         let (scratch, packed) = worker.join().expect("worker 完成");
         eprintln!("optimal 固定存储：scratch={scratch} B，packed={packed} B；worker 栈为 2 MiB");
     }
+}
+
+#[test]
+fn mixed_tiles_and_units_agree_across_boundaries_and_sink_errors() -> Result<(), SparseQuadError> {
+    let value = NonZeroU16::MAX;
+    let tiles = [
+        leaf(0, 0, 5, value),
+        leaf(32, 0, 4, value),
+        leaf(48, 16, 4, value),
+        leaf(16, 32, 4, value),
+        leaf(32, 32, 5, value),
+        leaf(31, 63, 0, value),
+    ];
+    let labels = labels_from_tiles(&tiles);
+    let units = leaves(&labels);
+    let mut scratch = SparseOptimalScratch64::new();
+    let expected = scratch.decompose_labels_borrowed(&labels)?.to_vec();
+    assert_eq!(scratch.decompose_borrowed(&units)?, expected);
+    assert_eq!(scratch.decompose_borrowed(&tiles)?, expected);
+    for fail_at in 0..expected.len() {
+        let mut calls = 0;
+        let result = scratch.decompose_labels_into(&labels, |r| {
+            assert_eq!(r, expected[calls]);
+            calls += 1;
+            if calls == fail_at + 1 {
+                Err(SparseQuadError::Misaligned)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(SparseQuadError::Misaligned)));
+        assert_eq!(calls, fail_at + 1);
+        assert_eq!(scratch.decompose_borrowed(&units)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn overlap_after_partial_unit_input_clears_packed_output() -> Result<(), SparseQuadError> {
+    let mut scratch = SparseOptimalScratch64::new();
+    let mut output = PackedRectangles64::new();
+    let tile = leaf(32, 32, 5, NonZeroU16::MAX);
+    let unit = leaf(63, 63, 0, NonZeroU16::MIN);
+    for input in [[unit, tile], [tile, unit], [unit, unit]] {
+        assert_eq!(scratch.decompose_packed(&[tile], &mut output)?, 1);
+        assert!(matches!(
+            scratch.decompose_packed(&input, &mut output),
+            Err(SparseQuadError::Overlap)
+        ));
+        assert!(output.is_empty());
+    }
+    Ok(())
 }

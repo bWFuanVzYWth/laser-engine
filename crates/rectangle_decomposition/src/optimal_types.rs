@@ -339,16 +339,6 @@ impl ValuedChord {
         };
         Self { value, chord }
     }
-
-    pub(crate) fn chord(&self) -> (result: EffectiveChord)
-        requires
-            self.value != 0,
-        ensures
-            result == self.chord,
-    {
-        debug_assert!(self.value != 0);
-        self.chord
-    }
 }
 
 /// 单行上的水平连续段，`x_start..x_end`。

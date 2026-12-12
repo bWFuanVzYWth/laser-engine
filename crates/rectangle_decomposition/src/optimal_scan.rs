@@ -1,7 +1,6 @@
-//! 借用原有双缓冲扫描；固定输出连续写入，sink 逐项交付。
+//! 借用双缓冲逐行扫描；固定输出连续写入，sink 逐项交付。
 use super::{
-    AxisIntervals, EDGE, EDGE_U8, PartitionScratch, SparseQuadError, build_runs_for_row,
-    horizontal_cut_overlaps, reserve_exact,
+    EDGE, EDGE_U8, PartitionScratch, Rows, SparseQuadError, build_runs_for_row, reserve_exact,
 };
 use crate::optimal::fixed::FixedVec;
 use crate::optimal::types::{ActiveRect, RangeU8, Rectangle, Run};
@@ -13,8 +12,7 @@ verus! {
 
 /// 游标仅保存跨交付点的合并进度；不缓存待交付矩形。
 pub(super) struct RectScan<'a> {
-    pub(super) rows: &'a AxisIntervals,
-    pub(super) horizontal: &'a [u64],
+    pub(super) rows: &'a Rows,
     pub(super) vertical: &'a [u128],
     pub(super) runs: &'a mut FixedVec<Run, EDGE>,
     pub(super) active: &'a mut FixedVec<ActiveRect, EDGE>,
@@ -28,14 +26,13 @@ pub(super) struct RectScan<'a> {
 impl<'a> RectScan<'a> {
     #[inline(always)]
     pub(super) fn new(
-        rows: &'a AxisIntervals,
-        horizontal: &'a [u64],
+        rows: &'a Rows,
         vertical: &'a [u128],
         cut_boundaries: u64,
         scratch: &'a mut PartitionScratch,
     ) -> (result: Result<Self, SparseQuadError>)
         requires
-            proof::ready(rows, horizontal@, vertical@, cut_boundaries),
+            proof::ready(rows, vertical@, cut_boundaries),
             old(scratch).runs.valid(),
             old(scratch).active.valid(),
             old(scratch).next_active.valid(),
@@ -44,7 +41,6 @@ impl<'a> RectScan<'a> {
             result->Ok_0.valid(),
             result->Ok_0.emitted() == Seq::empty(),
             result->Ok_0.rows.labels() == rows.labels(),
-            result->Ok_0.horizontal@ == horizontal@,
             result->Ok_0.vertical@ == vertical@,
     {
         scratch.active.clear();
@@ -52,46 +48,28 @@ impl<'a> RectScan<'a> {
         let Some(&mask) = vertical.first() else {
             return Err(SparseQuadError::CapacityOverflow);
         };
-        build_runs_for_row(rows.line(0), mask, &mut scratch.runs)?;
-        proof {
-            proof::raw_row_math(rows, vertical@, 0, scratch.runs@);
-        }
+        build_runs_for_row(rows, 0, mask, &mut scratch.runs, Ghost(vertical@));
         reserve_exact(&scratch.active, scratch.runs.len())?;
         let mut index = 0;
         while index < scratch.runs.len()
             invariant
-                proof::ready(rows, horizontal@, vertical@, cut_boundaries),
+                proof::ready(rows, vertical@, cut_boundaries),
                 scratch.runs.valid(),
                 scratch.active.valid(),
                 scratch.next_active.valid(),
                 scratch.next_active@.len() == 0,
-                proof::initial(
-                    rows,
-                    horizontal@,
-                    vertical@,
-                    scratch.runs@,
-                    scratch.active@,
-                    index as int,
-                ),
+                proof::initial(rows, vertical@, scratch.runs@, scratch.active@, index as int),
             decreases scratch.runs@.len() - index,
         {
             let run = crate::optimal::copy(&scratch.runs, index);
             proof {
-                proof::initial_next(
-                    rows,
-                    horizontal@,
-                    vertical@,
-                    scratch.runs@,
-                    scratch.active@,
-                    index as int,
-                );
+                proof::initial_next(rows, vertical@, scratch.runs@, scratch.active@, index as int);
             }
             scratch.active.push(ActiveRect::new(run.value, run.x_start, run.x_end, 0));
             index += 1;
         }
         let output = Self {
             rows,
-            horizontal,
             vertical,
             runs: &mut scratch.runs,
             active: &mut scratch.active,
@@ -118,7 +96,6 @@ impl RectScan<'_> {
             result.is_ok(),
             final(self).valid(),
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
             match result {
                 Ok(Some(rectangle)) => final(self).emitted() == old(self).emitted().push(rectangle)
@@ -157,15 +134,11 @@ impl RectScan<'_> {
                 return Ok(Some(result));
             }
             let ghost body_y = self.y;
-            let Some(&mask) = self.horizontal.get(usize::from(self.y)) else {
-                return Err(SparseQuadError::CapacityOverflow);
-            };
             while self.active_index < self.active.len() && self.run_index < self.runs.len()
                 invariant
                     proof::driver(self, original),
                     original == old(self).frontier(),
                     0 < self.y < 64,
-                    mask == self.horizontal@[self.y as int],
                     self.y == body_y,
                     round_y <= body_y,
                     proof::same_inputs(self, old(self)),
@@ -177,11 +150,7 @@ impl RectScan<'_> {
                 proof {
                     proof::merge_pair(self);
                 }
-                if active.match_key() == run.match_key() && !horizontal_cut_overlaps(
-                    mask,
-                    active.x_start,
-                    active.x_end,
-                ) {
+                if active.match_key() == run.match_key() {
                     self.continue_run();
                 } else if comes_first(active, run) {
                     let result = self.close_active();
@@ -231,7 +200,6 @@ impl RectScan<'_> {
             final(self).valid(),
             final(self).emitted() == old(self).emitted(),
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
             final(self).active@ == old(self).active@,
             final(self).runs@ == old(self).runs@,
@@ -244,7 +212,6 @@ impl RectScan<'_> {
             proof::new_data(
                 self.rows.labels(),
                 proof::selection(self.rows.labels(), self.vertical@),
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.runs@,
@@ -267,13 +234,11 @@ impl RectScan<'_> {
             proof::continuable(
                 old(self).active@[old(self).active_index as int],
                 old(self).runs@[old(self).run_index as int],
-                old(self).horizontal@[old(self).y as int],
             ),
         ensures
             final(self).valid(),
             final(self).emitted() == old(self).emitted(),
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
             final(self).active@ == old(self).active@,
             final(self).runs@ == old(self).runs@,
@@ -287,7 +252,6 @@ impl RectScan<'_> {
             proof::continued_data(
                 self.rows.labels(),
                 proof::selection(self.rows.labels(), self.vertical@),
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.runs@,
@@ -298,7 +262,6 @@ impl RectScan<'_> {
             proof::prefix_step(
                 self.rows.labels(),
                 proof::selection(self.rows.labels(), self.vertical@),
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.active_index as int,
@@ -317,7 +280,6 @@ impl RectScan<'_> {
             final(self).valid(),
             final(self).emitted() == old(self).emitted().push(result),
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
             final(self).active@ == old(self).active@,
             final(self).runs@ == old(self).runs@,
@@ -332,7 +294,6 @@ impl RectScan<'_> {
                 proof::closed_data(
                     self.rows.labels(),
                     proof::selection(self.rows.labels(), self.vertical@),
-                    self.horizontal@,
                     self.y as int,
                     self.active@,
                     self.runs@,
@@ -344,7 +305,6 @@ impl RectScan<'_> {
             proof::closed_form(
                 self.rows.labels(),
                 proof::selection(self.rows.labels(), self.vertical@),
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.active_index as int,
@@ -352,7 +312,6 @@ impl RectScan<'_> {
             proof::prefix_step(
                 self.rows.labels(),
                 proof::selection(self.rows.labels(), self.vertical@),
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.active_index as int,
@@ -372,13 +331,11 @@ impl RectScan<'_> {
             final(self).valid(),
             final(self).y > old(self).y,
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
             final(self).active@ == old(self).active@,
             final(self).emitted() == crate::partition::scan_model::prefix(
                 old(self).rows.labels(),
                 proof::selection(old(self).rows.labels(), old(self).vertical@),
-                proof::block_fn(old(self).horizontal@),
                 old(self).y as nat * 64,
             ),
     {
@@ -387,20 +344,8 @@ impl RectScan<'_> {
         self.next.clear();
         if self.boundaries == 0 {
             proof {
-                proof::pending_empty(
-                    self.rows,
-                    self.horizontal@,
-                    self.vertical@,
-                    old(self).y as int,
-                );
-                proof::gap_active(
-                    self.rows,
-                    self.horizontal@,
-                    self.vertical@,
-                    old(self).y as int,
-                    63,
-                    self.active@,
-                );
+                proof::pending_empty(self.rows, self.vertical@, old(self).y as int);
+                proof::gap_active(self.rows, self.vertical@, old(self).y as int, 63, self.active@);
             }
             self.y = EDGE_U8;
             proof {
@@ -409,20 +354,13 @@ impl RectScan<'_> {
             return Ok(());
         }
         proof {
-            proof::pending_next(
-                self.rows,
-                self.horizontal@,
-                self.vertical@,
-                old(self).y as int,
-                self.boundaries,
-            );
+            proof::pending_next(self.rows, self.vertical@, old(self).y as int, self.boundaries);
         }
         self.y = self.boundaries.trailing_zeros() as u8;
         self.boundaries &= self.boundaries - 1;
         proof {
             proof::gap_active(
                 self.rows,
-                self.horizontal@,
                 self.vertical@,
                 old(self).y as int,
                 self.y as int - 1,
@@ -432,9 +370,8 @@ impl RectScan<'_> {
         let Some(&mask) = self.vertical.get(usize::from(self.y)) else {
             return Err(SparseQuadError::CapacityOverflow);
         };
-        build_runs_for_row(self.rows.line(usize::from(self.y)), mask, self.runs)?;
+        build_runs_for_row(self.rows, usize::from(self.y), mask, self.runs, Ghost(self.vertical@));
         proof {
-            proof::raw_row_math(self.rows, self.vertical@, self.y as int, self.runs@);
             proof::boundary_done(self, old(self).y as int);
         }
         Ok(())
@@ -478,7 +415,6 @@ impl RectScan<'_> {
             final(target).rectangles() == old(self).expected(),
             final(self).emitted() == old(self).expected(),
             final(self).rows == old(self).rows,
-            final(self).horizontal@ == old(self).horizontal@,
             final(self).vertical@ == old(self).vertical@,
     {
         if self.y == 0 {
@@ -492,15 +428,11 @@ impl RectScan<'_> {
             decreases 64 - self.y,
         {
             let ghost row = self.y;
-            let Some(&mask) = self.horizontal.get(usize::from(self.y)) else {
-                return Err(SparseQuadError::CapacityOverflow);
-            };
             while self.active_index < self.active.len() && self.run_index < self.runs.len()
                 invariant
                     super::output::writing(self, target),
                     0 < self.y < 64,
                     self.y == row,
-                    mask == self.horizontal@[self.y as int],
                     proof::same_inputs(self, old(self)),
                 decreases
                         self.active@.len() - self.active_index + self.runs@.len() - self.run_index,
@@ -510,11 +442,7 @@ impl RectScan<'_> {
                 proof {
                     proof::merge_pair(self);
                 }
-                if active.match_key() == run.match_key() && !horizontal_cut_overlaps(
-                    mask,
-                    active.x_start,
-                    active.x_end,
-                ) {
+                if active.match_key() == run.match_key() {
                     self.continue_run();
                 } else if comes_first(active, run) {
                     let rectangle = self.close_active();
@@ -583,7 +511,7 @@ impl RectScan<'_> {
 pub(super) mod proof {
     //! 拉取扫描的不可变输入视图、原缓冲前沿及 canonical 前缀连接。
 
-    use super::super::{AxisIntervals, proof as axis, scan_proof as raw};
+    use super::super::{Rows, proof as axis, scan_proof as raw};
     use super::RectScan;
     use crate::optimal::types::{ActiveRect, Run};
     use crate::partition::{corners, good, scan_model, split_geometry};
@@ -592,8 +520,7 @@ pub(super) mod proof {
     verus! {
 
 pub(super) open spec fn same_inputs(scan: &RectScan<'_>, initial: &RectScan<'_>) -> bool {
-    scan.rows == initial.rows && scan.horizontal@ == initial.horizontal@ && scan.vertical@
-        == initial.vertical@
+    scan.rows == initial.rows && scan.vertical@ == initial.vertical@
 }
 
 pub(super) proof fn merge_pair(scan: &RectScan<'_>)
@@ -615,7 +542,6 @@ pub(super) proof fn merge_pair(scan: &RectScan<'_>)
     active_item(
         labels,
         selection(labels, scan.vertical@),
-        scan.horizontal@,
         scan.y as int - 1,
         scan.active@,
         scan.active_index as int,
@@ -644,44 +570,24 @@ pub(in crate::optimal::sparse) open spec fn masks_match(
             <==> split_geometry::active(selection(labels, vertical), x as int, y))
 }
 
-pub(in crate::optimal::sparse) open spec fn blocked(
-    horizontal: Seq<u64>,
-    y: int,
-    a: int,
-    b: int,
-) -> bool {
-    0 <= y < 64 && 0 <= a < b <= 64 && raw::overlaps(horizontal[y], a as u8, b as u8)
-}
-
-pub(in crate::optimal::sparse) open spec fn block_fn(horizontal: Seq<u64>) -> spec_fn(
-    int,
-    int,
-    int,
-) -> bool {
-    |y: int, a: int, b: int| blocked(horizontal, y, a, b)
-}
-
 pub(in crate::optimal::sparse) open spec fn smooth(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     y: int,
 ) -> bool {
-    rows.line_spec(y) == rows.line_spec(y - 1) && horizontal[y] == 0 && vertical[y] == vertical[y
-        - 1]
+    rows.line_spec(y) == rows.line_spec(y - 1) && vertical[y] == vertical[y - 1]
 }
 
 pub(in crate::optimal::sparse) open spec fn ready(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     cut_boundaries: u64,
 ) -> bool {
-    rows.valid() && rows.lines@.len() == 64 && rows.boundaries_complete() && horizontal.len() == 64
-        && masks_match(rows.labels(), vertical) && forall|y: u64|
+    rows.valid() && rows.boundaries_complete() && masks_match(rows.labels(), vertical) && forall|
+        y: u64,
+    |
         0 < y < 64 && !#[trigger] axis::bit(rows.boundaries | cut_boundaries, y) ==> smooth(
             rows,
-            horizontal,
             vertical,
             y as int,
         )
@@ -710,145 +616,6 @@ pub(in crate::optimal::sparse) open spec fn row_runs(
             })
 }
 
-proof fn line_background(line: Seq<super::super::Interval>, p: int)
-    requires
-        axis::line_valid(line),
-        p < 0 || p >= 64,
-    ensures
-        axis::line_value(line, p) == 0,
-{
-    if exists|i: int| 0 <= i < line.len() && #[trigger] line[i].start <= p < line[i].end {
-        let i = choose|i: int| 0 <= i < line.len() && #[trigger] line[i].start <= p < line[i].end;
-        assert(axis::interval_valid(line[i]));
-    }
-}
-
-pub(in crate::optimal::sparse) proof fn row_label(rows: &AxisIntervals, y: int, p: int)
-    requires
-        rows.valid(),
-        rows.lines@.len() == 64,
-        0 <= y < 64,
-    ensures
-        axis::line_value(rows.line_spec(y), p) == corners::at(rows.labels(), p, y),
-{
-    if 0 <= p < 64 {
-        let pixel = y * 64 + p;
-        assert(pixel % 64 == p && pixel / 64 == y) by (nonlinear_arith)
-            requires
-                pixel == y * 64 + p,
-                0 <= p < 64,
-        ;
-    } else {
-        line_background(rows.line_spec(y), p);
-    }
-}
-
-pub(in crate::optimal::sparse) proof fn raw_run_math(
-    rows: &AxisIntervals,
-    vertical: Seq<u128>,
-    y: int,
-    run: Run,
-)
-    requires
-        rows.valid(),
-        rows.lines@.len() == 64,
-        masks_match(rows.labels(), vertical),
-        0 <= y < 64,
-    ensures
-        raw::raw_run(rows.line_spec(y), vertical[y], run) <==> split_geometry::run(
-            rows.labels(),
-            selection(rows.labels(), vertical),
-            y,
-            run.x_start as int,
-            run.x_end as int,
-            run.value,
-        ),
-{
-    let line = rows.line_spec(y);
-    let mask = vertical[y];
-    let selected = selection(rows.labels(), vertical);
-    if raw::raw_run(line, mask, run) || split_geometry::run(
-        rows.labels(),
-        selected,
-        y,
-        run.x_start as int,
-        run.x_end as int,
-        run.value,
-    ) {
-        row_label(rows, y, run.x_start as int - 1);
-        row_label(rows, y, run.x_end as int);
-        assert forall|p: int| run.x_start <= p < run.x_end implies #[trigger] axis::line_value(
-            line,
-            p,
-        ) == corners::at(rows.labels(), p, y) by {
-            row_label(rows, y, p);
-        }
-        assert forall|p: int| run.x_start < p < run.x_end implies #[trigger] split_geometry::active(
-            selected,
-            p,
-            y,
-        ) <==> raw::bit128(mask, p as u32) by {}
-        assert forall|p: u32| run.x_start < p < run.x_end implies #[trigger] raw::bit128(mask, p)
-            <==> split_geometry::active(selected, p as int, y) by {}
-    }
-}
-
-pub(in crate::optimal::sparse) proof fn raw_row_math(
-    rows: &AxisIntervals,
-    vertical: Seq<u128>,
-    y: int,
-    runs: Seq<Run>,
-)
-    requires
-        rows.valid(),
-        rows.lines@.len() == 64,
-        masks_match(rows.labels(), vertical),
-        0 <= y < 64,
-        raw::progress(rows.line_spec(y), vertical[y], runs, 64),
-    ensures
-        row_runs(rows.labels(), selection(rows.labels(), vertical), y, runs),
-{
-    let selected = selection(rows.labels(), vertical);
-    let line = rows.line_spec(y);
-    assert forall|i: int| 0 <= i < runs.len() implies #[trigger] split_geometry::run(
-        rows.labels(),
-        selected,
-        y,
-        runs[i].x_start as int,
-        runs[i].x_end as int,
-        runs[i].value,
-    ) by {
-        assert(raw::raw_run(line, vertical[y], runs[i]));
-        raw_run_math(rows, vertical, y, runs[i]);
-    }
-    assert forall|a: int, b: int, value: u16| #[trigger]
-        split_geometry::run(rows.labels(), selected, y, a, b, value) implies exists|i: int|
-        0 <= i < runs.len() && #[trigger] runs[i] == Run {
-            value,
-            x_start: a as u8,
-            x_end: b as u8,
-        } by {
-        row_label(rows, y, a);
-        assert(axis::line_value(line, a) == value);
-        let i = choose|i: int| 0 <= i < runs.len() && #[trigger] raw::covers(runs[i], a);
-        assert(raw::raw_run(line, vertical[y], runs[i]));
-        raw_run_math(rows, vertical, y, runs[i]);
-        scan_model::overlap_unique(
-            rows.labels(),
-            selected,
-            y,
-            a,
-            b,
-            value,
-            runs[i].x_start as int,
-            runs[i].x_end as int,
-            runs[i].value,
-            a,
-        );
-        assert(runs[i] == Run { value, x_start: a as u8, x_end: b as u8 });
-    }
-}
-
 pub(in crate::optimal::sparse) open spec fn run_of(active: ActiveRect) -> Run {
     Run { value: active.value, x_start: active.x_start, x_end: active.x_end }
 }
@@ -856,7 +623,6 @@ pub(in crate::optimal::sparse) open spec fn run_of(active: ActiveRect) -> Run {
 pub(in crate::optimal::sparse) open spec fn lift(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     runs: Seq<Run>,
 ) -> Seq<ActiveRect> {
@@ -869,7 +635,6 @@ pub(in crate::optimal::sparse) open spec fn lift(
                 y_start: scan_model::first_y(
                     labels,
                     selected,
-                    block_fn(horizontal),
                     y,
                     run.x_start as int,
                     run.x_end as int,
@@ -882,7 +647,6 @@ pub(in crate::optimal::sparse) open spec fn lift(
 pub(in crate::optimal::sparse) open spec fn active_rows(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
 ) -> bool {
@@ -892,7 +656,6 @@ pub(in crate::optimal::sparse) open spec fn active_rows(
         0 <= i < active.len() ==> #[trigger] active[i].y_start as int == scan_model::first_y(
             labels,
             selected,
-            block_fn(horizontal),
             y,
             active[i].x_start as int,
             active[i].x_end as int,
@@ -901,31 +664,21 @@ pub(in crate::optimal::sparse) open spec fn active_rows(
 }
 
 pub(in crate::optimal::sparse) open spec fn pending(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     y: int,
     mask: u64,
 ) -> bool {
     (forall|p: u64| p < 64 && #[trigger] axis::bit(mask, p) ==> y < p) && (forall|p: u64|
-        y < p < 64 && !#[trigger] axis::bit(mask, p) ==> smooth(
-            rows,
-            horizontal,
-            vertical,
-            p as int,
-        ))
+        y < p < 64 && !#[trigger] axis::bit(mask, p) ==> smooth(rows, vertical, p as int))
 }
 
 pub(in crate::optimal::sparse) open spec fn order(run: Run) -> int {
     run.x_start as int * 65536 + run.value as int
 }
 
-pub(in crate::optimal::sparse) open spec fn continuable(
-    active: ActiveRect,
-    run: Run,
-    mask: u64,
-) -> bool {
-    run_of(active) == run && !raw::overlaps(mask, active.x_start, active.x_end)
+pub(in crate::optimal::sparse) open spec fn continuable(active: ActiveRect, run: Run) -> bool {
+    run_of(active) == run
 }
 
 pub(in crate::optimal::sparse) open spec fn anchor_at(
@@ -943,7 +696,6 @@ pub(in crate::optimal::sparse) open spec fn anchor_at(
 pub(in crate::optimal::sparse) open spec fn merge(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     runs: Seq<Run>,
@@ -951,14 +703,19 @@ pub(in crate::optimal::sparse) open spec fn merge(
     ai: int,
     ri: int,
 ) -> bool {
-    0 < y < 64 && horizontal.len() == 64 && active_rows(labels, selected, horizontal, y - 1, active)
-        && row_runs(labels, selected, y, runs) && 0 <= ai <= active.len() && 0 <= ri <= runs.len()
-        && next == lift(labels, selected, horizontal, y, runs.take(ri)) && (forall|i: int, j: int|
-        0 <= i < ai && ri <= j < runs.len() ==> !#[trigger] continuable(
-            active[i],
-            runs[j],
-            horizontal[y],
-        )) && (forall|i: int, j: int|
+    0 < y < 64 && active_rows(labels, selected, y - 1, active) && row_runs(
+        labels,
+        selected,
+        y,
+        runs,
+    ) && 0 <= ai <= active.len() && 0 <= ri <= runs.len() && next == lift(
+        labels,
+        selected,
+        y,
+        runs.take(ri),
+    ) && (forall|i: int, j: int|
+        0 <= i < ai && ri <= j < runs.len() ==> !#[trigger] continuable(active[i], runs[j])) && (
+    forall|i: int, j: int|
         ai <= i < active.len() && 0 <= j < ri ==> #[trigger] order(runs[j]) < #[trigger] order(
             run_of(active[i]),
         ))
@@ -966,25 +723,18 @@ pub(in crate::optimal::sparse) open spec fn merge(
 
 impl RectScan<'_> {
     pub(in crate::optimal::sparse) open spec fn inputs(&self) -> bool {
-        self.rows.valid() && self.rows.lines@.len() == 64 && self.horizontal@.len() == 64
-            && masks_match(self.rows.labels(), self.vertical@)
+        self.rows.valid() && masks_match(self.rows.labels(), self.vertical@)
     }
 
     pub(in crate::optimal::sparse) open spec fn valid(&self) -> bool {
         let labels = self.rows.labels();
         let selected = selection(labels, self.vertical@);
         self.inputs() && self.runs.valid() && self.active.valid() && self.next.valid() && self.y
-            <= 64 && pending(
-            self.rows,
-            self.horizontal@,
-            self.vertical@,
-            self.y as int,
-            self.boundaries,
-        ) && self.active_index <= self.active@.len() && if self.y == 0 {
+            <= 64 && pending(self.rows, self.vertical@, self.y as int, self.boundaries)
+            && self.active_index <= self.active@.len() && if self.y == 0 {
             self.active_index == 0 && self.run_index == 0 && self.next@.len() == 0 && active_rows(
                 labels,
                 selected,
-                self.horizontal@,
                 0,
                 self.active@,
             ) && row_runs(labels, selected, 0, self.runs@)
@@ -992,7 +742,6 @@ impl RectScan<'_> {
             self.run_index == 0 && self.next@.len() == 0 && self.boundaries == 0 && active_rows(
                 labels,
                 selected,
-                self.horizontal@,
                 63,
                 self.active@,
             )
@@ -1000,7 +749,6 @@ impl RectScan<'_> {
             merge(
                 labels,
                 selected,
-                self.horizontal@,
                 self.y as int,
                 self.active@,
                 self.runs@,
@@ -1023,23 +771,17 @@ impl RectScan<'_> {
         scan_model::prefix(
             self.rows.labels(),
             selection(self.rows.labels(), self.vertical@),
-            block_fn(self.horizontal@),
             self.frontier(),
         )
     }
 
     pub(in crate::optimal::sparse) open spec fn expected(&self) -> Seq<crate::optimal::Rectangle> {
-        scan_model::canonical(
-            self.rows.labels(),
-            selection(self.rows.labels(), self.vertical@),
-            block_fn(self.horizontal@),
-        )
+        scan_model::canonical(self.rows.labels(), selection(self.rows.labels(), self.vertical@))
     }
 }
 
 pub(in crate::optimal::sparse) open spec fn initial(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     runs: Seq<Run>,
     active: Seq<ActiveRect>,
@@ -1056,20 +798,18 @@ pub(in crate::optimal::sparse) open spec fn initial(
 }
 
 pub(in crate::optimal::sparse) proof fn initial_next(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     runs: Seq<Run>,
     active: Seq<ActiveRect>,
     index: int,
 )
     requires
-        initial(rows, horizontal, vertical, runs, active, index),
+        initial(rows, vertical, runs, active, index),
         index < runs.len(),
     ensures
         initial(
             rows,
-            horizontal,
             vertical,
             runs,
             active.push(
@@ -1086,16 +826,15 @@ pub(in crate::optimal::sparse) proof fn initial_next(
 }
 
 pub(in crate::optimal::sparse) proof fn initial_complete(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     runs: Seq<Run>,
     active: Seq<ActiveRect>,
 )
     requires
-        initial(rows, horizontal, vertical, runs, active, runs.len() as int),
+        initial(rows, vertical, runs, active, runs.len() as int),
     ensures
-        active_rows(rows.labels(), selection(rows.labels(), vertical), horizontal, 0, active),
+        active_rows(rows.labels(), selection(rows.labels(), vertical), 0, active),
 {
     let keys = active.map_values(|item: ActiveRect| run_of(item));
     assert(keys =~= runs);
@@ -1103,7 +842,6 @@ pub(in crate::optimal::sparse) proof fn initial_complete(
         == scan_model::first_y(
         rows.labels(),
         selection(rows.labels(), vertical),
-        block_fn(horizontal),
         0,
         active[i].x_start as int,
         active[i].x_end as int,
@@ -1113,7 +851,7 @@ pub(in crate::optimal::sparse) proof fn initial_complete(
 
 pub(in crate::optimal::sparse) proof fn new_scan(scan: &RectScan<'_>, cut_boundaries: u64)
     requires
-        ready(scan.rows, scan.horizontal@, scan.vertical@, cut_boundaries),
+        ready(scan.rows, scan.vertical@, cut_boundaries),
         scan.y == 0,
         scan.active_index == 0,
         scan.run_index == 0,
@@ -1122,19 +860,12 @@ pub(in crate::optimal::sparse) proof fn new_scan(scan: &RectScan<'_>, cut_bounda
         scan.active.valid(),
         scan.next.valid(),
         scan.next@.len() == 0,
-        initial(
-            scan.rows,
-            scan.horizontal@,
-            scan.vertical@,
-            scan.runs@,
-            scan.active@,
-            scan.runs@.len() as int,
-        ),
+        initial(scan.rows, scan.vertical@, scan.runs@, scan.active@, scan.runs@.len() as int),
     ensures
         scan.valid(),
         scan.emitted() == Seq::empty(),
 {
-    initial_complete(scan.rows, scan.horizontal@, scan.vertical@, scan.runs@, scan.active@);
+    initial_complete(scan.rows, scan.vertical@, scan.runs@, scan.active@);
     let all = scan.rows.boundaries | cut_boundaries;
     let remaining = scan.boundaries;
     assert forall|p: u64| p < 64 && #[trigger] axis::bit(remaining, p) implies 0 < p by {
@@ -1147,7 +878,6 @@ pub(in crate::optimal::sparse) proof fn new_scan(scan: &RectScan<'_>, cut_bounda
     }
     assert forall|p: u64| 0 < p < 64 && !#[trigger] axis::bit(remaining, p) implies smooth(
         scan.rows,
-        scan.horizontal@,
         scan.vertical@,
         p as int,
     ) by {
@@ -1161,8 +891,7 @@ pub(in crate::optimal::sparse) proof fn new_scan(scan: &RectScan<'_>, cut_bounda
 }
 
 pub(in crate::optimal::sparse) proof fn smooth_run(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     y: int,
     a: int,
@@ -1171,11 +900,9 @@ pub(in crate::optimal::sparse) proof fn smooth_run(
 )
     requires
         rows.valid(),
-        rows.lines@.len() == 64,
-        horizontal.len() == 64,
         masks_match(rows.labels(), vertical),
         0 < y < 64,
-        smooth(rows, horizontal, vertical, y),
+        smooth(rows, vertical, y),
         0 <= a < b <= 64,
         value != 0,
     ensures
@@ -1188,12 +915,10 @@ pub(in crate::optimal::sparse) proof fn smooth_run(
             b,
             value,
         ),
-        !blocked(horizontal, y, a, b),
         split_geometry::run(rows.labels(), selection(rows.labels(), vertical), y, a, b, value)
             ==> scan_model::first_y(
             rows.labels(),
             selection(rows.labels(), vertical),
-            block_fn(horizontal),
             y,
             a,
             b,
@@ -1201,22 +926,37 @@ pub(in crate::optimal::sparse) proof fn smooth_run(
         ) == scan_model::first_y(
             rows.labels(),
             selection(rows.labels(), vertical),
-            block_fn(horizontal),
             y - 1,
             a,
             b,
             value,
         ),
 {
-    let run = Run { value, x_start: a as u8, x_end: b as u8 };
-    raw_run_math(rows, vertical, y - 1, run);
-    raw_run_math(rows, vertical, y, run);
-    raw::empty_overlap(a as u8, b as u8);
+    let l = rows.labels();
+    let vs = selection(l, vertical);
+    assert forall|x: int|
+        #![trigger corners::at(l,x,y-1)]
+        #![trigger corners::at(l,x,y)]
+        -1 <= x <= 64 implies corners::at(l, x, y - 1) == corners::at(l, x, y) by {
+        if 0 <= x < 64 {
+            assert(rows.line_spec(y)[x] == rows.line_spec(y - 1)[x]);
+        }
+    }
+    assert forall|x: int|
+        #![trigger split_geometry::active(vs,x,y-1)]
+        #![trigger split_geometry::active(vs,x,y)]
+        0 <= x <= 64 implies split_geometry::active(vs, x, y - 1) == split_geometry::active(
+        vs,
+        x,
+        y,
+    ) by {
+        assert(raw::bit128(vertical[y], x as u32) == split_geometry::active(vs, x, y));
+        assert(raw::bit128(vertical[y - 1], x as u32) == split_geometry::active(vs, x, y - 1));
+    }
 }
 
 pub(in crate::optimal::sparse) proof fn gap_run(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     low: int,
     high: int,
@@ -1226,13 +966,11 @@ pub(in crate::optimal::sparse) proof fn gap_run(
 )
     requires
         rows.valid(),
-        rows.lines@.len() == 64,
-        horizontal.len() == 64,
         masks_match(rows.labels(), vertical),
         0 <= low <= high < 64,
         0 <= a < b <= 64,
         value != 0,
-        forall|y: int| low < y <= high ==> #[trigger] smooth(rows, horizontal, vertical, y),
+        forall|y: int| low < y <= high ==> #[trigger] smooth(rows, vertical, y),
     ensures
         split_geometry::run(rows.labels(), selection(rows.labels(), vertical), low, a, b, value)
             <==> split_geometry::run(
@@ -1247,7 +985,6 @@ pub(in crate::optimal::sparse) proof fn gap_run(
             ==> scan_model::first_y(
             rows.labels(),
             selection(rows.labels(), vertical),
-            block_fn(horizontal),
             high,
             a,
             b,
@@ -1255,7 +992,6 @@ pub(in crate::optimal::sparse) proof fn gap_run(
         ) == scan_model::first_y(
             rows.labels(),
             selection(rows.labels(), vertical),
-            block_fn(horizontal),
             low,
             a,
             b,
@@ -1264,14 +1000,13 @@ pub(in crate::optimal::sparse) proof fn gap_run(
     decreases high - low,
 {
     if low < high {
-        gap_run(rows, horizontal, vertical, low, high - 1, a, b, value);
-        smooth_run(rows, horizontal, vertical, high, a, b, value);
+        gap_run(rows, vertical, low, high - 1, a, b, value);
+        smooth_run(rows, vertical, high, a, b, value);
     }
 }
 
 pub(in crate::optimal::sparse) proof fn gap_active(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     low: int,
     high: int,
@@ -1279,14 +1014,12 @@ pub(in crate::optimal::sparse) proof fn gap_active(
 )
     requires
         rows.valid(),
-        rows.lines@.len() == 64,
-        horizontal.len() == 64,
         masks_match(rows.labels(), vertical),
         0 <= low <= high < 64,
-        active_rows(rows.labels(), selection(rows.labels(), vertical), horizontal, low, active),
-        forall|y: int| low < y <= high ==> #[trigger] smooth(rows, horizontal, vertical, y),
+        active_rows(rows.labels(), selection(rows.labels(), vertical), low, active),
+        forall|y: int| low < y <= high ==> #[trigger] smooth(rows, vertical, y),
     ensures
-        active_rows(rows.labels(), selection(rows.labels(), vertical), horizontal, high, active),
+        active_rows(rows.labels(), selection(rows.labels(), vertical), high, active),
 {
     let labels = rows.labels();
     let selected = selection(labels, vertical);
@@ -1309,7 +1042,6 @@ pub(in crate::optimal::sparse) proof fn gap_active(
         ));
         gap_run(
             rows,
-            horizontal,
             vertical,
             low,
             high,
@@ -1325,13 +1057,12 @@ pub(in crate::optimal::sparse) proof fn gap_active(
             x_start: a as u8,
             x_end: b as u8,
         } by {
-        gap_run(rows, horizontal, vertical, low, high, a, b, value);
+        gap_run(rows, vertical, low, high, a, b, value);
     }
     assert forall|i: int| 0 <= i < active.len() implies #[trigger] active[i].y_start as int
         == scan_model::first_y(
         labels,
         selected,
-        block_fn(horizontal),
         high,
         active[i].x_start as int,
         active[i].x_end as int,
@@ -1348,7 +1079,6 @@ pub(in crate::optimal::sparse) proof fn gap_active(
         ));
         gap_run(
             rows,
-            horizontal,
             vertical,
             low,
             high,
@@ -1360,21 +1090,19 @@ pub(in crate::optimal::sparse) proof fn gap_active(
 }
 
 pub(in crate::optimal::sparse) proof fn pending_next(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
+    rows: &Rows,
     vertical: Seq<u128>,
     y: int,
     mask: u64,
 )
     requires
-        pending(rows, horizontal, vertical, y, mask),
+        pending(rows, vertical, y, mask),
         mask != 0,
         0 <= y < 64,
     ensures
         y < vstd::std_specs::bits::u64_trailing_zeros(mask) < 64,
         pending(
             rows,
-            horizontal,
             vertical,
             vstd::std_specs::bits::u64_trailing_zeros(mask) as int,
             mask & ((mask - 1) as u64),
@@ -1382,7 +1110,6 @@ pub(in crate::optimal::sparse) proof fn pending_next(
         forall|q: int|
             y < q < vstd::std_specs::bits::u64_trailing_zeros(mask) ==> #[trigger] smooth(
                 rows,
-                horizontal,
                 vertical,
                 q,
             ),
@@ -1393,32 +1120,26 @@ pub(in crate::optimal::sparse) proof fn pending_next(
     assert forall|q: u64| q < 64 && #[trigger] axis::bit(after, q) implies next < q by {}
     assert forall|q: u64| next < q < 64 && !#[trigger] axis::bit(after, q) implies smooth(
         rows,
-        horizontal,
         vertical,
         q as int,
     ) by {
         assert(!axis::bit(mask, q));
     }
-    assert forall|q: int| y < q < next implies #[trigger] smooth(rows, horizontal, vertical, q) by {
+    assert forall|q: int| y < q < next implies #[trigger] smooth(rows, vertical, q) by {
         let p = q as u64;
         assert(!axis::bit(mask, p));
     }
 }
 
-pub(in crate::optimal::sparse) proof fn pending_empty(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
-    vertical: Seq<u128>,
-    y: int,
-)
+pub(in crate::optimal::sparse) proof fn pending_empty(rows: &Rows, vertical: Seq<u128>, y: int)
     requires
-        pending(rows, horizontal, vertical, y, 0),
+        pending(rows, vertical, y, 0),
         0 <= y < 64,
     ensures
-        pending(rows, horizontal, vertical, 64, 0),
-        forall|q: int| y < q < 64 ==> #[trigger] smooth(rows, horizontal, vertical, q),
+        pending(rows, vertical, 64, 0),
+        forall|q: int| y < q < 64 ==> #[trigger] smooth(rows, vertical, q),
 {
-    assert forall|q: int| y < q < 64 implies #[trigger] smooth(rows, horizontal, vertical, q) by {
+    assert forall|q: int| y < q < 64 implies #[trigger] smooth(rows, vertical, q) by {
         let p = q as u64;
         assert(!axis::bit(0, p)) by (bit_vector);
     }
@@ -1430,7 +1151,6 @@ pub(in crate::optimal::sparse) proof fn pending_empty(
 pub(in crate::optimal::sparse) proof fn active_find(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     a: int,
@@ -1438,7 +1158,7 @@ pub(in crate::optimal::sparse) proof fn active_find(
     value: u16,
 )
     requires
-        active_rows(labels, selected, horizontal, y, active),
+        active_rows(labels, selected, y, active),
         split_geometry::run(labels, selected, y, a, b, value),
     ensures
         exists|i: int|
@@ -1461,7 +1181,6 @@ pub(in crate::optimal::sparse) proof fn active_find(
 pub(in crate::optimal::sparse) proof fn active_min(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     a: int,
@@ -1469,13 +1188,13 @@ pub(in crate::optimal::sparse) proof fn active_min(
     value: u16,
 )
     requires
-        active_rows(labels, selected, horizontal, y, active),
+        active_rows(labels, selected, y, active),
         split_geometry::run(labels, selected, y, a, b, value),
     ensures
         active.len() > 0,
         active[0].x_start <= a,
 {
-    active_find(labels, selected, horizontal, y, active, a, b, value);
+    active_find(labels, selected, y, active, a, b, value);
     let i = choose|i: int|
         0 <= i < active.len() && #[trigger] run_of(active[i]) == (Run {
             value,
@@ -1495,28 +1214,20 @@ pub(in crate::optimal::sparse) proof fn boundary_prefix(scan: &RectScan<'_>, old
         scan.valid(),
         0 <= old_row < scan.y,
         scan.active_index == 0,
-        forall|y: int|
-            old_row < y < scan.y ==> #[trigger] smooth(
-                scan.rows,
-                scan.horizontal@,
-                scan.vertical@,
-                y,
-            ),
+        forall|y: int| old_row < y < scan.y ==> #[trigger] smooth(scan.rows, scan.vertical@, y),
     ensures
         scan.emitted() == scan_model::prefix(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            block_fn(scan.horizontal@),
             (old_row * 64) as nat,
         ),
 {
     let labels = scan.rows.labels();
     let selected = selection(labels, scan.vertical@);
-    let block = block_fn(scan.horizontal@);
     let row = scan.y as int - 1;
     let high = scan.frontier();
     let low = (old_row * 64) as nat;
-    assert(active_rows(labels, selected, scan.horizontal@, row, scan.active@));
+    assert(active_rows(labels, selected, row, scan.active@));
     if scan.active@.len() > 0 {
         let keys = scan.active@.map_values(|item: ActiveRect| run_of(item));
         assert(raw::valid(keys[0]));
@@ -1525,11 +1236,10 @@ pub(in crate::optimal::sparse) proof fn boundary_prefix(scan: &RectScan<'_>, old
     assert forall|p: int| low <= p < high implies !#[trigger] scan_model::ending(
         labels,
         selected,
-        block,
         p,
     ) by {
-        if scan_model::ending(labels, selected, block, p) {
-            scan_model::ending_run(labels, selected, block, p);
+        if scan_model::ending(labels, selected, p) {
+            scan_model::ending_run(labels, selected, p);
             let y = p / 64;
             let a = p % 64;
             let b = scan_model::end_at(labels, selected, y, a);
@@ -1537,23 +1247,21 @@ pub(in crate::optimal::sparse) proof fn boundary_prefix(scan: &RectScan<'_>, old
             assert(p == y * 64 + a);
             assert(old_row <= y <= row);
             if y < row {
-                smooth_run(scan.rows, scan.horizontal@, scan.vertical@, y + 1, a, b, value);
-                assert(scan_model::continues(labels, selected, block, y + 1, a, b, value));
+                smooth_run(scan.rows, scan.vertical@, y + 1, a, b, value);
+                assert(scan_model::continues(labels, selected, y + 1, a, b, value));
             } else {
-                active_min(labels, selected, scan.horizontal@, row, scan.active@, a, b, value);
+                active_min(labels, selected, row, scan.active@, a, b, value);
             }
         }
     }
-    scan_model::prefix_gap(labels, selected, block, low, high);
+    scan_model::prefix_gap(labels, selected, low, high);
 }
 
 pub(in crate::optimal::sparse) open spec fn boundary_entry(scan: &RectScan<'_>) -> bool {
     scan.inputs() && scan.runs.valid() && scan.active.valid() && scan.next.valid() && scan.y < 64
-        && pending(scan.rows, scan.horizontal@, scan.vertical@, scan.y as int, scan.boundaries)
-        && active_rows(
+        && pending(scan.rows, scan.vertical@, scan.y as int, scan.boundaries) && active_rows(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        scan.horizontal@,
         scan.y as int,
         scan.active@,
     )
@@ -1566,14 +1274,13 @@ pub(in crate::optimal::sparse) proof fn boundary_done(scan: &RectScan<'_>, old_r
         scan.active.valid(),
         scan.next.valid(),
         0 <= old_row < scan.y <= 64,
-        pending(scan.rows, scan.horizontal@, scan.vertical@, scan.y as int, scan.boundaries),
+        pending(scan.rows, scan.vertical@, scan.y as int, scan.boundaries),
         scan.active_index == 0,
         scan.run_index == 0,
         scan.next@.len() == 0,
         active_rows(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            scan.horizontal@,
             scan.y as int - 1,
             scan.active@,
         ),
@@ -1584,26 +1291,18 @@ pub(in crate::optimal::sparse) proof fn boundary_done(scan: &RectScan<'_>, old_r
             scan.runs@,
         ),
         scan.y == 64 ==> scan.boundaries == 0,
-        forall|y: int|
-            old_row < y < scan.y ==> #[trigger] smooth(
-                scan.rows,
-                scan.horizontal@,
-                scan.vertical@,
-                y,
-            ),
+        forall|y: int| old_row < y < scan.y ==> #[trigger] smooth(scan.rows, scan.vertical@, y),
     ensures
         scan.valid(),
         scan.emitted() == scan_model::prefix(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            block_fn(scan.horizontal@),
             (old_row * 64) as nat,
         ),
 {
     assert(scan.next@ =~= lift(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        scan.horizontal@,
         scan.y as int,
         scan.runs@.take(0),
     ));
@@ -1626,14 +1325,13 @@ pub(in crate::optimal::sparse) proof fn run_order(runs: Seq<Run>, i: int, j: int
 pub(in crate::optimal::sparse) proof fn active_order(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     i: int,
     j: int,
 )
     requires
-        active_rows(labels, selected, horizontal, y, active),
+        active_rows(labels, selected, y, active),
         0 <= i < j < active.len(),
     ensures
         active[i].x_start < active[j].x_start,
@@ -1646,13 +1344,12 @@ pub(in crate::optimal::sparse) proof fn active_order(
 pub(in crate::optimal::sparse) proof fn active_item(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     i: int,
 )
     requires
-        active_rows(labels, selected, horizontal, y, active),
+        active_rows(labels, selected, y, active),
         0 <= i < active.len(),
     ensures
         split_geometry::run(
@@ -1679,7 +1376,6 @@ pub(in crate::optimal::sparse) proof fn active_item(
     scan_model::first_rows(
         labels,
         selected,
-        block_fn(horizontal),
         y,
         keys[i].x_start as int,
         keys[i].x_end as int,
@@ -1690,7 +1386,6 @@ pub(in crate::optimal::sparse) proof fn active_item(
 pub(in crate::optimal::sparse) proof fn lift_step(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     runs: Seq<Run>,
     index: int,
@@ -1698,10 +1393,9 @@ pub(in crate::optimal::sparse) proof fn lift_step(
     requires
         0 <= index < runs.len(),
     ensures
-        lift(labels, selected, horizontal, y, runs.take(index + 1)) == lift(
+        lift(labels, selected, y, runs.take(index + 1)) == lift(
             labels,
             selected,
-            horizontal,
             y,
             runs.take(index),
         ).push(
@@ -1712,7 +1406,6 @@ pub(in crate::optimal::sparse) proof fn lift_step(
                 y_start: scan_model::first_y(
                     labels,
                     selected,
-                    block_fn(horizontal),
                     y,
                     runs[index].x_start as int,
                     runs[index].x_end as int,
@@ -1727,7 +1420,6 @@ pub(in crate::optimal::sparse) proof fn lift_step(
 pub(in crate::optimal::sparse) proof fn fresh_first(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     runs: Seq<Run>,
@@ -1736,14 +1428,13 @@ pub(in crate::optimal::sparse) proof fn fresh_first(
     ri: int,
 )
     requires
-        merge(labels, selected, horizontal, y, active, runs, next, ai, ri),
+        merge(labels, selected, y, active, runs, next, ai, ri),
         ri < runs.len(),
         ai == active.len() || order(runs[ri]) < order(run_of(active[ai])),
     ensures
         scan_model::first_y(
             labels,
             selected,
-            block_fn(horizontal),
             y,
             runs[ri].x_start as int,
             runs[ri].x_end as int,
@@ -1759,20 +1450,10 @@ pub(in crate::optimal::sparse) proof fn fresh_first(
         run.x_end as int,
         run.value,
     ));
-    let block = block_fn(horizontal);
-    if scan_model::continues(
-        labels,
-        selected,
-        block,
-        y,
-        run.x_start as int,
-        run.x_end as int,
-        run.value,
-    ) {
+    if scan_model::continues(labels, selected, y, run.x_start as int, run.x_end as int, run.value) {
         active_find(
             labels,
             selected,
-            horizontal,
             y - 1,
             active,
             run.x_start as int,
@@ -1780,12 +1461,12 @@ pub(in crate::optimal::sparse) proof fn fresh_first(
             run.value,
         );
         let i = choose|i: int| 0 <= i < active.len() && #[trigger] run_of(active[i]) == run;
-        assert(continuable(active[i], run, horizontal[y]));
+        assert(continuable(active[i], run));
         if i < ai {
-            assert(!continuable(active[i], runs[ri], horizontal[y]));
+            assert(!continuable(active[i], runs[ri]));
         } else {
             if ai < i {
-                active_order(labels, selected, horizontal, y - 1, active, ai, i);
+                active_order(labels, selected, y - 1, active, ai, i);
             }
         }
     }
@@ -1794,7 +1475,6 @@ pub(in crate::optimal::sparse) proof fn fresh_first(
 pub(in crate::optimal::sparse) proof fn new_data(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     runs: Seq<Run>,
@@ -1803,14 +1483,13 @@ pub(in crate::optimal::sparse) proof fn new_data(
     ri: int,
 )
     requires
-        merge(labels, selected, horizontal, y, active, runs, next, ai, ri),
+        merge(labels, selected, y, active, runs, next, ai, ri),
         ri < runs.len(),
         ai == active.len() || order(runs[ri]) < order(run_of(active[ai])),
     ensures
         merge(
             labels,
             selected,
-            horizontal,
             y,
             active,
             runs,
@@ -1826,13 +1505,13 @@ pub(in crate::optimal::sparse) proof fn new_data(
             ri + 1,
         ),
 {
-    fresh_first(labels, selected, horizontal, y, active, runs, next, ai, ri);
-    lift_step(labels, selected, horizontal, y, runs, ri);
+    fresh_first(labels, selected, y, active, runs, next, ai, ri);
+    lift_step(labels, selected, y, runs, ri);
     assert forall|i: int, j: int|
         ai <= i < active.len() && 0 <= j < ri + 1 implies #[trigger] order(runs[j])
         < #[trigger] order(run_of(active[i])) by {
         if j == ri && ai < i {
-            active_order(labels, selected, horizontal, y - 1, active, ai, i);
+            active_order(labels, selected, y - 1, active, ai, i);
         }
     }
 }
@@ -1840,7 +1519,6 @@ pub(in crate::optimal::sparse) proof fn new_data(
 pub(in crate::optimal::sparse) proof fn continued_data(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     runs: Seq<Run>,
@@ -1849,23 +1527,17 @@ pub(in crate::optimal::sparse) proof fn continued_data(
     ri: int,
 )
     requires
-        merge(labels, selected, horizontal, y, active, runs, next, ai, ri),
+        merge(labels, selected, y, active, runs, next, ai, ri),
         ai < active.len(),
         ri < runs.len(),
-        continuable(active[ai], runs[ri], horizontal[y]),
+        continuable(active[ai], runs[ri]),
     ensures
-        merge(labels, selected, horizontal, y, active, runs, next.push(active[ai]), ai + 1, ri + 1),
-        !scan_model::ending(
-            labels,
-            selected,
-            block_fn(horizontal),
-            anchor_at(y, active, ai) as int,
-        ),
+        merge(labels, selected, y, active, runs, next.push(active[ai]), ai + 1, ri + 1),
+        !scan_model::ending(labels, selected, anchor_at(y, active, ai) as int),
 {
     let item = active[ai];
     let run = runs[ri];
-    let block = block_fn(horizontal);
-    active_item(labels, selected, horizontal, y - 1, active, ai);
+    active_item(labels, selected, y - 1, active, ai);
     assert(split_geometry::run(
         labels,
         selected,
@@ -1877,7 +1549,6 @@ pub(in crate::optimal::sparse) proof fn continued_data(
     assert(scan_model::continues(
         labels,
         selected,
-        block,
         y,
         run.x_start as int,
         run.x_end as int,
@@ -1898,12 +1569,11 @@ pub(in crate::optimal::sparse) proof fn continued_data(
             p == (y - 1) * 64 + item.x_start as int,
             item.x_start < 64,
     ;
-    lift_step(labels, selected, horizontal, y, runs, ri);
+    lift_step(labels, selected, y, runs, ri);
     assert forall|i: int, j: int|
         0 <= i < ai + 1 && ri + 1 <= j < runs.len() implies !#[trigger] continuable(
         active[i],
         runs[j],
-        horizontal[y],
     ) by {
         if i == ai {
             run_order(runs, ri, j);
@@ -1913,7 +1583,7 @@ pub(in crate::optimal::sparse) proof fn continued_data(
         ai + 1 <= i < active.len() && 0 <= j < ri + 1 implies #[trigger] order(runs[j])
         < #[trigger] order(run_of(active[i])) by {
         if j == ri {
-            active_order(labels, selected, horizontal, y - 1, active, ai, i);
+            active_order(labels, selected, y - 1, active, ai, i);
         }
     }
 }
@@ -1921,7 +1591,6 @@ pub(in crate::optimal::sparse) proof fn continued_data(
 pub(in crate::optimal::sparse) proof fn closed_data(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     runs: Seq<Run>,
@@ -1930,19 +1599,17 @@ pub(in crate::optimal::sparse) proof fn closed_data(
     ri: int,
 )
     requires
-        merge(labels, selected, horizontal, y, active, runs, next, ai, ri),
+        merge(labels, selected, y, active, runs, next, ai, ri),
         ai < active.len(),
         ri == runs.len() || order(run_of(active[ai])) <= order(runs[ri]) && !continuable(
             active[ai],
             runs[ri],
-            horizontal[y],
         ),
     ensures
-        merge(labels, selected, horizontal, y, active, runs, next, ai + 1, ri),
+        merge(labels, selected, y, active, runs, next, ai + 1, ri),
         !scan_model::continues(
             labels,
             selected,
-            block_fn(horizontal),
             y,
             active[ai].x_start as int,
             active[ai].x_end as int,
@@ -1953,29 +1620,26 @@ pub(in crate::optimal::sparse) proof fn closed_data(
         0 <= i < ai + 1 && ri <= j < runs.len() implies !#[trigger] continuable(
         active[i],
         runs[j],
-        horizontal[y],
     ) by {
         if i == ai && ri < j {
             run_order(runs, ri, j);
         }
     }
     let item = active[ai];
-    let block = block_fn(horizontal);
     if scan_model::continues(
         labels,
         selected,
-        block,
         y,
         item.x_start as int,
         item.x_end as int,
         item.value,
     ) {
         let j = choose|j: int| 0 <= j < runs.len() && #[trigger] runs[j] == run_of(item);
-        assert(continuable(item, runs[j], horizontal[y]));
+        assert(continuable(item, runs[j]));
         if j < ri {
             assert(order(runs[j]) < order(run_of(active[ai])));
         } else {
-            assert(!continuable(active[ai], runs[j], horizontal[y]));
+            assert(!continuable(active[ai], runs[j]));
         }
     }
 }
@@ -1983,43 +1647,32 @@ pub(in crate::optimal::sparse) proof fn closed_data(
 pub(in crate::optimal::sparse) proof fn closed_form(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     index: int,
 )
     requires
         0 < y <= 64,
-        active_rows(labels, selected, horizontal, y - 1, active),
+        active_rows(labels, selected, y - 1, active),
         0 <= index < active.len(),
         !scan_model::continues(
             labels,
             selected,
-            block_fn(horizontal),
             y,
             active[index].x_start as int,
             active[index].x_end as int,
             active[index].value,
         ),
     ensures
-        scan_model::ending(
-            labels,
-            selected,
-            block_fn(horizontal),
-            anchor_at(y, active, index) as int,
-        ),
-        scan_model::rectangle(
-            labels,
-            selected,
-            block_fn(horizontal),
-            anchor_at(y, active, index) as int,
-        ) == (crate::optimal::Rectangle {
+        scan_model::ending(labels, selected, anchor_at(y, active, index) as int),
+        scan_model::rectangle(labels, selected, anchor_at(y, active, index) as int) == (
+        crate::optimal::Rectangle {
             value: active[index].value,
             x: crate::optimal::RangeU8 { start: active[index].x_start, end: active[index].x_end },
             y: crate::optimal::RangeU8 { start: active[index].y_start, end: y as u8 },
         }),
 {
-    active_item(labels, selected, horizontal, y - 1, active, index);
+    active_item(labels, selected, y - 1, active, index);
     let item = active[index];
     let p = anchor_at(y, active, index) as int;
     scan_model::run_at(
@@ -2041,57 +1694,39 @@ pub(in crate::optimal::sparse) proof fn closed_form(
 pub(in crate::optimal::sparse) proof fn prefix_step(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     active: Seq<ActiveRect>,
     index: int,
 )
     requires
         0 < y <= 64,
-        active_rows(labels, selected, horizontal, y - 1, active),
+        active_rows(labels, selected, y - 1, active),
         0 <= index < active.len(),
     ensures
-        scan_model::prefix(labels, selected, block_fn(horizontal), anchor_at(y, active, index + 1))
-            == if scan_model::ending(
-            labels,
-            selected,
-            block_fn(horizontal),
-            anchor_at(y, active, index) as int,
-        ) {
-            scan_model::prefix(
-                labels,
-                selected,
-                block_fn(horizontal),
-                anchor_at(y, active, index),
-            ).push(
-                scan_model::rectangle(
-                    labels,
-                    selected,
-                    block_fn(horizontal),
-                    anchor_at(y, active, index) as int,
-                ),
+        scan_model::prefix(labels, selected, anchor_at(y, active, index + 1))
+            == if scan_model::ending(labels, selected, anchor_at(y, active, index) as int) {
+            scan_model::prefix(labels, selected, anchor_at(y, active, index)).push(
+                scan_model::rectangle(labels, selected, anchor_at(y, active, index) as int),
             )
         } else {
-            scan_model::prefix(labels, selected, block_fn(horizontal), anchor_at(y, active, index))
+            scan_model::prefix(labels, selected, anchor_at(y, active, index))
         },
 {
     let low = anchor_at(y, active, index);
     let high = anchor_at(y, active, index + 1);
-    let block = block_fn(horizontal);
-    active_item(labels, selected, horizontal, y - 1, active, index);
+    active_item(labels, selected, y - 1, active, index);
     if index + 1 < active.len() {
-        active_item(labels, selected, horizontal, y - 1, active, index + 1);
-        active_order(labels, selected, horizontal, y - 1, active, index, index + 1);
+        active_item(labels, selected, y - 1, active, index + 1);
+        active_order(labels, selected, y - 1, active, index, index + 1);
     }
     assert(low < high <= 4096);
     assert forall|p: int| low < p < high implies !#[trigger] scan_model::ending(
         labels,
         selected,
-        block,
         p,
     ) by {
-        if scan_model::ending(labels, selected, block, p) {
-            scan_model::ending_run(labels, selected, block, p);
+        if scan_model::ending(labels, selected, p) {
+            scan_model::ending_run(labels, selected, p);
             let a = p % 64;
             let b = scan_model::end_at(labels, selected, y - 1, a);
             let value = corners::at(labels, a, y - 1);
@@ -2099,7 +1734,7 @@ pub(in crate::optimal::sparse) proof fn prefix_step(
                 requires
                     (y - 1) * 64 <= p < y * 64,
             ;
-            active_find(labels, selected, horizontal, y - 1, active, a, b, value);
+            active_find(labels, selected, y - 1, active, a, b, value);
             let i = choose|i: int|
                 0 <= i < active.len() && #[trigger] run_of(active[i]) == (Run {
                     value,
@@ -2107,15 +1742,15 @@ pub(in crate::optimal::sparse) proof fn prefix_step(
                     x_end: b as u8,
                 });
             if i < index {
-                active_order(labels, selected, horizontal, y - 1, active, i, index);
+                active_order(labels, selected, y - 1, active, i, index);
             }
             if index + 1 < i {
-                active_order(labels, selected, horizontal, y - 1, active, index + 1, i);
+                active_order(labels, selected, y - 1, active, index + 1, i);
             }
         }
     }
-    scan_model::prefix_gap(labels, selected, block, low + 1, high);
-    scan_model::prefix_next(labels, selected, block, low);
+    scan_model::prefix_gap(labels, selected, low + 1, high);
+    scan_model::prefix_next(labels, selected, low);
 }
 
 pub(in crate::optimal::sparse) open spec fn may_start(scan: &RectScan<'_>, run: Run) -> bool {
@@ -2132,30 +1767,27 @@ pub(in crate::optimal::sparse) open spec fn may_close(scan: &RectScan<'_>) -> bo
     ) <= order(scan.runs@[scan.run_index as int]) && !continuable(
         scan.active@[scan.active_index as int],
         scan.runs@[scan.run_index as int],
-        scan.horizontal@[scan.y as int],
     ))
 }
 
 pub(in crate::optimal::sparse) proof fn lifted_rows(
     labels: Seq<u16>,
     selected: Set<int>,
-    horizontal: Seq<u64>,
     y: int,
     runs: Seq<Run>,
 )
     requires
         row_runs(labels, selected, y, runs),
     ensures
-        active_rows(labels, selected, horizontal, y, lift(labels, selected, horizontal, y, runs)),
+        active_rows(labels, selected, y, lift(labels, selected, y, runs)),
 {
-    let active = lift(labels, selected, horizontal, y, runs);
+    let active = lift(labels, selected, y, runs);
     let keys = active.map_values(|item: ActiveRect| run_of(item));
     assert(keys =~= runs);
     assert forall|i: int| 0 <= i < runs.len() implies #[trigger] active[i].y_start as int
         == scan_model::first_y(
         labels,
         selected,
-        block_fn(horizontal),
         y,
         runs[i].x_start as int,
         runs[i].x_end as int,
@@ -2172,7 +1804,6 @@ pub(in crate::optimal::sparse) proof fn lifted_rows(
         scan_model::first_rows(
             labels,
             selected,
-            block_fn(horizontal),
             y,
             runs[i].x_start as int,
             runs[i].x_end as int,
@@ -2191,21 +1822,18 @@ pub(in crate::optimal::sparse) proof fn completed_merge(scan: &RectScan<'_>)
         active_rows(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            scan.horizontal@,
             scan.y as int,
             old(scan.next)@,
         ),
         scan.emitted() == scan_model::prefix(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            block_fn(scan.horizontal@),
             scan.y as nat * 64,
         ),
 {
     lifted_rows(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        scan.horizontal@,
         scan.y as int,
         scan.runs@,
     );
@@ -2224,7 +1852,6 @@ pub(in crate::optimal::sparse) proof fn valid_prefix(scan: &RectScan<'_>)
         active_item(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            scan.horizontal@,
             scan.y as int - 1,
             scan.active@,
             scan.active_index as int,
@@ -2234,13 +1861,11 @@ pub(in crate::optimal::sparse) proof fn valid_prefix(scan: &RectScan<'_>)
     scan_model::canonical_prefix(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        block_fn(scan.horizontal@),
         scan.frontier(),
     );
     scan_model::canonical_capacity(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        block_fn(scan.horizontal@),
     );
 }
 
@@ -2255,14 +1880,12 @@ pub(in crate::optimal::sparse) proof fn yielded(
         scan.emitted() == scan_model::prefix(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            block_fn(scan.horizontal@),
             original,
         ).push(result),
     ensures
         result == scan.expected()[scan_model::prefix(
             scan.rows.labels(),
             selection(scan.rows.labels(), scan.vertical@),
-            block_fn(scan.horizontal@),
             original,
         ).len() as int],
 {
@@ -2270,7 +1893,6 @@ pub(in crate::optimal::sparse) proof fn yielded(
     let prefix = scan_model::prefix(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        block_fn(scan.horizontal@),
         original,
     );
     assert(scan.emitted()[prefix.len() as int] == result);
@@ -2290,7 +1912,6 @@ pub(in crate::optimal::sparse) open spec fn driver(scan: &RectScan<'_>, original
     scan.valid() && original <= 4096 && scan.emitted() == scan_model::prefix(
         scan.rows.labels(),
         selection(scan.rows.labels(), scan.vertical@),
-        block_fn(scan.horizontal@),
         original,
     )
 }
@@ -2320,47 +1941,17 @@ fn reject_next_value(scan: &mut RectScan<'_>)
     }
 }
 
-#[cfg(reject_scan_lost_split)]
-fn reject_lost_split() {
-    let line = [super::super::Interval { start: 0, end: 3, value: 7 }];
-    let mut runs = crate::optimal::fixed::FixedVec::<Run, 64>::new(
-        Run { value: 0, x_start: 0, x_end: 0 },
-    );
-    let result = super::super::build_runs_for_row(&line, 1u128 << 1, &mut runs);
-    assert(result.is_ok());
-    assert(runs@.len() == 1);
-}
-
-#[cfg(reject_scan_endpoint_split)]
-fn reject_endpoint_split() {
-    let line = [super::super::Interval { start: 0, end: 64, value: 7 }];
-    let mut runs = crate::optimal::fixed::FixedVec::<Run, 64>::new(
-        Run { value: 0, x_start: 0, x_end: 0 },
-    );
-    let result = super::super::build_runs_for_row(&line, 1u128 << 64, &mut runs);
-    assert(result.is_ok());
-    assert(runs@.len() == 2);
-}
-
 #[cfg(reject_scan_missing_boundary)]
-proof fn reject_missing_boundary(
-    rows: &AxisIntervals,
-    horizontal: Seq<u64>,
-    vertical: Seq<u128>,
-    boundaries: u64,
-    y: u64,
-)
+proof fn reject_missing_boundary(rows: &Rows, vertical: Seq<u128>, boundaries: u64, y: u64)
     requires
         rows.valid(),
-        rows.lines@.len() == 64,
         rows.boundaries_complete(),
-        horizontal.len() == 64,
         masks_match(rows.labels(), vertical),
         0 < y < 64,
         !axis::bit(rows.boundaries | boundaries, y),
-        horizontal[y as int] != 0,
+        vertical[y as int] != vertical[y as int - 1],
 {
-    assert(ready(rows, horizontal, vertical, boundaries));
+    assert(ready(rows, vertical, boundaries));
 }
 
 } // verus!
