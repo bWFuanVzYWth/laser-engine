@@ -1,25 +1,8 @@
 use crate::ZOrder20x3;
-use crate::hashdag::{DAG_DEPTH, Error, HashDag, RootId};
-use crate::node::{Child, NodeRef};
+use crate::hashdag::{Error, HashDag, RootId};
+use crate::node::{Child, slot_at};
 
-#[derive(Clone, Copy)]
-struct Frame<'a> {
-    child: Child,
-    node: Option<NodeRef<'a>>,
-    origin: [usize; 3],
-    level: u8,
-    next: u8,
-}
-
-impl Frame<'_> {
-    const EMPTY: Self = Self {
-        child: Child::Leaf(0),
-        node: None,
-        origin: [0; 3],
-        level: 0,
-        next: 0,
-    };
-}
+const VOLUME: usize = 3;
 
 impl HashDag {
     /// 展开对齐区域到 x 最快、其次 y 和 z 的完整密集输出；不分配、不调度。
@@ -33,20 +16,18 @@ impl HashDag {
         lod: u8,
         output: &mut [u32],
     ) -> Result<(), Error> {
-        let (base, side) = region(path, lod)?;
+        let side = region(path, lod)?;
         let count = side.checked_pow(3).ok_or(Error::CapacityOverflow)?;
         if output.len() != count {
             return Err(Error::InvalidDenseValues);
         }
-        let end = base.map(|value| value + side);
-        self.decode_walk(root, path, lod, base, end, |low, high, value| {
-            for z in low[2]..high[2] {
-                for y in low[1]..high[1] {
-                    let start = low[0] - base[0] + side * (y - base[1] + side * (z - base[2]));
-                    output[start..start + high[0] - low[0]].fill(value);
-                }
-            }
-        })
+        Decoder {
+            dag: self,
+            output,
+            stride: side,
+            plane: 0,
+        }
+        .run::<VOLUME>(root, path, lod)
     }
 
     /// 展开对齐区域内的一张材料平面；形状和失败语义同 [`Self::decode_region`]。
@@ -62,122 +43,145 @@ impl HashDag {
         plane: usize,
         output: &mut [u32],
     ) -> Result<(), Error> {
-        let (base, side) = region(path, lod)?;
+        let side = region(path, lod)?;
         if axis >= 3 || plane >= side {
             return Err(Error::InvalidInput);
         }
         if output.len() != side.checked_pow(2).ok_or(Error::CapacityOverflow)? {
             return Err(Error::InvalidDenseValues);
         }
-        let axis = usize::from(axis);
-        let column = (axis + 1) % 3;
-        let row = (axis + 2) % 3;
-        let mut low = base;
-        let mut high = base.map(|value| value + side);
-        low[axis] += plane;
-        high[axis] = low[axis] + 1;
-        self.decode_walk(root, path, lod, low, high, |low, high, value| {
-            for y in low[row]..high[row] {
-                let start = low[column] - base[column] + side * (y - base[row]);
-                output[start..start + high[column] - low[column]].fill(value);
-            }
-        })
-    }
-
-    fn decode_walk(
-        &self,
-        root: RootId,
-        path: ZOrder20x3,
-        lod: u8,
-        low: [usize; 3],
-        high: [usize; 3],
-        mut fill: impl FnMut([usize; 3], [usize; 3], u32),
-    ) -> Result<(), Error> {
-        let level = lod.div_ceil(2);
-        let root_child = self.root_child(root)?;
-        let child = super::descend::to_lod(&self.pools, root_child, path, level)?;
-        let side = 1_usize << (2 * level);
-        let (x, y, z) = path.decode();
-        let origin = [x as usize, y as usize, z as usize].map(|value| value & !(side - 1));
-        let mut frames = [Frame::EMPTY; DAG_DEPTH as usize + 1];
-        frames[0] = self.decode_frame(child, level, origin)?;
-        let mut depth = 1;
-        while depth != 0 {
-            let frame = &mut frames[depth - 1];
-            if let Child::Leaf(value) = frame.child {
-                let side = 1_usize << (2 * frame.level);
-                let clipped_low = std::array::from_fn(|axis| low[axis].max(frame.origin[axis]));
-                let clipped_high =
-                    std::array::from_fn(|axis| high[axis].min(frame.origin[axis] + side));
-                fill(clipped_low, clipped_high, value);
-                depth -= 1;
-                continue;
-            }
-            if frame.next == 64 {
-                depth -= 1;
-                continue;
-            }
-            let slot = frame.next;
-            frame.next += 1;
-            let level = frame.level - 1;
-            let side = 1_usize << (2 * level);
-            let offsets = [
-                (slot & 1) | ((slot >> 2) & 2),
-                ((slot >> 1) & 1) | ((slot >> 3) & 2),
-                ((slot >> 2) & 1) | ((slot >> 4) & 2),
-            ];
-            let origin =
-                std::array::from_fn(|axis| frame.origin[axis] + usize::from(offsets[axis]) * side);
-            if (0..3).any(|axis| origin[axis] >= high[axis] || origin[axis] + side <= low[axis]) {
-                continue;
-            }
-            let child = frame.node.ok_or(Error::BuildFrameMissing)?.child(slot);
-            frames[depth] = self.decode_frame(child, level, origin)?;
-            depth += 1;
-        }
-        Ok(())
-    }
-
-    fn decode_frame(
-        &self,
-        child: Child,
-        level: u8,
-        origin: [usize; 3],
-    ) -> Result<Frame<'_>, Error> {
-        let node = match child {
-            Child::Leaf(_) => None,
-            Child::Ptr(index) => {
-                let pool_level = level.checked_sub(1).ok_or(Error::NodeMissing(index))?;
-                Some(
-                    self.pools[usize::from(pool_level)]
-                        .get(index)
-                        .ok_or(Error::NodeMissing(index))?,
-                )
-            }
+        let mut decoder = Decoder {
+            dag: self,
+            output,
+            stride: side,
+            plane,
         };
-        Ok(Frame {
-            child,
-            node,
-            origin,
-            level,
-            next: 0,
-        })
+        match axis {
+            0 => decoder.run::<0>(root, path, lod),
+            1 => decoder.run::<1>(root, path, lod),
+            _ => decoder.run::<2>(root, path, lod),
+        }
     }
 }
 
-fn region(path: ZOrder20x3, lod: u8) -> Result<([usize; 3], usize), Error> {
+fn region(path: ZOrder20x3, lod: u8) -> Result<usize, Error> {
     if lod > HashDag::AXIS_BITS {
         return Err(Error::InvalidLod(lod));
     }
-    let side = 1_usize
-        .checked_shl(u32::from(lod))
-        .ok_or(Error::CapacityOverflow)?;
-    let (x, y, z) = path.decode();
-    let base = [x as usize, y as usize, z as usize];
-    if base.iter().any(|value| value & (side - 1) != 0) {
+    if path.value() & ((1_u64 << (3 * lod)) - 1) != 0 {
         return Err(Error::InvalidInput);
     }
-    Ok((base, side))
+    1_usize
+        .checked_shl(u32::from(lod))
+        .ok_or(Error::CapacityOverflow)
+}
+
+#[path = "read_slot.rs"]
+mod read_slot;
+
+/// 输出按列、行、层排列。体积按 XYZ 遍历，切片把法线轴转到最后并只访问一层。
+struct Decoder<'a> {
+    dag: &'a HashDag,
+    output: &'a mut [u32],
+    stride: usize,
+    plane: usize,
+}
+
+impl Decoder<'_> {
+    fn run<const AXIS: usize>(
+        &mut self,
+        root: RootId,
+        path: ZOrder20x3,
+        lod: u8,
+    ) -> Result<(), Error> {
+        let level = lod.div_ceil(2);
+        let root = self.dag.root_child(root)?;
+        let child = super::descend::to_lod(&self.dag.pools, root, path, level)?;
+        // 奇数 LOD 只取首节点中连续的 2³ 个槽。其余节点均完整对齐。
+        let first = if lod % 2 == 1 {
+            slot_at(path, level - 1)
+        } else {
+            0
+        };
+        self.block::<AXIS>(child, level, self.stride, 0, first)
+    }
+
+    #[inline(always)]
+    fn fill<const AXIS: usize>(&mut self, side: usize, start: usize, value: u32) {
+        let layers = if AXIS == VOLUME { side } else { 1 };
+        for z in 0..layers {
+            for y in 0..side {
+                let i = start + (z * self.stride + y) * self.stride;
+                self.output[i..i + side].fill(value);
+            }
+        }
+    }
+
+    fn block<const AXIS: usize>(
+        &mut self,
+        child: Child,
+        level: u8,
+        side: usize,
+        start: usize,
+        first: u8,
+    ) -> Result<(), Error> {
+        let index = match child {
+            Child::Leaf(value) => {
+                if side == self.stride {
+                    self.output.fill(value);
+                } else if side == 4 {
+                    self.fill::<AXIS>(4, start, value);
+                } else {
+                    self.fill::<AXIS>(side, start, value);
+                }
+                return Ok(());
+            }
+            Child::Ptr(index) => index,
+        };
+        let level = level.checked_sub(1).ok_or(Error::NodeMissing(index))?;
+        let node = self.dag.pools[usize::from(level)]
+            .get(index)
+            .ok_or(Error::NodeMissing(index))?;
+        let normal = if AXIS == VOLUME { 2 } else { AXIS as u8 };
+        let shift = 2 * level;
+        let width = side >> shift;
+        let layers = if AXIS == VOLUME { width } else { 1 };
+        for z in 0..layers {
+            let slice = if AXIS == VOLUME {
+                z
+            } else {
+                (self.plane >> shift) & (width - 1)
+            };
+            for y in 0..width {
+                let offset = start + (((z * self.stride + y) * self.stride) << shift);
+                let slot = |x| read_slot::slot(first, normal, x, y as u8, slice as u8);
+                if level == 0 && node.mask.bits() == 0 {
+                    let words = node.values.words();
+                    if width == 4 {
+                        // 完整末层的首槽必为零，固定它可消去逐元素的下标检查。
+                        let src = |x| {
+                            words[usize::from(read_slot::slot(0, normal, x, y as u8, slice as u8))]
+                        };
+                        self.output[offset..offset + 4].copy_from_slice(&[
+                            src(0),
+                            src(1),
+                            src(2),
+                            src(3),
+                        ]);
+                    } else {
+                        let src = |x| words[usize::from(slot(x))];
+                        self.output[offset..offset + 2].copy_from_slice(&[src(0), src(1)]);
+                    }
+                } else {
+                    for x in 0..width {
+                        let child = node.child(slot(x as u8));
+                        self.block::<AXIS>(child, level, 1 << shift, offset + (x << shift), 0)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +242,59 @@ mod tests {
                     xyz[(usize::from(axis) + 1) % 3] = (index % 64) as u32;
                     xyz[(usize::from(axis) + 2) % 3] = (index / 64) as u32;
                     assert_eq!(value, xyz[0] + 100 * xyz[1] + 10000 * xyz[2]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_blocks_and_all_octants_match_point_reads() -> Result<(), Error> {
+        let mut owners = crate::identity::Counter::new();
+        let mut dag = HashDag::new(&mut owners)?;
+        let root = dag.root();
+        let high = ZOrder20x3::RANGE_END - 16;
+        let origin = ZOrder20x3::encode(high, high, high).unwrap();
+        // 相邻 4³ 区域交替使用均匀叶和重复的细节子树。
+        let values: Vec<_> = (0..4096u32)
+            .map(|i| if i & 64 == 0 { u32::MAX } else { i % 64 })
+            .collect();
+        dag.set_dense_regions(
+            root,
+            &[DenseRegion {
+                path: origin,
+                lod: 4,
+                values: &values,
+            }],
+        )?;
+        for lod in 0..=4 {
+            let edge = 1usize << lod;
+            let steps = if lod == 4 { 1 } else { 8 };
+            for octant in 0..steps {
+                let offset = (octant << (3 * lod)) | if lod < 2 { 64 } else { 0 };
+                let path = ZOrder20x3::from_value(origin.value() | offset).unwrap();
+                let (x, y, z) = path.decode();
+                let mut cube = vec![0; edge.pow(3)];
+                dag.decode_region(root, path, lod, &mut cube)?;
+                for (i, &v) in cube.iter().enumerate() {
+                    let p = ZOrder20x3::encode(
+                        x + (i % edge) as u32,
+                        y + (i / edge % edge) as u32,
+                        z + (i / edge / edge) as u32,
+                    )
+                    .unwrap();
+                    assert_eq!(v, dag.value_at(root, p)?);
+                }
+                let mut plane = vec![0; edge * edge];
+                for axis in 0..3u8 {
+                    for depth in 0..edge {
+                        dag.decode_plane(root, path, lod, axis, depth, &mut plane)?;
+                        for (i, &v) in plane.iter().enumerate() {
+                            let mut p = [depth, i % edge, i / edge];
+                            p.rotate_right(usize::from(axis));
+                            assert_eq!(v, cube[p[0] + edge * (p[1] + edge * p[2])]);
+                        }
+                    }
                 }
             }
         }

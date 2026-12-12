@@ -108,3 +108,76 @@ pub(super) fn bench(c: &mut Criterion) {
         });
     });
 }
+
+/// 以独立的坐标到材料函数校验输出，计时只包含复用缓冲区上的解码。
+pub(super) fn decode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("svdag/decode");
+    for (name, lod) in [("dense", 6), ("terrain", 6), ("odd", 5), ("uniform", 6)] {
+        let side = 1usize << lod;
+        let base = if lod == 5 { 32 } else { 0 };
+        let origin = svdag::ZOrder20x3::encode(base, 0, base).unwrap();
+        let material = |x: u32, y: u32, z: u32| match name {
+            "uniform" => u32::MAX,
+            "terrain" => u32::from(y < 16 + (x + z) % 21),
+            _ => x + 64 * (y + 64 * z),
+        };
+        let values: Vec<_> = (0..side.pow(3))
+            .map(|i| {
+                let (x, y, z) = path(i as u64).decode();
+                material(x, y, z)
+            })
+            .collect();
+        DagOwners::scope(|mut owner| {
+            let mut dag = owner.create().unwrap();
+            let root = dag.root();
+            dag.set_dense_regions(
+                root,
+                &[DenseRegion {
+                    path: origin,
+                    lod,
+                    values: &values,
+                }],
+            )
+            .unwrap();
+            let mut volume = vec![0; side.pow(3)];
+            dag.decode_region(root, origin, lod, &mut volume).unwrap();
+            for (i, &v) in volume.iter().enumerate() {
+                assert_eq!(
+                    v,
+                    material(
+                        (i % side) as u32,
+                        (i / side % side) as u32,
+                        (i / side / side) as u32
+                    )
+                );
+            }
+            group.throughput(Throughput::Elements(volume.len() as u64));
+            group.bench_function(format!("{name}/volume"), |b| {
+                b.iter(|| {
+                    dag.decode_region(root, origin, lod, black_box(&mut volume))
+                        .unwrap()
+                })
+            });
+            let mut plane = vec![0; side * side];
+            let depth = side / 2 + 1;
+            for axis in 0..3 {
+                dag.decode_plane(root, origin, lod, axis, depth, &mut plane)
+                    .unwrap();
+                for (i, &v) in plane.iter().enumerate() {
+                    let mut coords = [depth as u32, (i % side) as u32, (i / side) as u32];
+                    coords.rotate_right(axis as usize);
+                    assert_eq!(v, material(coords[0], coords[1], coords[2]));
+                }
+            }
+            group.throughput(Throughput::Elements((3 * plane.len()) as u64));
+            group.bench_function(format!("{name}/planes"), |b| {
+                b.iter(|| {
+                    for axis in 0..3 {
+                        dag.decode_plane(root, origin, lod, axis, depth, black_box(&mut plane))
+                            .unwrap()
+                    }
+                })
+            });
+        });
+    }
+}

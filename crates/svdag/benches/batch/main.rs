@@ -100,5 +100,11 @@ fn point_batches(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, point_batches, regions::bench, snapshots::bench);
+criterion_group!(
+    benches,
+    point_batches,
+    regions::bench,
+    regions::decode,
+    snapshots::bench
+);
 criterion_main!(benches);

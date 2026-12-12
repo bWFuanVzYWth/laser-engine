@@ -60,6 +60,7 @@ const CASES: &[(&str, &str, &str)] = &[
     ("node", "reject_node_fold", "reject_node_fold"),
     ("node", "reject_pointer_dedup", "reject_pointer_dedup"),
     ("node", "reject_morton_axis", "reject_morton_axis"),
+    ("node", "reject_plane_axis", "reject_plane_axis"),
     ("roots", "reject_stale_root", "identity_roundtrip"),
     ("roots", "reject_foreign_root", "foreign_rejected"),
     (

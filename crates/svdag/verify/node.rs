@@ -8,6 +8,8 @@ mod layout;
 mod morton;
 #[path = "../../svdag_view/src/node.rs"]
 mod node;
+#[path = "../src/read_slot.rs"]
+mod read_slot;
 #[path = "../../svdag_view/src/wide.rs"]
 mod wide;
 pub use morton::ZOrder20x3;
@@ -132,6 +134,12 @@ fn reject_pointer_dedup() {
     let first = pointers.next();
     let second = pointers.next();
     assert(first != second);
+}
+
+#[cfg(reject_plane_axis)]
+fn reject_plane_axis() {
+    let s = read_slot::slot(32, 0, 1, 0, 0);
+    assert(s == 33);
 }
 
 #[cfg(reject_morton_axis)]
