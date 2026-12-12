@@ -1,11 +1,11 @@
-//! 各操作类别在独立的 64 叉页中保存就绪位置。堆项携带世界前缀，允许共享的物理节点多次出现。
+//! 各操作类别在独立的 64 叉页中保存就绪位置。堆项只携带空间前缀，跨暂停不保存可移动的槽号。
 use crate::{Chunk, Handle, Target};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
     task::Poll,
 };
-use svdag::{Child, DagPage, NodeRef, SetCell, ZOrder20x3};
+use svdag::ZOrder20x3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Job {
@@ -35,14 +35,15 @@ impl Job {
 struct MortonOrigin([i64; 3]);
 impl Ord for MortonOrigin {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let axis = (0..3)
-            .max_by_key(|&axis| {
-                (
-                    u64::BITS - ((self.0[axis] ^ other.0[axis]) as u64).leading_zeros(),
-                    axis,
-                )
-            })
-            .unwrap();
+        // 最高差异位相同时，交错编码中 Z 的位高于 Y，Y 高于 X。
+        let [x, y, z] = std::array::from_fn(|axis| (self.0[axis] ^ other.0[axis]).leading_zeros());
+        let axis = if z <= x && z <= y {
+            2
+        } else if y <= x {
+            1
+        } else {
+            0
+        };
         self.0[axis].cmp(&other.0[axis])
     }
 }
@@ -58,83 +59,57 @@ fn page_origin(coords: [i64; 3]) -> MortonOrigin {
     MortonOrigin(coords.map(|v| v & !(EDGE - 1)))
 }
 
-#[derive(Default)]
-struct Changes {
-    changed: u64,
-    set: u64,
+fn slots(mut mask: u64) -> impl Iterator<Item = u8> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let slot = mask.trailing_zeros() as u8;
+        mask &= mask - 1;
+        Some(slot)
+    })
 }
 
+/// 三个 Morton 段依次选择 16³、4³ 和单点。只保留非零的 4³ 位图，
+/// count 等于所有位图的置位数。同一位置由唯一就绪槽登记，插入和删除严格交替。
 #[derive(Default)]
 struct Page {
-    data: Option<Box<DagPage>>,
-    // 每个原生叶节点占一个条目。changed 记录相对已提交页的翻转，set 给出新值。
-    edits: BTreeMap<u16, Changes>,
+    leaves: BTreeMap<u16, u64>,
     count: usize,
 }
 
 impl Page {
-    fn toggle(&mut self, code: u64, add: bool) {
+    fn edit(&mut self, code: u64, add: bool) {
         let group = (code >> 6) as u16;
         let bit = 1 << (code & 63);
-        let entry = self.edits.entry(group).or_default();
-        entry.changed ^= bit;
-        if add {
-            entry.set |= bit;
-        } else {
-            entry.set &= !bit;
+        let leaf = self.leaves.entry(group).or_default();
+        debug_assert_eq!(*leaf & bit == 0, add);
+        *leaf ^= bit;
+        if *leaf == 0 {
+            self.leaves.remove(&group);
         }
-        if entry.changed == 0 {
-            self.edits.remove(&group);
-        }
+        self.count = if add { self.count + 1 } else { self.count - 1 };
     }
 
-    fn changes(&self) -> impl Iterator<Item = SetCell> {
-        self.edits.iter().flat_map(|(&group, changes)| {
-            let mut bits = changes.changed;
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let slot = bits.trailing_zeros();
-                bits &= bits - 1;
-                let code = (u64::from(group) << 6) | u64::from(slot);
-                Some(SetCell {
-                    path: ZOrder20x3::from_value(code).unwrap(),
-                    data: ((changes.set >> slot) & 1) as u32,
-                })
-            })
-        })
+    // 每个非空 16³ 前缀仅查看第一个键，单步最多展开 64 项。
+    fn root_mask(&self) -> u64 {
+        let mut mask = 0;
+        let mut start = 0;
+        while let Some((&group, _)) = self.leaves.range(start..).next() {
+            mask |= 1 << (group >> 6);
+            start = (group | 63) + 1;
+        }
+        mask
     }
 
-    fn sync_batch(&mut self, batch: &mut Vec<SetCell>) -> Result<bool, svdag::Error> {
-        if self.edits.is_empty() {
-            return Ok(true);
-        }
-        if self.data.is_none() {
-            self.data = Some(Box::new(DagPage::new()?));
-        }
-        batch.clear();
-        batch.extend(self.changes().take(64));
-        self.data.as_mut().unwrap().set_cells(batch)?;
-        let last = batch.last().unwrap().path.value();
-        let last_group = (last >> 6) as u16;
-        while let Some(mut first) = self.edits.first_entry() {
-            if *first.key() == last_group {
-                // 包含末项在内的前缀已提交。分两次移位以涵盖第 63 位。
-                first.get_mut().changed &= (u64::MAX << (last & 63)) << 1;
-                if first.get().changed != 0 {
-                    break;
-                }
-                first.remove();
-                break;
-            }
-            first.remove();
-        }
-        Ok(self.edits.is_empty())
+    fn children(&self, prefix: u16) -> impl Iterator<Item = u8> {
+        let start = prefix << 6;
+        self.leaves
+            .range(start..start + 64)
+            .map(|(&key, _)| (key & 63) as u8)
     }
 }
 
-// 同一深度、原点唯一决定页内前缀。Child 只在持有相应页的查询期间读取。
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 struct Region {
     distance: u128,
@@ -142,10 +117,10 @@ struct Region {
     origin: [i64; 3],
     job: Job,
     bits: u8,
-    pointer: Option<svdag::NodeIdx>,
+    prefix: u16,
 }
 impl Region {
-    fn new(origin: [i64; 3], bits: u8, lod: u8, job: Job, child: Child, target: Target) -> Self {
+    fn new(origin: [i64; 3], bits: u8, lod: u8, job: Job, prefix: u16, target: Target) -> Self {
         let scale = 1i128 << lod;
         let edge = (1i128 << bits) * scale;
         let mut distance = 0u128;
@@ -161,10 +136,7 @@ impl Region {
             origin,
             job,
             bits,
-            pointer: match child {
-                Child::Leaf(_) => None,
-                Child::Ptr(p) => Some(p),
-            },
+            prefix,
         }
     }
 }
@@ -230,7 +202,6 @@ pub(crate) struct Frontier {
     page_counts: [[usize; 31]; 8],
     occupied_lods: [u32; 8],
     heap: BinaryHeap<Reverse<Region>>,
-    edit_batch: Vec<SetCell>,
     // 搜索停在第一个可发行项。删点暂留在堆中，出队时由状态校验。
     query: Option<(Target, u8)>,
 }
@@ -253,17 +224,10 @@ impl Frontier {
                 .sum::<usize>()
             + self.slots.capacity() * size_of::<Option<(Chunk, Job)>>()
             + self.heap.capacity() * size_of::<Region>()
-            + self.edit_batch.capacity() * size_of::<SetCell>()
             + self
                 .pages
                 .values()
-                .map(|p| {
-                    size_of::<(PageKey, Page)>()
-                        + p.edits.len() * size_of::<(u16, Changes)>()
-                        + p.data
-                            .as_ref()
-                            .map_or(0, |dag| size_of::<DagPage>() + dag.retained_bytes())
-                })
+                .map(|p| size_of::<(PageKey, Page)>() + p.leaves.len() * size_of::<(u16, u64)>())
                 .sum::<usize>()
     }
     pub fn has(&self, j: Job) -> bool {
@@ -281,17 +245,13 @@ impl Frontier {
                 self.occupied_lods[job as usize] |= 1 << c.lod;
                 self.active_jobs |= 1 << job as u8;
             }
-            p.count += 1;
             if self
                 .query
                 .is_some_and(|(_, mask)| mask & (1 << job as u8) != 0)
             {
                 self.query = None;
             }
-        } else {
-            p.count -= 1;
-        }
-        if p.count == 0 {
+        } else if p.count == 1 {
             let count = &mut self.page_counts[job as usize][c.lod as usize];
             *count -= 1;
             if *count == 0 {
@@ -305,8 +265,7 @@ impl Frontier {
             return;
         }
         let [x, y, z] = c.coord.map(|v| v.rem_euclid(EDGE) as u32);
-        let path = ZOrder20x3::encode(x, y, z).unwrap();
-        p.toggle(path.value(), add);
+        p.edit(ZOrder20x3::encode(x, y, z).unwrap().value(), add);
     }
     pub fn clear(&mut self, h: Handle) {
         if let Some((c, j)) = self.slots[h.slot()].take() {
@@ -333,7 +292,7 @@ impl Frontier {
             let q = &mut self.ranked[j as usize];
             q.insert(
                 (
-                    Region::new(c.coord, 0, c.lod, j, Child::Leaf(1), target).distance,
+                    Region::new(c.coord, 0, c.lod, j, 0, target).distance,
                     c.lod,
                     c.coord,
                     h.slot(),
@@ -362,7 +321,7 @@ impl Frontier {
         target: Target,
         allowed: u8,
         has_time: &mut impl FnMut() -> bool,
-    ) -> Result<Poll<Option<(Location, Job)>>, svdag::Error> {
+    ) -> Poll<Option<(Location, Job)>> {
         let mut best = None;
         let mut jobs = allowed & self.active_jobs & !self.spatial;
         while jobs != 0 {
@@ -378,7 +337,7 @@ impl Frontier {
         let ranked = best.map(|(_, _, _, job, slot)| (Location::Slot(slot), job));
         let mask = allowed & self.spatial;
         if mask == 0 {
-            return Ok(Poll::Ready(ranked));
+            return Poll::Ready(ranked);
         }
         if self.query != Some((target, mask)) {
             self.seed_search(target, mask);
@@ -389,88 +348,60 @@ impl Frontier {
                 break;
             }
             if !has_time() {
-                return Ok(Poll::Pending);
+                return Poll::Pending;
             }
             self.heap.pop();
             if r.bits == 0 {
-                return Ok(Poll::Ready(Some((
+                return Poll::Ready(Some((
                     Location::Spatial(Chunk::new(r.origin, r.lod)),
                     r.job,
-                ))));
+                )));
             }
             if r.bits > PAGE_BITS {
                 self.expand_directory(r, target);
                 continue;
             }
-            // 删除可移走整页。重建页必经插入并重新播种，因此存活页的下级指针仍然有效。
-            let Some(page) = self.pages.get_mut(&(r.job, r.lod, page_origin(r.origin))) else {
+            // 暂停期间删除可使页或子树消失。重新按前缀定位，插入已使整个查询失效。
+            let Some(page) = self.pages.get(&(r.job, r.lod, page_origin(r.origin))) else {
                 continue;
             };
-            if r.bits == PAGE_BITS {
-                if page.data.is_none() && page.count <= 16 {
-                    for change in page.changes() {
-                        let (x, y, z) = change.path.decode();
-                        let offsets = [x, y, z];
-                        let origin =
-                            std::array::from_fn(|axis| r.origin[axis] + i64::from(offsets[axis]));
-                        self.heap.push(Reverse(Region::new(
-                            origin,
-                            0,
-                            r.lod,
-                            r.job,
-                            Child::Leaf(1),
-                            target,
-                        )));
+            if r.bits == PAGE_BITS && page.count <= 16 {
+                for (&group, &leaf) in &page.leaves {
+                    for slot in slots(leaf) {
+                        let code = (u64::from(group) << 6) | u64::from(slot);
+                        let (x, y, z) = ZOrder20x3::from_value(code).unwrap().decode();
+                        let [ox, oy, oz] = r.origin;
+                        let origin = [ox | i64::from(x), oy | i64::from(y), oz | i64::from(z)];
+                        self.heap
+                            .push(Reverse(Region::new(origin, 0, r.lod, r.job, 0, target)));
                     }
-                    continue;
                 }
-                let synced = page.sync_batch(&mut self.edit_batch).inspect_err(|_| {
-                    self.query = None;
-                })?;
-                if !synced {
-                    self.heap.push(Reverse(r));
-                    continue;
-                }
+                continue;
             }
-            let view = page.data.as_ref().unwrap().view();
-            let pointer = if r.bits == PAGE_BITS {
-                let mut root = view.root;
-                for level in view.levels[(PAGE_BITS / 2) as usize..].iter().rev() {
-                    let Child::Ptr(p) = root else { break };
-                    root = NodeRef {
-                        values: &level.values[p.as_usize()],
-                        mask: level.masks[p.as_usize()],
-                    }
-                    .child(0);
-                }
-                match root {
-                    Child::Ptr(p) => Some(p),
-                    Child::Leaf(1) => None,
-                    _ => unreachable!("nonempty page"),
-                }
-            } else {
-                r.pointer
-            };
             let bits = r.bits - 2;
-            let node = pointer.map(|p| {
-                let level = &view.levels[(bits / 2) as usize];
-                NodeRef {
-                    values: &level.values[p.as_usize()],
-                    mask: level.masks[p.as_usize()],
-                }
-            });
-            for slot in 0..64u8 {
-                let child = node.map_or(Child::Leaf(1), |n| n.child(slot));
-                if child == Child::Leaf(0) {
-                    continue;
-                }
+            let push = |slot| {
                 let origin = child_origin(r.origin, bits, slot);
+                let prefix = if bits == 0 {
+                    0
+                } else {
+                    (r.prefix << 6) | u16::from(slot)
+                };
                 self.heap.push(Reverse(Region::new(
-                    origin, bits, r.lod, r.job, child, target,
+                    origin, bits, r.lod, r.job, prefix, target,
                 )));
+            };
+            match r.bits {
+                PAGE_BITS => slots(page.root_mask()).for_each(push),
+                4 => page.children(r.prefix).for_each(push),
+                2 => {
+                    if let Some(&leaf) = page.leaves.get(&r.prefix) {
+                        slots(leaf).for_each(push);
+                    }
+                }
+                _ => unreachable!(),
             }
         }
-        Ok(Poll::Ready(ranked))
+        Poll::Ready(ranked)
     }
 
     fn expand_directory(&mut self, r: Region, target: Target) {
@@ -518,12 +449,7 @@ impl Frontier {
                     let end = (job, lod, MortonOrigin([i64::MAX; 3]));
                     for (key, _) in self.pages.range(start..=end) {
                         self.heap.push(Reverse(Region::new(
-                            key.2.0,
-                            PAGE_BITS,
-                            lod,
-                            job,
-                            Child::Leaf(1),
-                            target,
+                            key.2.0, PAGE_BITS, lod, job, 0, target,
                         )));
                     }
                 } else {
@@ -566,7 +492,7 @@ fn directory_region(
     } else {
         first.0.map(|v| v & !((1u64 << shared) - 1) as i64)
     };
-    Region::new(origin, shared, lod, job, Child::Leaf(1), target)
+    Region::new(origin, shared, lod, job, 0, target)
 }
 
 #[cfg(test)]
@@ -579,7 +505,7 @@ mod tests {
         mask: u8,
         time: &mut impl FnMut() -> bool,
     ) -> Poll<Option<(Chunk, Job)>> {
-        frontier.nearest(target, mask, time).unwrap().map(|item| {
+        frontier.nearest(target, mask, time).map(|item| {
             item.map(|(location, job)| {
                 let chunk = match location {
                     Location::Spatial(c) => c,
@@ -589,6 +515,82 @@ mod tests {
             })
         })
     }
+    #[test]
+    fn all_page_paths_round_trip_and_clear() {
+        let mut page = Page::default();
+        for code in 0..1 << 18 {
+            page.edit(code, true);
+        }
+        let base = [-64, 0, 64];
+        assert_eq!(page.count, 64 * 64 * 64);
+        assert_eq!(page.root_mask(), u64::MAX);
+        for a in slots(page.root_mask()) {
+            let block = child_origin(base, 4, a);
+            assert!(page.children(a.into()).eq(0..64));
+            for b in page.children(a.into()) {
+                let group = (u16::from(a) << 6) | u16::from(b);
+                let leaf = child_origin(block, 2, b);
+                assert_eq!(page.leaves[&group], u64::MAX);
+                for slot in slots(page.leaves[&group]) {
+                    let [x, y, z] = child_origin(leaf, 0, slot).map(|v| v.rem_euclid(EDGE) as u32);
+                    let code = ZOrder20x3::encode(x, y, z).unwrap().value();
+                    assert_eq!(code, (u64::from(group) << 6) | u64::from(slot));
+                }
+            }
+        }
+        // 先清除各 4³ 子树中除最高位外的所有点，最后逐个摘掉空前缀。
+        for slot in 0..64 {
+            for group in 0..4096 {
+                page.edit((group << 6) | slot, false);
+            }
+            if slot < 63 {
+                assert_eq!(page.root_mask(), u64::MAX);
+                assert_eq!(page.leaves.len(), 4096);
+            }
+        }
+        assert_eq!(page.count, 0);
+        assert_eq!(page.root_mask(), 0);
+        assert!(page.leaves.is_empty());
+    }
+
+    #[test]
+    fn dense_page_drained_across_deadlines_matches_linear_search() {
+        let mut frontier = Frontier::default();
+        let mut entries = Vec::new();
+        let cfg = Config::new(1, 4).unwrap();
+        let target = Target::new([-31, 32, 17]).unwrap();
+        frontier.grow(512);
+        for index in 0..512 {
+            let code = (index * 40503) & ((1 << 18) - 1);
+            let (x, y, z) = ZOrder20x3::from_value(code as u64).unwrap().decode();
+            let c = Chunk::new([i64::from(x) - 64, i64::from(y), i64::from(z)], 0);
+            let h = Handle {
+                index,
+                generation: 1.try_into().unwrap(),
+            };
+            frontier.insert(h, c, Job::Build);
+            entries.push((h, c));
+        }
+        frontier.move_to(target);
+        entries.sort_unstable_by_key(|&(_, c)| (cfg.distance2(c, target), c.coord));
+        for (h, c) in entries {
+            // 每次只展开一个前缀，删除已发项后在原堆上继续。
+            let next = (0..2048).find_map(|_| {
+                let mut once = Some(());
+                match nearest(&mut frontier, target, u8::MAX, &mut || {
+                    once.take().is_some()
+                }) {
+                    Poll::Ready(candidate) => candidate,
+                    Poll::Pending => None,
+                }
+            });
+            assert_eq!(next, Some((c, Job::Build)));
+            frontier.clear(h);
+        }
+        assert!(frontier.pages.is_empty());
+        assert!(!frontier.pending());
+    }
+
     #[test]
     fn paused_search_resumes_and_restarts_after_page_replacement() {
         let mut frontier = Frontier::default();
@@ -615,13 +617,8 @@ mod tests {
             let mut one = Some(());
             nearest(frontier, target, u8::MAX, &mut || one.take().is_some())
         };
-        // 首个时间片只提交一批页编辑，此时还无法确定空间堆与固定目标堆的全局最小项。
-        assert_eq!(step(&mut frontier), Poll::Pending);
-        assert_eq!(
-            frontier.pages.values().next().unwrap().changes().count(),
-            n - 64
-        );
-        for _ in 0..3 {
+        // 分两步展开 64³ 和 16³ 前缀。暂停期间整页替换必须使未展开的前缀失效。
+        for _ in 0..2 {
             assert_eq!(step(&mut frontier), Poll::Pending);
         }
         for i in 0..n {
