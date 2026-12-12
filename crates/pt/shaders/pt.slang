@@ -1,6 +1,7 @@
 module pt;
 
 __include roulette;
+__include specular_chain;
 __exported import ray_geometry;
 
 namespace pt {

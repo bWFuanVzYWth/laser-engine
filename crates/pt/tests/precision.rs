@@ -2,7 +2,7 @@ use std::{env, process::Command};
 
 #[test]
 fn only_endpoint_arithmetic_requires_no_contraction() {
-    for (entry, protected) in [("endpoint", true), ("roulette", false)] {
+    for (entry, protected) in [("endpoint", true), ("roulette", false), ("chain", false)] {
         let result = Command::new(env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
             .args([
                 "-O3",

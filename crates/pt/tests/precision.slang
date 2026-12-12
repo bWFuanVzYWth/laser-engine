@@ -12,3 +12,13 @@ RWStructuredBuffer<float4> values;
     let v = values[i];
     values[i].w = pt::rouletteProbability(v.xyz, v.w);
 }
+
+[shader("compute")][numthreads(1, 1, 1)] void chain(uint i : SV_DispatchThreadID) {
+    let light = pt::AxisSpecularChain(values[i].xyz, values[i].w);
+    let u = values[i + 1];
+    let event = light.sample(values[i + 2].xyz, u.xy, u.z, float3(0., 1., 0.), true);
+    pt::ChainCoverage coverage = {};
+    coverage.scatter(light.covers(event.direction, u.z));
+    coverage.dielectric();
+    values[i] = float4(event.direction, coverage.replaces_disk() ? event.pdf : 0.);
+}
