@@ -59,18 +59,9 @@ pub(crate) open spec fn selected_for(labels: Seq<u16>) -> Set<int> {
     choose|selected: Set<int>| canonical_choice(labels, selected)
 }
 
-pub(crate) open spec fn canonical_block(selected: Set<int>) -> spec_fn(int, int, int) -> bool {
-    |y: int, a: int, b: int|
-        0 <= y < 64 && 0 <= a < b <= 64 && super::scan_count::horizontal_block(selected, y, a, b)
-}
-
 /// 仅由当前标签图定义的输出；存在性由实际已验证 producer 交付的选线见证建立。
 pub(crate) open spec fn result_for(labels: Seq<u16>) -> Seq<Rectangle> {
-    super::scan_model::canonical(
-        labels,
-        vertical_part(selected_for(labels)),
-        canonical_block(selected_for(labels)),
-    )
+    super::scan_model::canonical(labels, vertical_part(selected_for(labels)))
 }
 
 pub(crate) proof fn selected_for_unique(labels: Seq<u16>, selected: Set<int>)
@@ -171,7 +162,7 @@ pub(crate) proof fn from_exact_count(
     }
 }
 
-/// 当前扫描器的目标数量式达到角点下界；并非替代其待证明的实际数量后置。
+/// 将逐行合并的计数式转换为角点下界，实际扫描计数由 scan_count 建立。
 pub(crate) proof fn from_run_count(labels: Seq<u16>, rectangles: Seq<Rectangle>, selected: Set<int>)
     requires
         partition(labels, rectangles),

@@ -19,50 +19,62 @@ const TARGETS: &[(&str, &[&str])] = &[
     ),
     ("implementation", &[]),
     (
-        "optimal::sparse::dense",
+        "optimal::sparse::runs",
+        &["reject_scan_lost_split", "reject_scan_endpoint_split"],
+    ),
+    ("optimal::sparse::tips", &["reject_chord_missing_unit"]),
+    (
+        "optimal::sparse::dense::proof",
         &[
             "reject_axis_row_bit",
             "reject_axis_zero_boundary",
             "reject_axis_overlap_boundary",
-            "reject_axis_row_label",
-            "reject_axis_column_overlap",
         ],
     ),
     (
-        "optimal::sparse",
+        "optimal::sparse::dense",
+        &["reject_axis_row_label", "reject_axis_column_overlap"],
+    ),
+    (
+        "optimal::sparse::input_proof",
         &[
             "reject_input_valid_failure",
             "reject_input_overlap_success",
             "reject_input_raster_pixel",
             "reject_input_error_history",
-            "reject_events_expiry",
-            "reject_chord_missing_unit",
-            "reject_cut_wrong_selection",
-            "reject_cut_wrong_block",
+        ],
+    ),
+    (
+        "optimal::sparse::cut_proof",
+        &["reject_cut_wrong_selection", "reject_cut_nonoptimal"],
+    ),
+    (
+        "optimal::sparse::selection_proof",
+        &[
             "reject_selection_lost_chord",
             "reject_selection_vertical_field",
             "reject_select_horizontal_order",
             "reject_select_vertical_projection",
-            "reject_scratch_event_phase",
-            "reject_scratch_initial_output",
         ],
     ),
     (
-        "optimal::sparse::scan",
+        "optimal::sparse::scratch_proof",
+        &["reject_scratch_unprepared", "reject_scratch_initial_output"],
+    ),
+    (
+        "optimal::sparse::scan::proof",
         &[
             "reject_scan_early_none",
             "reject_scan_next_value",
-            "reject_scan_lost_split",
-            "reject_scan_endpoint_split",
             "reject_scan_missing_boundary",
         ],
     ),
     (
-        "optimal::sparse::output",
+        "optimal::sparse::output::negative_checks",
         &["reject_output_aos_count", "reject_output_packed_value"],
     ),
     (
-        "optimal::sparse::sink",
+        "optimal::sparse::sink::proof",
         &[
             "reject_sink_count",
             "reject_sink_error",
@@ -70,8 +82,14 @@ const TARGETS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "optimal::graph",
+        "optimal::graph::negative_checks",
         &[
+            "reject_events_expiry",
+            "reject_chord_endpoint",
+            "reject_csr_degree_loss",
+            "reject_csr_unused_start",
+            "reject_scatter_capacity",
+            "reject_scatter_prefix",
             "reject_csr_order_duplicate",
             "reject_csr_wrong_degree",
             "reject_csr_pair_loss",
@@ -83,16 +101,21 @@ const TARGETS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "optimal::matching",
+        "optimal::matching::negative_checks",
         &[
             "reject_transpose_degree",
             "reject_transpose_row_start",
             "reject_transpose_edge",
+            "reject_right_order_duplicate",
+        ],
+    ),
+    (
+        "optimal::matching::proof",
+        &[
             "reject_match_nonedge",
             "reject_match_occupied",
             "reject_match_flip_loss",
             "reject_match_frame",
-            "reject_right_order_duplicate",
             "reject_path_link",
             "reject_path_count",
             "reject_path_frame",
@@ -103,11 +126,16 @@ const TARGETS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "optimal::hk",
+        "optimal::hk::levels_proof",
         &[
             "reject_bfs_seed",
             "reject_bfs_depth",
             "reject_bfs_missing_root",
+        ],
+    ),
+    (
+        "optimal::hk::path_proof",
+        &[
             "reject_dfs_path_depth",
             "reject_dfs_root_seen",
             "reject_dw_lost_path",
@@ -162,15 +190,7 @@ const TARGETS: &[(&str, &[&str])] = &[
     ),
     (
         "chord_graph",
-        &[
-            "reject_chord_endpoint",
-            "reject_mark_matched_index",
-            "reject_uncovered_matching",
-            "reject_csr_degree_loss",
-            "reject_csr_unused_start",
-            "reject_scatter_capacity",
-            "reject_scatter_prefix",
-        ],
+        &["reject_mark_matched_index", "reject_uncovered_matching"],
     ),
     (
         "packed",
@@ -259,6 +279,8 @@ fn verifies_kernel_and_rejects_counterexamples() {
         "10",
         "--triggers-mode",
         "silent",
+        "--num-threads",
+        "3",
     ];
     let mut adapter = common.to_vec();
     adapter.extend([
@@ -287,7 +309,7 @@ fn verifies_kernel_and_rejects_counterexamples() {
         if target == "implementation" || target.starts_with("optimal::") {
             args.extend(["--crate-type", "lib", "src/lib.rs"]);
             if target.starts_with("optimal::") {
-                args.extend(["--verify-module", target]);
+                args.extend(["--verify-only-module", target]);
             }
         } else {
             args.push(&source);

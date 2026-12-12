@@ -1,9 +1,9 @@
 //! 全部元素已初始化的固定容量缓冲；清空仅重置长度，不调用分配器。
+#[cfg(any(test, verus_only))]
+use crate::optimal::slice_mut;
 use core::ops::{Deref, DerefMut};
 
-use crate::optimal::get_mut;
-#[cfg(any(test, verus_only))]
-use crate::optimal::{copy, invariant_failed, slice_mut};
+use crate::optimal::{copy, get_mut, invariant_failed};
 use vstd::prelude::verus;
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -45,7 +45,6 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         Self { items: [fill;N], len: 0 }
     }
 
-    #[cfg(any(test, verus_only))]
     pub(crate) const fn len(&self) -> (result: usize)
         requires
             self.valid(),
@@ -54,6 +53,13 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
             result <= N,
     {
         self.len
+    }
+
+    pub(crate) const fn capacity(&self) -> (result: usize)
+        ensures
+            result == N,
+    {
+        self.items.len()
     }
 
     pub(crate) const fn clear(&mut self)
@@ -68,7 +74,6 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.len = 0;
     }
 
-    #[cfg(any(test, verus_only))]
     pub(crate) const fn truncate(&mut self, len: usize)
         requires
             old(self).valid(),
@@ -120,7 +125,6 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.len += 1;
     }
 
-    #[cfg(any(test, verus_only))]
     pub(crate) fn pop(&mut self) -> (result: Option<T>)
         requires
             old(self).valid(),
@@ -136,7 +140,6 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         Some(copy(&self.items, self.len))
     }
 
-    #[cfg(any(test, verus_only))]
     pub(crate) fn resize(&mut self, len: usize, value: T)
         requires
             old(self).valid(),
@@ -177,7 +180,7 @@ impl<T: Copy, const N: usize> FixedVec<T, N> {
         self.len = len;
     }
 
-    #[cfg(any(test, verus_only))]
+    #[cfg(any(test,verus_only))]
     pub(crate) fn extend_from_slice(&mut self, values: &[T])
         requires
             old(self).valid(),

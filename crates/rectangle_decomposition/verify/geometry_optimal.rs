@@ -74,18 +74,12 @@ proof fn reject_lower_witness(labels: Seq<u16>, rectangles: Seq<types::Rectangle
 }
 
 #[cfg(reject_scan_close_order)]
-proof fn reject_scan_order(
-    labels: Seq<u16>,
-    verticals: Set<int>,
-    blocked: spec_fn(int, int, int) -> bool,
-    i: int,
-    j: int,
-)
+proof fn reject_scan_order(labels: Seq<u16>, verticals: Set<int>, i: int, j: int)
     requires
-        0 <= i < j < partition::scan_model::canonical(labels, verticals, blocked).len(),
+        0 <= i < j < partition::scan_model::canonical(labels, verticals).len(),
 {
-    partition::scan_model::canonical_order(labels, verticals, blocked, i, j);
-    let rectangles = partition::scan_model::canonical(labels, verticals, blocked);
+    partition::scan_model::canonical_order(labels, verticals, i, j);
+    let rectangles = partition::scan_model::canonical(labels, verticals);
     assert(rectangles[j].y.end < rectangles[i].y.end);
 }
 
