@@ -30,7 +30,7 @@ public func hit_material(Face face, SurfaceSample hit, uint features) -> mers::S
 
 func attributes(face : Face) -> uint * {
     let count = face.count;
-    let base = face.fixedRect ? 1 + 6 * count : 1 + 9 * count;
+    let base = 1 + (face.flatColor ? 1 : face.fixedRect ? 6 : 9) * count;
     return face.words + base + ATTRIBUTE_WORDS * face.quad;
 }
 func vertex(p : uint *) -> float3 {
@@ -117,7 +117,7 @@ public func radiance(Face face, uint instance, uint primitive, float2 bary, UvSe
                       ? float(dielectric::entry_at(sampled) != 0)
                       : 1.;
     mers::Sample preset = {};
-    if (!world_feature(face))
+    if (!face.flatColor && !world_feature(face))
         preset = material_texel<true>(sampled, face.flags);
     return rec2020(texel.rgb) * (gain(face, instance, sampled, preset) * opacity);
 }

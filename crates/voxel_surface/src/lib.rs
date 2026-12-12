@@ -3,6 +3,11 @@
 pub mod geometry;
 mod material_key;
 pub use material_key::{DecodeKey, UvRule};
+/// 纯色面的低 24 位为 0xRRGGBB。玻璃颜色控制透射率，水使用统一的吸收系数。
+pub const COLOR_GLASS: u32 = 1 << 28;
+/// 只用于纯色面的水介质标志，包含透射位。
+pub const COLOR_WATER: u32 = COLOR_GLASS | (1 << 29);
+
 /// 顺序为原点、前、右、上；后两项包含投影缩放。原点 w 为初始介质标志（0 空气，1 水）。
 pub type Camera = [[f32; 4]; 4];
 

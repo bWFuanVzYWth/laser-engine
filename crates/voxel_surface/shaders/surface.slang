@@ -40,7 +40,7 @@ public struct Face {
     public uint *words;
     public uint quad;
     public uint flags;
-    public bool fixedRect;
+    public bool fixedRect, flatColor;
     public uint first_quad;
     public uint count;
     public uint alpha_bounds;
@@ -50,7 +50,7 @@ public struct Face {
     }
 };
 public func world_feature(Face face) -> bool {
-    return (face.words[0] & FEATURE_HEADER) != 0;
+    return !face.flatColor && (face.words[0] & FEATURE_HEADER) != 0;
 }
 public func load_face(instance : uint, primitive : uint) -> Face {
     var words = geometries[instance].words;
@@ -64,10 +64,16 @@ public func load_face(instance : uint, primitive : uint) -> Face {
         quad -= first;
         words = words + desc[0];
     }
-    let fixedRect = (words[0] >> 31) != 0;
-    return {words,     quad,  fixedRect ? words[1 + 6 * quad] : words[1 + quad],
-            fixedRect, first, words[0] & 0x3fffffffu,
-            0,         true};
+    let fixedRect = (words[0] >> 30) == 2;
+    return {words,
+            quad,
+            fixedRect ? words[1 + 6 * quad] : words[1 + quad],
+            fixedRect,
+            (words[0] >> 30) == 3,
+            first,
+            words[0] & 0x3fffffffu,
+            0,
+            true};
 }
 
 // 固定帧头含粒子、骨骼、末尾、动态实例起点。静态面只需读帧头。
@@ -83,7 +89,8 @@ enum TextureSource : uint {
     Block,
     Tile,
     Particle,
-    Bone
+    Bone,
+    Color
 };
 // 与 DecodeKey::constants 一致。无贴层使用独立哨兵，UV 能力掩码仅占低四位。
 [[vk::constant_id(0)]] const uint TEXTURE_SOURCE = uint(TextureSource.Block);
@@ -122,6 +129,7 @@ func hit_face<let coverage_only : bool>(uint instance, uint primitive, bool stat
             quad,
             flags,
             FIXED_RECT,
+            TEXTURE_SOURCE == uint(TextureSource.Color),
             first,
             count,
             coverage & 65535u,
@@ -144,6 +152,8 @@ func fixed_rect_pixel(Face face, uint primitive, float2 bary) -> int2 {
     return rectangle_texel(r[1], r[4], r[5], tile.uv);
 }
 
+// 无图集的面沿用直接颜色来源 3，水单独标记以便相机和光照共享介质解码。
+public static const uint WATER_COLOR_SOURCE = 4;
 public struct SurfaceSample {
     public float4 texel;
     // 贴层 tint 高字节保存资源灯级加一，零表示沿用该面的强度。
@@ -308,6 +318,11 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
         return float4(tint_rgb(packed), (packed >> 24) / 255.);
     }
 
+    static func sample_color(Face face) -> SurfaceSample {
+        let source = (face.flags & (1u << 29)) != 0 ? WATER_COLOR_SOURCE : 3u;
+        return {float4(tint_rgb(face.flags), 1.), 0, int2(0), source};
+    }
+
     static func sample_fixed_rectangle(Face face, uint primitive, float2 bary) -> SurfaceSample {
         let pixel = fixed_rect_pixel(face, primitive, bary);
         let texel = decode_texel(blockAtlas.Load(int3(pixel, 0)));
@@ -469,6 +484,8 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
     /// 按当前 hit group 的特化常量解码纹理和乘色。
     public static func decode(face : Face, instance : uint, primitive : uint, bary : float2)
         -> SurfaceSample {
+        if (TEXTURE_SOURCE == uint(TextureSource.Color))
+            return sample_color(face);
         if (FIXED_RECT)
             return sample_fixed_rectangle(face, primitive, bary);
         let base = UvRules.from_mask(BASE_UV);
@@ -483,6 +500,8 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
     }
     public static func sample_dynamic(face : Face, instance : uint, primitive : uint, bary : float2,
                                       selected : UvSelection) -> SurfaceSample {
+        if (face.flatColor)
+            return sample_color(face);
         if (face.fixedRect)
             return sample_fixed_rectangle(face, primitive, bary);
         let policy = DecodePolicy(texture_source(face, instance), (face.flags & OVERLAY) != 0,

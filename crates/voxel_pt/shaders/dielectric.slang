@@ -21,6 +21,8 @@ public func water() -> float4 {
     return medium(exp(-float3(0.2916, 0.04444, 0.010182)), 1.333);
 }
 public func entry_at(SurfaceSample hit) -> uint {
+    if (hit.atlas == WATER_COLOR_SOURCE)
+        return 1u << 31;
     uint entry = 0;
     if (params.has_materials != 0 && hit.atlas == 0) {
         let data = params.materials;

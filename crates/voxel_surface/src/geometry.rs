@@ -708,6 +708,41 @@ pub struct PreparedSection {
     lights: Vec<LightQuad>,
 }
 impl PreparedSection {
+    /// 独占一段纯色 PT 几何，要求第零个 SBT 槽为 DecodeKey::COLOR。
+    /// 每面一个 0xRRGGBB，可选叠加 COLOR_GLASS 或 COLOR_WATER。空发光列表示全暗。
+    /// 不生成 UV 或规则表。无面返回 None，输入错误时不触碰设备。
+    pub fn colors(positions: Vec<Quad>, colors: &[u32], emission: &[f32]) -> Result<Option<Self>> {
+        let n = positions.len();
+        if n != colors.len()
+            || n > (u32::MAX as usize - SINGLE_HEADER - 1) / (1 + PT_ATTRIBUTE_WORDS)
+            || colors
+                .iter()
+                .any(|&c| !matches!(c & 0xff000000, 0 | crate::COLOR_GLASS | crate::COLOR_WATER))
+            || !emission.is_empty()
+                && (emission.len() != n || emission.iter().any(|&v| !v.is_finite() || v < 0.))
+        {
+            return Err("invalid flat color section".into());
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let mut words = Vec::with_capacity(SINGLE_HEADER + 1 + (1 + PT_ATTRIBUTE_WORDS) * n);
+        words.resize(SINGLE_HEADER, 0);
+        // 两个高位同时为 1，区别于固定矩形和动态特征面。远端灯光也按此头解码。
+        words.push(0xc0000000 | n as u32);
+        words.extend_from_slice(colors);
+        append_pt_attributes(&mut words, &positions, emission);
+        let group = PackedGroup {
+            lights: quad_lights(&positions, emission, colors),
+            positions,
+            words,
+            indices: Vec::new(),
+            opaque: true,
+            coverage: uniform_coverage(colors),
+        };
+        pack_groups(false, vec![(0, group)], (Vec::new(), Vec::new()), None).map(Some)
+    }
+
     /// 面数、非空材质段数和最终着色属性字节数，用于验证前后负载。
     #[cfg(feature = "upload-bench")]
     pub fn bench_counts(&self) -> [u64; 3] {
@@ -935,6 +970,34 @@ impl SectionMaterials<'_> {
 mod tests {
     use super::*;
     use crate::UvRule;
+
+    #[test]
+    fn color_header_and_lights_are_addressable_without_uv() {
+        let quad = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+        let flags = [crate::COLOR_WATER, 0xffecaa];
+        let section = PreparedSection::colors(vec![quad; 2], &flags, &[0., 2.])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            section.words.len(),
+            SINGLE_HEADER + 1 + 2 * (1 + PT_ATTRIBUTE_WORDS)
+        );
+        assert_eq!(
+            &section.words[SINGLE_HEADER..SINGLE_HEADER + 3],
+            &[0xc0000002, flags[0], flags[1]]
+        );
+        assert_eq!(section.ranges, [(2, true, Vec::new())]);
+        assert_eq!(section.lights.len(), 1);
+        assert_eq!(section.lights[0].quad, 1);
+        assert_eq!(section.words.last(), Some(&2f32.to_bits()));
+        assert!(PreparedSection::colors(vec![quad], &[TILED], &[]).is_err());
+        assert!(PreparedSection::colors(vec![quad], &[], &[]).is_err());
+        assert!(
+            PreparedSection::colors(Vec::new(), &[], &[])
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn grouped_buffers_keep_sparse_descriptors_and_global_light_indices() {

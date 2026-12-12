@@ -121,6 +121,7 @@ enum Source {
     Tiled = 1,
     Particle = 2,
     Bone = 3,
+    Color = 4,
 }
 
 /// 可共用一个 closest-hit 的表面解码方式。坐标、颜色和纹理地址由 quad 属性提供。
@@ -140,6 +141,14 @@ impl DecodeKey {
         source: Source::Block,
         base: UvRule::EMPTY,
         overlay: None,
+    };
+    /// 静态纯色四边形，直接解码 sRGB8、介质和发光强度，不读取 UV 或纹理。
+    pub const COLOR: Self = Self {
+        material: voxel_material::features::STATIC_GEOMETRY
+            | voxel_material::features::FALLBACK
+            | voxel_material::features::NATIVE_EMISSION,
+        source: Source::Color,
+        ..Self::BLOCK
     };
     /// 粒子属性表指定 UV 和图集。
     pub const PARTICLE: Self = Self {
@@ -171,7 +180,7 @@ impl DecodeKey {
 
     /// 同一几何解码的保守记录可承接目录建立后出现的几何组合。
     pub fn generic(mut self) -> Self {
-        if self.source != Source::Bone {
+        if !matches!(self.source, Source::Bone | Source::Color) {
             self.material = voxel_material::features::ALL_DECODE;
         }
         self

@@ -16,18 +16,18 @@ func rr_motion(float3 previous_ray, float3 camera_ray) -> float2 {
                  -32760., 32760.);
 }
 struct RrGuide {
-    float3 point, normal, diffuse, specular;
+    float3 normal, diffuse, specular;
     float depth, roughness;
     float2 motion, spec_motion;
 };
 func rr_primary(MaterialHit hit, RayDesc ray, float incident) -> RrGuide {
     var g : RrGuide = {};
     let sky = hit.status == PathStatus.Miss;
-    g.point = sky ? ray.Direction : hit.endpoint.position;
-    g.depth =
-        sky ? 1e6 : max(0.0001, dot(g.point - params.camera.origin.xyz, params.camera.forward.xyz));
+    // 用射线参数直接构造相机相对位置，静止时不让大世界坐标和三角形重心误差进入运动。
+    let delta = params.camera.origin.xyz - params.previous_camera.origin.xyz;
+    g.depth = sky ? 1e6 : max(0.0001, hit.distance * dot(ray.Direction, params.camera.forward.xyz));
     g.motion = g.spec_motion =
-        rr_motion(sky ? g.point : g.point - params.previous_camera.origin.xyz, ray.Direction);
+        rr_motion(sky ? ray.Direction : delta + hit.distance * ray.Direction, ray.Direction);
     if (sky) {
         g.roughness = 1.;
         return g;
@@ -79,6 +79,26 @@ func guide_mirror(MaterialHit hit) -> bool {
     return hit.status == PathStatus.Scatter && hit.ior > 0. && hit.metalness == 1. &&
            hit.roughness * hit.roughness < 1e-4;
 }
+// 同一平面可能跨越多个区块。按有向平面匹配轴对齐的界面，沿法线的坐标在整个面上
+// 恒定，另由 guide_hash 区分反射和各折射比。法线贴图还需相同的光学方向。
+func guide_identity(MaterialHit hit) -> uint2 {
+    let n = hit.endpoint.normal;
+    if (uint(n.x != 0.) + uint(n.y != 0.) + uint(n.z != 0.) != 1)
+        return uint2(hit.instance, hit.quad);
+    let axis = n.x != 0. ? 0u : n.y != 0. ? 1u : 2u;
+    let position = hit.endpoint.position[axis];
+    let side = axis * 2 + uint(n[axis] < 0.);
+    var key = uint2(0x80000000u | side, position == 0. ? 0u : asuint(position));
+    if (hit.status != PathStatus.Dielectric) {
+        key.x |= 8u;
+        let optical = hit.normal_or_extinction;
+        if (any(abs(optical) != abs(n))) {
+            let bits = select(optical == 0., uint3(0), asuint(optical));
+            key ^= bits.xy * uint2(16777619u, 2246822519u) ^ bits.z;
+        }
+    }
+    return key;
+}
 func guide_boundary(MaterialHit hit, bool reflection, float incident, float3 direction)
     -> GuideBoundary {
     // 当前帧与上一帧的 shooting 必须在同一临界角切换拓扑。
@@ -87,8 +107,7 @@ func guide_boundary(MaterialHit hit, bool reflection, float incident, float3 dir
             reflection || dielectric::gap_reflection(dot(direction, hit.endpoint.normal)) == 1.;
     return {hit.endpoint,
             hit.status == PathStatus.Dielectric ? hit.endpoint.normal : hit.normal_or_extinction,
-            hit.status == PathStatus.Dielectric && !reflection ? hit.ior : 0.,
-            uint2(hit.instance, hit.quad)};
+            hit.status == PathStatus.Dielectric && !reflection ? hit.ior : 0., guide_identity(hit)};
 }
 func guide_hash(uint2 state, uint2 identity, float eta) -> uint2 {
     state = (state ^ identity) * uint2(16777619u, 2246822519u);
@@ -110,13 +129,10 @@ func guide_side(float3 direction, float3 next, GuideBoundary b, float eta) -> bo
     let side = dot(direction, b.point.normal) * dot(next, b.point.normal);
     return eta == 0. ? side < 0. : side > 0.;
 }
-// M 是按遇见顺序右乘的平面反射展开；12 个 FP32 标量替代 64 项 Boundary 数组。
-func guide_reflect(inout float3x4 m, GuideBoundary b) {
-    let plane = 2. * dot(b.optical, b.point.position);
-    for (uint row = 0; row < 3; ++row) {
-        let projection = dot(m[row].xyz, b.optical);
-        m[row] = float4(m[row].xyz - 2. * projection * b.optical, m[row].w + projection * plane);
-    }
+// 平面反射保持长度，仅法线需要依次展开。
+func guide_reflect(inout float3x3 m, GuideBoundary b) {
+    for (uint row = 0; row < 3; ++row)
+        m[row] -= 2. * dot(m[row], b.optical) * b.optical;
 }
 func guide_intersect(inout GuideDifferential d, float3 direction, float3 point, float3 normal)
     -> bool {
@@ -166,15 +182,19 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
                 let pixels = 0.5 * float2(DispatchRaysDimensions().xy) *
                              (rr_project(params.previous_camera, next) -
                               rr_project(params.previous_camera, launch));
+                // 当前射线与修正方向可能分处接收面的两侧。仅在射线实际可见时接受，
+                // 否则在剩余预算内用修正方向复验，避免纹素或小方块边沿一圈假遮挡。
                 if (max(abs(pixels.x), abs(pixels.y)) <= 0.01) {
                     var check : MaterialHit = {};
                     trace_material(ray, check);
-                    if (check.status == PathStatus.Miss || check.status == PathStatus.Dielectric ||
-                        guide_mirror(check) ||
-                        any(uint2(check.instance, check.quad) != target.identity))
+                    if (check.status != PathStatus.Miss && check.status != PathStatus.Dielectric &&
+                        !guide_mirror(check) &&
+                        all(uint2(check.instance, check.quad) == target.identity)) {
+                        result = next;
+                        return true;
+                    }
+                    if (all(next == launch))
                         return false;
-                    result = next;
-                    return true;
                 }
                 launch = next;
                 updated = true;
@@ -184,7 +204,6 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
             trace_material(ray, hit);
             if (hit.status == PathStatus.Miss)
                 return false;
-            let identity = uint2(hit.instance, hit.quad);
             if (!guide_intersect(d, ray.Direction, hit.endpoint.position, hit.endpoint.normal))
                 return false;
             let boundary = hit.status == PathStatus.Dielectric || guide_mirror(hit) ||
@@ -205,8 +224,11 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
                 eta == 0. ? -2. : eta * eta * abs(dot(ray.Direction, optical)) / cosine - eta;
             d.du = scale * d.du + slope * dot(optical, d.du) * optical;
             d.dv = scale * d.dv + slope * dot(optical, d.dv) * optical;
-            chain = guide_hash(chain, identity, eta);
+            chain = guide_hash(chain, b.identity, eta);
             ray.Origin = pt::offset_origin(hit.endpoint, next);
+            // 保留解析交点，只同步防自交偏移。若每跳都替换为重心重建位置，
+            // 大三角形切向分量的舍入会使 4K 下的残差在 0.01 像素阈值两侧震荡。
+            d.origin += ray.Origin - hit.endpoint.position;
             ray.Direction = next;
         }
         if (!updated)
@@ -238,8 +260,8 @@ func guide_motion(GuideTarget target, float3 guess, float initial_ior, bool forc
         rr_velocity[pixel] = motion;
     rr_spec_velocity[pixel] = motion;
 }
-func optical_path(GuideBoundary first, float initial_ior, bool force_reflection, bool specular_only,
-                  float front_specular) {
+func optical_path(GuideBoundary first, float distance, float initial_ior, bool force_reflection,
+                  bool specular_only, float front_specular) {
     let camera = camera_ray(params.camera, 0.5 + params.rr_jitter);
     var ray = camera;
     var incident = initial_ior;
@@ -248,7 +270,7 @@ func optical_path(GuideBoundary first, float initial_ior, bool force_reflection,
     let next = guide_direction(ray.Direction, b, incident, eta);
     if (!guide_side(ray.Direction, next, b, eta))
         return;
-    float3x4 unfold = float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
+    float3x3 unfold = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
     if (eta == 0.)
         guide_reflect(unfold, b);
     bool nonlinear = (eta != 0. && eta != 1.) ||
@@ -265,23 +287,18 @@ func optical_path(GuideBoundary first, float initial_ior, bool force_reflection,
             guide_finish(g, g.motion, specular_only, front_specular);
             return;
         }
+        // 近轴等效距离：平行平面堆栈沿垂直入射面的微小角偏转按 n0/n 缩放。
+        // 只用于深度和反求初猜，真正的平移仍逐界面求解，不延长接收平面与原光线求交。
+        distance += hit.distance * (initial_ior / incident);
         let glass = hit.status == PathStatus.Dielectric;
         if (!glass && !guide_mirror(hit)) {
             var g = rr_primary(hit, ray, incident);
-            let point = mul(unfold, float4(hit.endpoint.position, 1.));
-            let normal = mul((float3x3)unfold, hit.endpoint.normal);
-            g.normal = mul((float3x3)unfold, g.normal);
-            let denom = dot(normal, camera.Direction);
-            if (abs(denom) < 1e-4)
-                return;
-            let t = dot(normal, point - camera.Origin) / denom;
-            if (!(t > 0.) || !isfinite(t))
-                return;
-            g.point = camera.Origin + t * camera.Direction;
-            g.depth = t * dot(camera.Direction, params.camera.forward.xyz);
+            g.normal = mul(unfold, g.normal);
+            g.depth = distance * dot(camera.Direction, params.camera.forward.xyz);
             if (dot(g.normal, camera.Direction) > 0.)
                 g.normal = -g.normal;
-            let guess = g.point - params.previous_camera.origin.xyz;
+            let guess =
+                (camera.Origin - params.previous_camera.origin.xyz) + distance * camera.Direction;
             let motion = rr_motion(guess, camera.Direction);
             guide_finish(g, motion, specular_only, front_specular);
             if (nonlinear && params.history_frames != 0 &&
@@ -330,9 +347,10 @@ func optical_path(GuideBoundary first, float initial_ior, bool force_reflection,
     let shared = (glass || mirror) && eta == 0.;
     let separate = !shared && any(front.specular > 0.) && params.history_frames != 0;
     if (glass || mirror)
-        optical_path(boundary, incident, false, false, glass && !shared ? front.specular.x : -1.);
+        optical_path(boundary, first.distance, incident, false, false,
+                     glass && !shared ? front.specular.x : -1.);
     if (separate) {
         boundary.ior = 0.;
-        optical_path(boundary, incident, true, true, -1.);
+        optical_path(boundary, first.distance, incident, true, true, -1.);
     }
 }
