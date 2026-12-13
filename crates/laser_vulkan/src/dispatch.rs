@@ -2509,14 +2509,7 @@ impl RayDispatch {
                 &[self.pipeline.set],
                 &[],
             );
-            let trace_extent = self.film.extent;
-            #[cfg(all(windows, feature = "streamline"))]
-            let trace_extent = self
-                .reconstruction
-                .as_ref()
-                .map(|rr| rr.input())
-                .transpose()?
-                .unwrap_or(trace_extent);
+            let trace_extent = self.trace_extent()?;
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 0);
             }
@@ -3134,6 +3127,15 @@ impl RayDispatch {
             return Err(e);
         }
         readback.read()
+    }
+
+    /// 通用光追阶段的像素范围。重建启用后使用实际输入尺寸，尚未配置输入时返回错误。
+    pub fn trace_extent(&self) -> Result<vk::Extent2D> {
+        #[cfg(all(windows, feature = "streamline"))]
+        if let Some(rr) = &self.reconstruction {
+            return rr.input();
+        }
+        Ok(self.film.extent)
     }
 
     /// 返回当前累积图像的像素宽高。

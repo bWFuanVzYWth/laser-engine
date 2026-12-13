@@ -33,6 +33,7 @@ public static const uint TRANSLUCENT = 1u << 28;
 static const uint FEATURE_HEADER = 1u << 30;
 public static const uint FEATURE_NO_SHADOW = 8u;
 public static const uint FEATURE_BEAM = 16u;
+static const uint FEATURE_REPEAT = 32u;
 public static const float CUTOUT_ALPHA = 0.5;
 
 // 普通面使用四对 UV，合并面在同一列存放矩形描述。规则表内的偏移相对于表首。
@@ -432,7 +433,8 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
                 return {tint, 0, int2(0), 3};
             let image = face.words + source;
             let size = uint2(image[0], image[1]);
-            let wrapped = (face.flags & FEATURE_BEAM) != 0 ? frac(coord) : saturate(coord);
+            let wrapped =
+                (face.flags & (FEATURE_BEAM | FEATURE_REPEAT)) != 0 ? frac(coord) : saturate(coord);
             let at = min(uint2(wrapped * float2(size)), size - 1);
             let rgba = image[2 + at.y * size.x + at.x];
             let texel =
