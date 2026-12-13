@@ -19,9 +19,11 @@ public interface ITransmission {
     associatedtype State;
     static func prepare<EnergyLut : IEnergyLut>(energy : EnergyLut, roughness : float, ior : float,
                                                 extinction : float3, wi : float3) -> State;
-    static func evaluate<let balanced : bool = false>(wi : float3, wo : float3, state : State)
+    static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                               state : State)
         ->LocalEvaluation;
-    static func sample<let balanced : bool = false>(wi : float3, random : float3, state : State)
+    static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                             state : State)
         ->Proposal;
 };
 public struct SolidDelta : ITransmission {
@@ -31,14 +33,15 @@ public struct SolidDelta : ITransmission {
                                                        wi : float3) -> State {
         return ior;
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return {};
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
-        return kernel::refractive_delta_sample<balanced>(wi, random.z, dielectric_fresnel(state),
-                                                         kernel::LOBE_ALL);
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
+        return kernel::refractive_delta_sample<equal_branch_mass>(
+            wi, random.z, dielectric_fresnel(state), kernel::LOBE_ALL);
     }
 };
 public struct SolidState {
@@ -58,18 +61,21 @@ public struct SolidContinuous : ITransmission {
                                                                    roughness)
                     .xy};
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
-        var evaluated : LocalEvaluation = solid_evaluate<balanced>(wi, wo, state.alpha, state.ior);
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
+        var evaluated : LocalEvaluation =
+                            solid_evaluate<equal_branch_mass>(wi, wo, state.alpha, state.ior);
         if (evaluated.response.flags != 0)
             evaluated.response.value *= kernel::is_transmissive(evaluated.response.flags)
                                             ? state.compensation.y
                                             : state.compensation.x;
         return evaluated;
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
-        var proposal : Proposal = solid_sample<balanced>(wi, random, state.alpha, state.ior);
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
+        var proposal : Proposal =
+                           solid_sample<equal_branch_mass>(wi, random, state.alpha, state.ior);
         if (proposal.response.flags != 0)
             proposal.response.value *= kernel::is_transmissive(proposal.response.flags)
                                            ? state.compensation.y
@@ -86,17 +92,18 @@ public struct SolidMixed : ITransmission {
             return {roughness * roughness, ior, float2(1)};
         return SolidContinuous.prepare(energy, roughness, ior, extinction, wi);
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return state.alpha < 1.0e-4 || state.ior == 1
                    ? LocalEvaluation()
-                   : SolidContinuous.evaluate<balanced>(wi, wo, state);
+                   : SolidContinuous.evaluate<equal_branch_mass>(wi, wo, state);
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
         return state.alpha < 1.0e-4 || state.ior == 1
-                   ? SolidDelta.sample<balanced>(wi, random, state.ior)
-                   : SolidContinuous.sample<balanced>(wi, random, state);
+                   ? SolidDelta.sample<equal_branch_mass>(wi, random, state.ior)
+                   : SolidContinuous.sample<equal_branch_mass>(wi, random, state);
     }
 };
 /// 粗糙度已排除delta，只允许IOR匹配产生直通。
@@ -108,15 +115,16 @@ public struct SolidRoughMatched : ITransmission {
         return ior == 1 ? State(roughness * roughness, ior, float2(1))
                         : SolidContinuous.prepare(energy, roughness, ior, extinction, wi);
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return state.ior == 1 ? LocalEvaluation()
-                              : SolidContinuous.evaluate<balanced>(wi, wo, state);
+                              : SolidContinuous.evaluate<equal_branch_mass>(wi, wo, state);
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
-        return state.ior == 1 ? SolidDelta.sample<balanced>(wi, random, 1)
-                              : SolidContinuous.sample<balanced>(wi, random, state);
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
+        return state.ior == 1 ? SolidDelta.sample<equal_branch_mass>(wi, random, 1)
+                              : SolidContinuous.sample<equal_branch_mass>(wi, random, state);
     }
 };
 public struct MatchedSolid : ITransmission {
@@ -126,13 +134,14 @@ public struct MatchedSolid : ITransmission {
                                                        wi : float3) -> State {
         return {};
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return {};
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
-        return SolidDelta.sample<balanced>(wi, random, 1);
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
+        return SolidDelta.sample<equal_branch_mass>(wi, random, 1);
     }
 };
 public struct ThinDeltaState {
@@ -146,15 +155,16 @@ public struct ThinDelta : ITransmission {
                                                        wi : float3) -> State {
         return {ior, extinction};
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return {};
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
-        return kernel::thin_wall_delta_sample<balanced>(wi, random.z, dielectric_fresnel(state.ior),
-                                                        float3(1), state.extinction,
-                                                        kernel::LOBE_ALL);
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
+        return kernel::thin_wall_delta_sample<equal_branch_mass>(
+            wi, random.z, dielectric_fresnel(state.ior), float3(1), state.extinction,
+            kernel::LOBE_ALL);
     }
 };
 public struct ThinState {
@@ -171,8 +181,9 @@ public struct ThinRough<Measure : IMeasure> : ITransmission {
             clamp(roughness * roughness * kernel::thin_dielectric_roughness_scaler2(ior), 0.0, 1.0),
             ior, extinction};
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         var wo = wo;
         let transmitted : bool = wo.z < 0;
         if (transmitted)
@@ -190,7 +201,7 @@ public struct ThinRough<Measure : IMeasure> : ITransmission {
             Measure.distribution(Measure.prepare_alpha(state.alpha)), wi.z);
         var reflection : float = kernel::spectrum_to_weight(rt.reflection);
         var transmission : float = kernel::spectrum_to_weight(rt.transmission);
-        if (balanced) {
+        if (equal_branch_mass) {
             let available : bool = reflection + transmission > 0;
             let probability
                 : float = openpbr::primary::reflection_probability(reflection, transmission);
@@ -202,11 +213,11 @@ public struct ThinRough<Measure : IMeasure> : ITransmission {
             evaluated.pdf = b.pdf * (transmitted ? transmission : reflection) / sum;
         return evaluated;
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
         let geometry : Measure.State = Measure.prepare_alpha(state.alpha);
         if (Measure.delta(geometry))
-            return ThinDelta.sample<balanced>(wi, random, {state.ior, state.extinction});
+            return ThinDelta.sample<equal_branch_mass>(wi, random, {state.ior, state.extinction});
         let b : kernel::ReflectionProposal = Measure.sample(wi, random, geometry);
         var proposal : Proposal = b.proposal;
         if (proposal.response.flags == 0)
@@ -215,7 +226,7 @@ public struct ThinRough<Measure : IMeasure> : ITransmission {
                      b.micro_cosine, dielectric_fresnel(state.ior), float3(1), state.extinction);
         var reflection : float = kernel::spectrum_to_weight(rt.reflection);
         var transmission : float = kernel::spectrum_to_weight(rt.transmission);
-        if (balanced) {
+        if (equal_branch_mass) {
             let available : bool = reflection + transmission > 0;
             let probability
                 : float = openpbr::primary::reflection_probability(reflection, transmission);
@@ -246,12 +257,13 @@ public struct MatchedThin : ITransmission {
                                                        wi : float3) -> State {
         return extinction;
     }
-    public static func evaluate<let balanced : bool = false>(wi : float3, wo : float3,
-                                                             state : State) -> LocalEvaluation {
+    public static func evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                      state : State)
+        -> LocalEvaluation {
         return {};
     }
-    public static func sample<let balanced : bool = false>(wi : float3, random : float3,
-                                                           state : State) -> Proposal {
+    public static func sample<let equal_branch_mass : bool = false>(wi : float3, random : float3,
+                                                                    state : State) -> Proposal {
         var proposal : Proposal = kernel::empty_proposal();
         let response : float3 = wi.z > 0 ? exp(-state / wi.z) : float3(0);
         if (wi.z > 0 && kernel::spectrum_to_weight(response) > 0) {
@@ -262,7 +274,7 @@ public struct MatchedThin : ITransmission {
         return proposal;
     }
 };
-internal struct PrimaryRefractionPolicy<let balanced : bool> : kernel::IRefractionPolicy {
+internal struct PrimaryRefractionPolicy<let equal_branch_mass : bool> : kernel::IRefractionPolicy {
     internal typedef float FresnelInput;
     internal typedef float MicrofacetInput;
     internal static func resolve_microfacet(input : MicrofacetInput) -> kernel::Microfacet {
@@ -272,7 +284,7 @@ internal struct PrimaryRefractionPolicy<let balanced : bool> : kernel::IRefracti
         return dielectric_fresnel(input);
     }
     internal static func adjust(reflection : float, transmission : float) -> float2 {
-        if (balanced) {
+        if (equal_branch_mass) {
             let available : bool = reflection + transmission > 0;
             let probability
                 : float = openpbr::primary::reflection_probability(reflection, transmission);
@@ -281,17 +293,18 @@ internal struct PrimaryRefractionPolicy<let balanced : bool> : kernel::IRefracti
         return float2(reflection, transmission);
     }
 };
-public func solid_evaluate<let balanced : bool = false>(wi : float3, wo : float3, alpha : float,
-                                                        ior : float) -> LocalEvaluation {
-    let joint = kernel::evaluate_solid_microfacet<true, PrimaryRefractionPolicy<balanced>>(
+public func solid_evaluate<let equal_branch_mass : bool = false>(wi : float3, wo : float3,
+                                                                 alpha : float, ior : float)
+    -> LocalEvaluation {
+    let joint = kernel::evaluate_solid_microfacet<true, PrimaryRefractionPolicy<equal_branch_mass>>(
         wi, wo, alpha, ior, kernel::LOBE_ALL);
     return {joint.response, joint.pdf};
 }
 
-public func solid_sample<let balanced : bool = false>(wi : float3, random_value : float3,
-                                                      alpha : float, ior : float)
+public func solid_sample<let equal_branch_mass : bool = false>(wi : float3, random_value : float3,
+                                                               alpha : float, ior : float)
     -> kernel::Proposal {
-    return kernel::sample_solid_microfacet<true, true, PrimaryRefractionPolicy<balanced>>(
+    return kernel::sample_solid_microfacet<true, true, PrimaryRefractionPolicy<equal_branch_mass>>(
         wi, random_value, alpha, ior, kernel::LOBE_ALL);
 }
 

@@ -36,7 +36,7 @@ impl Meter {
             .prepare(1.)
             .expect("valid SDR calibration");
         let mut timeline = Timeline::default();
-        timeline.set_compensation(exposure::DEFAULT_COMPENSATION)?;
+        timeline.set_auto_exposure_strength(exposure::DEFAULT_AUTO_EXPOSURE_STRENGTH)?;
         let state = Buffer::resident(gpu, 16, vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)?;
         Ok(Self {
             state,

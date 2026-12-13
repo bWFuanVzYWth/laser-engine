@@ -18,9 +18,9 @@ public struct PrimeDrtParameters {
     /// headroom 经 sRGB 传递函数编码后的输出上限。
     public var encoded_output_peak : float;
     /// 编码域内向原色相恢复的比例，范围 0..1。
-    public var hue_compensation : float;
-    /// 编码域内附加饱和倍率的增量，范围 -1..0.5，-1 为灰度。
-    public var saturation_compensation : float;
+    public var hue_recovery : float;
+    /// 编码域内附加饱和倍率的增量，范围 -1..1，-1 为灰度，1 将饱和度加倍。
+    public var saturation_adjustment : float;
     /// 与恒等映射相切的场景线性压缩起点，范围 0..0.99。
     public var compression_start : float;
     /// 保留为零，使独立参数块与两个 float4 一致。
@@ -56,25 +56,25 @@ internal func curve(value : float3, parameters : PrimeDrtParameters) -> float3 {
                   curve_component(value.z, parameters));
 }
 
-internal func compensate_hsv(original_linear : float3, mapped_display : float3,
-                             hue_compensation : float, saturation_compensation : float) -> float3 {
+internal func adjust_hsv(original_linear : float3, mapped_display : float3, hue_recovery : float,
+                         saturation_adjustment : float) -> float3 {
 
-    if (hue_compensation == 0.0 && saturation_compensation == 0.0 && all(mapped_display >= 0.0))
+    if (hue_recovery == 0.0 && saturation_adjustment == 0.0 && all(mapped_display >= 0.0))
         return mapped_display;
     var mapped_hsv : float3 = color::rgb_to_hsv(mapped_display);
     if (mapped_hsv.y == 0.0)
         return mapped_display;
-    if (hue_compensation > 0.0 && mapped_hsv.y > 1.0e-7) {
+    if (hue_recovery > 0.0 && mapped_hsv.y > 1.0e-7) {
         let original_hsv =
             color::rgb_to_hsv(color::LinearBt709(original_linear).to_bt709().value());
         if (original_hsv.y > 1.0e-7) {
             var hue_offset : float = original_hsv.x - mapped_hsv.x;
             hue_offset -= floor(hue_offset + 0.5);
-            mapped_hsv.x = frac(mapped_hsv.x + hue_compensation * hue_offset);
+            mapped_hsv.x = frac(mapped_hsv.x + hue_recovery * hue_offset);
         }
     }
-    // 负 outset 造成的饱和越界即使零补偿也截断；H/V 与中性端点不变。
-    mapped_hsv.y = min(mapped_hsv.y * (1.0 + saturation_compensation), 1.0);
+    // 负 outset 造成的饱和越界即使调整量为零时也截断；H/V 与中性端点不变。
+    mapped_hsv.y = min(mapped_hsv.y * (1.0 + saturation_adjustment), 1.0);
     return color::hsv_to_rgb(mapped_hsv);
 }
 
@@ -83,8 +83,8 @@ internal func tonemap(linear_bt709 : float3, parameters : PrimeDrtParameters) ->
     let working = to_virtual_rgb(nonnegative);
     let mapped_linear = from_virtual_rgb(curve(working, parameters));
     let mapped_display = color::LinearBt709(mapped_linear).to_bt709().value();
-    return compensate_hsv(nonnegative, mapped_display, parameters.hue_compensation,
-                          parameters.saturation_compensation);
+    return adjust_hsv(nonnegative, mapped_display, parameters.hue_recovery,
+                      parameters.saturation_adjustment);
 }
 
 /// 场景线性 BT.709／sRGB 直接转显示 sRGB 编码 RGB，不经过 Rec.2020 往返矩阵。

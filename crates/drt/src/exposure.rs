@@ -7,7 +7,7 @@
 //! 因而明暗材质占比会影响结果。BT.709 输入先转 Rec.2020，再裁剪负通道并计亮度。
 //! 两端各丢弃 0.5% 样本，按桶中心求平均 log2 亮度并保留场景明暗倾向。
 //! 自动曝光 EV 只在显示阶段转换为 `2^EV`，与手动曝光倍率相乘，不改变线性累积。
-//! `compensation` 表示自动调节强度，0 为无自动调节，1 为全部采用计量结果。
+//! `auto_exposure_strength` 表示自动调节强度，0 为无自动调节，1 为全部采用计量结果。
 //! GPU 对应模块为 `drt_exposure`；Vulkan 的逐图块直方图在每帧覆盖写入，曝光状态在成功提交后复用。
 
 /// 64×64 图块的直方图入口。工作组为 64×1×1，绑定 1 读取未曝光 RGBA32F。
@@ -18,7 +18,7 @@ pub const HISTOGRAM_RR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hi
 pub const UPDATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update_main.spv"));
 
 /// 自动曝光默认适应强度。
-pub const DEFAULT_COMPENSATION: f32 = 0.65;
+pub const DEFAULT_AUTO_EXPOSURE_STRENGTH: f32 = 0.65;
 
 /// 自动曝光帧参数的输入错误。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -30,8 +30,8 @@ pub enum Error {
     #[error("exposure interval must be finite and nonnegative")]
     DeltaSeconds,
     /// 自动调节强度不在有限范围 `0..=1`。
-    #[error("compensation must be in 0..=1")]
-    Compensation,
+    #[error("auto exposure strength must be in 0..=1")]
+    AutoExposureStrength,
     /// 宿主时间早于最后成功提交的曝光帧。
     #[error("exposure time precedes the last submission")]
     TimeOrder,
@@ -48,7 +48,7 @@ pub enum Error {
 pub struct Timeline {
     last: Option<std::time::Duration>,
     pending: Option<std::time::Duration>,
-    compensation: f32,
+    auto_exposure_strength: f32,
 }
 
 impl Default for Timeline {
@@ -63,7 +63,7 @@ impl Timeline {
         Self {
             last: None,
             pending: None,
-            compensation: if enabled { 1.0 } else { 0.0 },
+            auto_exposure_strength: if enabled { 1.0 } else { 0.0 },
         }
     }
 
@@ -74,33 +74,33 @@ impl Timeline {
 
     /// 是否执行自动测光；手动 EV 不属于本开关。
     pub const fn enabled(&self) -> bool {
-        self.compensation > 0.0
+        self.auto_exposure_strength > 0.0
     }
 
     /// 当前自动调节强度；供宿主在冻结画面时构造独立的即时测光参数。
-    pub const fn compensation(&self) -> f32 {
-        self.compensation
+    pub const fn auto_exposure_strength(&self) -> f32 {
+        self.auto_exposure_strength
     }
 
     /// 选择完整或零自动调节强度。启用或停用测光时重置适应历史。
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.set_compensation(if enabled { 1.0 } else { 0.0 })
+        self.set_auto_exposure_strength(if enabled { 1.0 } else { 0.0 })
             .expect("开关只使用有效强度");
     }
 
-    /// 将下一帧自动曝光目标的 EV 按 `compensation` 缩放，保留手动 EV 的独立性。
+    /// 将下一帧自动曝光目标的 EV 按 `auto_exposure_strength` 缩放，保留手动 EV 的独立性。
     /// 正值之间的修改保留适应历史，0 禁用测光。
     /// # Errors
-    /// 强度不是 `0..=1` 内的有限值时返回 [`Error::Compensation`]，保持先前状态。
-    pub fn set_compensation(&mut self, compensation: f32) -> Result<(), Error> {
-        if !(0.0..=1.0).contains(&compensation) {
-            return Err(Error::Compensation);
+    /// 强度不是 `0..=1` 内的有限值时返回 [`Error::AutoExposureStrength`]，保持先前状态。
+    pub fn set_auto_exposure_strength(&mut self, auto_exposure_strength: f32) -> Result<(), Error> {
+        if !(0.0..=1.0).contains(&auto_exposure_strength) {
+            return Err(Error::AutoExposureStrength);
         }
-        if self.enabled() != (compensation > 0.0) {
+        if self.enabled() != (auto_exposure_strength > 0.0) {
             self.last = None;
             self.pending = None;
         }
-        self.compensation = compensation;
+        self.auto_exposure_strength = auto_exposure_strength;
         Ok(())
     }
 
@@ -126,7 +126,7 @@ impl Timeline {
             delta.as_secs_f32(),
             self.last.is_none(),
             !self.enabled(),
-            self.compensation,
+            self.auto_exposure_strength,
         )?;
         self.pending = Some(now);
         Ok(frame)
@@ -152,7 +152,7 @@ pub struct Frame {
     linear_bt709: bool,
     reset: bool,
     delta_seconds: f32,
-    compensation: f32,
+    auto_exposure_strength: f32,
     instant: bool,
 }
 
@@ -176,7 +176,7 @@ impl Frame {
         delta_seconds: f32,
         reset: bool,
         instant: bool,
-        compensation: f32,
+        auto_exposure_strength: f32,
     ) -> Result<Self, Error> {
         if extent[0] == 0 || extent[1] == 0 || extent[0] as u64 * extent[1] as u64 > u32::MAX as u64
         {
@@ -185,15 +185,18 @@ impl Frame {
         if !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return Err(Error::DeltaSeconds);
         }
-        if !compensation.is_finite() || compensation < 0.0 || compensation > 1.0 {
-            return Err(Error::Compensation);
+        if !auto_exposure_strength.is_finite()
+            || auto_exposure_strength < 0.0
+            || auto_exposure_strength > 1.0
+        {
+            return Err(Error::AutoExposureStrength);
         }
         Ok(Self {
             extent,
             linear_bt709: linear709,
             reset,
             delta_seconds,
-            compensation,
+            auto_exposure_strength,
             instant,
         })
     }
@@ -208,7 +211,7 @@ impl Frame {
             self.linear_bt709 as u32,
             self.reset as u32,
             self.delta_seconds.to_bits(),
-            self.compensation.to_bits(),
+            self.auto_exposure_strength.to_bits(),
             self.instant as u32,
             0,
         ]
@@ -272,10 +275,10 @@ mod tests {
         let mut timeline = Timeline::default();
         timeline.prepare([4, 4], true, Duration::from_secs(1))?;
         timeline.submitted();
-        timeline.set_compensation(0.65)?;
+        timeline.set_auto_exposure_strength(0.65)?;
         assert_eq!(
-            timeline.set_compensation(f32::NAN),
-            Err(Error::Compensation)
+            timeline.set_auto_exposure_strength(f32::NAN),
+            Err(Error::AutoExposureStrength)
         );
         let next = timeline.prepare([4, 4], true, Duration::from_secs(3))?;
         assert_eq!(
@@ -305,11 +308,11 @@ mod tests {
         );
         assert_eq!(
             Frame::new([1, 1], false, 0.0, false, false, f32::INFINITY),
-            Err(Error::Compensation)
+            Err(Error::AutoExposureStrength)
         );
         assert_eq!(
             Frame::new([1, 1], false, 0.0, false, false, 1.1),
-            Err(Error::Compensation)
+            Err(Error::AutoExposureStrength)
         );
     }
 

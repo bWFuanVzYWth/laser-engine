@@ -127,7 +127,7 @@ fn bidirectional_density_and_hero_collapse() -> Result {
 
 #[test]
 #[ignore = "requires Vulkan compute: delta branch frequencies and independent weighted-energy oracle"]
-fn delta_sqrt_proposals_preserve_energy_and_cover_all_discrete_entries() -> Result {
+fn delta_sqrt_and_primary_proposals_preserve_energy() -> Result {
     const N: usize = 16384;
     let mut cases = Vec::new();
     let mut expected = Vec::new();
@@ -141,7 +141,10 @@ fn delta_sqrt_proposals_preserve_energy_and_cover_all_discrete_entries() -> Resu
             } else {
                 ([f; 3], [(1. - f) / (eta * eta); 3])
             };
-            let probability = if thin {
+            // 18/19 为首面固体与薄片入口。IOR 匹配时只有透射。
+            let probability = if kind >= 2 && f > 0. {
+                0.5
+            } else if thin {
                 (r[0] / (r[0] + t[0])).sqrt()
             } else {
                 f.sqrt()

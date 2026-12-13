@@ -9,7 +9,7 @@ public struct MeteredFrame {
     public uint linear709;
     public uint reset;
     public float delta_seconds;
-    public float compensation;
+    public float auto_exposure_strength;
     public uint instant;
     public uint padding;
     public uint *histogram;

@@ -31,7 +31,7 @@ RWTexture2D<float4> display_image;
 #endif
 #if METERED
         var parameters = frame.prime;
-        if (frame.compensation > 0.0)
+        if (frame.auto_exposure_strength > 0.0)
             parameters.exposure_multiplier *= exp2(frame.state[0].exposure_ev);
 #elif defined(DISPLAY_PRIME)
         let parameters = PRIME_SDR_DEFAULTS;

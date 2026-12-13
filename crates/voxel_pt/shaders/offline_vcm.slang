@@ -317,9 +317,15 @@ func vcm_gather(PreparedSurface eye, vcm::Prefix prefix, uint remaining, float r
         let ellipse = vcm::MergeEllipse(n, incoming, cosine);
         if (ellipse.squared_radius(edge, r2, height) >= radius2)
             continue;
-        var photon_normal = asfloat(photons.Load3(address + 16u));
-        photon_normal *= dot(photon_normal, incoming) > 0. ? 1. : -1.;
+        let plane = asfloat(photons.Load4(address + 16u));
+        let photon_normal = dot(plane.xyz, incoming) > 0. ? plane.xyz : -plane.xyz;
         if (dot(n, photon_normal) <= 0.9)
+            continue;
+        // 相邻面沿连线折起时，两端法向投影异号或为零。平行错层同号，
+        // 只留两次交点重建的法向误差，不能让合并半径代替面间容差。
+        let other = dot(photon_normal, edge);
+        let tolerance = p.endpoint.offset + plane.w;
+        if (min(height, other) > tolerance || max(height, other) < -tolerance)
             continue;
         let f = photon_evaluate(eye, incoming, false);
         if (!(f.response > 0.))

@@ -2076,13 +2076,15 @@ impl RayDispatch {
     pub fn set_exposure(
         &mut self,
         settings: drt::PrimeDrtSettings,
-        compensation: f32,
+        auto_exposure_strength: f32,
     ) -> Result<()> {
         let meter = self
             .meter
             .as_mut()
             .ok_or(Error::InvalidInput("output has no exposure meter"))?;
-        meter.timeline.set_compensation(compensation)?;
+        meter
+            .timeline
+            .set_auto_exposure_strength(auto_exposure_strength)?;
         meter.prime = settings.prepare(1.0).expect("valid SDR headroom");
         Ok(())
     }

@@ -8,6 +8,7 @@ use voxel_surface::DecodeKey;
 pub enum FrameMode {
     Single,
     Accumulate,
+    /// 首表面路径分裂。两路共用相机点和波长包，后续各自沿普通路径传播。
     PrimarySplit,
 }
 
@@ -55,7 +56,7 @@ impl<'a> Stages<'a> {
             program.raygen = crate::rr_raygen(omm, ser, accumulate);
         }
         let following = if mode == FrameMode::PrimarySplit {
-            let pair = crate::primary_raygens(omm, ser, rr);
+            let pair = crate::primary_split_raygens(omm, ser, rr);
             program.raygen = pair[0];
             &pair[1..]
         } else {

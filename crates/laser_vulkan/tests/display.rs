@@ -124,11 +124,11 @@ fn display_curves_match_reference_patches() -> Result {
 
 #[test]
 #[ignore = "requires an idle Vulkan RT GPU"]
-fn prime_compensation_updates_on_the_existing_meter() -> Result {
+fn prime_hue_and_saturation_update_on_the_existing_meter() -> Result {
     let mut gpu = fixture::renderer([8, 1], DisplayTransform::PrimeDrt, true, true)?;
     gpu.set_exposure(PrimeDrtSettings::DEFAULT, 0.0)?;
     // 独立 Python f64 曲线和标准 colorsys HSV 计算的后三个色卡参考值。
-    // 在同一会话中往返调整，覆盖负补偿、灰度端点及色相独立生效。
+    // 在同一会话中往返调整，覆盖降低饱和度、灰度端点及色相独立生效。
     for (hue, saturation, colors) in [
         (0.0, 0.0, [[250, 145, 66], [5, 124, 204], [14, 220, 14]]),
         (1.0, 0.5, [[250, 52, 0], [0, 116, 204], [0, 220, 0]]),

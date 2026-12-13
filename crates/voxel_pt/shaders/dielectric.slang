@@ -59,27 +59,35 @@ public func gap_reflection(float cosine) -> float {
     let f = openpbr::kernel::dielectric_polarized_reflectance(1. / 1.5, saturate(abs(cosine)));
     return saturate(f.s / (1. + f.s) + f.p / (1. + f.p));
 }
-public func sample_gap(float3 direction, float3 normal, float u, bool sqrt_proposal,
-                       out float3 outgoing, out float weight, out float pdf) -> bool {
+public func sample_gap<let equal_branch_mass : bool = false>(float3 direction, float3 normal,
+                                                             float u, bool sqrt_proposal,
+                                                             out float3 outgoing, out float weight,
+                                                             out float pdf) -> bool {
     let r = gap_reflection(dot(direction, normal));
-    let p = sqrt_proposal ? openpbr::sampling::delta_probabilities(r, 1. - r) : float2(r, 1. - r);
+    let p = equal_branch_mass || sqrt_proposal
+                ? openpbr::sampling::delta_probabilities(r, 1. - r, equal_branch_mass)
+                : float2(r, 1. - r);
     let transmit = u < p.y;
     outgoing = transmit ? direction : reflect(direction, normal);
     pdf = transmit ? p.y : p.x;
     weight = (transmit ? 1. - r : r) / pdf;
     return transmit;
 }
-public func scatter(float3 direction, float3 normal, float eta, float u, out float3 outgoing,
-                    out float3 weight, bool sqrt_proposal = FRESNEL_LINEAR == 0) -> bool {
+public func scatter<let equal_branch_mass : bool = false>(float3 direction, float3 normal,
+                                                          float eta, float u, out float3 outgoing,
+                                                          out float3 weight,
+                                                          bool sqrt_proposal = FRESNEL_LINEAR == 0)
+    -> bool {
     if (eta == 0.) {
         float w, pdf;
-        let transmit = sample_gap(direction, normal, u, sqrt_proposal, outgoing, w, pdf);
+        let transmit =
+            sample_gap<equal_branch_mass>(direction, normal, u, sqrt_proposal, outgoing, w, pdf);
         weight = w;
         return transmit;
     }
     let basis = openpbr::kernel::frame_from_normal(normal);
     let wi = openpbr::kernel::to_local(basis, -direction);
-    let sample = openpbr::kernel::refractive_delta_sample(
+    let sample = openpbr::kernel::refractive_delta_sample<equal_branch_mass>(
         wi, u, openpbr::closure::dielectric_fresnel(eta), openpbr::kernel::LOBE_ALL, sqrt_proposal);
     weight = sample.pdf > 0. ? sample.response.value / sample.pdf : float3(0.);
     outgoing = normalize(openpbr::kernel::to_world(basis, sample.wo));

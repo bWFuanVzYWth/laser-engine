@@ -35,11 +35,13 @@ public func thin_wall_rt(cosine_theta : float, specular_fresnel : SpecularFresne
 }
 
 func refractive_delta_weights(InterfaceResponse rt, bool can_refract, uint sampling_flags,
-                              bool sqrt_proposal) -> float2 {
+                              bool sqrt_proposal, bool equal_branch_mass = false) -> float2 {
     let r = is_reflective(sampling_flags) ? spectrum_to_weight(rt.reflection) : 0.;
     let t =
         can_refract && is_transmissive(sampling_flags) ? spectrum_to_weight(rt.transmission) : 0.;
-    return sqrt_proposal ? openpbr::sampling::delta_probabilities(r, t) : float2(r, t);
+    return equal_branch_mass || sqrt_proposal
+               ? openpbr::sampling::delta_probabilities(r, t, equal_branch_mass)
+               : float2(r, t);
 }
 
 /// 给已验证满足镜面方向约束的反射或透射事件返回概率质量，次序为 R、T。
@@ -57,7 +59,7 @@ public func refractive_delta_mass(float3 wi, SpecularFresnel fresnel, uint sampl
 }
 
 /// 模式在编译期选择。固体透射的 eta 修正只影响响应，离散概率保持一致。
-public func refractive_delta_sample<let balanced : bool = false,
+public func refractive_delta_sample<let equal_branch_mass : bool = false,
                                     let mode : TransportMode = TransportMode.Radiance>(
     wi : float3, random_event : float, specular_fresnel : SpecularFresnel, sampling_flags : uint,
     sqrt_proposal : bool = true) -> Proposal {
@@ -66,8 +68,8 @@ public func refractive_delta_sample<let balanced : bool = false,
     let transmission : float3 = rt.transmission;
     let refracted : RefractResult =
                         specular_fresnel_refract(specular_fresnel, -wi, float3(0.0, 0.0, 1.0));
-    let weights =
-        refractive_delta_weights(rt, refracted.valid != 0u, sampling_flags, sqrt_proposal);
+    let weights = refractive_delta_weights(rt, refracted.valid != 0u, sampling_flags, sqrt_proposal,
+                                           equal_branch_mass);
     let reflection_probability = weights.x;
     let transmission_probability = weights.y;
     if (refracted.valid == 0u)
@@ -102,11 +104,9 @@ public func refractive_delta_sample<let balanced : bool = false,
     return result;
 }
 
-public func thin_wall_delta_sample<let balanced : bool = false>(wi : float3, random_event : float,
-                                                                specular_fresnel : SpecularFresnel,
-                                                                transmission_tint : float3,
-                                                                extinction : float3,
-                                                                sampling_flags : uint) -> Proposal {
+public func thin_wall_delta_sample<let equal_branch_mass : bool = false>(
+    wi : float3, random_event : float, specular_fresnel : SpecularFresnel,
+    transmission_tint : float3, extinction : float3, sampling_flags : uint) -> Proposal {
     var result : Proposal = empty_proposal();
     if (wi.z <= 0.0 || !is_delta(sampling_flags)) {
         return result;
@@ -121,9 +121,8 @@ public func thin_wall_delta_sample<let balanced : bool = false>(wi : float3, ran
     if (!is_transmissive(sampling_flags)) {
         transmission_probability = 0.0;
     }
-    // 所有 delta T/R 共用平方根提案，包括深层界面；balanced 只再影响连续闭包。
-    let probabilities =
-        openpbr::sampling::delta_probabilities(reflection_probability, transmission_probability);
+    let probabilities = openpbr::sampling::delta_probabilities(
+        reflection_probability, transmission_probability, equal_branch_mass);
     reflection_probability = probabilities.x;
     transmission_probability = probabilities.y;
     let probability_sum : float = reflection_probability + transmission_probability;

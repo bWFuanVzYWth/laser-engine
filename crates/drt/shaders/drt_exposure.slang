@@ -59,14 +59,14 @@ public func exposure_bin_log(bin : uint) -> float {
     return exposure_bin_log(float(bin));
 }
 
-/// 有效测量的目标 EV；compensation 是 0..1 的自动调节强度，不是附加 EV。
+/// 有效测量的目标 EV；auto_exposure_strength 按 0..1 缩放测光目标，手动 EV 独立应用。
 /// mean/min/max 分别是剔除两端后按桶中心计量的平均、最小、最大 log2 亮度。
 public func exposure_target_ev(measured : float, minimum : float, maximum : float,
-                               compensation : float) -> float {
+                               auto_exposure_strength : float) -> float {
     let range = maximum - minimum;
     let bias = range > 0.0 ? 2.0 * (2.0 * measured - minimum - maximum) / max(range, 2.0) : 0.0;
     let target = clamp(log2(EXPOSURE_KEY) - measured + bias, EXPOSURE_MIN_EV, EXPOSURE_MAX_EV);
-    return target * compensation;
+    return target * auto_exposure_strength;
 }
 
 /// EV 域指数平滑；参数须有限，dt 须非负。暗化 T90 为 0.5 秒，亮化为 2 秒。

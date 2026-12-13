@@ -15,37 +15,50 @@ voxel_surface::ray_programs!();
 pub struct SamplingStrategies(u32);
 
 impl SamplingStrategies {
-    /// 低三位选择平衡 MIS、线性轮盘赌和线性菲涅尔提案，第四位启用实时首面双 pass，
-    /// 第五位启用太阳镜面链，离线和实时共享。
+    // 与宿主传输协议一致。路径分裂选择 raygen，不占用特化常量。
+    const MIS_BALANCE: u32 = 1;
+    const ROULETTE_LINEAR: u32 = 2;
+    const FRESNEL_LINEAR: u32 = 4;
+    const PRIMARY_SPLIT: u32 = 8;
+    const SPECULAR_CHAIN: u32 = 16;
+
+    /// 低三位选择平衡 MIS、线性轮盘赌和线性菲涅尔提案，第四位启用实时首表面路径分裂，
+    /// 第五位启用镜面链采样，离线和实时共享。
     pub fn from_bits(bits: u32) -> Option<Self> {
-        (bits & !31 == 0).then_some(Self(bits))
+        let valid = Self::MIS_BALANCE
+            | Self::ROULETTE_LINEAR
+            | Self::FRESNEL_LINEAR
+            | Self::PRIMARY_SPLIT
+            | Self::SPECULAR_CHAIN;
+        (bits & !valid == 0).then_some(Self(bits))
     }
 
-    /// 启用太阳镜面链，其余策略保持不变。
+    /// 启用镜面链采样，其余策略保持不变。
     pub fn with_specular_chain(self) -> Self {
-        Self(self.0 | 16)
+        Self(self.0 | Self::SPECULAR_CHAIN)
     }
 
     /// raygen 的 SpecId 0..=3。miss 只使用同一个 MIS 值（SpecId 0）。
     pub fn constants(self) -> [u32; 4] {
         [
-            self.0 & 1,
-            (self.0 >> 1) & 1,
-            (self.0 >> 2) & 1,
-            (self.0 >> 4) & 1,
+            Self::MIS_BALANCE,
+            Self::ROULETTE_LINEAR,
+            Self::FRESNEL_LINEAR,
+            Self::SPECULAR_CHAIN,
         ]
+        .map(|flag| u32::from(self.0 & flag != 0))
     }
 
-    /// 用 Params::specular_chain 逐帧控制太阳镜面链，其他策略仍在创建管线时确定。
+    /// 用 Params::specular_chain 逐帧控制镜面链采样，其他策略仍在创建管线时确定。
     pub fn interactive_constants(self) -> [u32; 4] {
         let mut constants = self.constants();
         constants[3] = 2;
         constants
     }
 
-    /// 仅在宿主选择实时 PT 双样本时为真。
+    /// 仅在宿主选择实时首表面路径分裂时为真。
     pub fn primary_split(self) -> bool {
-        self.0 & 8 != 0
+        self.0 & Self::PRIMARY_SPLIT != 0
     }
 }
 
@@ -169,8 +182,8 @@ pub fn rr_raygen(omm: bool, ser: bool, offline: bool) -> &'static [u8] {
     }
 }
 
-/// 首面分离的两个实时 raygen。先写绑定 10 的 FP32 辐射，第二条路径完成后发布均值。
-fn primary_raygens(omm: bool, ser: bool, rr: bool) -> &'static [&'static [u8]; 2] {
+/// 首表面路径分裂使用的两个实时 raygen。先写绑定 10 的 FP32 辐射，第二条路径完成后发布均值。
+fn primary_split_raygens(omm: bool, ser: bool, rr: bool) -> &'static [&'static [u8]; 2] {
     macro_rules! pair {
         ($features:literal, $output:literal) => {
             &[

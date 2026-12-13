@@ -123,8 +123,8 @@ func visible_emitter(SpectralShadow light, WavelengthSample sample, float3 rgb) 
 
 #include "callable_stages.slang"
 #include "path_stages.slang"
-#include "solar_chain.slang"
 #include "stage_dispatch.slang"
+#include "trace_specular_chain.slang"
 
 void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
                 bool emission_mis) {
@@ -295,12 +295,12 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
 
 #if !OPTICAL_GUIDES
 #if PRIMARY_SPLIT_LANE >= 0
-func trace_vertex<let primary_lane : int = -1>(sampling::CyclesPure sampler, uint bounce,
-                                               float initial_ior, inout PathState path,
-                                               inout RayDesc ray, inout SpectralPacket radiance)
-    -> bool {
+func trace_vertex<let primary_split_lane : int = -1>(sampling::CyclesPure sampler, uint bounce,
+                                                     float initial_ior, inout PathState path,
+                                                     inout RayDesc ray,
+                                                     inout SpectralPacket radiance) -> bool {
 #define PATH_END return false
-#define PATH_LANE <primary_lane>
+#define PATH_LANE <primary_split_lane>
 #include "path_vertex.slang"
 #undef PATH_LANE
 #undef PATH_END

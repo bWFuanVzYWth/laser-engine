@@ -7,10 +7,10 @@
 pub enum Error {
     /// 手动曝光倍率不是有限正数。
     Exposure,
-    /// 色相补偿不在有限范围 `0..=1`。
-    HueCompensation,
-    /// 饱和补偿不在有限范围 `-1..=1`。
-    SaturationCompensation,
+    /// 色相恢复不在有限范围 `0..=1`。
+    HueRecovery,
+    /// 饱和度调整不在有限范围 `-1..=1`。
+    SaturationAdjustment,
     /// 压缩起点不在有限范围 `0..=0.99`。
     CompressionStart,
     /// 输出峰值／参考白不在有限范围 `1..=10000`。
@@ -21,8 +21,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Exposure => "exposure must be finite and positive",
-            Self::HueCompensation => "hue compensation must be in 0..=1",
-            Self::SaturationCompensation => "saturation compensation must be in -1..=1",
+            Self::HueRecovery => "hue recovery must be in 0..=1",
+            Self::SaturationAdjustment => "saturation adjustment must be in -1..=1",
             Self::CompressionStart => "compression start must be in 0..=0.99",
             Self::Headroom => "headroom must be in 1..=10000",
         })
@@ -35,51 +35,51 @@ impl std::error::Error for Error {}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrimeDrtSettings {
     exposure_multiplier: f32,
-    hue_compensation: f32,
-    saturation_compensation: f32,
+    hue_recovery: f32,
+    saturation_adjustment: f32,
     compression_start: f32,
 }
 
 impl PrimeDrtSettings {
-    /// 曝光 1、色相补偿 50%、饱和补偿 0%、压缩起点 0.4。
+    /// 曝光 1、色相恢复 50%、饱和度调整 0%、压缩起点 0.4。
     pub const DEFAULT: Self = Self {
         exposure_multiplier: 1.0,
-        hue_compensation: 0.5,
-        saturation_compensation: 0.0,
+        hue_recovery: 0.5,
+        saturation_adjustment: 0.0,
         compression_start: 0.4,
     };
 
-    /// 校验并保存曝光倍率、色相补偿、饱和补偿与压缩起点；不裁剪输入。
+    /// 校验并保存曝光倍率、色相恢复、饱和度调整与压缩起点；不裁剪输入。
     ///
     /// 曝光须有限且为正，其余三项分别限定在 `0..=1`、`-1..=1`、`0..=0.99`。
-    /// 饱和补偿为 HSV 饱和倍率的增量，-1 对应灰度，0 保持原饱和度，1 将饱和度加倍并限制在 1 以内。
+    /// 饱和度调整为 HSV 饱和倍率的增量，-1 对应灰度，0 保持原饱和度，1 将饱和度加倍并限制在 1 以内。
     /// # Errors
     /// 返回首个无效参数对应的 [`Error`]。
     pub const fn new(
         exposure_multiplier: f32,
-        hue_compensation: f32,
-        saturation_compensation: f32,
+        hue_recovery: f32,
+        saturation_adjustment: f32,
         compression_start: f32,
     ) -> Result<Self, Error> {
         if !exposure_multiplier.is_finite() || exposure_multiplier <= 0.0 {
             return Err(Error::Exposure);
         }
-        if !hue_compensation.is_finite() || hue_compensation < 0.0 || hue_compensation > 1.0 {
-            return Err(Error::HueCompensation);
+        if !hue_recovery.is_finite() || hue_recovery < 0.0 || hue_recovery > 1.0 {
+            return Err(Error::HueRecovery);
         }
-        if !saturation_compensation.is_finite()
-            || saturation_compensation < -1.0
-            || saturation_compensation > 1.0
+        if !saturation_adjustment.is_finite()
+            || saturation_adjustment < -1.0
+            || saturation_adjustment > 1.0
         {
-            return Err(Error::SaturationCompensation);
+            return Err(Error::SaturationAdjustment);
         }
         if !compression_start.is_finite() || compression_start < 0.0 || compression_start > 0.99 {
             return Err(Error::CompressionStart);
         }
         Ok(Self {
             exposure_multiplier,
-            hue_compensation,
-            saturation_compensation,
+            hue_recovery,
+            saturation_adjustment,
             compression_start,
         })
     }
@@ -98,12 +98,12 @@ impl PrimeDrtSettings {
         })
     }
 
-    /// 按曝光、色相补偿、饱和补偿、压缩起点顺序返回有效的用户调整。
+    /// 按曝光、色相恢复、饱和度调整、压缩起点顺序返回有效的用户调整。
     pub const fn to_array(self) -> [f32; 4] {
         [
             self.exposure_multiplier,
-            self.hue_compensation,
-            self.saturation_compensation,
+            self.hue_recovery,
+            self.saturation_adjustment,
             self.compression_start,
         ]
     }
@@ -134,8 +134,8 @@ impl PrimeDrtSettings {
             exposure_multiplier: self.exposure_multiplier,
             curve_peak,
             encoded_output_peak: encoded_peak,
-            hue_compensation: self.hue_compensation,
-            saturation_compensation: self.saturation_compensation,
+            hue_recovery: self.hue_recovery,
+            saturation_adjustment: self.saturation_adjustment,
             compression_start: self.compression_start,
             padding: [0.0; 2],
         })
@@ -154,8 +154,8 @@ pub struct PrimeDrtParameters {
     exposure_multiplier: f32,
     curve_peak: f32,
     encoded_output_peak: f32,
-    hue_compensation: f32,
-    saturation_compensation: f32,
+    hue_recovery: f32,
+    saturation_adjustment: f32,
     compression_start: f32,
     padding: [f32; 2],
 }
@@ -174,15 +174,15 @@ impl PrimeDrtParameters {
 
     /// 返回 Slang `drt::PrimeDrtParameters` 的 32 字节内容，可按两个 float4 上传。
     ///
-    /// 顺序为曝光倍率、曲线渐近峰值、sRGB 编码输出峰值、色相补偿、饱和补偿、压缩起点、
+    /// 顺序为曝光倍率、曲线渐近峰值、sRGB 编码输出峰值、色相恢复、饱和度调整、压缩起点、
     /// 两个保留零。此方法只规定数组内容；Rust 类型本身不作为 GPU ABI 使用。
     pub const fn to_array(self) -> [f32; 8] {
         [
             self.exposure_multiplier,
             self.curve_peak,
             self.encoded_output_peak,
-            self.hue_compensation,
-            self.saturation_compensation,
+            self.hue_recovery,
+            self.saturation_adjustment,
             self.compression_start,
             self.padding[0],
             self.padding[1],
@@ -290,12 +290,12 @@ mod tests {
         }
         assert_eq!(
             PrimeDrtSettings::new(1.0, 1.01, 0.04, 0.5),
-            Err(Error::HueCompensation)
+            Err(Error::HueRecovery)
         );
         for saturation in [-1.01, 1.01, f32::NAN, f32::INFINITY] {
             assert_eq!(
                 PrimeDrtSettings::new(1.0, 0.75, saturation, 0.5),
-                Err(Error::SaturationCompensation)
+                Err(Error::SaturationAdjustment)
             );
         }
         let settings = PrimeDrtSettings::new(1., 0.75, 1., 0.5).unwrap();

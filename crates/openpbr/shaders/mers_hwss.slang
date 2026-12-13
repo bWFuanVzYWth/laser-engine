@@ -141,7 +141,8 @@ func conductor_fresnel(State s, float cosine) -> SpectralPacket {
     return saturate(lerp(s.color, SpectralPacket(1), kernel::pow5(1. - cosine)));
 }
 /// 共用一次反射几何；每个波长保留自身的lobe提案概率，供HWSS路径密度更新。
-public func evaluate<let primary_lane : int = -1>(float3 wi, float3 wo, State s) -> Evaluation {
+public func evaluate<let primary_split_lane : int = -1>(float3 wi, float3 wo, State s)
+    -> Evaluation {
     if (s.ior == 0.) {
         let density = wi.z >= 0. && wo.z > 0. ? wo.z * math::FRAC_1_PI : 0.;
         return {s.color * density, SpectralPacket(density), kernel::LOBE_DIFFUSE_REFLECTION};
@@ -162,7 +163,7 @@ public func evaluate<let primary_lane : int = -1>(float3 wi, float3 wo, State s)
         let specular = kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor *
                        s.dielectric_energy.x;
         result.response = (1. - s.dielectric_energy.y) * base + specular;
-        if (primary_lane >= 0) {
+        if (primary_split_lane >= 0) {
             let q = primary_reflection_mass(s);
             result.pdf = (1. - q) * base_pdf + q * r.pdf;
         } else {
@@ -181,7 +182,7 @@ public func evaluate<let primary_lane : int = -1>(float3 wi, float3 wo, State s)
         if (s.metalness == 1.)
             return {metal, SpectralPacket(r.pdf), r.flags};
         result.response = lerp(result.response, metal, s.metalness);
-        if (primary_lane < 0) {
+        if (primary_split_lane < 0) {
             let mix = metal_weights(s);
             result.pdf = mix.first * result.pdf + mix.second * r.pdf;
         }
@@ -235,8 +236,8 @@ func sample_interior(float2 u, float selection, State s) -> DirectionSample {
     return result;
 }
 /// 只选择方向；valid=false 时不求值，evaluated=true 时禁止重建 VNDF/离散响应。
-/// primary_lane 为 0 时优先反射，1 时优先进入材质，-1 时使用普通提案。
-public func sample_direction<let primary_lane : int = -1>(float3 wi, float3 u, State s)
+/// primary_split_lane 为 0 时优先反射，1 时优先进入材质，-1 时使用普通提案。
+public func sample_direction<let primary_split_lane : int = -1>(float3 wi, float3 u, State s)
     -> DirectionSample {
     DirectionSample result = {};
     if (wi.z < 0.)
@@ -246,13 +247,13 @@ public func sample_direction<let primary_lane : int = -1>(float3 wi, float3 u, S
         result.valid = true;
         return result;
     }
-    if (primary_lane >= 0) {
+    if (primary_split_lane >= 0) {
         let reflection = primary_has_reflection(s);
         let base = lerp(packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0), s.subsurface);
         let interior = s.metalness < 1. && (1. - s.dielectric_energy.y) * base > 0.;
         if (!reflection && !interior)
             return result;
-        if (!reflection || (primary_lane == 1 && interior))
+        if (!reflection || (primary_split_lane == 1 && interior))
             return sample_interior(u.xy, u.z, s);
     } else {
         var z = u.z;
@@ -284,7 +285,7 @@ public func sample_direction<let primary_lane : int = -1>(float3 wi, float3 u, S
         result.evaluated = true;
         result.value = {lerp(SpectralPacket(kernel::dielectric_reflectance(s.ior, wi.z)),
                              conductor_fresnel(s, wi.z), s.metalness),
-                        primary_lane >= 0 ? primary_reflection_mass(s) : delta_mass(s),
+                        primary_split_lane >= 0 ? primary_reflection_mass(s) : delta_mass(s),
                         kernel::LOBE_DELTA_REFLECTION};
     } else if (s.metalness == 1.) {
         result.evaluated = true;

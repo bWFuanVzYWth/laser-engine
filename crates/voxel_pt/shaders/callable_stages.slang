@@ -45,8 +45,8 @@ func execute_mis(inout EmissionMisCall data) {
 #endif
 #endif
 #if (defined(CALLABLE_KIND) && (CALLABLE_KIND == 3 || CALLABLE_KIND == 4)) || (AB_INLINE & 24)
-func execute_vertex<let primary_lane : int = -1>(inout VertexCall data, pt::ChainSample chain,
-                                                 out SpectralPacket chain_factor) {
+func execute_vertex<let primary_split_lane : int = -1>(inout VertexCall data, pt::ChainSample chain,
+                                                       out SpectralPacket chain_factor) {
     chain_factor = SpectralPacket(0.);
     let input = data.surface;
     MaterialHit hit = {};
@@ -67,7 +67,7 @@ func execute_vertex<let primary_lane : int = -1>(inout VertexCall data, pt::Chai
     let wi = openpbr::kernel::to_local(frame, input.point.view);
     openpbr::hwss::DirectionSample proposal = {};
     if (data.keep_sampling != 0)
-        proposal = openpbr::hwss::sample_direction<primary_lane>(wi, data.random, bsdf);
+        proposal = openpbr::hwss::sample_direction<primary_split_lane>(wi, data.random, bsdf);
     let geometric = dot(input.point.endpoint.normal, input.point.view) < 0.
                         ? -input.point.endpoint.normal
                         : input.point.endpoint.normal;
@@ -91,7 +91,7 @@ func execute_vertex<let primary_lane : int = -1>(inout VertexCall data, pt::Chai
         // 离散质量与 VNDF 导体结果来自方向选择阶段，其余方向只进入这一处连续 evaluate。
         let value = scatter && proposal.evaluated
                         ? proposal.value
-                        : openpbr::hwss::evaluate<primary_lane>(wi, wo, bsdf);
+                        : openpbr::hwss::evaluate<primary_split_lane>(wi, wo, bsdf);
         if (slot == 3) {
             if ((openpbr::kernel::to_bsdf_event_flags(value.flags) & openpbr::DISCRETE) == 0)
                 chain_factor = value.response / light_pdf;
@@ -141,11 +141,11 @@ func execute_vertex<let primary_lane : int = -1>(inout VertexCall data, pt::Chai
 }
 #endif
 #endif
-#if (defined(CALLABLE_KIND) && CALLABLE_KIND == 5) || (AB_INLINE & 32)
-func execute_dielectric(inout DielectricCall data) {
+#if (defined(CALLABLE_KIND) && CALLABLE_KIND == 5) || (AB_INLINE & 32) || PRIMARY_SPLIT_LANE >= 0
+func execute_dielectric<let equal_branch_mass : bool = false>(inout DielectricCall data) {
     float3 weight;
-    data.transmitted = uint(dielectric::scatter(data.incoming, data.normal, data.ratio, data.random,
-                                                data.outgoing, weight));
+    data.transmitted = uint(dielectric::scatter<equal_branch_mass>(
+        data.incoming, data.normal, data.ratio, data.random, data.outgoing, weight));
     data.weight = weight.x;
 }
 

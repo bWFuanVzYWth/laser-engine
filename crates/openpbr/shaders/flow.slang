@@ -268,7 +268,7 @@ public func shade_primary_flow_consume<let flow : uint, EnergyLut, Consumer,
     }
     return scattered;
 }
-/// 首表面独立提案；光源MIS使用同一混合密度，2 spp 对提案选择分层后取平均。
+/// 首表面路径分裂。光源 MIS 使用同一混合密度，两路样本取平均。
 /// 调用方保证 samples 为 1 或 2，且 lane<samples。
 public func shade_primary_flow<let flow : uint, EnergyLut, let directions : uint = 3>(
     energy : EnergyLut, material : Material, normal : float3, view : float3, first : float3,

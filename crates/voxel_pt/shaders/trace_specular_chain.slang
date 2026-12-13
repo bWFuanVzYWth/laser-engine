@@ -1,6 +1,6 @@
 // 只在连续散射点另外估计「至少一个光滑介质事件后命中太阳盘」。
 // 方向提案、雅可比及互斥分工见引擎 pt::AxisSpecularChain / ChainCoverage。
-// 为每个起点预留独立的绝对反弹维度，辅助路径长短不扰动主路径和首面双采样。
+// 为每个起点预留独立的绝对反弹维度，辅助路径长短不扰动主路径和首表面路径分裂。
 uint chain_domain(uint bounce) {
     return 0x80000000u | (bounce << 10);
 }
@@ -15,9 +15,9 @@ pt::ChainSample sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint point
 
 // 逆推只提出起始方向。真实几何决定拓扑，包含水、全反射、裁切纹素与染色吸收。
 // 只消费终点太阳盘，因此无需计算中间发光或沿途天空，也不需要保存顶点数组。
-SpectralPacket trace_solar_chain(pt::AxisSpecularChain light, pt::SurfacePoint point,
-                                 float3 direction, SpectralPacket beta, PathState path,
-                                 sampling::CyclesPure rng, uint bounce) {
+SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoint point,
+                                    float3 direction, SpectralPacket beta, PathState path,
+                                    sampling::CyclesPure rng, uint bounce) {
     var ray = RayDesc(pt::offset_origin(point, direction), 0., direction, lighting::FAR_DISTANCE);
     var ior = path.medium_ior;
     var extinction = path.extinction;

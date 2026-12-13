@@ -19,6 +19,7 @@ fn main() -> shader_build::Result<()> {
         println!("cargo:rerun-if-changed=tests/spectral_entry.slang");
         println!("cargo:rerun-if-changed=tests/bidirectional.slang");
         println!("cargo:rerun-if-changed=../pt/shaders");
+        println!("cargo:rerun-if-changed=../ray_geometry/shaders");
         let out = shader_build::output_dir(&imports)?;
         let compile = |source, output: &str, define: Option<&str>| {
             let mut options = vec![
@@ -32,6 +33,8 @@ fn main() -> shader_build::Result<()> {
                 color::SHADER_DIR,
                 "-I",
                 "../pt/shaders",
+                "-I",
+                "../ray_geometry/shaders",
                 "-emit-spirv-directly",
             ];
             options.extend(define);

@@ -97,8 +97,8 @@ groupshared uint bins[256];
     state.measured_log_brightness = drt::exposure_bin_log(weighted_bins / float(retained));
     let minimum = drt::exposure_bin_log(minimum_bin);
     let maximum = drt::exposure_bin_log(maximum_bin);
-    state.target_ev =
-        drt::exposure_target_ev(state.measured_log_brightness, minimum, maximum, p.compensation);
+    state.target_ev = drt::exposure_target_ev(state.measured_log_brightness, minimum, maximum,
+                                              p.auto_exposure_strength);
     state.exposure_ev =
         instant ? state.target_ev
                 : drt::exposure_adapt(state.exposure_ev, state.target_ev, p.delta_seconds);
