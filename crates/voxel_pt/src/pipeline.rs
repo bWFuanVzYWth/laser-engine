@@ -129,7 +129,7 @@ pub fn upload_materials(
 }
 
 impl Params {
-    /// 从无历史的单样本帧开始。首帧前由宿主绑定场景材质和大气。
+    /// 从无历史的实时单样本帧开始，默认每条路径最多追踪 16 条射线。首帧前由宿主绑定场景材质和大气。
     pub fn new(camera: voxel_surface::Camera, sun: [f32; 3], frame: u32) -> Self {
         use bytemuck::Zeroable;
         Self {
@@ -138,6 +138,7 @@ impl Params {
             sun,
             frame,
             sample_group: 256,
+            max_path_rays: 16,
             roulette_start: 2,
             ..Self::zeroed()
         }

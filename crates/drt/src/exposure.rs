@@ -14,7 +14,8 @@
 pub const HISTOGRAM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/histogram_main.spv"));
 /// 读取 RGBA16F 重建结果的同一套直方图计算。
 pub const HISTOGRAM_RR_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/histogram_rr.spv"));
-/// 以一个 64 线程工作组归并全部图块，更新 16 字节时域状态。
+/// 每行 256 个桶。超过 64 行时先派发 64 组原地归并到前 64 行，插入计算屏障并将行数改为 64。
+/// 最后一轮派发一组更新 16 字节时域状态。两轮均为每组 64 线程。
 pub const UPDATE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update_main.spv"));
 
 /// 自动曝光默认适应强度。
@@ -201,7 +202,7 @@ impl Frame {
         })
     }
 
-    /// 返回 32B shader 参数：宽、高、BT.709、重置、间隔 bits、强度 bits、立即更新、零。
+    /// 返回 32B shader 参数：宽、高、BT.709、重置、间隔 bits、强度 bits、立即更新、直方图行数。
     ///
     /// 仅数组内容定义 GPU ABI，Rust 类型布局不作为上传契约。
     pub const fn to_words(self) -> [u32; 8] {
@@ -213,7 +214,7 @@ impl Frame {
             self.delta_seconds.to_bits(),
             self.auto_exposure_strength.to_bits(),
             self.instant as u32,
-            0,
+            self.extent[0].div_ceil(64) * self.extent[1].div_ceil(64),
         ]
     }
 }
@@ -329,7 +330,7 @@ mod tests {
                 0.125f32.to_bits(),
                 0.75f32.to_bits(),
                 0,
-                0
+                1 << 26
             ]
         );
     }

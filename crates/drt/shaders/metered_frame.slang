@@ -11,7 +11,7 @@ public struct MeteredFrame {
     public float delta_seconds;
     public float auto_exposure_strength;
     public uint instant;
-    public uint padding;
-    public uint *histogram;
+    public uint histogram_rows;
+    public uint4 *histogram;
     public drt::ExposureState *state;
 };

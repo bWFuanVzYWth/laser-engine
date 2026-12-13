@@ -7,10 +7,11 @@ enum PathStatus {
     SolarShadow,
     EmitterShadow,
     Overlay,
-    LightPath
+    LightPath,
+    SpecularChain
 };
 
-// 24 个 32-bit 标量 / 96 B：仅在 trace_material 边界传递。
+// 24 个 32-bit 标量 / 96 B：主路径与阴影查询共享。
 // emission_mis 为查询输入。环境查询复用几何槽位传入波长采样键/PDF，miss 返回光谱；
 // closest-hit 覆写真实几何。普通阴影 miss 仍只返回 status/distance。
 struct MaterialHit {
@@ -24,6 +25,16 @@ struct MaterialHit {
     float distance;
     uint emission_mis;
 };
+
+// 灯光阴影始终跳过 closest-hit，复用命中字段传递选点。miss 在写回光谱前消费它。
+func set_emitter_point(inout MaterialHit hit, lighting::EmitterPoint point) {
+    hit.instance = point.instance;
+    hit.quad = point.primitive;
+    hit.endpoint.normal.xy = point.bary;
+}
+func emitter_point(MaterialHit hit) -> lighting::EmitterPoint {
+    return {hit.instance, hit.quad, hit.endpoint.normal.xy};
+}
 
 // 波长固定于整条路径。miss 只需采样键；不能让 N 个波长扩大命中 payload。
 struct WavelengthSample {
@@ -62,7 +73,7 @@ struct SpectralShadow {
     float limit;
 };
 
-// 14 个标量 / 56 B：仅在一个灯族的构造/评估阶段使用；RGB灯色保留到可见性 miss。
+// 15 个标量 / 60 B。局部灯只保留选点，颜色在可见性 miss 中读取。
 struct DirectLightWork {
     lighting::ShadowSample light;
     float3 wi;

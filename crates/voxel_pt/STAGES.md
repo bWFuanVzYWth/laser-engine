@@ -3,7 +3,9 @@
 入口 `shaders/path_trace.slang`；`stage_dispatch.slang` 组织数据交接，`stage_functions.slang` 实现阶段计算，`path_stages.slang` 保留采样器、表面准备和天空求值，状态在 `path_state.slang` 与 `stage_contracts.slang`。
 编译期波长包 BSDF 核在引擎 `openpbr/shaders/mers_hwss.slang`；重建、大气采样和传感器积分在 `hwss.slang`。
 
-阶段函数内联到 raygen。实时原生输出与离线累积共用命中载荷和程序，`history_frames` 控制累积。RR 使用独立的半精度输出。两条首表面路径共用一份 SPIR-V，在创建管线时通过特化常量 1 指定路径编号。特化常量 0 控制镜面链采样。
+`path_vertex.slang` 在同一个反弹循环中处理首跳与后续顶点。首表面路径分裂只在首跳改变方向提案及其密度。实时原生输出与离线累积共用命中载荷和程序，`history_frames` 控制累积。RR 使用独立的半精度输出。两条首表面路径共用一份 SPIR-V，在创建管线时通过特化常量 1 指定路径编号。特化常量 0 控制镜面链采样。
+
+`Params.max_path_rays` 限制每条主路径的射线数，范围 1..=256。相机射线对应 `bounce = 0`，每条分裂路径独立计数。末次命中保留发光和直接光，此时没有下一跳 BSDF 提案，直接光的 MIS 权重为 1。阴影、光柱穿越和 RR 引导不消耗主路径预算。镜面链按起点的剩余深度截断，RR 的光学引导只追到主路径能看见的深度。
 
 ## 光线重建的深度与运动
 
@@ -46,11 +48,11 @@
 | 类型 | 数据量 | 生命周期 |
 |---|---:|---|
 | `MaterialHit` | 24 words / 96 B | 一次材质追踪的查询输入/命中输出；RGB 只是源资产表示 |
-| `PathState` | 24 words / 96 B | 波长、紧凑消光系数、吞吐、完整路径密度比例与前一跳 MIS |
+| `PathState` | 23 words / 92 B | 波长及采样键、介质、吞吐、完整路径密度比例、前一跳 MIS 和镜面链覆盖状态 |
 | `ShadingPoint` | 13 words / 52 B | 几何误差界、法线、入射方向 |
 | `openpbr::hwss::State` | 17 words / 68 B | 两份四通道反射率、材质标量及共享能量 |
 | `PreparedSurface` | 30 words / 120 B | 包含 point 与 BSDF，仅在表面计算阶段使用 |
-| `DirectLightWork` | 14 words / 56 B | 一个灯族的选点与评估 |
+| `DirectLightWork` | 15 words / 60 B | 一个灯族的光线、选点、入射方向及密度 |
 | `SpectralShadow` | 11 words / 44 B | 一个灯族的几何阴影和四通道贡献 |
 | `hwss::Evaluation` | 9 words / 36 B | 四通道响应、边缘密度与事件 |
 | `hwss::Sample` | 12 words / 48 B | 一次散射阶段的方向与评估 |
@@ -62,13 +64,13 @@
 
 ## 顺序与所有权
 
-1. `trace_material → closest_hit_main → decode_hit`：三角形属性读取一次，复用于命中点、法线和发光面积 PDF。closest-hit 不接收波长、吞吐、介质或辐射累计；`emission_mis` 是输入，命中后返回距离和材质。
+1. `trace_material → closest_hit_main → decode_hit`：三角形属性读取一次，复用于命中点、法线和发光面积 PDF。closest-hit 不接收波长、吞吐、介质或辐射累计；`emission_mis` 是输入，主路径命中后返回距离和材质。镜面链命中已知不透明的静态面可仅返回 `Scatter`，调用方立即终止。透明面、纹素决定的介质和光柱仍需解码。离线光子使用独立的 `LightPath` 标记，始终需要材质。
 2. `stage_arrival`：按实际距离施加四通道 Beer 衰减，RGB 发光体在此重建光谱，再用旧路径 PDF 累计发光 MIS。
 3. `stage_surface` 先选局部灯与太阳方向，再由 `execute_vertex` 调用 `prepare_surface`。RGB 底色重建为四通道反射率；薄层 SSS 先做原 MERS 的 RGB 缩放，再独立重建。Lambert 不读能量表，PBR 至多读一次。
-4. `sample_direction` 只选择下一跳；`execute_vertex` 用不展开的三方向循环共享一处连续 `evaluate`，分别求局部灯、阳光、下一跳的响应/PDF。离散质量和 VNDF 导体采样的精确结果直接复用。灯族 MIS 消费旧的路径密度比例，不能先用下一跳密度覆盖。
-5. BSDF 阶段返回紧凑贡献后，`stage_surface` 用旧吞吐构造两份 `SpectralShadow`，随后更新下一跳。完整 BSDF 和展开提案不再跨阴影查询；代价是两份紧凑阴影状态同时存在。`visible_light` 仍逐族完成几何查询；确认有可见贡献才展开局部光源谱或读取太阳谱。
+4. `sample_direction` 只选择下一跳；`execute_vertex` 用一个循环共享一处连续 `evaluate`，分别求局部灯、阳光、下一跳的响应/PDF。存在镜面链提案时再求第四个方向。离散质量和 VNDF 导体采样的精确结果直接复用。灯族 MIS 消费旧的路径密度比例，不能先用下一跳密度覆盖。
+5. BSDF 阶段返回紧凑贡献后，`stage_surface` 用旧吞吐构造两份 `SpectralShadow`，随后更新下一跳。完整 BSDF 和展开提案不再跨阴影查询；代价是两份紧凑阴影状态同时存在。局部灯通过 `EmitterShadow` 将实例、三角形及重心坐标写入 `instance`、`quad` 和 `endpoint.normal.xy`，波长键独占 `endpoint.position.x`。阴影跳过 closest-hit，只有 miss 读取选点并解码该帧材质，随后用光谱结果覆写几何槽位。两次阴影查询结束后才跟踪镜面链，使用散射前的介质及已加权贡献。
 6. 玻璃/水经过 `stage_dielectric`，使用非色散 IOR、四通道吸收与原 eta 轮盘补偿。开启首表面路径分裂时，界面反射与进入材质两种提案都有效则各走一路，概率质量各为 1/2。仅一个事件可行时两路都采它，质量为 1。普通相机路径和后续反弹沿用所选菲涅尔策略，物理响应按实际概率补偿。
-7. miss 根据查询类型求背景/太阳原生谱或局部灯 RGB 重建，复用命中几何槽位返回光谱；普通阴影和Guide只写命中状态。`execute_finish` 合并已投影的视距雾并执行 CIE XYZ 积分，转换线性 BT.709。Earth 与 RGB 灯共用 D65，不施加全局 Bradford 适应；原生大气四节点、一组 float4 仍完整求解所有高度与多重散射。生产默认 PBRT 四通道。
+7. miss 根据查询类型求背景/太阳原生谱或局部灯 RGB 重建，复用命中几何槽位返回光谱；普通阴影和 Guide 的 miss 只写状态和距离。`trace_path` 合并已投影的视距雾并执行 CIE XYZ 积分，转换线性 BT.709。Earth 与 RGB 灯共用 D65，不施加全局 Bradford 适应；原生大气四节点、一组 float4 仍完整求解所有高度与多重散射。生产默认 PBRT 四通道。
 
 `HIT_MATERIAL` 只在 closest-hit 解码使用，raygen 根据实际解码值分派。RR guide 的 RGB 是去噪元数据，不参与光谱传输。
 

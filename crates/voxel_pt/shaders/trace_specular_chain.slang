@@ -2,7 +2,8 @@
 // 方向提案、雅可比及互斥分工见引擎 pt::AxisSpecularChain / ChainCoverage。
 // 为每个起点预留独立的绝对反弹维度，辅助路径长短不扰动主路径和首表面路径分裂。
 uint chain_domain(uint bounce) {
-    return 0x80000000u | (bounce << 10);
+    // 低 3 位是采样用途，接着 8 位是链上绝对深度 d，再往上才是起点。
+    return 0x80000000u | (bounce << 11);
 }
 
 pt::ChainSample sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint point, float3 view,
@@ -21,13 +22,13 @@ SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoin
     var ray = RayDesc(pt::offset_origin(point, direction), 0., direction, lighting::FAR_DISTANCE);
     var ior = path.medium_ior;
     var extinction = path.extinction;
-    [loop] for (uint d = bounce + 1; d < MAX_BOUNCES; ++d) {
+    [loop] for (uint d = bounce + 1; d < path_ray_limit(); ++d) {
         MaterialHit hit = {};
         for (uint overlay = 0; overlay < 32; ++overlay) {
-            hit.status = PathStatus.LightPath;
+            hit.status = PathStatus.SpecularChain;
             hit.emission_mis = 0;
-            // 后继只有介质散射或终止，省去逐段 SER，主路径仍按管线设置重排。
-            TraceRay(scene, SURFACE_RAY_FLAGS, 0xff, 0, 1, 0, ray, hit);
+            // 链也会命中不同的材质特化。和主路径一样按命中对象重排后再解码。
+            trace_material(ray, hit);
             if (hit.status != PathStatus.Overlay)
                 break;
             ray.TMin = asfloat(asuint(hit.distance) + 1);

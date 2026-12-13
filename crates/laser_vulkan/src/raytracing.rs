@@ -986,16 +986,13 @@ impl RtPipeline {
                                 vk::ShaderStageFlags::COMPUTE
                             } else {
                                 vk::ShaderStageFlags::empty()
-                            }) | (if binding == 5 {
-                                vk::ShaderStageFlags::MISS_KHR
-                            } else {
-                                vk::ShaderStageFlags::empty()
                             }) | match binding {
                                 1 if use_display => {
                                     vk::ShaderStageFlags::RAYGEN_KHR | vk::ShaderStageFlags::COMPUTE
                                 }
                                 3..=8 => {
                                     vk::ShaderStageFlags::RAYGEN_KHR
+                                        | vk::ShaderStageFlags::MISS_KHR
                                         | vk::ShaderStageFlags::CLOSEST_HIT_KHR
                                         | vk::ShaderStageFlags::ANY_HIT_KHR
                                 }

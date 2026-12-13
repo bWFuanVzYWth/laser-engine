@@ -72,8 +72,9 @@ pub struct Params {
     pub sun: [f32; 3],
     pub frame: u32,
     pub materials: u64,
-    /// 保持随后 camera / Air 的 std140 对齐；能量表改用绑定 19。
-    pub material_padding: [u32; 2],
+    /// 每条主路径最多追踪 1..=256 条射线，相机射线计为第一条。阴影等辅助查询不计入。
+    pub max_path_rays: u32,
+    pub material_padding: u32,
     pub atlas_ticks: [u32; 2],
     pub has_materials: u32,
     pub roulette_start: u32,

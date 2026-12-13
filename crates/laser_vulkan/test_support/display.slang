@@ -20,6 +20,10 @@ struct Frame {
                                    float3(-0.3, 0.2, 0.7),
                                    float3(0, 1, 0)};
         hdr[pixel] = float4(patches[i % 8], 1);
+    } else if (frame.pattern == 4) {
+        // 仅右下角一个像素参与测光，丢掉最后一个图块会使整帧计量为空。
+        let last = all(pixel + 1u == DispatchRaysDimensions().xy);
+        hdr[pixel] = float4(float3(frame.gray), last ? 1. : -1.);
     } else if (frame.pattern == 3) {
         let center = DispatchRaysDimensions().xy / 2;
         hdr[pixel] =

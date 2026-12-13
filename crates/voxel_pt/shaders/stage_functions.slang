@@ -1,21 +1,5 @@
-func execute_finish(inout FinishCall data) {
-    data.rgb =
-        spectral::sampled_to_linear_bt709(apply_view_fog(data.radiance), data.nm, data.sample_u);
-}
-
-func execute_local(inout LocalCall data) {
-    data.work = {};
-    data.work.density =
-        lighting::sample_local(data.point, data.rng, data.domain, data.work.light, data.work.wi);
-}
-
-func execute_mis(inout EmissionMisCall data) {
-    data.weight = lighting::emission_weight(data.point, data.area, data.quad, data.instance,
-                                            data.previous, data.pdf);
-}
-
-func execute_vertex<let primary_split : bool = false>(inout VertexCall data, pt::ChainSample chain,
-                                                      out SpectralPacket chain_factor) {
+func execute_vertex(bool primary_split, inout VertexCall data, pt::ChainSample chain,
+                    out SpectralPacket chain_factor) {
     chain_factor = SpectralPacket(0.);
     let input = data.surface;
     MaterialHit hit = {};
@@ -31,9 +15,12 @@ func execute_vertex<let primary_split : bool = false>(inout VertexCall data, pt:
     let frame = openpbr::kernel::frame_from_normal(input.point.normal);
     let wi = openpbr::kernel::to_local(frame, input.point.view);
     openpbr::hwss::DirectionSample proposal = {};
-    if (data.keep_sampling != 0)
-        proposal = openpbr::hwss::sample_direction<primary_split>(wi, data.random, bsdf,
-                                                                  PRIMARY_SPLIT_LANE == 1);
+    if (data.keep_sampling != 0) {
+        let route = !primary_split            ? openpbr::hwss::DirectionProposal.Mixture
+                    : PRIMARY_SPLIT_LANE == 0 ? openpbr::hwss::DirectionProposal.PrimaryReflection
+                                              : openpbr::hwss::DirectionProposal.PrimaryInterior;
+        proposal = openpbr::hwss::sample_direction(wi, data.random, bsdf, route);
+    }
     let geometric = dot(input.point.endpoint.normal, input.point.view) < 0.
                         ? -input.point.endpoint.normal
                         : input.point.endpoint.normal;
@@ -57,7 +44,7 @@ func execute_vertex<let primary_split : bool = false>(inout VertexCall data, pt:
         // 离散质量与 VNDF 导体结果来自方向选择阶段，其余方向只进入这一处连续 evaluate。
         let value = scatter && proposal.evaluated
                         ? proposal.value
-                        : openpbr::hwss::evaluate<primary_split>(wi, wo, bsdf);
+                        : openpbr::hwss::evaluate(wi, wo, bsdf, primary_split);
         if (slot == 3) {
             if ((openpbr::kernel::to_bsdf_event_flags(value.flags) & openpbr::DISCRETE) == 0)
                 chain_factor = value.response / light_pdf;
@@ -99,9 +86,4 @@ func execute_dielectric<let equal_branch_mass : bool = false>(inout DielectricCa
     data.transmitted = uint(dielectric::scatter<equal_branch_mass>(
         data.incoming, data.normal, data.ratio, data.random, data.outgoing, weight));
     data.weight = weight.x;
-}
-
-func execute_source(inout SourceCall data) {
-    data.value = data.kind == 2 ? spectral::coefficient(data.rgb, data.nm)
-                                : spectral::emission(data.rgb, data.nm);
 }

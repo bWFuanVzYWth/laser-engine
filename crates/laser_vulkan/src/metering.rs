@@ -145,14 +145,17 @@ impl Program {
                 &[],
             );
         };
-        unsafe {
+        let upload = |params: &Push| unsafe {
             self.device.cmd_push_constants(
                 cmd,
                 layout,
                 vk::ShaderStageFlags::COMPUTE,
                 0,
-                bytemuck::bytes_of(push),
+                bytemuck::bytes_of(params),
             );
+        };
+        unsafe {
+            upload(push);
             if push.histogram != 0 {
                 barrier();
                 self.device
@@ -166,6 +169,13 @@ impl Program {
                 barrier();
                 self.device
                     .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.update);
+                if push.frame[7] > 64 {
+                    self.device.cmd_dispatch(cmd, 64, 1, 1);
+                    barrier();
+                    let mut reduced = *push;
+                    reduced.frame[7] = 64;
+                    upload(&reduced);
+                }
                 self.device.cmd_dispatch(cmd, 1, 1, 1);
                 barrier();
             }

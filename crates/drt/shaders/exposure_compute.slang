@@ -35,25 +35,29 @@ groupshared uint columns[64][64];
     GroupMemoryBarrierWithGroupSync();
     uint4 totals = 0;
     for (uint col = 0; col < 64; ++col) {
-        let packed = columns[lane][col];
+        // 每行仍遍历所有列，同一轮不同线程访问不同的共享内存 bank。
+        let packed = columns[lane][col ^ lane];
         totals += (packed >> uint4(0, 8, 16, 24)) & 255u;
     }
     let tiles_x = 1u + (p.extent.x - 1u) / 64;
-    let base = (group.y * tiles_x + group.x) * 256u + 4u * lane;
-    for (uint channel = 0; channel < 4; ++channel)
-        p.histogram[base + channel] = totals[channel];
+    p.histogram[(group.y * tiles_x + group.x) * 64u + lane] = totals;
 }
 
 groupshared uint bins[256];
-[shader("compute")][numthreads(64, 1, 1)] func update_main(uint lane : SV_GroupIndex) {
-    let tiles = 1u + (p.extent - 1u) / 64u;
-    let count = tiles.x * tiles.y;
-    for (uint bin = lane; bin < 256; bin += 64) {
-        uint sum = 0;
-        for (uint tile = 0; tile < count; ++tile)
-            sum += p.histogram[tile * 256u + bin];
-        bins[bin] = sum;
+[shader("compute")][numthreads(64, 1, 1)] func update_main(uint3 group : SV_GroupID,
+                                                           uint lane : SV_GroupIndex) {
+    // 大图先按行号模 64 分组。每组独占第一行和后续同余行，归并后可原地写回第一行。
+    // 与 Program::record 一致，第二轮只归并前 64 行，单组独占曝光历史。
+    let stride = p.histogram_rows > 64u ? 64u : 1u;
+    uint4 sum = 0;
+    for (uint row = group.x; row < p.histogram_rows; row += stride)
+        sum += p.histogram[row * 64u + lane];
+    if (stride > 1) {
+        p.histogram[group.x * 64u + lane] = sum;
+        return;
     }
+    for (uint i = 0; i < 4; ++i)
+        bins[lane * 4u + i] = sum[i];
     GroupMemoryBarrierWithGroupSync();
     if (lane != 0)
         return;

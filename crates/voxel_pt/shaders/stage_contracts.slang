@@ -1,21 +1,3 @@
-struct FinishCall {
-    SpectralPacket nm, radiance;
-    float sample_u;
-    float3 rgb;
-};
-struct LocalCall {
-    pt::SurfacePoint point;
-    sampling::CyclesPure rng;
-    uint domain;
-    DirectLightWork work;
-};
-struct EmissionMisCall {
-    pt::SurfacePoint point;
-    float area;
-    uint quad, instance;
-    float3 previous;
-    float pdf, weight;
-};
 struct SurfaceInput {
     ShadingPoint point;
     float3 color;
@@ -40,11 +22,4 @@ struct DielectricCall {
     float3 outgoing;
     float weight;
     uint transmitted;
-};
-// kind: 0 RGB 发光/D65，2 消光系数；原生太阳只在 miss 中求值。
-struct SourceCall {
-    SpectralPacket nm;
-    float3 rgb;
-    uint kind;
-    SpectralPacket value;
 };

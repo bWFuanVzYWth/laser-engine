@@ -150,7 +150,7 @@ func guide_intersect(inout GuideDifferential d, float3 direction, float3 point, 
     return true;
 }
 // 对实际同拓扑光路进行 Newton shooting；收敛阈值为输入像素 0.01，不接受未验证的线性外推。
-// 保留原来的六次求解预算和每条射线的 64 跳安全上限。拓扑变化代表无可复用历史。
+// 最多迭代六次。目标深度由当前帧的追踪上限约束，拓扑变化代表无可复用历史。
 func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool force_reflection,
                     out float3 result) -> bool {
     var launch = normalize(guess);
@@ -162,7 +162,7 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
         var incident = initial_ior;
         uint2 chain = uint2(2166136261u, 374761393u);
         bool updated = false;
-        for (uint count = 0; count < MAX_BOUNCES; ++count) {
+        for (uint count = 0; count <= target.count; ++count) {
             // 折射后初猜可能落在接收面的相邻方块。迭代时延拓已知目标平面，
             // 收敛后才追踪末段并验证可见性，不能把初猜的遮挡当成最终遮挡。
             if (count == target.count) {
@@ -208,7 +208,7 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
                 return false;
             let boundary = hit.status == PathStatus.Dielectric || guide_mirror(hit) ||
                            (count == 0 && force_reflection);
-            if (!boundary || count + 1 == MAX_BOUNCES)
+            if (!boundary)
                 return false;
             let b = guide_boundary(hit, count == 0 && force_reflection, incident, ray.Direction);
             float eta;
@@ -278,7 +278,7 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
     uint2 chain = guide_hash(uint2(2166136261u, 374761393u), b.identity, eta);
     ray.Origin = pt::offset_origin(b.point, next);
     ray.Direction = next;
-    for (uint count = 1; count < MAX_BOUNCES; ++count) {
+    for (uint count = 1; count < path_ray_limit(); ++count) {
         var hit : MaterialHit = {};
         trace_material(ray, hit);
         if (hit.status == PathStatus.Miss) {
@@ -309,7 +309,7 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
             }
             return;
         }
-        if (count + 1 == MAX_BOUNCES)
+        if (count + 1 == path_ray_limit())
             return;
         b = guide_boundary(hit, false, incident, ray.Direction);
         float eta;
@@ -336,7 +336,7 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
     let incident = params.camera.origin.w != 0. ? dielectric::WATER_IOR : 1.;
     let front = rr_primary(first, ray, incident);
     rr_store(pixel, front);
-    if (first.status == PathStatus.Miss)
+    if (first.status == PathStatus.Miss || path_ray_limit() == 1)
         return;
     let glass = first.status == PathStatus.Dielectric;
     let mirror = guide_mirror(first);

@@ -1,46 +1,57 @@
-// 首面和普通反弹共用输运步骤。调用点定义着色提案与终止动作。
-MaterialHit hit = {PathStatus.Scatter};
-// 光柱叠加辐射，继续同一条射线，不改变遮挡、BSDF 或介质状态。
-for (uint overlay = 0;; ++overlay) {
-    hit.status = PathStatus.Scatter;
-    hit.emission_mis = uint(path.bsdf_pdf > 0.);
-    // 非空介质链之后 bsdf_pdf 已归零，负值仅通知 miss 保留天空、跳过太阳盘。
-    let sky_only = specular_chain_enabled() && path.chain.replaces_disk();
-    set_environment_query(hit, path.wavelength_sample, sky_only ? -1. : path.bsdf_pdf);
-    trace_material(ray, hit);
-    if (hit.status != PathStatus.Overlay || overlay == 31)
-        break;
-    radiance =
-        radiance + path.throughput * stage_source(hit.color, path.wavelengths, 0) *
-                       spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
-    ray.TMin = asfloat(asuint(hit.distance) + 1);
-}
-if (hit.status == PathStatus.Miss) {
-    radiance =
-        radiance + path.throughput * load_environment(hit) *
-                       spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
-    PATH_END;
-}
-if (hit.status == PathStatus.Overlay)
-    PATH_END;
-radiance = radiance + stage_arrival(hit, path);
-if (hit.status == PathStatus.Dielectric) {
-    if (specular_chain_enabled())
-        path.chain.dielectric();
-    stage_dielectric PATH_LANE(hit, sampler, bounce, path, ray);
-} else {
-    if (!stage_surface PATH_LANE(hit, sampler, bounce, path, ray, radiance))
-        PATH_END;
-}
-if (bounce + 1 == MAX_BOUNCES || !any(path.throughput > 0.))
-    PATH_END;
-let start = params.roulette_start;
-if (bounce + 1 >= start) {
-    let eta = path.medium_ior / initial_ior;
-    let importance =
-        saturate(float(SPECTRAL_CHANNELS) * packet_peak(path.throughput) * (eta * eta));
-    let survival = sqrt(importance);
-    if (sampler.sample_1d((bounce << 3) | ROULETTE) >= survival)
-        PATH_END;
-    path.throughput = path.throughput / survival;
+// 仅成功构造下一条射线时返回 true。原点、波长与雾投影在两条首面路径中一致。
+func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
+                  inout PathState path, inout RayDesc ray, inout SpectralPacket radiance) -> bool {
+#if PRIMARY_SPLIT
+    let primary_split = bounce == 0;
+#else
+    let primary_split = false;
+#endif
+    MaterialHit hit = {PathStatus.Scatter};
+    // 光柱叠加辐射，继续同一条射线，不改变遮挡、BSDF 或介质状态。
+    for (uint overlay = 0;; ++overlay) {
+        hit.status = PathStatus.Scatter;
+        hit.emission_mis = uint(path.bsdf_pdf > 0.);
+        // 非空介质链之后 bsdf_pdf 已归零，负值仅通知 miss 保留天空、跳过太阳盘。
+        let sky_only = specular_chain_enabled() && path.chain.replaces_disk();
+        set_environment_query(hit, path.wavelength_sample, sky_only ? -1. : path.bsdf_pdf);
+        trace_material(ray, hit);
+        if (hit.status != PathStatus.Overlay || overlay == 31)
+            break;
+        radiance =
+            radiance + path.throughput * spectral::emission(hit.color, path.wavelengths) *
+                           spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+        ray.TMin = asfloat(asuint(hit.distance) + 1);
+    }
+    if (hit.status == PathStatus.Miss) {
+        radiance =
+            radiance + path.throughput * load_environment(hit) *
+                           spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+        return false;
+    }
+    if (hit.status == PathStatus.Overlay)
+        return false;
+    radiance = radiance + stage_arrival(hit, path);
+    if (hit.status == PathStatus.Dielectric) {
+        if (bounce + 1 == path_ray_limit())
+            return false;
+        if (specular_chain_enabled())
+            path.chain.dielectric();
+        stage_dielectric(primary_split, hit, sampler, bounce, path, ray);
+    } else {
+        if (!stage_surface(primary_split, hit, sampler, bounce, path, ray, radiance))
+            return false;
+    }
+    if (!any(path.throughput > 0.))
+        return false;
+    let start = params.roulette_start;
+    if (bounce + 1 >= start) {
+        let eta = path.medium_ior / initial_ior;
+        let importance =
+            saturate(float(SPECTRAL_CHANNELS) * packet_peak(path.throughput) * (eta * eta));
+        let survival = sqrt(importance);
+        if (sampler.sample_1d((bounce << 3) | ROULETTE) >= survival)
+            return false;
+        path.throughput = path.throughput / survival;
+    }
+    return true;
 }

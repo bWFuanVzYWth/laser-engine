@@ -170,7 +170,8 @@ fn prime_hue_and_saturation_update_on_the_existing_meter() -> Result {
 #[test]
 #[ignore = "requires an idle Vulkan RT GPU"]
 fn exposure_trims_masked_hdr_and_adapts_after_resize() -> Result {
-    let mut gpu = fixture::renderer([129, 65], DisplayTransform::Clamp, true, true)?;
+    // 含不满的边缘图块。缩放前恰好 64 行，缩放后 65 行，跨越原地归并的边界。
+    let mut gpu = fixture::renderer([511, 511], DisplayTransform::Clamp, true, true)?;
     gpu.set_exposure(PrimeDrtSettings::DEFAULT, 1.0)?;
     // 低高各 16 个端点均在 0.5% 裁尾内。排除负 alpha 和 NaN 后，其余样本全在一个桶。
     let target = |gray: f64| {
@@ -180,14 +181,14 @@ fn exposure_trims_masked_hdr_and_adapts_after_resize() -> Result {
     let mut ev = target(0.125);
     for (time, dt, gray, mode) in [
         (0., 0., 0.125, 1),
-        (0.5, 0.5, 0.5, 1),
+        (0.5, 0.5, 0.5, 4),
         (1., 0.5, 0.25, 2),
         (3., 2., 0.125, 1),
     ] {
         if time == 0.5 {
-            gpu.resize(winit::dpi::PhysicalSize::new(131, 67))?;
+            gpu.resize(winit::dpi::PhysicalSize::new(831, 319))?;
         }
-        if mode == 1 {
+        if mode != 2 {
             let next = target(gray);
             let t90 = if next < ev { 0.5 } else { 2. };
             ev += (next - ev) * (1. - 10f64.powf(-dt / t90));

@@ -141,8 +141,7 @@ func conductor_fresnel(State s, float cosine) -> SpectralPacket {
     return saturate(lerp(s.color, SpectralPacket(1), kernel::pow5(1. - cosine)));
 }
 /// 共用一次反射几何；每个波长保留自身的lobe提案概率，供HWSS路径密度更新。
-public func evaluate<let primary_split : bool = false>(float3 wi, float3 wo, State s)
-    -> Evaluation {
+public func evaluate(float3 wi, float3 wo, State s, bool primary_split = false) -> Evaluation {
     if (s.ior == 0.) {
         let density = wi.z >= 0. && wo.z > 0. ? wo.z * math::FRAC_1_PI : 0.;
         return {s.color * density, SpectralPacket(density), kernel::LOBE_DIFFUSE_REFLECTION};
@@ -235,11 +234,19 @@ func sample_interior(float2 u, float selection, State s) -> DirectionSample {
     result.valid = true;
     return result;
 }
+/// 单路径与后续反弹使用混合提案。首表面分裂时仅替换方向选择及对应的密度。
+public enum DirectionProposal {
+    Mixture,
+    PrimaryReflection,
+    PrimaryInterior
+};
+
 /// 只选择方向；valid=false 时不求值，evaluated=true 时禁止重建 VNDF/离散响应。
-/// 分裂时由 interior_lane 选择优先进材质或优先反射；单路径保持普通提案。
-public func sample_direction<let primary_split : bool = false>(float3 wi, float3 u, State s,
-                                                               bool interior_lane = false)
+/// 分裂时若指定的分支不存在，另一分支仍有完整支持。
+public func sample_direction(float3 wi, float3 u, State s,
+                             DirectionProposal route = DirectionProposal.Mixture)
     -> DirectionSample {
+    let primary_split = route != DirectionProposal.Mixture;
     DirectionSample result = {};
     if (wi.z < 0.)
         return result;
@@ -254,7 +261,7 @@ public func sample_direction<let primary_split : bool = false>(float3 wi, float3
         let interior = s.metalness < 1. && (1. - s.dielectric_energy.y) * base > 0.;
         if (!reflection && !interior)
             return result;
-        if (!reflection || (interior_lane && interior))
+        if (!reflection || (route == DirectionProposal.PrimaryInterior && interior))
             return sample_interior(u.xy, u.z, s);
     } else {
         var z = u.z;

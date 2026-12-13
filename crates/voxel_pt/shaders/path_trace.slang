@@ -45,8 +45,11 @@ func can_decode(uint capability) -> bool {
     return (HIT_MATERIAL & capability) != 0;
 }
 
-// 必须保留的安全兜底；不能因光谱通道数或无偏积分要求移除。
-static const uint MAX_BOUNCES = 64;
+// bounce 从 0 开始，包含相机射线。镜面链的采样域为每个深度预留 8 位。
+func path_ray_limit() -> uint {
+    return clamp(params.max_path_rays, 1u, 256u);
+}
+
 static const uint CAMERA_JITTER = 0, BSDF_UV = 2, ROULETTE = 3, BSDF_COMPONENT = 5;
 
 #include "environment_miss.slang"
@@ -66,8 +69,8 @@ static const uint PRIMARY_SPLIT_LANE = 0;
 #endif
 
 #include "view_fog_record.slang"
-func query_light(SpectralShadow light, WavelengthSample sample, PathStatus source, float3 rgb)
-    -> SpectralPacket {
+func query_light(SpectralShadow light, WavelengthSample sample, PathStatus source,
+                 lighting::EmitterPoint sample_point) -> SpectralPacket {
     if (!any(light.contribution > 0.))
         return SpectralPacket(0.);
     let spectral = source != PathStatus.Shadow;
@@ -75,7 +78,7 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
     if (spectral)
         set_environment_query(shadow, sample);
     if (source == PathStatus.EmitterShadow)
-        shadow.color = rgb;
+        set_emitter_point(shadow, sample_point);
     RayDesc ray = {light.origin, 0., light.direction, light.limit};
     TraceRay(scene,
              SURFACE_RAY_FLAGS | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
@@ -87,11 +90,11 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
 }
 func visible_light(SpectralShadow light, WavelengthSample sample = {}, bool solar = false)
     -> SpectralPacket {
-    return query_light(light, sample, solar ? PathStatus.SolarShadow : PathStatus.Shadow,
-                       float3(0.));
+    return query_light(light, sample, solar ? PathStatus.SolarShadow : PathStatus.Shadow, {});
 }
-func visible_emitter(SpectralShadow light, WavelengthSample sample, float3 rgb) -> SpectralPacket {
-    return query_light(light, sample, PathStatus.EmitterShadow, rgb);
+func visible_emitter(SpectralShadow light, WavelengthSample sample,
+                     lighting::EmitterPoint sample_point) -> SpectralPacket {
+    return query_light(light, sample, PathStatus.EmitterShadow, sample_point);
 }
 
 #include "path_stages.slang"
@@ -130,6 +133,10 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     if (translucent || entry != 0) {
         // 介质事件复用不透明 BSDF 的 thin 槽，保留单面接触标志，不增加 payload。
         hit.thin = float(translucent && (face.flags & SINGLE_SIDED) != 0);
+        // 共面接缝的另一面可能在相邻 64³ 实例中，局部坐标从 0 变成 64。
+        // triangle_point 只计本实例。为邻区平移取整和射线变换各留一个 64 格处的 ULP。
+        if (hit.thin != 0.)
+            hit.endpoint.offset += 2. * 64. * 1.1920928955078125e-7;
         // 上游提供绕序向外的封闭实体。与旧版 SolidBoundary
         // 一致，正面透射进入材质，背面透射进入空气。
 #if OPTICAL_GUIDES
@@ -196,12 +203,24 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     hit.distance = RayTCurrent();
     return;
 #else
+    // 镜面链命中不透明静态面立即停止。保留显式透明面、可能由纹素决定的介质和光柱。
+    // 离线光子也从光源侧出发，但仍需完整材质，不能走这条捷径。
+    if (hit.status == PathStatus.SpecularChain && can_decode(mers::STATIC_GEOMETRY) &&
+        !can_decode(mers::DIELECTRIC)) {
+        let face = load_hit_face(InstanceID(), PrimitiveIndex(), true);
+        if ((face.flags & TRANSLUCENT) == 0 && !world_feature(face)) {
+            hit.status = PathStatus.Scatter;
+            return;
+        }
+    }
     let emission_mis = hit.emission_mis != 0;
     decode_hit(hit, attr, emission_mis);
     hit.distance = RayTCurrent();
 #endif
 }[shader("miss")] void miss_main(inout MaterialHit hit) {
 #if !VIEW_FOG_PASS && !OPTICAL_GUIDES
+    if (hit.status == PathStatus.EmitterShadow)
+        hit.color = emitter_point(hit).radiance();
     if (hit.status == PathStatus.Scatter || hit.status == PathStatus.SolarShadow ||
         hit.status == PathStatus.EmitterShadow)
         evaluate_environment(hit);
@@ -257,18 +276,7 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
 }
 
 #if !OPTICAL_GUIDES
-#if PRIMARY_SPLIT
-func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
-                  inout PathState path, inout RayDesc ray, inout SpectralPacket radiance) -> bool {
-#define PATH_END return false
-#define PATH_LANE <true>
 #include "path_vertex.slang"
-#undef PATH_LANE
-#undef PATH_END
-    return true;
-}
-#endif
-
 func trace_path(uint frame) -> float3 {
     let sampler = path_sampler(frame);
 #if PRIMARY_SPLIT
@@ -291,25 +299,13 @@ func trace_path(uint frame) -> float3 {
     path.medium_ior = medium.w;
     let initial_ior = path.medium_ior;
     SpectralPacket radiance = SpectralPacket(0.);
-#if PRIMARY_SPLIT
-    // 首面在循环外，后续反弹只实例化普通提案。
-    if (trace_vertex(sampler, 0, initial_ior, path, ray, radiance))
-        for (uint bounce = 1; bounce < MAX_BOUNCES; ++bounce) {
-#else
-    for (uint bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
-#endif
-#define PATH_END break
-#define PATH_LANE
-#include "path_vertex.slang"
-#undef PATH_LANE
-#undef PATH_END
-        }
-    FinishCall finish = {};
-    finish.nm = path.wavelengths;
-    finish.radiance = radiance;
-    finish.sample_u = path.wavelength_sample.u;
-    execute_finish(finish);
-    return finish.rgb;
+    // 首跳只切换提案，反弹、灯树和可见性查询共用一份循环体。
+    [loop] for (uint bounce = 0; bounce < path_ray_limit(); ++bounce) {
+        if (!trace_vertex(sampler, bounce, initial_ior, path, ray, radiance))
+            break;
+    }
+    return spectral::sampled_to_linear_bt709(apply_view_fog(radiance), path.wavelengths,
+                                             path.wavelength_sample.u);
 }
 #endif
 
