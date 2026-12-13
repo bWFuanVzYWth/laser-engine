@@ -33,7 +33,12 @@ public struct CountedEnergy : openpbr::IEnergyLut {
     let energy = energy_lut();
     if (c.u.w == 17.) {
         let p = openpbr::sampling::delta_probabilities(c.view.x, c.view.y);
-        store(id.x, 0, float4(p, 0., 0.));
+        let r = c.view.x;
+        let lossless = openpbr::sampling::lossless_probabilities(r, false, true);
+        let split = openpbr::sampling::lossless_probabilities(r, true, true);
+        let physical = openpbr::sampling::lossless_probabilities(r, false, false);
+        store(id.x, 0, float4(p, lossless));
+        store(id.x, 1, float4(split, physical));
         store_status(id.x);
         return;
     }

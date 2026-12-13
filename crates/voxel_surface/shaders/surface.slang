@@ -312,8 +312,10 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
     }
 
     static func tint_rgb(packed : uint) -> float3 {
-        let rgb = float3((packed >> 16) & 255, (packed >> 8) & 255, packed & 255) / 255.;
-        return decode_rgb(rgb);
+        let rgb = (packed >> uint3(16, 8, 0)) & 255u;
+        if (linear_rgb)
+            return float3(srgb8[rgb.x], srgb8[rgb.y], srgb8[rgb.z]);
+        return float3(rgb) / 255.;
     }
     static func tint_argb(packed : uint) -> float4 {
         return float4(tint_rgb(packed), (packed >> 24) / 255.);
@@ -335,9 +337,9 @@ public struct Surface<let linear_rgb : bool, let attribute_words : uint> {
         -> SurfaceSample {
         let tile = locate_tile(rect, primitive, bary);
         var root = rect[0];
-        uint leaf;
-        int2 pixel;
-        float4 texel;
+        uint leaf = 0;
+        int2 pixel = 0;
+        float4 texel = 0.;
         uint tint = face.flags;
         bool on_overlay = false;
         let reuse = selected.valid && all(selected.cell == tile.cell);
@@ -520,39 +522,35 @@ public enum Candidate {
 };
 public func classify_candidate(flags : uint, alpha_layers : uint) -> Candidate {
     let back = (flags & SINGLE_SIDED) != 0 && HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE;
-    if (USE_OMM) {
-        // 已知微三角由硬件接收或剔除。仅需裁背的候选可直接结束。
-        [branch] if ((flags & alpha_layers) == 0) return back ? Candidate.Reject : Candidate.Accept;
-        return back ? Candidate.Reject : Candidate.SampleAlpha;
-    }
     if (back)
         return Candidate.Reject;
     return (flags & alpha_layers) == 0 ? Candidate.Accept : Candidate.SampleAlpha;
 }
 
-// 两侧各留一个量化单位以覆盖 UNORM 舍入。
-public func cutout_covered<let attribute_words : uint>(Face face, uint instance, uint primitive,
-                                                       float2 bary) -> bool {
+/// 仅用于已判定需要 alpha 的候选。两侧各留一个量化单位以覆盖 UNORM 舍入。
+public func cutout_bounds(Face face) -> Candidate {
     if (face.fixedRect) {
         if ((face.alpha_bounds & 255u) > 128u)
-            return true;
+            return Candidate.Accept;
         if ((face.alpha_bounds >> 8) > 128u)
-            return false;
+            return Candidate.Reject;
     }
-    return Surface<false, attribute_words>.decode(face, instance, primitive, bary).texel.a >=
-           CUTOUT_ALPHA;
+    return Candidate.SampleAlpha;
 }
 
+/// 首交查询对裁切面使用固定阈值，其他透明面接受任意正 alpha。两种情况只保留一处解码。
 public func covered<let attribute_words : uint>(attr : BuiltInTriangleIntersectionAttributes,
                                                 alpha_layers : uint) -> bool {
     let instance = InstanceID();
     let primitive = PrimitiveIndex();
     let face = load_coverage_face(instance, primitive);
-    let candidate = classify_candidate(face.flags, alpha_layers);
+    let cutout = (face.flags & CUTOUT) != 0;
+    var candidate = classify_candidate(face.flags, alpha_layers);
+    if (cutout && candidate == Candidate.SampleAlpha)
+        candidate = cutout_bounds(face);
     if (candidate != Candidate.SampleAlpha)
         return candidate == Candidate.Accept;
-    if ((face.flags & CUTOUT) != 0)
-        return cutout_covered<attribute_words>(face, instance, primitive, attr.barycentrics);
-    return Surface<false, attribute_words>.decode(face, instance, primitive, attr.barycentrics)
-               .texel.a > 0.;
+    let sample =
+        Surface<false, attribute_words>.decode(face, instance, primitive, attr.barycentrics);
+    return cutout ? sample.texel.a >= CUTOUT_ALPHA : sample.texel.a > 0.;
 }

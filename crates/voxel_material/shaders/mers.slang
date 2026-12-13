@@ -32,7 +32,7 @@ public struct Sample {
 };
 
 func unpack(uint v) -> float4 {
-    return float4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24) / 255.;
+    return float4((v >> uint4(0, 8, 16, 24)) & 255u) / 255.;
 }
 /// 解码同代静态预设的单一 MERS 平面。
 public func direct_sample(uint channels) -> Sample {

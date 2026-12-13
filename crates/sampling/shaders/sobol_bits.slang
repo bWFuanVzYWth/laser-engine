@@ -23,12 +23,13 @@ public func reversed_y(value : uint) -> uint {
     value ^= (value >> 2) & 0x33333333u;
     value ^= (value >> 4) & 0x0f0f0f0fu;
     value ^= (value >> 8) & 0x00ff00ffu;
-    value ^= (value >> 16) & 0x0000ffffu;
+    value ^= value >> 16;
     return value;
 }
 
 /// 按种子扰乱位反序坐标，再反转位序。
-public func owen_reversed(value : uint, seed : uint) -> uint {
+public func owen_reversed<let N : int>(value : vector<uint, N>, seed : vector<uint, N>)
+    -> vector<uint, N> {
     var value = value;
     value ^= value * 0x3d20adeau;
     value += seed;
@@ -36,5 +37,9 @@ public func owen_reversed(value : uint, seed : uint) -> uint {
     value ^= value * 0x05526c56u;
     value ^= value * 0x53a22864u;
     return reversebits(value);
+}
+/// 一维调用与二维扰乱使用相同的整数序列。
+public func owen_reversed(value : uint, seed : uint) -> uint {
+    return owen_reversed<1>(value, seed).x;
 }
 } // namespace sampling::sobol_bits

@@ -14,7 +14,7 @@ import contract_sample;
 import math;
 
 namespace openpbr::hwss {
-/// 2*N+9个FP32标量（默认N=6时84 B）：两份反射谱、标量材质及共享能量；无资源或展开提案权重。
+/// 2*N+9个FP32标量（默认N=4时68 B）：两份反射谱、标量材质及共享能量；无资源或展开提案权重。
 /// wi 为面向观察者的局部单位方向；颜色是同一波长包的[0,1]反射率，IOR非色散。
 public struct State {
     public SpectralPacket color, subsurface_color;
@@ -36,10 +36,9 @@ struct Pair {
     SpectralPacket first, second;
 };
 func normalize_pair(SpectralPacket a, SpectralPacket b) -> Pair {
-    let sum = a + b;
-    let divisor = max(sum, SpectralPacket(1e-30));
-    return {select(sum > 0., a / divisor, SpectralPacket(0)),
-            select(sum > 0., b / divisor, SpectralPacket(0))};
+    // 两项均非负。零和意味着分子同时为零，分母下界已覆盖该情况。
+    let divisor = max(a + b, SpectralPacket(1e-30));
+    return {a / divisor, b / divisor};
 }
 func mix_pair(float weight, SpectralPacket a, SpectralPacket b) -> Pair {
     if (weight == 0.)
@@ -49,15 +48,11 @@ func mix_pair(float weight, SpectralPacket a, SpectralPacket b) -> Pair {
     return normalize_pair((1. - weight) * a, weight * b);
 }
 func metal_weights(State s) -> Pair {
-    if (s.metalness == 0.)
-        return {SpectralPacket(1.), SpectralPacket(0.)};
-    if (s.metalness == 1.)
-        return {SpectralPacket(0.), SpectralPacket(1.)};
     let base = lerp(s.color, s.subsurface_color, s.subsurface);
     let R = s.dielectric_energy.y;
     let metal =
         (s.color * s.conductor_ab.x + s.conductor_ab.y) * (1. + s.color * s.conductor_ratio);
-    return mix_pair(s.metalness, R + (1. - R) * base, metal);
+    return normalize_pair((1. - s.metalness) * (R + (1. - R) * base), s.metalness * metal);
 }
 func layer_weights(State s) -> Pair {
     let base = lerp(s.color, s.subsurface_color, s.subsurface);
@@ -66,22 +61,14 @@ func layer_weights(State s) -> Pair {
 }
 // 方向选择只读 hero，不构造 6*N 个全包权重；零和及极小和的规则与 normalize_pair 相同。
 func hero_normalize(float a, float b) -> float2 {
-    let sum = a + b;
-    return sum > 0. ? float2(a, b) / max(sum, 1e-30) : float2(0.);
-}
-func hero_mix(float weight, float a, float b) -> float2 {
-    if (weight == 0.)
-        return float2(1., 0.);
-    if (weight == 1.)
-        return float2(0., 1.);
-    return hero_normalize((1. - weight) * a, weight * b);
+    return float2(a, b) / max(a + b, 1e-30);
 }
 func hero_metal_weights(State s) -> float2 {
     let color = packet_lane(s.color, 0);
     let base = lerp(color, packet_lane(s.subsurface_color, 0), s.subsurface);
     let R = s.dielectric_energy.y;
     let metal = (color * s.conductor_ab.x + s.conductor_ab.y) * (1. + color * s.conductor_ratio);
-    return hero_mix(s.metalness, R + (1. - R) * base, metal);
+    return hero_normalize((1. - s.metalness) * (R + (1. - R) * base), s.metalness * metal);
 }
 func hero_layer_weights(State s) -> float2 {
     let base = lerp(packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0), s.subsurface);
@@ -94,17 +81,8 @@ func primary_has_reflection(State s) -> bool {
 func primary_reflection_mass(State s) -> SpectralPacket {
     if (!primary_has_reflection(s))
         return SpectralPacket(0.);
-    if (s.metalness == 1.)
-        return SpectralPacket(1.);
     let base = (1. - s.dielectric_energy.y) * lerp(s.color, s.subsurface_color, s.subsurface);
     return select(base > 0., SpectralPacket(0.5), SpectralPacket(1.));
-}
-func delta_mass(State s) -> SpectralPacket {
-    if (s.metalness == 1.)
-        return SpectralPacket(1.);
-    let metal = metal_weights(s);
-    let layer = layer_weights(s);
-    return metal.second + metal.first * layer.second;
 }
 func prepare_energy<Energy : openpbr::IEnergyLut>(Energy energy, State s, float roughness,
                                                   float3 wi) -> State {
@@ -140,8 +118,30 @@ public func prepare<Energy : openpbr::IEnergyLut>(Energy energy, SpectralPacket 
 func conductor_fresnel(State s, float cosine) -> SpectralPacket {
     return saturate(lerp(s.color, SpectralPacket(1), kernel::pow5(1. - cosine)));
 }
+/// 每个顶点的连续提案权重。只可配合同一 State 和分裂模式使用，不能跨顶点复用。
+/// Lambert 不读此结构。纯导体只有高光，理想镜面质量与连续提案共用 glossy 权重。
+public struct DirectionWeights {
+    public SpectralPacket interior, glossy;
+};
+/// 合并金属与介电层的方向权重。漫反射和次表面的条件概率留到实际求值时计算。
+/// 金属与涂层的粗糙反射使用同一个 VNDF，因此两者的边缘概率可以直接相加。
+public func direction_weights(State s, bool primary_split) -> DirectionWeights {
+    if (s.ior == 0.)
+        return {};
+    if (s.metalness == 1.)
+        return {SpectralPacket(0.), SpectralPacket(1.)};
+    if (primary_split) {
+        let q = primary_reflection_mass(s);
+        return {1. - q, q};
+    }
+    let layer = layer_weights(s);
+    if (s.metalness == 0.)
+        return {layer.first, layer.second};
+    let metal = metal_weights(s);
+    return {metal.first * layer.first, metal.first * layer.second + metal.second};
+}
 /// 共用一次反射几何；每个波长保留自身的lobe提案概率，供HWSS路径密度更新。
-public func evaluate(float3 wi, float3 wo, State s, bool primary_split = false) -> Evaluation {
+public func evaluate(float3 wi, float3 wo, State s, DirectionWeights weights) -> Evaluation {
     if (s.ior == 0.) {
         let density = wi.z >= 0. && wo.z > 0. ? wo.z * math::FRAC_1_PI : 0.;
         return {s.color * density, SpectralPacket(density), kernel::LOBE_DIFFUSE_REFLECTION};
@@ -159,36 +159,30 @@ public func evaluate(float3 wi, float3 wo, State s, bool primary_split = false) 
                    s.subsurface * s.subsurface_color * (cosine * side);
         let diffuse = mix_pair(s.subsurface, s.color, s.subsurface_color);
         let base_pdf = diffuse.first * lambert + diffuse.second * (cosine * side);
+        result.pdf = weights.interior * base_pdf + weights.glossy * r.pdf;
         let specular = kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor *
                        s.dielectric_energy.x;
         result.response = (1. - s.dielectric_energy.y) * base + specular;
-        if (primary_split) {
-            let q = primary_reflection_mass(s);
-            result.pdf = (1. - q) * base_pdf + q * r.pdf;
-        } else {
-            let layer = layer_weights(s);
-            result.pdf = layer.first * base_pdf + layer.second * r.pdf;
-        }
         result.flags = r.flags | (any((1. - s.dielectric_energy.y) * base > 0.)
                                       ? (reflected ? kernel::LOBE_DIFFUSE_REFLECTION
                                                    : kernel::LOBE_DIFFUSE_TRANSMISSION)
                                       : 0u);
     }
-    // 导体只在需要时求值，不能让六通道 metal 响应跨整个介电层计算存活。
+    // 导体只在需要时求值，不能让多通道 metal 响应跨整个介电层计算存活。
     if (s.metalness > 0.) {
         let metal =
             conductor_fresnel(s, r.micro_cosine) * r.factor * (1. + s.color * s.conductor_ratio);
         if (s.metalness == 1.)
             return {metal, SpectralPacket(r.pdf), r.flags};
         result.response = lerp(result.response, metal, s.metalness);
-        if (!primary_split) {
-            let mix = metal_weights(s);
-            result.pdf = mix.first * result.pdf + mix.second * r.pdf;
-        }
     }
     return result;
 }
 
+/// 单方向调用只构造自己的分支权重。
+public func evaluate(float3 wi, float3 wo, State s, bool primary_split = false) -> Evaluation {
+    return evaluate(wi, wo, s, direction_weights(s, primary_split));
+}
 /// 普通 HWSS 提案的逐波长反向 PDF。准备反向状态时重算方向能量和混合权重。
 /// wi/wo 使用正向采样的局部帧，wi 在正半球。discrete 只给已确认的理想镜面事件置真，
 /// 此时返回离散概率质量。首表面双采样使用另外的提案分布，不调用此接口。
@@ -201,8 +195,9 @@ public func reverse_pdf<Energy : openpbr::IEnergyLut>(Energy energy, float3 wi, 
     let side = wo.z > 0. ? float3(1.) : float3(-1., 1., -1.);
     let backward = prepare_energy(energy, forward, sqrt(forward.alpha), wo * side);
     if (discrete)
-        return wo.z > 0. && backward.ior != 0. && backward.alpha < 1e-4 ? delta_mass(backward)
-                                                                        : SpectralPacket(0.);
+        return wo.z > 0. && backward.ior != 0. && backward.alpha < 1e-4
+                   ? direction_weights(backward, false).glossy
+                   : SpectralPacket(0.);
     return evaluate(wo * side, wi * side, backward).pdf;
 }
 /// 只有hero lane0决定分支和方向；不逐波长追踪射线，不用RGB或lane平均决定分支。
@@ -220,8 +215,8 @@ func sample_interior(float2 u, float selection, State s) -> DirectionSample {
     var z = selection;
     var sss = s.subsurface == 1.;
     if (s.subsurface > 0. && s.subsurface < 1.) {
-        let diffuse =
-            hero_mix(s.subsurface, packet_lane(s.color, 0), packet_lane(s.subsurface_color, 0));
+        let diffuse = hero_normalize((1. - s.subsurface) * packet_lane(s.color, 0),
+                                     s.subsurface * packet_lane(s.subsurface_color, 0));
         if (diffuse.x + diffuse.y == 0.)
             return result;
         sss = z <= diffuse.y && diffuse.y > 0.;
@@ -293,8 +288,7 @@ public func sample_direction(float3 wi, float3 u, State s,
         result.evaluated = true;
         result.value = {lerp(SpectralPacket(kernel::dielectric_reflectance(s.ior, wi.z)),
                              conductor_fresnel(s, wi.z), s.metalness),
-                        primary_split ? primary_reflection_mass(s) : delta_mass(s),
-                        kernel::LOBE_DELTA_REFLECTION};
+                        direction_weights(s, primary_split).glossy, kernel::LOBE_DELTA_REFLECTION};
     } else if (s.metalness == 1.) {
         result.evaluated = true;
         // 保留VNDF采样时的半向量，窄高光不能经wi+wo重建后再计算另一份PDF。

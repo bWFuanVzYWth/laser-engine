@@ -37,21 +37,32 @@ func wavelength(float u, uint lane) -> float {
 }
 /// 所有通道共享可见光分布，以循环移位分层。
 public func wavelengths(float u) -> SpectralPacket {
+#if SPECTRAL_CHANNELS == 4
+    return color::spectrum::sample_visible_wavelengths(u);
+#else
     SpectralPacket result = SpectralPacket(0.);
 #define F(i) packet_set(result, i, wavelength(u, i));
     PACKET_EACH(F)
 #undef F
     return result;
+#endif
 }
-/// RGB为线性Rec.2020反射率；仅查表一次。
-public func reflectance(float3 rgb, SpectralPacket nm) -> SpectralPacket {
-    let coefficients = color::spectrum::reflectance_coefficients(Lut(), saturate(rgb));
+func evaluate_polynomial(float3 coefficients, SpectralPacket nm) -> SpectralPacket {
+#if SPECTRAL_CHANNELS == 4
+    return color::spectrum::evaluate_reflectance(coefficients, nm);
+#else
     SpectralPacket result = SpectralPacket(0.);
 #define F(i)                                                                                       \
     packet_set(result, i, color::spectrum::evaluate_reflectance(coefficients, packet_lane(nm, i)));
     PACKET_EACH(F)
 #undef F
     return result;
+#endif
+}
+/// RGB为线性Rec.2020反射率；仅查表一次。
+public func reflectance(float3 rgb, SpectralPacket nm) -> SpectralPacket {
+    let coefficients = color::spectrum::reflectance_coefficients(Lut(), saturate(rgb));
+    return evaluate_polynomial(coefficients, nm);
 }
 /// 16 B 的消光或无界系数。正尺度表示 RGB 重建谱，零为无吸收，负值仅由纯水专用常量保留。
 public struct CoefficientSpectrum {
@@ -81,13 +92,7 @@ public func evaluate_coefficient(CoefficientSpectrum value, SpectralPacket nm) -
 #undef F
         return result;
     }
-#define F(i)                                                                                       \
-    packet_set(result, i,                                                                          \
-               color::spectrum::evaluate_reflectance(value.polynomial, packet_lane(nm, i)) *       \
-                   value.scale);
-    PACKET_EACH(F)
-#undef F
-    return result;
+    return evaluate_polynomial(value.polynomial, nm) * value.scale;
 }
 /// 非负无界系数，不乘照明体。
 public func coefficient(float3 rgb, SpectralPacket nm) -> SpectralPacket {
@@ -113,14 +118,17 @@ public func emission(float3 rgb, SpectralPacket nm) -> SpectralPacket {
 /// 四节点保存完整多重散射辐亮度；先重建传输系数，再乘完整D65谱，不经过RGB压缩。
 /// 必须除以求解使用的同一太阳源谱；直接log-log插值D65辐亮度会重新引入白点误差。
 public func native_spectrum(atmosphere::Spectrum values, SpectralPacket nm) -> SpectralPacket {
-    atmosphere::Spectrum source = {spectrum_observer[472]};
+    atmosphere::Spectrum transfer = {values.low / spectrum_observer[472]};
+    if (!any(transfer.low > 0.))
+        return SpectralPacket(0.);
     let scale = spectrum_observer[471].x * spectrum_observer[471].y;
     SpectralPacket result = SpectralPacket(0.);
 #define F(i)                                                                                       \
     {                                                                                              \
         let wavelength = packet_lane(nm, i);                                                       \
         packet_set(result, i,                                                                      \
-                   atmosphere::solar_transfer(values, source, wavelength) *                        \
+                   atmosphere::interpolate_nonzero_spectrum(                                       \
+                       transfer, atmosphere::spectrum_interval(wavelength)) *                      \
                        observer(wavelength).w * scale);                                            \
     }
     PACKET_EACH(F)
@@ -153,18 +161,21 @@ public func project_atmosphere_transport(atmosphere::Spectrum light, atmosphere:
     PACKET_EACH(F)
 #undef F
 }
-func sensor_weight(float nm) -> float3 {
-    return observer(nm).xyz / color::spectrum::visible_wavelength_pdf(nm);
+func xyz_to_linear_bt709(float3 xyz) -> float3 {
+    return float3(dot(xyz, float3(3.2409699419, -1.5373831776, -0.4986107603)),
+                  dot(xyz, float3(-0.9692436363, 1.8759675015, 0.0415550574)),
+                  dot(xyz, float3(0.0556300797, -0.2039769589, 1.0569715142)));
 }
 /// radiance已含1/N及方向路径混合密度；太阳和RGB灯共用D65，直接CIE积分后转BT.709。
 public func to_linear_bt709(SpectralPacket radiance, SpectralPacket nm) -> float3 {
     float3 xyz = 0.;
-#define F(i) xyz += packet_lane(radiance, i) * sensor_weight(packet_lane(nm, i));
+#define F(i)                                                                                       \
+    xyz +=                                                                                         \
+        (packet_lane(radiance, i) / color::spectrum::visible_wavelength_pdf(packet_lane(nm, i))) * \
+        observer(packet_lane(nm, i)).xyz;
     PACKET_EACH(F)
 #undef F
-    return float3(dot(xyz, float3(3.2409699419, -1.5373831776, -0.4986107603)),
-                  dot(xyz, float3(-0.9692436363, 1.8759675015, 0.0415550574)),
-                  dot(xyz, float3(0.0556300797, -0.2039769589, 1.0569715142)));
+    return xyz_to_linear_bt709(xyz);
 }
 /// 由采样键消费同一波长包；PBRT 复用 CDF 值求 PDF。
 public func sampled_to_linear_bt709(SpectralPacket radiance, SpectralPacket nm, float u) -> float3 {
@@ -172,14 +183,12 @@ public func sampled_to_linear_bt709(SpectralPacket radiance, SpectralPacket nm, 
 #define F(i)                                                                                       \
     {                                                                                              \
         let up = frac(u + float(i) / float(SPECTRAL_CHANNELS));                                    \
-        let weight = observer(packet_lane(nm, i)).xyz / color::spectrum::visible_sample_pdf(up);   \
-        xyz += packet_lane(radiance, i) * weight;                                                  \
+        let value = packet_lane(radiance, i) / color::spectrum::visible_sample_pdf(up);            \
+        xyz += value * observer(packet_lane(nm, i)).xyz;                                           \
     }
     PACKET_EACH(F)
 #undef F
-    return float3(dot(xyz, float3(3.2409699419, -1.5373831776, -0.4986107603)),
-                  dot(xyz, float3(-0.9692436363, 1.8759675015, 0.0415550574)),
-                  dot(xyz, float3(0.0556300797, -0.2039769589, 1.0569715142)));
+    return xyz_to_linear_bt709(xyz);
 }
 /// 仅归一化整条路径的方向密度，不重复计入波长PDF。
 /// HWSS 2014 §3.2 的路径采样技术混合（https://doi.org/10.1111/cgf.12419）：

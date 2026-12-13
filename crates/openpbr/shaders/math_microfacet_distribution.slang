@@ -92,18 +92,20 @@ public func ggx_transmission_masking(microfacet : Microfacet, wi : float3, wo : 
     return beta(ggx_lambda(microfacet, -wi), ggx_lambda(microfacet, wo));
 }
 
+// 有界 VNDF 的截断系数。采样与密度必须使用相同的入射方向和粗糙度。
+func reflection_bound(float a, float3 wi) -> float {
+    let s = 1. + length(wi.xy);
+    let a2 = a * a;
+    let s2 = s * s;
+    return (s2 - a2 * s2) / (s2 + a2 * wi.z * wi.z);
+}
+
 public func sample_ggx_vndf(microfacet : Microfacet, wi : float3, sample_value : float2,
                             reflect_only : bool) -> float3 {
     let visible_half : float3 = normalize(float3(microfacet.alpha * wi.xy, wi.z));
     let phi : float = (2.0 * math::PI) * sample_value.x;
-    var k = 1.0;
-    if (reflect_only) {
-        let a : float = clamp(min(microfacet.alpha.x, microfacet.alpha.y), 0.0, 1.0);
-        let s : float = 1.0 + length(wi.xy);
-        let a2 : float = a * a;
-        let s2 : float = s * s;
-        k = (s2 - a2 * s2) / (s2 + a2 * wi.z * wi.z);
-    }
+    let a = saturate(min(microfacet.alpha.x, microfacet.alpha.y));
+    let k = reflect_only ? reflection_bound(a, wi) : 1.;
     let z : float = lerp(1.0, -k * visible_half.z, sample_value.y);
     let sine : float = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
     let half_vector : float3 = float3(sine * cos(phi), sine * sin(phi), z) + visible_half;
@@ -120,28 +122,16 @@ public func ggx_pdf(microfacet : Microfacet, wi : float3, half_vector : float3, 
 public func ggx_pdf_from_distribution(microfacet : Microfacet, wi : float3, half_vector : float3,
                                       reflect_only : bool, distribution : float) -> float {
     let length_v : float = length(float3(microfacet.alpha * wi.xy, wi.z));
-    var k = 1.0;
-    if (reflect_only) {
-        let a : float = clamp(min(microfacet.alpha.x, microfacet.alpha.y), 0.0, 1.0);
-        let s : float = 1.0 + length(wi.xy);
-        let a2 : float = a * a;
-        let s2 : float = s * s;
-        k = (s2 - a2 * s2) / (s2 + a2 * wi.z * wi.z);
-    }
+    let a = saturate(min(microfacet.alpha.x, microfacet.alpha.y));
+    let k = reflect_only ? reflection_bound(a, wi) : 1.;
     return 2.0 * distribution * dot(wi, half_vector) / (k * wi.z + length_v);
 }
 
 /// 反射方向 PDF；消去微法线到方向的 Jacobian 中共同的 dot(wi,h)，包括其零极限。
 public func ggx_reflection_pdf(microfacet : Microfacet, wi : float3, reflect_only : bool,
                                distribution : float) -> float {
-    var k : float = 1;
-    if (reflect_only) {
-        let a : float = min(microfacet.alpha.x, microfacet.alpha.y);
-        let s : float = 1 + length(wi.xy);
-        let a2 : float = a * a;
-        let s2 : float = s * s;
-        k = (s2 - a2 * s2) / (s2 + a2 * wi.z * wi.z);
-    }
+    let a = min(microfacet.alpha.x, microfacet.alpha.y);
+    let k = reflect_only ? reflection_bound(a, wi) : 1.;
     return distribution / (2 * (k * wi.z + length(float3(microfacet.alpha * wi.xy, wi.z))));
 }
 

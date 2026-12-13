@@ -23,26 +23,17 @@ public func microfacet_directional_albedo_reflection<let isotropic : bool = fals
 
 public func microfacet_directional_albedo_coefficients<let isotropic : bool = false>(
     microfacet : Microfacet, cosine_theta : float) -> float2 {
-    let x : float = cosine_theta;
-    let y2 : float = microfacet_alpha2(microfacet);
-    let y : float = isotropic ? microfacet.alpha.x : sqrt(y2);
-    // The same biquadratic, with three independent x chains and no xy temporaries.
-    let r0
-        : float4 =
-              (float4(29.34, 1.424, 28.96, 13.08) * x + float4(-0.6303, -2.323, -1.765, 0.2281)) *
-                  x +
-              float4(0.1003, 0.9345, 1.0, 1.0);
-    let r1 : float4 =
-                 (float4(-26.44, 1.436, -36.11, 54.9) * x + float4(-2.038, -3.748, 11.53, -55.83)) *
-                     x +
-                 float4(9.748, 2.229, 8.263, 15.94);
-    let r2 : float4 =
-                 (float4(-5.448, 0.6286, 33.37, -285.1) * x + float4(19.99, 0.2913, 15.86, 300.2)) *
-                     x +
-                 float4(-8.245, -0.7684, -7.507, 41.26);
-    let r : float4 = (r2 * y + r1) * y + r0;
-    let ab : float2 = clamp(r.xy / r.zw, float2(0.0), float2(1.0));
-    return ab;
+    let x = cosine_theta;
+    let y = isotropic ? microfacet.alpha.x : sqrt(microfacet_alpha2(microfacet));
+    // 双二次拟合，先并行求三条 x 链，再按 y 合并分子与分母。
+    let a0 = fma(float4(29.34, 1.424, 28.96, 13.08), x, float4(-0.6303, -2.323, -1.765, 0.2281));
+    let a1 = fma(float4(-26.44, 1.436, -36.11, 54.9), x, float4(-2.038, -3.748, 11.53, -55.83));
+    let a2 = fma(float4(-5.448, 0.6286, 33.37, -285.1), x, float4(19.99, 0.2913, 15.86, 300.2));
+    let r0 = fma(a0, x, float4(0.1003, 0.9345, 1., 1.));
+    let r1 = fma(a1, x, float4(9.748, 2.229, 8.263, 15.94));
+    let r2 = fma(a2, x, float4(-8.245, -0.7684, -7.507, 41.26));
+    let r = fma(fma(r2, y, r1), y, r0);
+    return saturate(r.xy / r.zw);
 }
 
 /// smooth=true 只供已证明 roughness²<1e-4 的 opaque delta

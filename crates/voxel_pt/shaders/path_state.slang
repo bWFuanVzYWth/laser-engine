@@ -66,16 +66,9 @@ struct PreparedSurface {
     openpbr::hwss::State bsdf;
 };
 
-// N+7个标量（N=4时44 B），一个灯族的逐波长贡献；几何阴影只查询一次。
+// N+7 个标量（N=4 时 44 B），一个灯族的逐波长贡献。几何阴影只查询一次。
 struct SpectralShadow {
     float3 origin, direction;
     SpectralPacket contribution;
     float limit;
-};
-
-// 15 个标量 / 60 B。局部灯只保留选点，颜色在可见性 miss 中读取。
-struct DirectLightWork {
-    lighting::ShadowSample light;
-    float3 wi;
-    float density;
 };

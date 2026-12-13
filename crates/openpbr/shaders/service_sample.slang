@@ -12,14 +12,9 @@ public func geometric_reflection_support(geometric_normal : float3, view_directi
 
 public func geometric_event_support(geometric_normal : float3, view_direction : float3,
                                     scatter_direction : float3, event_flags : uint) -> bool {
-    let reflection : bool = (event_flags & EVENT_REFLECTION) != 0u;
-    let transmission : bool = (event_flags & EVENT_TRANSMISSION) != 0u;
-    if (reflection == transmission) {
-        return false;
-    }
-    let geometric_side
-        : float = dot(geometric_normal, view_direction) * dot(geometric_normal, scatter_direction);
-    return reflection ? geometric_side > 0.0 : geometric_side < 0.0;
+    let kind = event_flags & (EVENT_REFLECTION | EVENT_TRANSMISSION);
+    let side = dot(geometric_normal, view_direction) * dot(geometric_normal, scatter_direction);
+    return (kind == EVENT_REFLECTION && side > 0.) || (kind == EVENT_TRANSMISSION && side < 0.);
 }
 
 public static const let EVENT_REFLECTION : uint = 1 << 0;

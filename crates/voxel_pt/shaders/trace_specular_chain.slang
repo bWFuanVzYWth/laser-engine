@@ -6,8 +6,8 @@ uint chain_domain(uint bounce) {
     return 0x80000000u | (bounce << 11);
 }
 
-pt::ChainSample sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint point, float3 view,
-                             float ior, bool fold, sampling::CyclesPure rng, uint bounce) {
+pt::LightDirection sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint point, float3 view,
+                                float ior, bool fold, sampling::CyclesPure rng, uint bounce) {
     let domain = chain_domain(bounce);
     let disk = lighting::sun_direction(params.sun, rng, domain);
     let normal = dot(point.normal, view) < 0. ? -point.normal : point.normal;
@@ -33,13 +33,13 @@ SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoin
                 break;
             ray.TMin = asfloat(asuint(hit.distance) + 1);
         }
-        if (hit.status == PathStatus.Miss && d > bounce + 1 &&
-            ray.Direction.y > params.air.horizon && light.hits_light(ray.Direction))
-            return beta * spectral::transmittance(extinction, path.wavelengths, hit.distance) *
-                   params.air.sun_spectrum(path.wavelengths);
-        if (hit.status != PathStatus.Dielectric)
+        let escaped = hit.status == PathStatus.Miss && d > bounce + 1 &&
+                      ray.Direction.y > params.air.horizon && light.hits_light(ray.Direction);
+        if (hit.status != PathStatus.Dielectric && !escaped)
             break;
         beta = beta * spectral::transmittance(extinction, path.wavelengths, hit.distance);
+        if (escaped)
+            return beta * params.air.sun_spectrum(path.wavelengths);
         let n = dot(ray.Direction, hit.endpoint.normal) < 0. ? hit.endpoint.normal
                                                              : -hit.endpoint.normal;
         // n 朝向入射侧。若太阳也在这侧，折射将保留错误的法向符号，轴对齐
@@ -47,13 +47,14 @@ SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoin
         // 避免长直穿链连乘透射补偿。只改变提案，两个分支都按实际概率加权。
         let favor_reflection = dot(n, light.center) > 0.;
         let u = rng.sample_1d(chain_domain(bounce) | (d << 3) | BSDF_COMPONENT);
-        float3 next, weight;
+        float3 next;
+        float weight, pdf;
         if (dielectric::scatter(ray.Direction, n, dielectric::ratio(ior, hit.ior, hit.thin), u,
-                                next, weight, favor_reflection)) {
+                                false, favor_reflection, next, weight, pdf)) {
             ior = hit.ior;
             extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
         }
-        beta = beta * weight.x;
+        beta = beta * weight;
         if (!any(beta > 0.))
             break;
         ray = RayDesc(pt::offset_origin(hit.endpoint, next), 0., next, lighting::FAR_DISTANCE);

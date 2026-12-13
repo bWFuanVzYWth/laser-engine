@@ -15,22 +15,23 @@ func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
         let sky_only = specular_chain_enabled() && path.chain.replaces_disk();
         set_environment_query(hit, path.wavelength_sample, sky_only ? -1. : path.bsdf_pdf);
         trace_material(ray, hit);
-        if (hit.status != PathStatus.Overlay || overlay == 31)
+        // 叠加层从同一起点量距，只衰减本层贡献。最终命中或环境才提交本段吞吐。
+        let arrived = path.throughput *
+                      spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+        if (hit.status != PathStatus.Overlay || overlay == 31) {
+            path.throughput = arrived;
             break;
-        radiance =
-            radiance + path.throughput * spectral::emission(hit.color, path.wavelengths) *
-                           spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+        }
+        radiance = radiance + arrived * spectral::emission(hit.color, path.wavelengths);
         ray.TMin = asfloat(asuint(hit.distance) + 1);
     }
     if (hit.status == PathStatus.Miss) {
-        radiance =
-            radiance + path.throughput * load_environment(hit) *
-                           spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+        radiance = radiance + path.throughput * load_environment(hit);
         return false;
     }
     if (hit.status == PathStatus.Overlay)
         return false;
-    radiance = radiance + stage_arrival(hit, path);
+    radiance = radiance + surface_emission(hit, path);
     if (hit.status == PathStatus.Dielectric) {
         if (bounce + 1 == path_ray_limit())
             return false;

@@ -2,24 +2,14 @@ import mers_hwss;
 import spectrum_packet;
 #include "spectrum_config.slangh"
 import hwss;
-import compact_lobes;
 import compact_opaque;
-import contract_sample;
 import mers;
-import contract_surface;
 import math_frame;
-import opaque_evaluate;
-import opaque_lobes;
-import contract_flags;
+import contract_surface;
 import service_conversion;
-import opaque_sample;
-import opaque_state;
 import service_sample;
-import service_sanitization;
 import materials;
-import brdf;
 import camera;
-import math;
 import color;
 import emitter;
 import dielectric;
@@ -30,6 +20,12 @@ import sampling;
 import surface;
 
 import offline_pt;
+#ifndef PRIMARY_SPLIT
+#define PRIMARY_SPLIT 0
+#endif
+#ifndef OFFLINE_PHOTONS
+#define OFFLINE_PHOTONS 0
+#endif
 [[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> film;
 
@@ -54,7 +50,6 @@ static const uint CAMERA_JITTER = 0, BSDF_UV = 2, ROULETTE = 3, BSDF_COMPONENT =
 
 #include "environment_miss.slang"
 #include "path_state.slang"
-#include "stage_contracts.slang"
 #if PRIMARY_SPLIT
 // 两条管线共享字节码。第一条路径写临时辐射，第二条路径求均值并交给显示或 RR。
 [[vk::constant_id(1)]] const uint PRIMARY_SPLIT_LANE = 0;
@@ -88,8 +83,7 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
         return SpectralPacket(0.);
     return spectral ? light.contribution * load_environment(shadow) : light.contribution;
 }
-func visible_light(SpectralShadow light, WavelengthSample sample = {}, bool solar = false)
-    -> SpectralPacket {
+func visible_light(SpectralShadow light, WavelengthSample sample, bool solar) -> SpectralPacket {
     return query_light(light, sample, solar ? PathStatus.SolarShadow : PathStatus.Shadow, {});
 }
 func visible_emitter(SpectralShadow light, WavelengthSample sample,
@@ -102,14 +96,19 @@ func visible_emitter(SpectralShadow light, WavelengthSample sample,
 #include "stage_functions.slang"
 #include "trace_specular_chain.slang"
 
-void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
-                bool emission_mis) {
+void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr, bool emission_mis,
+                bool chain) {
     hit = {};
     let instance = InstanceID();
     let primitive = PrimitiveIndex();
     let face = load_hit_face(instance, primitive, can_decode(mers::STATIC_GEOMETRY));
-    let texel = emitter::MaterialSurface.decode(face, instance, primitive, attr.barycentrics);
     hit.status = PathStatus.Scatter;
+    let feature = world_feature(face);
+    let translucent = (face.flags & TRANSLUCENT) != 0 && !feature;
+    // 链在非介质表面终止，仅需识别介质和可穿过的光柱。离线光子仍需完整材质。
+    if (chain && !translucent && !feature && !can_decode(mers::DIELECTRIC))
+        return;
+    let texel = emitter::MaterialSurface.decode(face, instance, primitive, attr.barycentrics);
     let triangle = emitter::load_hit_triangle(face, primitive);
     hit.endpoint = emitter::surface_point(triangle, attr.barycentrics);
 #if OPTICAL_GUIDES
@@ -120,15 +119,15 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     let view = -WorldRayDirection();
     let geometric =
         dot(hit.endpoint.normal, view) < 0. ? -hit.endpoint.normal : hit.endpoint.normal;
-    let feature = world_feature(face);
     if (feature && (face.flags & FEATURE_BEAM) != 0) {
         hit.status = PathStatus.Overlay;
         hit.color = emitter::rec2020(texel.texel.rgb) * texel.texel.a;
         return;
     }
-    let translucent = (face.flags & TRANSLUCENT) != 0 && !feature;
     let entry =
         !feature && (translucent || can_decode(mers::DIELECTRIC)) ? dielectric::entry_at(texel) : 0;
+    if (chain && !translucent && entry == 0)
+        return;
     mers::Sample preset = {};
     if (translucent || entry != 0) {
         // 介质事件复用不透明 BSDF 的 thin 槽，保留单面接触标志，不增加 payload。
@@ -151,6 +150,8 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
         hit.status = PathStatus.Dielectric;
         hit.ior = transmitted.w;
         hit.normal_or_extinction = transmitted.xyz;
+        if (chain)
+            return;
         if (can_decode(mers::MASK_EMISSION))
             preset = material_texel<true>(texel, face.flags, HIT_MATERIAL);
 #endif
@@ -180,10 +181,12 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     hit.metalness = !can_decode(mers::METALLIC)   ? 0.
                     : !can_decode(mers::NONMETAL) ? 1.
                                                   : preset.channels.x;
-    let r2 = preset.channels.z * preset.channels.z;
-    let d2 = preset.auxiliary.z * preset.auxiliary.z;
-    hit.roughness =
-        can_decode(mers::AUX) ? sqrt(sqrt(saturate(r2 * r2 + d2 * d2))) : preset.channels.z;
+    hit.roughness = preset.channels.z;
+    if (can_decode(mers::AUX)) {
+        let roughness = float2(preset.channels.z, preset.auxiliary.z);
+        let squared = roughness * roughness;
+        hit.roughness = sqrt(sqrt(saturate(dot(squared, squared))));
+    }
     hit.thin = can_decode(mers::SUBSURFACE) &&
                        (can_decode(mers::STATIC_GEOMETRY) || (face.flags >> 29) == 7)
                    ? preset.channels.w
@@ -203,18 +206,9 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     hit.distance = RayTCurrent();
     return;
 #else
-    // 镜面链命中不透明静态面立即停止。保留显式透明面、可能由纹素决定的介质和光柱。
-    // 离线光子也从光源侧出发，但仍需完整材质，不能走这条捷径。
-    if (hit.status == PathStatus.SpecularChain && can_decode(mers::STATIC_GEOMETRY) &&
-        !can_decode(mers::DIELECTRIC)) {
-        let face = load_hit_face(InstanceID(), PrimitiveIndex(), true);
-        if ((face.flags & TRANSLUCENT) == 0 && !world_feature(face)) {
-            hit.status = PathStatus.Scatter;
-            return;
-        }
-    }
     let emission_mis = hit.emission_mis != 0;
-    decode_hit(hit, attr, emission_mis);
+    let chain = hit.status == PathStatus.SpecularChain;
+    decode_hit(hit, attr, emission_mis, chain);
     hit.distance = RayTCurrent();
 #endif
 }[shader("miss")] void miss_main(inout MaterialHit hit) {
@@ -235,43 +229,43 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     let instance = InstanceID();
     let primitive = PrimitiveIndex();
     let face = load_coverage_face(instance, primitive);
+    bool beam = false, check_dielectric = false;
+    var candidate = Candidate.SampleAlpha;
     if (world_feature(face)) {
         let casts_shadow = (face.flags & FEATURE_NO_SHADOW) == 0;
         let shadow = hit.status == PathStatus.Shadow || hit.status == PathStatus.SolarShadow ||
                      hit.status == PathStatus.EmitterShadow;
-        let beam = (face.flags & FEATURE_BEAM) != 0;
-        if ((!casts_shadow && (shadow || VIEW_FOG_PASS)) ||
-            (beam && (HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE || OPTICAL_GUIDES))) {
+        beam = (face.flags & FEATURE_BEAM) != 0;
+        if ((!casts_shadow && (shadow || VIEW_FOG_PASS != 0)) ||
+            (beam && (HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE || OPTICAL_GUIDES != 0))) {
             IgnoreHit();
             return;
         }
-        let alpha =
-            emitter::MaterialSurface.decode(face, instance, primitive, attr.barycentrics).texel.a;
-        if (beam ? alpha <= 0. : alpha < CUTOUT_ALPHA)
-            IgnoreHit();
-        return;
-    }
-    // 相邻介质的共面界面只接受进入侧；普通玻璃外壁仍须双面命中才能出射。
-    if ((face.flags & TRANSLUCENT) != 0) {
+    } else if ((face.flags & TRANSLUCENT) != 0) {
+        // 相邻介质的共面界面只接受进入侧；普通玻璃外壁仍须双面命中才能出射。
         if ((face.flags & SINGLE_SIDED) != 0 && HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE)
             IgnoreHit();
         return;
-    }
-    let candidate = classify_candidate(face.flags, CUTOUT);
-    if (candidate == Candidate.Accept)
-        return;
-    if (face.check_dielectric && params.has_materials != 0) {
-        // alpha、图集来源和像素坐标共享一次 UV 解码。覆盖标志中的 RGB 不参与这三项。
-        let sample = Surface<false, emitter::ATTRIBUTE_WORDS>.decode(face, instance, primitive,
-                                                                     attr.barycentrics);
-        if ((candidate == Candidate.SampleAlpha && sample.texel.a >= CUTOUT_ALPHA) ||
-            dielectric::entry_at(sample) != 0)
+    } else {
+        candidate = classify_candidate(face.flags, CUTOUT);
+        check_dielectric = face.check_dielectric && params.has_materials != 0;
+        if (!check_dielectric && candidate == Candidate.SampleAlpha)
+            candidate = cutout_bounds(face);
+        if (candidate == Candidate.Accept)
             return;
-    } else if (candidate == Candidate.SampleAlpha &&
-               cutout_covered<emitter::ATTRIBUTE_WORDS>(face, instance, primitive,
-                                                        attr.barycentrics)) {
-        return;
+        if (!check_dielectric && candidate == Candidate.Reject) {
+            IgnoreHit();
+            return;
+        }
     }
+    // 三条路径共用一处 UV 与 alpha 解码。拒绝的背面仍可能是纹素定义的介质出口。
+    let sample = Surface<false, emitter::ATTRIBUTE_WORDS>.decode(face, instance, primitive,
+                                                                 attr.barycentrics);
+    let covered = beam ? sample.texel.a > 0. : sample.texel.a >= CUTOUT_ALPHA;
+    if (candidate == Candidate.SampleAlpha && covered)
+        return;
+    if (check_dielectric && dielectric::entry_at(sample) != 0)
+        return;
     IgnoreHit();
 }
 
@@ -294,9 +288,10 @@ func trace_path(uint frame) -> float3 {
     path.wavelength_sample = wavelength_sample(camera_sampler);
     path.wavelengths = spectral::wavelengths(path.wavelength_sample.u);
     path.throughput = path.pdf_weights = SpectralPacket(1. / float(SPECTRAL_CHANNELS));
-    let medium = params.camera.origin.w != 0. ? dielectric::water() : dielectric::AIR;
-    path.extinction = medium_extinction(medium.xyz, medium.w);
-    path.medium_ior = medium.w;
+    let underwater = params.camera.origin.w != 0.;
+    if (underwater)
+        path.extinction = spectral::WATER_ABSORPTION;
+    path.medium_ior = underwater ? dielectric::WATER_IOR : 1.;
     let initial_ior = path.medium_ior;
     SpectralPacket radiance = SpectralPacket(0.);
     // 首跳只切换提案，反弹、灯树和可见性查询共用一份循环体。

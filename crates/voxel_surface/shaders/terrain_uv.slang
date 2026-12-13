@@ -7,9 +7,10 @@ public struct Tile {
     public float2 uv;
 };
 public func tile_position(uint2 extent, uint primitive, float2 bary) -> Tile {
-    let p = saturate((primitive & 1) == 0 ? float2(bary.x + bary.y, bary.y)
-                                          : float2(bary.x, bary.x + bary.y)) *
-            extent;
+    let diagonal = bary.x + bary.y;
+    let uv =
+        select(bool2((primitive & 1u) == 0), float2(diagonal, bary.y), float2(bary.x, diagonal));
+    let p = saturate(uv) * extent;
     let cell = min(uint2(p), extent - 1);
     return {cell, p - float2(cell)};
 }
@@ -63,9 +64,11 @@ public func rectangle_texel(mapping : uint, first : uint, last : uint, uv : floa
     let c = int2(last & 0xffffu, last >> 16);
     let origin = min(a, c);
     let span = c - a;
-    let f = (mapping & 4) != 0 ? uv.yx : uv;
-    let from_c = (mapping & 1) != 0 && uv.x + uv.y > 1;
-    let local = from_c ? float2(c - origin) - span * (1 - f) : float2(a - origin) + span * f;
+    let f = select(bool2((mapping & 4) != 0), uv.yx, uv);
+    let from_c = bool2((mapping & 1) != 0 && uv.x + uv.y > 1);
+    let start = select(from_c, c, a) - origin;
+    let step = select(from_c, f - 1., f);
+    let local = float2(start) + span * step;
     return min(origin + int2(local), max(a, c) - 1);
 }
 

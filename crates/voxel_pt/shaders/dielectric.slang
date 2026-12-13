@@ -2,12 +2,8 @@ module dielectric;
 import color;
 import materials;
 import surface;
-import math_frame;
-import math_delta;
 import math_fresnel;
 import delta_policy;
-import closure_reflection;
-import contract_flags;
 
 namespace dielectric {
 // w 为绝对折射率。仅玻璃用 xyz 传递 RGB 消光系数，水由固定 IOR 识别并查实测谱。
@@ -46,49 +42,46 @@ public func interior(SurfaceSample hit, uint entry) -> float4 {
                               : color::Bt709(0.6 + 0.4 * reference.rgb).to_linear_bt709().value();
     return medium(t, 1.5);
 }
-// 只有建网显式配对的玻璃接缝才有空气夹层。零是只在 callable 参数中使用的
+// 只有建网显式配对的玻璃接缝才有空气夹层。零是只在界面采样时使用的
 // 标记，路径始终携带真实 IOR。水、外壁和未配对的重复命中仍走普通折射。
 public func ratio(float incident, float target, float contact) -> float {
     return contact != 0. && incident == 1.5 && target == 1.5 ? 0. : target / incident;
 }
-// 平行空气薄层，不计相位和横向位移。对每个偏振分量求和
-// F + (1-F)^2 F / (1-F^2) = 2F/(1+F)，最后再取非偏振平均。
-// 玻璃到空气达到临界角时 F=1，透射严格为零。
+// 平行空气薄层忽略相位和横向位移。先对各偏振分别求和 2F/(1+F)，再平均。
+float reflectance(float eta, float cosine, bool gap, out float transmitted) {
+    let a = openpbr::kernel::dielectric_amplitudes(eta, cosine, transmitted);
+    let f = a * a;
+    return saturate(gap ? dot(f / (1. + f), float2(1.)) : 0.5 * (f.x + f.y));
+}
+/// 玻璃接缝达到临界角时严格全反射。RR 引导与实际路径共用判定。
 public func gap_reflection(float cosine) -> float {
-    let f = openpbr::kernel::dielectric_polarized_reflectance(1. / 1.5, saturate(abs(cosine)));
-    return saturate(f.s / (1. + f.s) + f.p / (1. + f.p));
+    float transmitted;
+    return reflectance(1. / 1.5, abs(cosine), true, transmitted);
 }
-public func sample_gap<let equal_branch_mass : bool = false>(float3 direction, float3 normal,
-                                                             float u, bool sqrt_proposal,
-                                                             out float3 outgoing, out float weight,
-                                                             out float pdf) -> bool {
-    let r = gap_reflection(dot(direction, normal));
-    let p = equal_branch_mass || sqrt_proposal
-                ? openpbr::sampling::delta_probabilities(r, 1. - r, equal_branch_mass)
-                : float2(r, 1. - r);
+/// direction 为单位入射方向，normal 朝向入射侧。eta 为目标与当前 IOR 之比，0 标记平行夹层。
+/// 返回是否透射。weight 已含辐亮度模式的折射修正，pdf 是所选离散事件的质量。
+public func scatter(float3 direction, float3 normal, float eta, float u, bool equal_branch_mass,
+                    bool sqrt_proposal, out float3 outgoing, out float weight, out float pdf)
+    -> bool {
+    let gap = eta == 0.;
+    let n = gap ? 1. / 1.5 : eta;
+    let c = abs(dot(direction, normal));
+    float ct;
+    let r = reflectance(n, c, gap, ct);
+    let p = openpbr::sampling::lossless_probabilities(r, equal_branch_mass, sqrt_proposal);
     let transmit = u < p.y;
-    outgoing = transmit ? direction : reflect(direction, normal);
     pdf = transmit ? p.y : p.x;
-    weight = (transmit ? 1. - r : r) / pdf;
-    return transmit;
-}
-public func scatter<let equal_branch_mass : bool = false>(float3 direction, float3 normal,
-                                                          float eta, float u, out float3 outgoing,
-                                                          out float3 weight,
-                                                          bool sqrt_proposal = true) -> bool {
-    if (eta == 0.) {
-        float w, pdf;
-        let transmit =
-            sample_gap<equal_branch_mass>(direction, normal, u, sqrt_proposal, outgoing, w, pdf);
-        weight = w;
-        return transmit;
+    if (transmit) {
+        // Snell 切向分量不变，法向增量 c-ct 有理化。平行夹层的出射方向和净 IOR 不变。
+        if (gap || n == 1.)
+            outgoing = direction;
+        else
+            outgoing = normalize(direction + normal * ((1. - n) * (1. + n) / (c + ct)));
+        weight = (1. - r) / (pdf * (gap ? 1. : n * n));
+    } else {
+        outgoing = normalize(reflect(direction, normal));
+        weight = r / pdf;
     }
-    let basis = openpbr::kernel::frame_from_normal(normal);
-    let wi = openpbr::kernel::to_local(basis, -direction);
-    let sample = openpbr::kernel::refractive_delta_sample<equal_branch_mass>(
-        wi, u, openpbr::closure::dielectric_fresnel(eta), openpbr::kernel::LOBE_ALL, sqrt_proposal);
-    weight = sample.pdf > 0. ? sample.response.value / sample.pdf : float3(0.);
-    outgoing = normalize(openpbr::kernel::to_world(basis, sample.wo));
-    return sample.wo.z < 0.;
+    return transmit;
 }
 } // namespace dielectric

@@ -1,15 +1,9 @@
 implementing pt;
 
 namespace pt {
-/// 从连续散射点指向第一片界面的世界方向。pdf 是该点介质内每单位立体角的密度。
-public struct ChainSample {
-    public float3 direction;
-    public float pdf;
-};
-
 // 符号翻转是球面等距变换。太阳盘跨过坐标面时，多个符号组合可以产生同一方向。
 float3 octant_sign(uint k) {
-    return float3((k & 1) ? -1. : 1., (k & 2) ? -1. : 1., (k & 4) ? -1. : 1.);
+    return select((k & uint3(1, 2, 4)) != 0, float3(-1.), float3(1.));
 }
 
 /// 远处均匀圆盘经轴对齐光滑介质链反推到散射点的方向提案。
@@ -43,8 +37,12 @@ public struct AxisSpecularChain {
     float image_pdf(float3 w) {
         if (!in_images(w))
             return 0.;
-        float count = 0.;
-        [unroll] for (uint k = 0; k < 8; ++k) count += float(hits_light(w * octant_sign(k)));
+        // 任一异号分量的距离至少为 |center_i|。盘不跨坐标面时只有最近镜像可能命中。
+        float count = 1.;
+        if (!all(center * center > 2. * height)) {
+            count = 0.;
+            [loop] for (uint k = 0; k < 8; ++k) count += float(hits_light(w * octant_sign(k)));
+        }
         return count / (8. * 6.283185307179586 * height);
     }
 
@@ -62,8 +60,12 @@ public struct AxisSpecularChain {
             let c = sqrt(c2);
             air[a] = sign(w[a]) * c;
             // Snell 的立体角雅可比 dΩ_air/dΩ_medium，轴的离散概率为 1/3。
-            sum += support_only ? float(in_images(air))
-                                : image_pdf(air) * (ior * ior * abs(w[a]) / (3. * c));
+            if (support_only) {
+                if (in_images(air))
+                    return 1.;
+            } else {
+                sum += image_pdf(air) * (ior * ior * abs(w[a]) / (3. * c));
+            }
         }
         return sum;
     }
@@ -82,8 +84,8 @@ public struct AxisSpecularChain {
 
     /// disk_direction 在原盘立体角上均匀，u 为独立的 [0,1)² 样本，ior >= 1。
     /// 相反方向等概率，故可把不透明表面的背向样本折到正面并将密度加倍。
-    public ChainSample sample(float3 disk_direction, float2 u, float ior, float3 normal,
-                              bool fold) {
+    public LightDirection sample(float3 disk_direction, float2 u, float ior, float3 normal,
+                                 bool fold) {
         var w = disk_direction * octant_sign(min(uint(u.x * 8.), 7u));
         if (ior > 1.) {
             let a = min(uint(u.y * 3.), 2u);

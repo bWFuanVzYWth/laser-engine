@@ -78,13 +78,11 @@ static const uint SELECTORS = 1u << 24;
 // 最后一级继续使用实例分得的区间，因此一个随机数及最终区间长度足以描述整条路径。
 uint split(float2 distance2, float2 power, uint2 leaves, uint count) {
     let scale = max(distance2.x, distance2.y);
-    float probability;
-    if (scale == 0)
-        probability = power.x / (power.x + power.y);
-    else {
-        let score = power * (distance2.yx / scale);
-        probability = score.x + score.y > 0 ? score.x / (score.x + score.y) : 0;
-    }
+    // 两个质心都在接收点时只按功率分配。归一化避免极端距离使乘积溢出。
+    let relative = distance2.yx / select(scale > 0., scale, 1.);
+    let score = select(bool2(scale > 0.), power * relative, power);
+    let total = score.x + score.y;
+    let probability = score.x / select(total > 0., total, 1.);
     let scaled = float(count) * clamp(probability, 1e-6, 1. - 1e-6);
     return clamp(uint(round(scaled)), leaves.x, count - leaves.y);
 }
@@ -119,7 +117,7 @@ func walk<let local : bool, let affine : bool, let reverse : bool>(Tree tree, Pl
             let left = asuint(b.w);
             leaves = uint2(left, descendants - left);
         }
-        let power = (asuint(a.w) >> 31) != 0 ? float2(abs(a.w), 1.) : float2(1., a.w);
+        let power = select(bool2(asint(a.w) < 0), float2(abs(a.w), 1.), float2(1., a.w));
         let l = split(distance2, power, leaves, count);
         if (reverse ? rank >= begin + half : selector >= l) {
             descendants = leaves.y;

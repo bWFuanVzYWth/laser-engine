@@ -252,6 +252,7 @@ fn delta_probability_endpoints_do_not_lose_small_transmission() -> Result {
         (1., 0.),
         (0.02, 0.98),
         (0.04, 0.96),
+        (f32::from_bits(1f32.to_bits() - 1), 1e-12),
         (1., 1e-12),
         (1e-20, 1.),
     ];
@@ -263,7 +264,19 @@ fn delta_probability_endpoints_do_not_lose_small_transmission() -> Result {
         transmitted: Medium::VACUUM,
     });
     for ((r, t), row) in inputs.into_iter().zip(Kernel::new(&cases, false)?.run()?) {
-        let [pr, pt, ..] = row[0];
+        let [pr, pt, reflected, transmitted] = row[0];
+        let [split_r, split_t, physical_r, physical_t] = row[1];
+        let root = r.sqrt();
+        let complement = (1. - r) / (1. + root);
+        assert!((reflected - root).abs() <= 2e-7 * root);
+        assert!((transmitted - complement).abs() <= 2e-7 * complement);
+        assert_eq!([physical_r, physical_t], [r, 1. - r]);
+        let split = if r > 0. && r < 1. {
+            [0.5; 2]
+        } else {
+            [r, 1. - r]
+        };
+        assert_eq!([split_r, split_t], split);
         assert!(pr.is_finite() && pt.is_finite());
         if r + t == 0. {
             assert_eq!([pr, pt], [0., 0.]);
@@ -662,6 +675,36 @@ fn reflectance_filter_bounds(rgb: [f32; 3], nm: f32, texture: &[[f32; 4]]) -> [f
         bounds[1] = bounds[1].max(value + rounding);
     }
     bounds.map(|x| 0.5 * x / (x * x + 1.).sqrt() + 0.5)
+}
+
+#[test]
+#[ignore = "requires Vulkan compute and float32 texture filtering"]
+fn spectral_lut_coordinates_match_double_inverse_smoothstep() -> Result {
+    let mut cases = Vec::new();
+    for i in 0..=4096 {
+        let u = i as f32 / 4096.;
+        let edge = 0.5 * (1. - u).powi(4);
+        for value in [u, edge, 1. - edge] {
+            cases.push(Case {
+                material: Material::dielectric(0., None)?,
+                view: [value.max(1e-6), 0., 0., 0.],
+                u: [0., 0., 0., 20.],
+                incident: Medium::VACUUM,
+                transmitted: Medium::VACUUM,
+            });
+        }
+    }
+    let inverse = |v: f64| 0.5 - ((1. - 2. * v).asin() / 3.).sin();
+    for (case, row) in cases.iter().zip(Kernel::spectral(&cases)?.run()?) {
+        let y = f64::from(case.view[0]);
+        let expected = inverse(inverse(y)) * 63.;
+        let actual = f64::from(row[0][2]) * 64. - 0.5;
+        assert!(
+            (actual - expected).abs() < 3e-5,
+            "z({y}) = {actual}, expected {expected}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

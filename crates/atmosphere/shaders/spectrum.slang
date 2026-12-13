@@ -25,8 +25,7 @@ func interval_constants(uint index) -> float2 {
 }
 /// 保留原端点外推与稳定的 log(nm/a)，只预计算固定节点区间的倒数跨度。
 public func spectrum_interval(float nm) -> SpectrumInterval {
-    uint k = 0;
-    [unroll] for (uint i = 1; i < 3; ++i) k += uint(nm >= SPECTRAL_NODES_NM[i]);
+    let k = uint(nm >= SPECTRAL_NODES_NM[1]) + uint(nm >= SPECTRAL_NODES_NM[2]);
     let span = interval_constants(k);
     return {k, log(nm / span.x) * span.y};
 }

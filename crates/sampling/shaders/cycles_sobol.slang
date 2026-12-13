@@ -23,9 +23,7 @@ func cycles_morton(uint2 p, uint seed) -> uint {
     return reversebits(v);
 }
 
-func cycles_float(uint bits) -> float {
-    return float(bits) * (1.0 / 4294967808.0);
-}
+static const float CYCLES_SCALE = 1.0 / 4294967808.0;
 
 func rotate_left(uint x, uint s) -> uint {
     return (x << s) | (x >> (32u - s));
@@ -57,16 +55,16 @@ public struct CyclesPure {
     public func sample_1d(uint domain) -> float {
         let seed = cycles_hash(domain);
         let i = sobol_bits::owen_reversed(reversebits(index), seed ^ 0xbff95bfeu);
-        return cycles_float(sobol_bits::owen_reversed(i, seed ^ 0x635c77bdu));
+        return float(sobol_bits::owen_reversed(i, seed ^ 0x635c77bdu)) * CYCLES_SCALE;
     }
     /// 返回指定采样域的一对 Sobol 分量。
     public func sample_2d(uint domain) -> float2 {
         let seed = cycles_hash(domain);
         let i = sobol_bits::owen_reversed(reversebits(index), seed ^ 0xf8ade99au);
         // 第二维方向数用等价的无表异或展开。
-        return float2(
-            cycles_float(sobol_bits::owen_reversed(i, seed ^ 0xe0aaaf76u)),
-            cycles_float(sobol_bits::owen_reversed(sobol_bits::reversed_y(i), seed ^ 0x94964d4eu)));
+        let pair = uint2(i, sobol_bits::reversed_y(i));
+        let seeds = seed ^ uint2(0xe0aaaf76u, 0x94964d4eu);
+        return float2(sobol_bits::owen_reversed(pair, seeds)) * CYCLES_SCALE;
     }
 };
 } // namespace sampling

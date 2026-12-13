@@ -3,6 +3,9 @@
 #include "path_trace.slang"
 #undef raygen_main
 import vcm;
+import contract_sample;
+import contract_flags;
+import math;
 #include "offline_photon.inc.slang"
 
 // 与离屏 VcmDiagnostics 对应。诊断仅在估计器输出端筛选路径，不改变发射、缓存与 MIS。

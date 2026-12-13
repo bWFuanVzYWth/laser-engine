@@ -11,31 +11,25 @@ import math_spectrum;
 
 namespace openpbr {
 namespace kernel {
+/// eta 为出射与入射 IOR 之比，cosine 非负。返回 s、p 振幅并复用 Snell 根 eta*cos(theta_t)。
+public func dielectric_amplitudes(eta : float, cosine : float, out transmitted : float) -> float2 {
+    let discriminant = cosine * cosine + (eta - 1.) * (eta + 1.);
+    transmitted = sqrt(max(0., discriminant));
+    if (eta == 1.)
+        return float2(0.);
+    if (discriminant <= 0.)
+        return float2(-1., 1.);
+    let a = float2(cosine, transmitted);
+    let b = float2(transmitted, eta * eta * cosine);
+    return (a - b) / (a + b);
+}
+
 /// ior 为有限正值，cosine_theta 的符号表示介电界面的入射侧。
-public func dielectric_polarized_amplitude(ior : float, cosine_theta : float) -> PolarizedValue {
-    // 折射率相等时振幅为零，直接返回避免掠射时分母为零。
-    if (ior == 1.0)
-        return {0.0, 0.0};
-    let eta = cosine_theta < 0.0 ? 1.0 / ior : ior;
-    let cosine = abs(cosine_theta);
-    let discriminant = cosine * cosine + (eta - 1.0) * (eta + 1.0);
-    if (discriminant <= 0.0)
-        return {-1.0, 1.0};
-    let transmitted = sqrt(discriminant);
-    // p 分量的分子与分母同乘相对折射率。
-    let scaled_incident = eta * eta * cosine;
-    return {(cosine - transmitted) / (cosine + transmitted),
-            (transmitted - scaled_incident) / (transmitted + scaled_incident)};
-}
-
-public func dielectric_polarized_reflectance(ior : float, cosine_theta : float) -> PolarizedValue {
-    let amplitude = dielectric_polarized_amplitude(ior, cosine_theta);
-    return {amplitude.s * amplitude.s, amplitude.p * amplitude.p};
-}
-
 public func dielectric_reflectance(ior : float, cosine_theta : float) -> float {
-    let value = dielectric_polarized_reflectance(ior, cosine_theta);
-    return 0.5 * (value.s + value.p);
+    let eta = cosine_theta < 0. ? 1. / ior : ior;
+    float transmitted;
+    let a = dielectric_amplitudes(eta, abs(cosine_theta), transmitted);
+    return 0.5 * dot(a, a);
 }
 
 public func dielectric_refract(ior : float, wi : float3, normal : float3) -> RefractResult {

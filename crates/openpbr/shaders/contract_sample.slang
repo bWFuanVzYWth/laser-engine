@@ -26,10 +26,6 @@ public struct Proposal {
     public var wo : float3;
 };
 
-public struct PolarizedValue {
-    public var s : float;
-    public var p : float;
-};
 public struct InterfaceResponse {
     public var reflection : float3;
     public var transmission : float3;

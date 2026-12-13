@@ -264,8 +264,8 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
         dielectric::ratio(medium.ior, hit.ior, hit.thin) == 0.) {
         float3 outgoing;
         float weight, pdf;
-        let transmitted =
-            dielectric::sample_gap(-view, g, rng.sample_1d(1u, depth), true, outgoing, weight, pdf);
+        let transmitted = dielectric::scatter(-view, g, 0., rng.sample_1d(1u, depth), false, true,
+                                              outgoing, weight, pdf);
         if (transmitted)
             medium = photon_medium(float4(hit.normal_or_extinction, hit.ior), wave);
         // 两侧等折射率，正反方向余弦相同，概率质量相同，eta 因子相消。
@@ -290,20 +290,18 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
         let frame = openpbr::kernel::frame_from_normal(prepared.point.normal);
         let wi = openpbr::kernel::to_local(frame, view);
         let u = float3(rng.sample_2d(0u, depth), rng.sample_1d(1u, depth));
-        let proposal = openpbr::hwss::sample_direction(wi, u, prepared.bsdf);
-        if (!proposal.valid)
+        let sample = openpbr::hwss::sample(wi, u, prepared.bsdf);
+        let f = sample.value;
+        let pdf = packet_lane(f.pdf, 0);
+        if (!(pdf > 0.))
             return result;
-        let f = proposal.evaluated ? proposal.value
-                                   : openpbr::hwss::evaluate(wi, proposal.direction, prepared.bsdf);
         let events = openpbr::kernel::to_bsdf_event_flags(f.flags);
         let delta = (events & openpbr::DISCRETE) != 0;
-        let outgoing = normalize(openpbr::kernel::to_world(frame, proposal.direction));
-        let pdf = packet_lane(f.pdf, 0);
-        if (!(pdf > 0.) || events == 0 ||
-            !openpbr::kernel::geometric_event_support(g, view, outgoing, events))
+        let outgoing = normalize(openpbr::kernel::to_world(frame, sample.direction));
+        if (!openpbr::kernel::geometric_event_support(g, view, outgoing, events))
             return result;
         let reverse =
-            openpbr::hwss::reverse_pdf(EnergyLut(), wi, proposal.direction, prepared.bsdf, delta);
+            openpbr::hwss::reverse_pdf(EnergyLut(), wi, sample.direction, prepared.bsdf, delta);
         let correction = importance ? pt::importance_shading_normal_factor(view, outgoing, g,
                                                                            prepared.point.normal)
                                     : 1.;
