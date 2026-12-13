@@ -36,7 +36,7 @@ func rr_primary(MaterialHit hit, RayDesc ray, float incident) -> RrGuide {
     let n = glass ? hit.endpoint.normal : hit.normal_or_extinction;
     g.normal = dot(n, ray.Direction) > 0. ? -n : n;
     g.roughness = glass ? 0. : hit.ior > 0. ? hit.roughness : 1.;
-    let base = saturate(color::LinearBt2020(hit.color).to_linear_bt709().value());
+    let base = saturate(hit.color);
     g.diffuse = glass ? 0. : base * (1. - hit.metalness);
     let ior = hit.ior;
     let ratio = (ior - incident) / (ior + incident);
@@ -333,7 +333,7 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
     if (params.view_fog_enabled != 0)
         store_fog_depth(params.view_fog, pixel.y * DispatchRaysDimensions().x + pixel.x,
                         FogDepth(first.distance, first.status == PathStatus.Miss));
-    let incident = params.camera.origin.w != 0. ? 1.333 : 1.;
+    let incident = params.camera.origin.w != 0. ? dielectric::WATER_IOR : 1.;
     let front = rr_primary(first, ray, incident);
     rr_store(pixel, front);
     if (first.status == PathStatus.Miss)

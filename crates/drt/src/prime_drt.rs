@@ -9,7 +9,7 @@ pub enum Error {
     Exposure,
     /// 色相补偿不在有限范围 `0..=1`。
     HueCompensation,
-    /// 饱和补偿不在有限范围 `-1..=0.5`。
+    /// 饱和补偿不在有限范围 `-1..=1`。
     SaturationCompensation,
     /// 压缩起点不在有限范围 `0..=0.99`。
     CompressionStart,
@@ -22,7 +22,7 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::Exposure => "exposure must be finite and positive",
             Self::HueCompensation => "hue compensation must be in 0..=1",
-            Self::SaturationCompensation => "saturation compensation must be in -1..=0.5",
+            Self::SaturationCompensation => "saturation compensation must be in -1..=1",
             Self::CompressionStart => "compression start must be in 0..=0.99",
             Self::Headroom => "headroom must be in 1..=10000",
         })
@@ -51,8 +51,8 @@ impl PrimeDrtSettings {
 
     /// 校验并保存曝光倍率、色相补偿、饱和补偿与压缩起点；不裁剪输入。
     ///
-    /// 曝光须有限且为正，其余三项分别限定在 `0..=1`、`-1..=0.5`、`0..=0.99`。
-    /// 饱和补偿为 HSV 饱和倍率的增量，-1 对应灰度，0 保持曲线输出的饱和度。
+    /// 曝光须有限且为正，其余三项分别限定在 `0..=1`、`-1..=1`、`0..=0.99`。
+    /// 饱和补偿为 HSV 饱和倍率的增量，-1 对应灰度，0 保持原饱和度，1 将饱和度加倍并限制在 1 以内。
     /// # Errors
     /// 返回首个无效参数对应的 [`Error`]。
     pub const fn new(
@@ -69,7 +69,7 @@ impl PrimeDrtSettings {
         }
         if !saturation_compensation.is_finite()
             || saturation_compensation < -1.0
-            || saturation_compensation > 0.5
+            || saturation_compensation > 1.0
         {
             return Err(Error::SaturationCompensation);
         }
@@ -292,10 +292,14 @@ mod tests {
             PrimeDrtSettings::new(1.0, 1.01, 0.04, 0.5),
             Err(Error::HueCompensation)
         );
-        assert_eq!(
-            PrimeDrtSettings::new(1.0, 0.75, -1.01, 0.5),
-            Err(Error::SaturationCompensation)
-        );
+        for saturation in [-1.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                PrimeDrtSettings::new(1.0, 0.75, saturation, 0.5),
+                Err(Error::SaturationCompensation)
+            );
+        }
+        let settings = PrimeDrtSettings::new(1., 0.75, 1., 0.5).unwrap();
+        assert_eq!(settings.prepare(1.).unwrap().to_array()[4], 1.);
         assert_eq!(
             PrimeDrtSettings::new(1.0, 0.75, 0.04, 1.0),
             Err(Error::CompressionStart)

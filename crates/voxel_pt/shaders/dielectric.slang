@@ -11,14 +11,15 @@ import contract_flags;
 
 namespace dielectric {
 [[vk::constant_id(2)]] const uint FRESNEL_LINEAR = 0;
-// xyz 为工作色域内的消光系数，w 为绝对折射率。长度单位为方块。
+// w 为绝对折射率。仅玻璃用 xyz 传递 RGB 消光系数，水由固定 IOR 识别并查实测谱。
+public static const float WATER_IOR = 1.333;
 public static const float4 AIR = float4(0., 0., 0., 1.);
 public func medium(float3 unit_transmission, float ior) -> float4 {
     let t = color::LinearBt709(unit_transmission).to_linear_bt2020().value();
     return float4(-log(clamp(t, 1e-6, 1.)), ior);
 }
 public func water() -> float4 {
-    return medium(exp(-float3(0.2916, 0.04444, 0.010182)), 1.333);
+    return float4(0., 0., 0., WATER_IOR);
 }
 public func entry_at(SurfaceSample hit) -> uint {
     if (hit.atlas == WATER_COLOR_SOURCE)

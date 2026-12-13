@@ -54,7 +54,8 @@ pub enum RayOutput<'a> {
     Hdr(Option<DisplayProgram<'a>>),
     /// 对每次成功绘制的 BT.709 HDR 帧自动测光，再以指定变换生成 sRGB RGBA8。
     AutoExposure(drt::DisplayTransform),
-    /// RR 输入由 raygen 写入绑定 11 至 17；SDK 直接写入 RGBA16F film，显示时翻转 Y。
+    /// RR 输入占用绑定 11 至 17。颜色、漫反射与镜面反照率均为线性 BT.2020。
+    /// SDK 直接写入左上原点 RGBA16F，测光保留此色域，显示与 HDR 读回转回 BT.709。
     Reconstruction(drt::DisplayTransform),
 }
 impl<'a> From<Option<DisplayProgram<'a>>> for RayOutput<'a> {

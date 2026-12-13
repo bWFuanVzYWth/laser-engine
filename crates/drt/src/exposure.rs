@@ -67,6 +67,11 @@ impl Timeline {
         }
     }
 
+    /// 自动测光是否已有已提交的历史。禁用后再启用须重新测量首帧。
+    pub const fn has_history(&self) -> bool {
+        self.enabled() && self.last.is_some()
+    }
+
     /// 是否执行自动测光；手动 EV 不属于本开关。
     pub const fn enabled(&self) -> bool {
         self.compensation > 0.0

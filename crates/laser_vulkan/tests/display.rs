@@ -132,6 +132,8 @@ fn prime_compensation_updates_on_the_existing_meter() -> Result {
     for (hue, saturation, colors) in [
         (0.0, 0.0, [[250, 145, 66], [5, 124, 204], [14, 220, 14]]),
         (1.0, 0.5, [[250, 52, 0], [0, 116, 204], [0, 220, 0]]),
+        // 三块色卡在 +50% 已达 HSV 饱和度上限，+100% 仍须保留色相与明度。
+        (1.0, 1.0, [[250, 52, 0], [0, 116, 204], [0, 220, 0]]),
         (
             0.75,
             -0.5,
@@ -202,6 +204,47 @@ fn exposure_trims_masked_hdr_and_adapts_after_resize() -> Result {
             image[42 * 4]
         );
     }
+    gpu.close()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT GPU"]
+fn frozen_meter_uses_last_submission_from_first_frame_through_resize() -> Result {
+    let mut gpu = fixture::renderer([129, 65], DisplayTransform::Clamp, true, true)?;
+    gpu.set_exposure(PrimeDrtSettings::DEFAULT, 1.)?;
+    // 冷启动直接冻结仍须测量一次。随后在实时帧中以亮场建立新的适应值。
+    for (time, frozen, gray) in [(0, true, 0.125), (10, false, 0.5)] {
+        gpu.freeze_exposure(frozen);
+        gpu.submit_at(
+            bytemuck::cast_slice(&fixture::frame(1, gray)),
+            Duration::from_secs(time),
+        )?;
+        assert!(gpu.read_display()?[42 * 4].abs_diff(srgb(0.16)) < 5);
+    }
+    gpu.freeze_exposure(true);
+    let mut first = None;
+    for time in [20, 30, 40] {
+        if time == 30 {
+            gpu.resize(winit::dpi::PhysicalSize::new(131, 67))?;
+        }
+        gpu.submit_at(
+            bytemuck::cast_slice(&fixture::frame(1, 0.125)),
+            Duration::from_secs(time),
+        )?;
+        let value = gpu.read_display()?[42 * 4];
+        assert!(
+            value.abs_diff(srgb(0.04)) < 5,
+            "unexpected frozen gray {value}"
+        );
+        assert_eq!(value, *first.get_or_insert(value));
+    }
+    gpu.freeze_exposure(false);
+    gpu.submit_at(
+        bytemuck::cast_slice(&fixture::frame(1, 0.125)),
+        Duration::from_secs(50),
+    )?;
+    assert!(gpu.read_display()?[42 * 4].abs_diff(srgb(0.16)) < 5);
     gpu.close()?;
     Ok(())
 }

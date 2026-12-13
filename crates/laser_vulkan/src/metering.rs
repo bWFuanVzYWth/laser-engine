@@ -23,9 +23,6 @@ pub(crate) const PUSH_SIZE: u32 = size_of::<Push>() as u32;
 const _: () = assert!(PUSH_SIZE == 80);
 
 pub(crate) struct Meter {
-    device: ash::Device,
-    measure: vk::Pipeline,
-    update: vk::Pipeline,
     state: Buffer,
     histogram: Option<Buffer>,
     origin: Instant,
@@ -34,30 +31,14 @@ pub(crate) struct Meter {
     pub(crate) frozen: bool,
 }
 impl Meter {
-    pub(crate) fn new(gpu: &Gpu, layout: vk::PipelineLayout, rr: bool) -> Result<Self> {
+    pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let prime = PrimeDrtSettings::DEFAULT
             .prepare(1.)
             .expect("valid SDR calibration");
         let mut timeline = Timeline::default();
         timeline.set_compensation(exposure::DEFAULT_COMPENSATION)?;
         let state = Buffer::resident(gpu, 16, vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)?;
-        let measure = create_pipeline(
-            &gpu.device,
-            layout,
-            if rr {
-                exposure::HISTOGRAM_RR_SPV
-            } else {
-                exposure::HISTOGRAM_SPV
-            },
-            c"histogram_main",
-        )?;
-        let measure =
-            scopeguard::guard(measure, |h| unsafe { gpu.device.destroy_pipeline(h, None) });
-        let update = create_pipeline(&gpu.device, layout, exposure::UPDATE_SPV, c"update_main")?;
         Ok(Self {
-            device: gpu.device.clone(),
-            measure: scopeguard::ScopeGuard::into_inner(measure),
-            update,
             state,
             histogram: None,
             origin: Instant::now(),
@@ -71,14 +52,17 @@ impl Meter {
         &mut self,
         gpu: &Gpu,
         extent: vk::Extent2D,
+        linear709: bool,
         now: Option<Duration>,
     ) -> Result<Push> {
         let size = [extent.width, extent.height];
-        let frame =
-            self.timeline
-                .prepare(size, true, now.unwrap_or_else(|| self.origin.elapsed()))?;
+        let frame = self.timeline.prepare(
+            size,
+            linear709,
+            now.unwrap_or_else(|| self.origin.elapsed()),
+        )?;
         let mut address = 0;
-        if self.timeline.enabled() {
+        if self.timeline.enabled() && (!self.frozen || !self.timeline.has_history()) {
             let [x, y] = size.map(|n| n.div_ceil(64));
             let bins = u64::from(x) * u64::from(y) * 256;
             if bins > u64::from(u32::MAX) + 1 {
@@ -109,7 +93,36 @@ impl Meter {
             state: self.state.address(),
         })
     }
+}
 
+/// 管线布局和输入格式随输出模式切换，曝光缓冲与时序始终归会话所有。
+pub(crate) struct Program {
+    device: ash::Device,
+    measure: vk::Pipeline,
+    update: vk::Pipeline,
+}
+
+impl Program {
+    pub(crate) fn new(gpu: &Gpu, layout: vk::PipelineLayout, rr: bool) -> Result<Self> {
+        let measure = create_pipeline(
+            &gpu.device,
+            layout,
+            if rr {
+                exposure::HISTOGRAM_RR_SPV
+            } else {
+                exposure::HISTOGRAM_SPV
+            },
+            c"histogram_main",
+        )?;
+        let measure =
+            scopeguard::guard(measure, |h| unsafe { gpu.device.destroy_pipeline(h, None) });
+        let update = create_pipeline(&gpu.device, layout, exposure::UPDATE_SPV, c"update_main")?;
+        Ok(Self {
+            device: gpu.device.clone(),
+            measure: scopeguard::ScopeGuard::into_inner(measure),
+            update,
+        })
+    }
     /// 调用前已绑定含 HDR film 的描述符，调用后同一布局的显示入口可见曝光。
     pub(crate) unsafe fn record(
         &self,
@@ -140,7 +153,7 @@ impl Meter {
                 0,
                 bytemuck::bytes_of(push),
             );
-            if self.timeline.enabled() && !self.frozen {
+            if push.histogram != 0 {
                 barrier();
                 self.device
                     .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.measure);
@@ -159,7 +172,7 @@ impl Meter {
         }
     }
 }
-impl Drop for Meter {
+impl Drop for Program {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_pipeline(self.measure, None);

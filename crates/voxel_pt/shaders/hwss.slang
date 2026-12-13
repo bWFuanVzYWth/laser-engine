@@ -129,11 +129,20 @@ public func reflectance(float3 rgb, SpectralPacket nm) -> SpectralPacket {
 #undef F
     return result;
 }
-/// 与波长无关的消光/无界系数表示，16 B FP32；不乘照明体，不保存查表资源。
+/// 16 B 的消光或无界系数。正尺度表示 RGB 重建谱，零为无吸收，负值仅由纯水专用常量保留。
 public struct CoefficientSpectrum {
     public float3 polynomial;
     public float scale;
 };
+/// 以实测吸收谱替代多项式，保留与不同波长包宽度兼容的紧凑路径状态。
+public static const CoefficientSpectrum WATER_ABSORPTION = {float3(0.), -1.};
+func water_absorption(float nm) -> float {
+    // spectral_sampling.rs 第 0 行从 512 起的 95 个采样点，一格为一米。
+    let index = clamp((nm - 360.) * 0.2, 0., 94.);
+    return spectrum_lookup
+        .SampleLevel(spectrum_sampler, float2((512.5 + index) / 2048., 0.5 / 8.), 0)
+        .x;
+}
 /// 查表一次后只保留三项多项式与尺度；黑色保持精确零，不能以 epsilon 代替。
 public func unbounded_coefficients(float3 rgb) -> CoefficientSpectrum {
     if (!any(rgb > 0.))
@@ -144,6 +153,12 @@ public func unbounded_coefficients(float3 rgb) -> CoefficientSpectrum {
 /// 按需展开无界系数，逐 lane 算术与原 coefficient 相同。
 public func evaluate_coefficient(CoefficientSpectrum value, SpectralPacket nm) -> SpectralPacket {
     SpectralPacket result = SpectralPacket(0.);
+    if (value.scale < 0.) {
+#define F(i) packet_set(result, i, water_absorption(packet_lane(nm, i)));
+        PACKET_EACH(F)
+#undef F
+        return result;
+    }
 #define F(i)                                                                                       \
     packet_set(result, i,                                                                          \
                color::spectrum::evaluate_reflectance(value.polynomial, packet_lane(nm, i)) *       \

@@ -50,7 +50,7 @@ SpectralPacket trace_solar_chain(pt::AxisSpecularChain light, pt::SurfacePoint p
         if (dielectric::scatter(ray.Direction, n, dielectric::ratio(ior, hit.ior, hit.thin), u,
                                 next, weight, favor_reflection)) {
             ior = hit.ior;
-            extinction = spectral::unbounded_coefficients(hit.normal_or_extinction);
+            extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
         }
         beta = beta * weight.x;
         if (!any(beta > 0.))

@@ -161,7 +161,9 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
         // 一致，正面透射进入材质，背面透射进入空气。
 #if OPTICAL_GUIDES
         hit.status = PathStatus.Dielectric;
-        hit.ior = dot(hit.endpoint.normal, view) > 0. ? ((entry >> 31) != 0 ? 1.333 : 1.5) : 1.;
+        hit.ior = dot(hit.endpoint.normal, view) > 0.
+                      ? ((entry >> 31) != 0 ? dielectric::WATER_IOR : 1.5)
+                      : 1.;
         return;
 #else
         let transmitted = dot(hit.endpoint.normal, view) > 0. ? dielectric::interior(texel, entry)
@@ -331,7 +333,7 @@ func trace_path(uint frame) -> float3 {
     path.wavelengths = spectral::wavelengths(path.wavelength_sample.u, path.wavelength_sample.hero);
     path.throughput = path.pdf_weights = SpectralPacket(1. / float(SPECTRAL_CHANNELS));
     let medium = params.camera.origin.w != 0. ? dielectric::water() : dielectric::AIR;
-    path.extinction = spectral::unbounded_coefficients(medium.xyz);
+    path.extinction = medium_extinction(medium.xyz, medium.w);
     path.medium_ior = medium.w;
     let initial_ior = path.medium_ior;
     SpectralPacket radiance = SpectralPacket(0.);
@@ -445,7 +447,9 @@ func reproject(uint2 pixel, uint2 size, float3 sample_value) -> float4 {
 #if AB_VALIDATE
     // 数量/签名由 trace_path 写出；此处不覆盖。诊断图不进入 RR 或性能采样。
 #elif RR_COLOR
-    let v = select(isfinite(linear), clamp(linear, 0., 65504.), float3(0.));
+    // 两条首面路径先在有符号线性域求均值，最后才在 RR 的宽色域中执行 FP16 钳制。
+    let wide = color::LinearBt709(linear).to_linear_bt2020().value();
+    let v = select(isfinite(wide), clamp(wide, 0., 65504.), float3(0.));
     rr_noisy[pixel] = float4(v, 1.);
 #elif ACCUMULATE && PRIMARY_SPLIT_LANE < 0
     if (params.use_history != 0)

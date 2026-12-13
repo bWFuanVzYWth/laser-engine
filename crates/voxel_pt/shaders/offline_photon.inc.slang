@@ -56,7 +56,8 @@ struct PhotonMedium {
 };
 
 func photon_medium(float4 medium, PhotonWave wave) -> PhotonMedium {
-    return {medium.w, packet_lane(spectral::coefficient(medium.xyz, wave.nm), 0)};
+    let sigma = medium_extinction(medium.xyz, medium.w);
+    return {medium.w, packet_lane(spectral::evaluate_coefficient(sigma, wave.nm), 0)};
 }
 
 struct PhotonLamp {

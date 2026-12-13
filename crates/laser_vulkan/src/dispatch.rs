@@ -18,11 +18,41 @@ struct HostImages {
     depth_clear: Option<(vk::Image, f32)>,
 }
 
+// 非活动的管线保留 SBT 和 RR 资源，场景、测光和当前尺寸的 film 只有一份。
+#[cfg(all(windows, feature = "streamline"))]
+struct Alternate {
+    pipeline: RtPipeline,
+    reconstruction: Option<crate::reconstruction::Reconstruction>,
+}
+
 struct Film {
     color: Image,
     format: vk::Format,
     display: Option<Image>,
     extent: vk::Extent2D,
+}
+
+// 与 color.slang 的 LinearBt2020::to_linear_bt709 一致。仅截图或离屏读回时转换。
+fn rr_to_bt709([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    [
+        1.660491002 * r - 0.587641139 * g - 0.072849863 * b,
+        -0.124550475 * r + 1.132899897 * g - 0.008349422 * b,
+        -0.018150763 * r - 0.100578898 * g + 1.118729661 * b,
+        a,
+    ]
+}
+
+fn metered_display(transform: drt::DisplayTransform, rr: bool) -> crate::DisplayProgram<'static> {
+    crate::DisplayProgram {
+        spirv: if rr {
+            transform.reconstruction_spirv()
+        } else {
+            transform.metered_spirv()
+        },
+        entry: c"display_main",
+        workgroup: [std::num::NonZeroU32::new(8).unwrap(); 2],
+        debug_info: drt::DISPLAY_DEBUG_INFO,
+    }
 }
 
 impl Film {
@@ -454,6 +484,8 @@ pub struct RayDispatch {
     spectral_sky: Option<[crate::sky::Sky; 1]>,
     #[cfg(all(windows, feature = "streamline"))]
     reconstruction: Option<crate::reconstruction::Reconstruction>,
+    #[cfg(all(windows, feature = "streamline"))]
+    alternate: Option<Box<Alternate>>,
     meter: Option<crate::metering::Meter>,
     stage_timer: Option<crate::timing::Timer>,
     #[cfg(feature = "circular-bloom")]
@@ -762,16 +794,7 @@ impl RayDispatch {
                 } else {
                     vk::Format::R32G32B32A32_SFLOAT
                 },
-                Some(crate::DisplayProgram {
-                    spirv: if rr {
-                        transform.reconstruction_spirv()
-                    } else {
-                        transform.metered_spirv()
-                    },
-                    entry: c"display_main",
-                    workgroup: [std::num::NonZeroU32::new(8).unwrap(); 2],
-                    debug_info: drt::DISPLAY_DEBUG_INFO,
-                }),
+                Some(metered_display(transform, rr)),
             ),
             crate::RayOutput::Hdr(display) => (vk::Format::R32G32B32A32_SFLOAT, display),
         };
@@ -825,7 +848,7 @@ impl RayDispatch {
             })
             .transpose()?;
         let meter = metered
-            .then(|| crate::metering::Meter::new(&gpu, pipeline.layout, rr))
+            .then(|| crate::metering::Meter::new(&gpu))
             .transpose()?;
         let empty_lights = Buffer::upload(
             &mut gpu,
@@ -839,6 +862,8 @@ impl RayDispatch {
             spectral_sky: None,
             #[cfg(all(windows, feature = "streamline"))]
             reconstruction: None,
+            #[cfg(all(windows, feature = "streamline"))]
+            alternate: None,
             meter,
             stage_timer: None,
             #[cfg(feature = "circular-bloom")]
@@ -1670,6 +1695,80 @@ impl RayDispatch {
         Ok(())
     }
 
+    /// 为无窗口 RR 会话安装可切换的全分辨率 RGBA32F 单路径管线，失败时原管线可继续使用。
+    /// 两套程序必须共享 uniform、几何、属性布局和同序的 SBT 命中键。场景与曝光历史始终只有一份。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub fn install_native_pipeline(
+        &mut self,
+        program: RayProgramVariants<'_>,
+        any_hit: Option<&[u8]>,
+        transform: drt::DisplayTransform,
+    ) -> Result<()> {
+        if self.alternate.is_some()
+            || self.film.format != vk::Format::R16G16B16A16_SFLOAT
+            || self.swapchain.is_some()
+            || self.aabb_query.is_some()
+            || self.opaque != any_hit.is_none()
+            || program.hit_constants.len().max(1) != self.pipeline.hit_count as usize
+            || !program.following.is_empty()
+            || program.guides.is_some()
+        {
+            return Err(Error::InvalidInput("incompatible native pipeline"));
+        }
+        self.prepare(|this| {
+            let pipeline = RtPipeline::new(
+                &mut this.gpu,
+                &program,
+                any_hit,
+                Some(metered_display(transform, false)),
+                true,
+                false,
+            )?;
+            this.alternate = Some(Box::new(Alternate {
+                pipeline,
+                reconstruction: None,
+            }));
+            Ok(())
+        })
+    }
+
+    /// 切换原生 HDR 和 RR。完成在途帧后替换 film，关闭泛光，调用方须重置累积和 RR 历史。
+    /// 失败保留当前模式。切回多路径前须按当前尺寸重新准备工作区。
+    #[cfg(all(windows, feature = "streamline"))]
+    pub fn set_native_pipeline(&mut self, native: bool) -> Result<()> {
+        if self.alternate.is_none() {
+            return Err(Error::InvalidInput("missing native pipeline"));
+        }
+        let format = if native {
+            vk::Format::R32G32B32A32_SFLOAT
+        } else {
+            vk::Format::R16G16B16A16_SFLOAT
+        };
+        if self.film.format == format {
+            return Ok(());
+        }
+        self.complete_frame()?;
+        self.prepare(|this| {
+            let next = Film::new(&mut this.gpu, this.film.extent, format, true)?;
+            #[cfg(feature = "egui")]
+            if let Some(overlay) = &mut this.overlay {
+                overlay.detach();
+            }
+            #[cfg(feature = "circular-bloom")]
+            {
+                this.bloom_enabled = false;
+                this.bloom = None;
+            }
+            let other = this.alternate.as_mut().expect("installed pipeline");
+            std::mem::swap(&mut this.pipeline, &mut other.pipeline);
+            std::mem::swap(&mut this.reconstruction, &mut other.reconstruction);
+            this.gpu.retire(std::mem::replace(&mut this.film, next));
+            this.single_pass = false;
+            this.bindings_dirty = true;
+            Ok(())
+        })
+    }
+
     /// 按当前 HDR 输出尺寸和选定档位配置七输入 RR，返回 SDK 输入尺寸；不分配或提交辅助导引。
     /// # Safety
     /// 调用方独占进程 Streamline 生命周期；借入的设备必须启用 DEVICE_EXTENSIONS 及对应特性。
@@ -1736,7 +1835,7 @@ impl RayDispatch {
     pub fn read_reconstruction_auxiliary(&mut self) -> Result<Vec<u8>> {
         self.read_reconstruction_planes(crate::reconstruction::Readback::Auxiliary)
     }
-    /// 诊断读回降噪前的 RR 原始颜色输入，左上原点 RGBA16F；尺寸等于 RR 输入。
+    /// 诊断读回降噪前的 RR 原始颜色输入，左上原点、线性 BT.2020 RGBA16F；尺寸等于 RR 输入。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn read_reconstruction_noisy(&mut self) -> Result<Vec<u8>> {
         self.read_reconstruction_planes(crate::reconstruction::Readback::Noisy)
@@ -1999,7 +2098,7 @@ impl RayDispatch {
         Ok(())
     }
 
-    /// 复用最后一次测光的 GPU 状态。首次测光完成后才能冻结。
+    /// 复用最后一次成功提交的测光。冷启动时先测量一次，跳帧不消耗首帧。
     pub fn freeze_exposure(&mut self, frozen: bool) {
         if let Some(meter) = &mut self.meter {
             meter.frozen = frozen;
@@ -2291,7 +2390,10 @@ impl RayDispatch {
             let metered = self
                 .meter
                 .as_mut()
-                .map(|m| m.prepare(&self.gpu, self.film.extent, now))
+                .map(|m| {
+                    let linear709 = self.film.format == vk::Format::R32G32B32A32_SFLOAT;
+                    m.prepare(&self.gpu, self.film.extent, linear709, now)
+                })
                 .transpose()?;
             let mut recreate = false;
             let image_index = if let Some(swapchain) = &self.swapchain {
@@ -2907,10 +3009,11 @@ impl RayDispatch {
             &[],
         );
         if let Some(push) = push {
-            self.meter
-                .as_ref()
-                .expect("metered display")
-                .record(cmd, self.pipeline.layout, push);
+            self.pipeline.meter.as_ref().expect("meter program").record(
+                cmd,
+                self.pipeline.layout,
+                push,
+            );
         }
         gpu.device
             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline.display);
@@ -3039,7 +3142,7 @@ impl RayDispatch {
         )
     }
 
-    /// 按 RGBA32F 格式读回线性 HDR 图像。
+    /// 按 RGBA32F 格式读回线性 BT.709 HDR 图像，保留色域外的负分量。
     pub fn read_hdr(&mut self) -> Result<Vec<u8>> {
         if self.film.format == vk::Format::R16G16B16A16_SFLOAT {
             let packed = self.read_image(false, 8)?;
@@ -3048,9 +3151,14 @@ impl RayDispatch {
                 .chunks_exact(self.film.extent.width as usize * 8)
                 .rev()
             {
-                for component in row.chunks_exact(2) {
-                    let value = half::f16::from_le_bytes([component[0], component[1]]);
-                    rgba.extend_from_slice(&value.to_f32().to_le_bytes());
+                for pixel in row.as_chunks::<8>().0 {
+                    let wide = pixel.as_chunks::<2>().0;
+                    let value = rr_to_bt709(std::array::from_fn(|i| {
+                        half::f16::from_le_bytes(wide[i]).to_f32()
+                    }));
+                    for channel in value {
+                        rgba.extend_from_slice(&channel.to_le_bytes());
+                    }
                 }
             }
             return Ok(rgba);
@@ -3118,8 +3226,18 @@ impl Drop for RayDispatch {
 }
 
 #[cfg(test)]
-mod geometry_id_tests {
-    use super::RayGeometry;
+mod tests {
+    use super::{RayGeometry, rr_to_bt709};
+
+    #[test]
+    fn rr_readback_inverts_the_working_gamut_before_display_clipping() {
+        let green = rr_to_bt709([0.32928303, 0.9195404, 0.08801331, 0.75]);
+        for (actual, target) in green.into_iter().zip([0., 1., 0., 0.75]) {
+            assert!((actual - target).abs() < 2e-6);
+        }
+        let [r, g, b, a] = rr_to_bt709([0., 2., 0., 1.]);
+        assert!(r < -1. && g > 2. && b < 0. && a == 1.);
+    }
 
     #[test]
     fn geometry_ids_increase_and_never_wrap() {

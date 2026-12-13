@@ -24,7 +24,8 @@ RWTexture2D<float4> display_image;
     hdr.GetDimensions(w, h);
     if (id.x < w && id.y < h) {
 #if RR_FILM
-        let input = hdr[uint2(id.x, h - 1 - id.y)].xyz;
+        let wide = color::LinearBt2020(hdr[uint2(id.x, h - 1 - id.y)].xyz);
+        let input = wide.to_linear_bt709().value();
 #else
         let input = hdr[id.xy].xyz;
 #endif

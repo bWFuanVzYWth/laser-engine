@@ -23,6 +23,13 @@ func wavelength_sample(sampling::CyclesPure sampler) -> WavelengthSample {
     return {sampler.sample_1d(0x40000001u), hero};
 }
 
+// 当前光滑介质仅有空气、水和玻璃。相机初始介质与每次透射均走同一入口。
+func medium_extinction(float3 rgb, float ior) -> spectral::CoefficientSpectrum {
+    if (ior == dielectric::WATER_IOR)
+        return spectral::WATER_ABSORPTION;
+    return spectral::unbounded_coefficients(rgb);
+}
+
 // 阶段二：只消费已解码值。PBR 至多查询一次能量表；完整状态在此函数返回前结束。
 func prepare_surface(MaterialHit hit, float3 view, SpectralPacket nm) -> PreparedSurface {
     PreparedSurface surface = {};

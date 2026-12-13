@@ -903,12 +903,13 @@ pub struct RtPipeline {
     pub(crate) pre_trace: Option<RayPass>,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
+    pub(crate) meter: Option<crate::metering::Program>,
     pub set: vk::DescriptorSet,
     #[cfg(feature = "circular-bloom")]
     pub(crate) display_set: vk::DescriptorSet,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
-    hit_count: u32,
+    pub(crate) hit_count: u32,
 }
 
 impl RtPipeline {
@@ -1276,6 +1277,9 @@ impl RtPipeline {
                     "pre_trace":pre_trace.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                 }),
             )?;
+            let meter = metered
+                .then(|| crate::metering::Program::new(gpu, *layout, reconstruction))
+                .transpose()?;
             let display = if let Some(shader) = display_program {
                 crate::compute::create_pipeline(&device, *layout, shader.spirv, shader.entry)?
             } else {
@@ -1298,6 +1302,7 @@ impl RtPipeline {
                 compute_dispatches: variants.compute_dispatches.to_vec(),
                 guides,
                 pre_trace,
+                meter,
                 display,
                 layout: scopeguard::ScopeGuard::into_inner(layout),
                 set,

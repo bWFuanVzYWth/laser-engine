@@ -44,7 +44,7 @@ impl DisplayTransform {
             Self::Aces2 => include_bytes!(concat!(env!("OUT_DIR"), "/display_metered.spv")),
         }
     }
-    /// 使用左上原点 RGBA16F 重建结果的自动曝光显示入口。
+    /// 使用左上原点、线性 BT.2020 RGBA16F 重建结果的自动曝光显示入口。
     pub const fn reconstruction_spirv(self) -> &'static [u8] {
         match self {
             Self::PrimeDrt => {

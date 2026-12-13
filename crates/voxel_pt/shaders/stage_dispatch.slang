@@ -52,7 +52,7 @@ func stage_dielectric<let primary_lane : int = -1>(MaterialHit hit, sampling::Cy
 #endif
 
     if (data.transmitted != 0) {
-        path.extinction = spectral::unbounded_coefficients(hit.normal_or_extinction);
+        path.extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
         path.medium_ior = hit.ior;
     }
     path.throughput = path.throughput * data.weight;
