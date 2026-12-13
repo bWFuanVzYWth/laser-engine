@@ -1,11 +1,12 @@
 # Nsight Trace 离线分析
 
-优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)。
+优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)、[WRPV v11 与镜面链 SER](reports/2026-12-13-v11-ser.md)、[主路径指令构成与局部光源查询](reports/2026-12-13-raygen.md)、[主 PT 首尾、访存与莫顿序实测](reports/2026-12-13-memory.md)、[介质长路径和等时间采样](reports/2026-12-14-medium.md)。
 
 ## 新捕获与证据冻结
 
 `nsight_capture` 缺省只写计划，只有 `--run` 才启动目标；`--admin` 使用隐藏 UAC helper，回写实际权限令牌。
 输出目录必须全新。`--repo` 保存 revision、补丁及非忽略的未跟踪文件，附 SHA-256；忽略的场景资源须另行冻结。
+`--target-env` 原样转发 ngfx 的 `--env`，可将回放参数传入提权后的目标。值会以明文写入计划，请勿传入凭据。
 采集前后记录可用的 `nvidia-smi` 时钟、功率、温度和驱动信息，不更改设备设置。
 
 ```powershell
@@ -31,7 +32,7 @@ Counters 模式关闭实时 Shader Profiler，以帧结束时启用 multi-pass�
 
 混淆 shader 用同捕获的冻结 SPIR-V 明确指定 `--xor-reference-blob` 派生映射，再用其他完整 SPIR-V hash 独立验证。
 `unavailableObjects` 给出 blob、字节数及同尺寸候选；尺寸相同不证明身份，SPIR-V 身份也不能代替 SBT/参数证据。
-大型捕获可超过 16 个 LZ4 块，本版按输入边界验证实际块数。缺省单 chunk 512 MiB、总解压 2048 MiB，
+大型捕获可超过 16 个 LZ4 块，本版按输入边界验证实际块数。缺省单 chunk 1024 MiB、总解压 2048 MiB，
 可显式设置 `--max-chunk-mib` / `--max-total-mib`。必要时提高 `--max-pc-keys`，并用小 `--pc-top` 控制 JSON 体积。
 函数/reason 全量计数与 PC 截断分别报告。
 
@@ -60,8 +61,8 @@ $hostDir = 'C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.1.0/host/wi
 `--out` 必须为新目录或空目录，已有证据不覆盖。退出码：0 完整、3 部分可用、2 失败。
 缺失 counter、混淆对象或未知 profile 都独立记录，部分可用不是测量值为零。
 
-支持 WRPV v10、严格 LZ4 容量上限、安装 DLL 内嵌或 `--schema-dir` 缓存的 protobuf descriptor，
-五份 descriptor 的精确 hash 必须匹配已审查 profile。未知字段和缺失 required 字段拒绝解码。
+支持 WRPV v10 / v11、严格 LZ4 容量上限、安装 DLL 内嵌或 `--schema-dir` 缓存的 protobuf descriptor，
+v10 的 5 份或 v11 的 7 份 descriptor 的完整 SHA-256 必须匹配相应版本的已审查集合。未知字段和缺失 required 字段拒绝解码。
 支持捕获帧、Dispatch/TraceRays 相邻 GPU Ptimer、管线绑定与原始调用参数。
 多时钟值、重复 timestamp 或非正区间不推测耗时。
 
@@ -70,6 +71,24 @@ $hostDir = 'C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.1.0/host/wi
 `--metric` 可重复指定指标。输出包括原始 `chunks/`、`schemas/`、元数据、GPU 窗口、
 `counter-samples.csv`、`counters.json`、`shaders.json`、`summary.json` 和 `report.md`。
 PCIe 指标包含 profiler 的数据采集流量，不能直接归为应用的 PCIe 瓶颈。
+
+### WRPV v11 和 Shader Profiler
+
+```powershell
+$hostDir = 'C:/Program Files/NVIDIA Corporation/Nsight Graphics 2026.4.1/host/windows-desktop-nomad-x64'
+./target/release/nsight_trace.exe C:/capture.ngfx-gputrace --out target/nsight/run11 --nsight-host $hostDir --pc-reasons --shader-profiler --pc-top 64 --max-pc-keys 5000000
+```
+
+v11 支持已核对的 2026.4.0 / 2026.4.1 schema。按 `UseApplicationFramesForRegionOfInterest` 选择
+`ApplicationFrames` 或 `PresentedFrames`。前后帧提交也会出现在命令流中，请按 `containedFrameIds` 和 counter 覆盖率筛选。
+`--pc-reasons` 另行校验插件和设备，已核对 2026.4.1、Arch 400 / Impl 2、PerSM 1。
+
+`--shader-profiler` 显式启用本机 host 目录的 `ngfx-mcp.exe`，经 stdio 读取单设备捕获的官方归因。
+测试版本为 2026.4.1。全捕获的官方采样范围可能与按 Ptimer 划分的 PC 窗口差少量边界样本。
+使用目录中的 NOINST 名称匹配原因，原始 per-SM 记录的编号和官方接口的编号不通用。
+`shader-profiler.json` 保存每个 shader 的静态指令数、样本、停顿分布、全局热点前 100 项、完整 live state 树和可用的 SPIR-V 路径与 SHA-256。
+`shader-profiler.md` 列出热点 shader 和调用点的活跃字节与值数。全体 shader 与未归因样本之和须等于官方总数。
+v11 在 LZ4 之后混淆。原始私有 CUBIN 无法导出时仍明确标记部分可用。以下 XOR 参照流程仅适用于旧格式。
 
 ## Shader、PC 与源码
 

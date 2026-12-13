@@ -6,7 +6,7 @@ use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, path::Path};
 
-const PROFILE: [(&str, &str); 5] = [
+const PROFILE_10: &[(&str, &str)] = &[
     (
         "Gfx/Messages/Common.proto",
         "2e777bb0f314e51dd7dc9fd34d01ba76674c1bee60171a7b376293d582625d50",
@@ -28,6 +28,38 @@ const PROFILE: [(&str, &str); 5] = [
         "d248c69b587b6c67e8c22c5c485b70ef70e55d0a92498b744ac8ef9b4fc1b0a8",
     ),
 ];
+const PROFILE_11: &[(&str, &str)] = &[
+    (
+        "Gfx/Messages/Common.proto",
+        "04c879d5781540630f47086126787049c647f85c318cd02b77725544998ed6d3",
+    ),
+    (
+        "Gfx/Messages/Objects.proto",
+        "1af17ecf3d8498babaa89104ed38f8c6b68f325e6abb64c3621827e0f630890b",
+    ),
+    (
+        "Gfx/Messages/Shader.proto",
+        "59f826dc8d55a64f5edf82af156ce98ec16b7ce4c73dcc688d66d88a727653dd",
+    ),
+    (
+        "Gfx/Messages/EventParameters.proto",
+        "bf7c12d9284f65e1958fa081d977af99e3eedb1c461be88bf2fe2dc62d29bb3f",
+    ),
+    (
+        "ShaderProfiler/Messages/Report.proto",
+        "ea8686c10821abb9846658a345587422259cbd1f502f959938776c93b30faf1a",
+    ),
+    (
+        "ResourceTracking/Messages/ResourceTracking.proto",
+        "c4e2d183c436a07ec664491c4c7511f049a6bcc4ddd00ac6d69dd00f7987e76f",
+    ),
+    (
+        "WarpViz.proto",
+        "36b246ec86cd74c77961baba09484e658f33064e078d81a9931262594cbe1b5b",
+    ),
+];
+// 2026.4.0 和 2026.4.1 的 WarpViz.proto 仅有构建号默认字符串不同。
+const WARP_VIZ_2026_4_0: &str = "1af422e4226a17524c95344045a841f3c14d836f0e25e4135dd94833bfc64ad6";
 fn varint(data: &[u8], cursor: &mut usize) -> Result<u64> {
     let mut value = 0;
     for shift in (0..70).step_by(7) {
@@ -71,12 +103,22 @@ fn descriptor_at(data: &[u8], start: usize) -> Result<&[u8]> {
     Ok(&data[start..cursor])
 }
 
-/// 校验五个精确 hash，按依赖顺序装载 schema，并在输出目录保存来源与副本。
-pub fn load(host: Option<&Path>, cache: Option<&Path>, out: &Path) -> Result<DescriptorPool> {
+/// 按容器版本校验每个描述符的完整 hash，按依赖顺序装载 schema，并在输出目录保存来源与副本。
+pub fn load(
+    version: u32,
+    host: Option<&Path>,
+    cache: Option<&Path>,
+    out: &Path,
+) -> Result<DescriptorPool> {
+    let profile = match version {
+        10 => PROFILE_10,
+        11 => PROFILE_11,
+        _ => return Err("unsupported WRPV schema".into()),
+    };
     let mut found = BTreeMap::<String, (Vec<u8>, Option<usize>)>::new();
     let source;
     if let Some(dir) = cache {
-        for (name, _) in PROFILE {
+        for &(name, _) in profile {
             found.insert(
                 name.into(),
                 (
@@ -103,7 +145,7 @@ pub fn load(host: Option<&Path>, cache: Option<&Path>, out: &Path) -> Result<Des
             else {
                 continue;
             };
-            if !PROFILE.iter().any(|(p, _)| *p == name) {
+            if !profile.iter().any(|(p, ..)| *p == name) {
                 continue;
             }
             if let Ok(encoded) = descriptor_at(&data, start)
@@ -123,12 +165,14 @@ pub fn load(host: Option<&Path>, cache: Option<&Path>, out: &Path) -> Result<Des
     }
     let mut pool = DescriptorPool::new();
     let mut evidence = Vec::new();
-    for (name, expected) in PROFILE {
+    for &(name, expected) in profile {
         let (data, offset) = found
             .get(name)
             .ok_or_else(|| format!("missing descriptor: {name}"))?;
         let hash = sha256(data);
-        if hash != expected {
+        let approved = hash == expected
+            || version == 11 && name == "WarpViz.proto" && hash == WARP_VIZ_2026_4_0;
+        if !approved {
             return Err(format!("unreviewed descriptor: {name} SHA256={hash}").into());
         }
         pool.add_file_descriptor_proto(prost_types::FileDescriptorProto::decode(data.as_slice())?)?;
@@ -138,7 +182,7 @@ pub fn load(host: Option<&Path>, cache: Option<&Path>, out: &Path) -> Result<Des
     }
     write_json(
         &out.join("manifest.json"),
-        &json!({"profile":"wrpv10-reviewed-wire-v1","source":source,"descriptors":evidence}),
+        &json!({"profile":format!("wrpv{version}-reviewed-wire-v1"),"source":source,"descriptors":evidence}),
     )?;
     Ok(pool)
 }

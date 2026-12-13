@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! 从 simple_engine 的 format.py 移植；严格接受已审查的 WRPV v10 分块布局。
+//! 从 simple_engine 的 format.py 移植；严格接受已审查的 WRPV v10/v11 分块布局。
 use crate::{Result, sha256};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -29,11 +29,18 @@ pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(slice(bytes, at, 2)?.try_into()?))
 }
 
+/// v10 与 v11 共用分块布局，protobuf 描述符须另外按版本校验。
+pub fn version(bytes: &[u8]) -> Result<u32> {
+    let ver = u32_at(bytes, 4)?;
+    if slice(bytes, 0, 4)? != b"WRPV" || !matches!(ver, 10 | 11) {
+        return Err("unsupported container; expected WRPV v10/v11".into());
+    }
+    Ok(ver)
+}
+
 /// 检查所有边界、chunk 唯一性、压缩标记和容量上限后解压；未知版本或 flags 返回错误。
 pub fn unpack(bytes: &[u8], max_chunk: usize, max_total: usize) -> Result<Vec<Chunk>> {
-    if slice(bytes, 0, 4)? != b"WRPV" || u32_at(bytes, 4)? != 10 {
-        return Err("unsupported container; expected WRPV v10".into());
-    }
+    version(bytes)?;
     let mut cursor = 8;
     let mut total = 0usize;
     let mut ids = BTreeSet::new();
@@ -107,6 +114,16 @@ mod tests {
         }
         bytes.extend([0x10, 42]);
         bytes
+    }
+    #[test]
+    fn version_selects_schema_without_relaxing_block_checks() {
+        for ver in [9u8, 10, 11, 12] {
+            let mut data = capture(0);
+            data[4] = ver;
+            assert_eq!(unpack(&data, 10, 10).is_ok(), matches!(ver, 10 | 11));
+            data.pop();
+            assert!(unpack(&data, 10, 10).is_err());
+        }
     }
     #[test]
     fn literal_block_roundtrips_and_truncation_fails() {

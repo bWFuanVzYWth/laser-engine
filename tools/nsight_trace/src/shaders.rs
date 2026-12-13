@@ -47,6 +47,11 @@ fn unpack(blob: &DynamicMessage, limit: usize) -> Result<Vec<u8>> {
     let data = match number(blob, "compression") {
         Some(1) => encoded.to_vec(),
         Some(2) => lz4_flex::block::decompress(encoded, size)?,
+        Some(3) if number(blob, "obfuscation") == Some(3) => {
+            return Err(
+                "v11 obfuscation after LZ4; use --shader-profiler for native attribution".into(),
+            );
+        }
         _ => return Err("unsupported shader compression".into()),
     };
     if data.len() != size {

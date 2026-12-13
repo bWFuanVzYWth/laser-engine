@@ -31,6 +31,9 @@ struct Args {
     dir: Option<PathBuf>,
     #[arg(long, default_value = "", allow_hyphen_values = true)]
     args: String,
+    /// 原样传给 ngfx --env 的目标环境，不依赖 UAC 继承。值写入采集计划，勿放密钥。
+    #[arg(long)]
+    target_env: Option<String>,
     #[arg(long, required_unless_present = "job")]
     out: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "pc")]
@@ -229,6 +232,9 @@ fn execute(a: Args) -> Result<()> {
         "0".into(),
         "--verbose".into(),
     ];
+    if let Some(env) = a.target_env {
+        arguments.extend(["--env".into(), env]);
+    }
     let frames = a
         .limit_to_frames
         .or(a.limit_to_submits.is_none().then_some(3));

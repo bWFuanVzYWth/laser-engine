@@ -81,19 +81,23 @@ pub(crate) fn reason_profile(
             let hash = sha256(&data);
             result["pluginPath"] = json!(path);
             result["pluginSha256"] = json!(hash);
-            if hash != "e6ea6618cbf9be0c5ee143a1213159a9130f94b34347243275db8afb0437aa12" {
-                result["reason"] =
-                    json!("unreviewed WarpVizPlugin.dll SHA256; raw codes uninterpreted");
-            } else {
-                result["status"] = json!("decoded");
-                result["profileId"] = json!("ngfx-2026.1.0-arch400-impl2-persm1");
-                result["reasons"] = json!(
-                    REASONS
-                        .iter()
-                        .map(|r| format!("smsp__pcsamp_warps_issue_stalled_{r}"))
-                        .collect::<Vec<_>>()
-                );
-            }
+            let version = match hash.as_str() {
+                "e6ea6618cbf9be0c5ee143a1213159a9130f94b34347243275db8afb0437aa12" => "2026.1.0",
+                "db7a9086b701f7a2db53da31c474e242c158d449a1a07c38a72683ecb29b5c0a" => "2026.4.1",
+                _ => {
+                    result["reason"] =
+                        json!("unreviewed WarpVizPlugin.dll SHA256; raw codes uninterpreted");
+                    return result;
+                }
+            };
+            result["status"] = json!("decoded");
+            result["profileId"] = json!(format!("ngfx-{version}-arch400-impl2-persm1"));
+            result["reasons"] = json!(
+                REASONS
+                    .iter()
+                    .map(|r| format!("smsp__pcsamp_warps_issue_stalled_{r}"))
+                    .collect::<Vec<_>>()
+            );
         }
         Err(e) => result["reason"] = json!(e.to_string()),
     }

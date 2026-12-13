@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 linlin
 // SPDX-License-Identifier: GPL-3.0-only
-//! 已有 Nsight WRPV v10 捕获的 CPU 离线分析；不启动捕获、回放或 GPU。
+//! 已有 Nsight WRPV v10/v11 捕获的 CPU 离线分析；不启动捕获、回放或 GPU。
 pub mod analysis;
 pub mod container;
 pub mod correlation;

@@ -2,7 +2,7 @@
 //! GPU Ptimer 精确窗口和周期 counter 的重叠积分，不以 CPU 调用时间推测 GPU 耗时。
 use crate::{
     Result,
-    schema::{brief, message, messages, number, text},
+    schema::{brief, field, message, messages, number, text},
 };
 use prost_reflect::DynamicMessage;
 use serde::{Deserialize, Serialize};
@@ -99,7 +99,12 @@ pub fn gpu_windows(trace: &DynamicMessage) -> Result<GpuWindows> {
     let mut streams = Vec::new();
     for (di, device) in messages(trace, "devices").enumerate() {
         for (swi, swapchain) in messages(device, "swapchains").enumerate() {
-            for (fi, frame) in messages(swapchain, "Frames").enumerate() {
+            let frames_field = match field(swapchain, "UseApplicationFramesForRegionOfInterest") {
+                Some(prost_reflect::Value::Bool(true)) => "ApplicationFrames",
+                _ if swapchain.has_field_by_name("Frames") => "Frames",
+                _ => "PresentedFrames",
+            };
+            for (fi, frame) in messages(swapchain, frames_field).enumerate() {
                 let start = number(frame, "Start").ok_or("frame start missing")?;
                 let end = number(frame, "End").ok_or("frame end missing")?;
                 if end <= start {
