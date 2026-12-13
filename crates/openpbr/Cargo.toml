@@ -8,7 +8,6 @@ autotests = false
 [features]
 gpu = ["dep:wgpu"]
 gpu-tests = ["gpu", "spectrum", "color/gpu"]
-program = []
 spectrum = ["dep:color", "color/spectrum"]
 
 [dependencies]

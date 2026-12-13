@@ -28,10 +28,6 @@
 //! `evaluate_opaque_continuous`／`sample_opaque_continuous` 对类别0..2要求 roughness²≥1e-4，
 //! 保留 diffuse／SSS／glossy 标签和完整 marginal PDF；匹配 IOR 仍合法，通用入口保留光滑边界。
 //! 分类不绑定应用编号；通用入口仍支持 fractional metalness，类别不会隐式修复不匹配的材料。
-//! [`MaterialRanges`] 在资源重载时分析解码后的参数范围，生成可组合的 [`FlowKey`]；
-//! [`FlowPlan`] 按真实可达控制流去重 callable，不以材质名称或纹理编号划分程序。
-//! 常量端点、光滑／粗糙支持域和显式介质范围可裁掉不可达路径；分析范围须覆盖全部纹理
-//! mip、过滤和动画帧。运行时只读取参数并调用该绑定已发布的程序，不重新扫描资源。
 //!
 //! `gpu` feature 只增加可复用的 wgpu 3D texture 所有者；调用方每设备创建一份并显式共享，
 //! 不隐藏进程级 cache。上传由同一 queue 排序，不额外等待 GPU。native 管线须保活克隆的
@@ -41,19 +37,6 @@
 
 /// 着色器源模块的导入目录，配合 shader_math 的模块目录使用。
 pub const SHADER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
-
-mod recipe;
-pub use recipe::{Base, Recipe, Weight};
-
-mod flow;
-pub use flow::{FlowError, FlowKey, FlowPlan, InterfaceIor, MaterialRanges, Range, RangeScan};
-
-/// 真实采样资源的颜色范围与材质绑定分析；不持有应用资产或设备资源。
-pub mod resource;
-
-/// 资源控制流对应的受控 Slang callable 集合；不创建设备或提交 GPU 命令。
-#[cfg(feature = "program")]
-pub mod program;
 
 /// 原始 HALF4 能量表的宽、高、深；三个坐标轴是 view、roughness、分支化 IOR。
 pub const ENERGY_EXTENT: [u32; 3] = [44, 32, 159];

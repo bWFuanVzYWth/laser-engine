@@ -1,4 +1,4 @@
-use crate::{Application, Error, EvaluationFailure, Frame, Init, Quality, Resource};
+use crate::{Application, Error, EvaluationFailure, Frame, Init, Quality};
 use libffi::middle::{Cif, Closure, Type};
 use std::{
     ffi::{CStr, OsString, c_char, c_void},
@@ -32,7 +32,7 @@ unsafe extern "C" {
         quality: u32,
         size: *mut [u32; 2],
     ) -> i32;
-    fn rr_evaluate(handle: *mut c_void, frame: &Frame, mask: *const Resource) -> i32;
+    fn rr_evaluate(handle: *mut c_void, frame: &Frame) -> i32;
     fn rr_release(handle: *mut c_void) -> i32;
     fn rr_shutdown(handle: *mut c_void) -> i32;
     fn rr_error(handle: *mut c_void) -> *const c_char;
@@ -245,24 +245,14 @@ impl Runtime<'_> {
         Ok(input)
     }
 
-    /// 在当前命令缓冲中录制 RR。显露掩码为输入尺寸的 R8_UNORM，1 表示拒绝历史。
+    /// 在当前命令缓冲中录制 RR。
     /// # Safety
     /// 宿主独占正在录制的 command/queue，所有图像满足 Frame 契约。宿主在求值前后建立
     /// 正确的依赖，保活图像至 GPU 完成。在 configure、close 或 drop 前完成此前提交。
     /// SDK 异常时必须丢弃整个命令缓冲。取消录制或求值失败后，重配并在下一帧重置历史。
-    pub unsafe fn evaluate(
-        &mut self,
-        frame: &Frame,
-        mask: Option<&Resource>,
-    ) -> Result<(), EvaluationFailure> {
+    pub unsafe fn evaluate(&mut self, frame: &Frame) -> Result<(), EvaluationFailure> {
         self.process
-            .check(unsafe {
-                rr_evaluate(
-                    self.process.raw,
-                    frame,
-                    mask.map_or(ptr::null(), ptr::from_ref),
-                )
-            })
+            .check(unsafe { rr_evaluate(self.process.raw, frame) })
             .map_err(Into::into)
     }
 

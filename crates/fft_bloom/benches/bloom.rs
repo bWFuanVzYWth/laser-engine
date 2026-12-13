@@ -404,7 +404,7 @@ fn workloads(native: &Context) -> Result<serde_json::Value, Error> {
         "warmup_min_ms": 800,
         "threshold": settings.to_array()[0],
         "intensity": settings.to_array()[1],
-        "circular_spirv_blake3": circular_bloom::Filter::SHADERS.map(|p| blake3::hash(p.spirv).to_hex().to_string()),
+        "circular_spirv_blake3": circular_bloom::SHADERS.map(|p| blake3::hash(p.0).to_hex().to_string()),
         "solar_input_prepare_seconds": solar_input_prepare_seconds,
         "input_prepare_seconds": input_prepare_seconds,
         "workloads": [gaussian, star, camera, pupil, circular],
@@ -471,8 +471,8 @@ fn circular_cases(native: &Context) -> Result<serde_json::Value, Error> {
     executable.update_reader(std::fs::File::open(std::env::current_exe()?)?)?;
     Ok(serde_json::json!({
         "executable_blake3": executable.finalize().to_hex().as_str(),
-        "circular_spirv_blake3": circular_bloom::Filter::SHADERS
-            .map(|program| blake3::hash(program.spirv).to_hex().to_string()),
+        "circular_spirv_blake3": circular_bloom::SHADERS
+            .map(|program| blake3::hash(program.0).to_hex().to_string()),
         "frames_per_sample": FRAMES,
         "warmup_min_ms": 800,
         "workloads": workloads,

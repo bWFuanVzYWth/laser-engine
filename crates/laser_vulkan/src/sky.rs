@@ -357,16 +357,6 @@ impl Sky {
         }
         disk.map(|c| c.max(0.))
     }
-    pub(crate) fn sun_radiance(&self, h: f32, mu: f32, scale: f32) -> [f32; 3] {
-        let spectrum = self.sun_spectrum(h, mu, scale);
-        let matrix = self.model.spectral_to_rgb();
-        std::array::from_fn(|c| {
-            (0..4)
-                .map(|k| spectrum[k] * matrix[k][c])
-                .sum::<f32>()
-                .max(0.)
-        })
-    }
     pub(crate) fn addresses(&self) -> (u64, u64, u64) {
         (
             self.params.address(),

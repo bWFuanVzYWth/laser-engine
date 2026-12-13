@@ -1,7 +1,7 @@
 use laser_vulkan::{
     InstanceTransforms, LightQuad, RayDispatch, RayOutput, RayProgram, Translation, TriangleScene,
 };
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use winit::dpi::PhysicalSize;
 
 #[test]
@@ -10,7 +10,7 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
 {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("light_forest.spv");
     assert!(
-        Command::new(std::env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+        shader_build::compiler()
             .args([
                 "tests/light_forest.slang",
                 "-I",
@@ -21,7 +21,6 @@ fn forward_and_reverse_match_across_emitter_publications() -> Result<(), Box<dyn
                 "spirv_1_5",
                 "-emit-spirv-directly",
                 "-fvk-use-entrypoint-name",
-                "-O3",
                 "-o"
             ])
             .arg(&out)

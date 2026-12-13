@@ -159,13 +159,8 @@ unsafe extern "C" {
         device: vk::Device,
         family: u32,
         runtime: *mut std::ffi::c_void,
-        evaluate: unsafe extern "C" fn(
-            *mut std::ffi::c_void,
-            &streamline::Frame,
-            *const streamline::Resource,
-        ) -> i32,
+        evaluate: unsafe extern "C" fn(*mut std::ffi::c_void, &streamline::Frame) -> i32,
         size: Size,
-        use_mask: bool,
         iterations: u64,
         elapsed: &mut u64,
     ) -> i32;
@@ -180,16 +175,14 @@ impl TestDevice<'_> {
         &self,
         runtime: &mut Runtime<'_>,
         input: [u32; 2],
-        use_mask: bool,
         iterations: u64,
     ) -> Result<std::time::Duration> {
         unsafe extern "C" fn evaluate(
             data: *mut std::ffi::c_void,
             frame: &streamline::Frame,
-            mask: *const streamline::Resource,
         ) -> i32 {
             let runtime = unsafe { &mut *data.cast::<Runtime<'_>>() };
-            match unsafe { runtime.evaluate(frame, mask.as_ref()) } {
+            match unsafe { runtime.evaluate(frame) } {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("{e}");
@@ -213,7 +206,6 @@ impl TestDevice<'_> {
                     width: input[0],
                     height: input[1],
                 },
-                use_mask,
                 iterations,
                 &mut elapsed,
             )

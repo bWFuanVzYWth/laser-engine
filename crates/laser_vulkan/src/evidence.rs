@@ -89,7 +89,7 @@ impl Evidence {
                 "revision":std::env::var("LASER_CAPTURE_REVISION").ok(),"device":device_name,
                 "driverVersionRaw":props.driver_version,"apiVersionRaw":props.api_version,
                 "pipelines":pipelines,"stages":stages,"debugInfo":p.debug_info,
-                "raygenSpecialization":p.specialization,"missSpecialization":variants.miss_constants,
+                "raygenSpecialization":p.specialization,"indexedRaygenPasses":variants.indexed_passes,
                 "hitConstants":rows,
                 "anyHitConstantPrefix":variants.any_hit_constants,
                 "computeBefore":variants.compute_before.map(|(i,_,group)|json!({"index":i,"group":group})),

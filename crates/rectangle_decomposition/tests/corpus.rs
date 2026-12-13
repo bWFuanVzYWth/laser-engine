@@ -2,7 +2,7 @@
 mod corpus;
 
 use corpus::{CASES, Case, dense_labels};
-use rectangle_decomposition::{DenseLabels64, PackedRectangles64, SparseOptimalScratch64};
+use rectangle_decomposition::{DenseLabels64, SparseOptimalScratch64};
 use test_case::test_case;
 
 #[test_case(Case::Solid)]
@@ -35,9 +35,8 @@ fn preserves_labeled_coverage(case: Case) -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
-fn all_six_outputs_agree_after_input_reordering() -> Result<(), Box<dyn std::error::Error>> {
+fn both_inputs_agree_after_input_reordering() -> Result<(), Box<dyn std::error::Error>> {
     let mut scratch = SparseOptimalScratch64::new();
-    let mut packed = PackedRectangles64::new();
     for case in CASES {
         let mut leaves = case.leaves()?;
         let expected = scratch.decompose_borrowed(&leaves)?.to_vec();
@@ -45,22 +44,6 @@ fn all_six_outputs_agree_after_input_reordering() -> Result<(), Box<dyn std::err
         assert_eq!(scratch.decompose_borrowed(&leaves)?, expected);
         let labels = dense_labels(&leaves);
         assert_eq!(scratch.decompose_labels_borrowed(&labels)?, expected);
-        scratch.decompose_packed(&leaves, &mut packed)?;
-        assert!(packed.iter().eq(expected.iter().copied()));
-        scratch.decompose_labels_packed(&labels, &mut packed)?;
-        assert!(packed.iter().eq(expected.iter().copied()));
-        let mut actual = Vec::new();
-        scratch.decompose_into(&leaves, |r| {
-            actual.push(r);
-            Ok(())
-        })?;
-        assert_eq!(actual, expected);
-        actual.clear();
-        scratch.decompose_labels_into(&labels, |r| {
-            actual.push(r);
-            Ok(())
-        })?;
-        assert_eq!(actual, expected);
     }
     Ok(())
 }

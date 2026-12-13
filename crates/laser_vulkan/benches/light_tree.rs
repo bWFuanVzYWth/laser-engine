@@ -3,13 +3,13 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use laser_vulkan::{
     InstanceTransforms, LightQuad, RayDispatch, RayOutput, RayProgram, Translation, TriangleScene,
 };
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, time::Duration};
 use winit::dpi::PhysicalSize;
 
 fn shaders() -> Vec<u8> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bench-light-tree.spv");
-    let status = Command::new(std::env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+    let status = shader_build::compiler()
         .arg(root.join("benches/sample_world.slang"))
         .arg("-I")
         .arg(root.join("../light_tree/shaders"))
@@ -20,7 +20,6 @@ fn shaders() -> Vec<u8> {
             "spirv_1_5",
             "-emit-spirv-directly",
             "-fvk-use-entrypoint-name",
-            "-O3",
             "-o",
         ])
         .arg(&out)

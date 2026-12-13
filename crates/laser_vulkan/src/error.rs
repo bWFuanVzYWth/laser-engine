@@ -12,6 +12,7 @@ pub enum Error {
     Exposure(#[from] drt::exposure::Error),
     #[error("Vulkan call failed ({0})")]
     Vulkan(#[from] ash::vk::Result),
+    #[cfg(feature = "standalone")]
     #[error("failed to create presentation surface ({0})")]
     Surface(#[from] wgpu::CreateSurfaceError),
     #[error("I/O error ({0})")]

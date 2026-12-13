@@ -1,6 +1,7 @@
 use std::{env, process::Command};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    shader_build::configure_native_link();
     let modules = [
         (offline_pt::SHADER_DIR, "offline_pt"),
         (vcm::SHADER_DIR, "vcm"),

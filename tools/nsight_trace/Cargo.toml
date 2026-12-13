@@ -1,4 +1,5 @@
 [package]
+build = "../native_link.rs"
 name = "nsight_trace"
 version = "0.1.0"
 edition = "2024"
@@ -7,6 +8,9 @@ license = "GPL-3.0-only"
 [[bin]]
 name = "nsight_capture"
 path = "src/capture.rs"
+
+[build-dependencies]
+shader_build = { path = "../../crates/shader_build" }
 
 [dependencies]
 clap.workspace = true

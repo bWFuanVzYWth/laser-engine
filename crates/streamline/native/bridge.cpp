@@ -17,7 +17,7 @@
 
 static_assert(sizeof(SeSlInit) == 32);
 static_assert(sizeof(SeSlImage) == 48);
-static_assert(sizeof(SeSlFrame) == 952);
+static_assert(sizeof(SeSlFrame) == 904);
 static_assert(offsetof(SeSlFrame, images) == 472);
 
 extern "C" void *rr_bind_logger(RrContext *const *owner, sl::PFun_LogMessageCallback **);
@@ -234,21 +234,19 @@ bool valid_frame(const RrContext &ctx, const SeSlFrame &frame) {
                                     VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT,
                                     VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                                     VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
-                                    VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT};
+                                    VK_FORMAT_R16G16_SFLOAT};
     for (uint32_t index = 0; index < SE_SL_IMAGE_COUNT; ++index) {
-        if ((index == SE_SL_SPECULAR_HIT_DISTANCE || index == SE_SL_REFLECTED_ALBEDO) &&
+        if (index == SE_SL_SPECULAR_HIT_DISTANCE &&
             absent(frame.images[index]))
             continue;
         const auto &image = frame.images[index];
         const auto size = index == SE_SL_OUTPUT ? ctx.output : ctx.input;
-        const bool fullPrecisionAlbedo =
-            index == SE_SL_REFLECTED_ALBEDO && image.format == VK_FORMAT_R32G32B32A32_SFLOAT;
         const bool fullPrecisionMotion =
             (index == SE_SL_MOTION || index == SE_SL_SPECULAR_MOTION) &&
             image.format == VK_FORMAT_R32G32_SFLOAT;
         if (!image.image || !image.view || image.width != size.width ||
             image.height != size.height ||
-            (image.format != formats[index] && !fullPrecisionMotion && !fullPrecisionAlbedo) ||
+            (image.format != formats[index] && !fullPrecisionMotion) ||
             image.layout != VK_IMAGE_LAYOUT_GENERAL || image.reserved ||
             !(image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
             !(image.usage & VK_IMAGE_USAGE_STORAGE_BIT))
@@ -387,18 +385,11 @@ extern "C" int32_t rr_configure(RrContext *context, uint32_t width, uint32_t hei
     return context->fail("Exception during Streamline configuration", -4);
 }
 
-extern "C" int32_t rr_evaluate(RrContext *context, const SeSlFrame *frame,
-                               const SeSlImage *mask) try {
+extern "C" int32_t rr_evaluate(RrContext *context, const SeSlFrame *frame) try {
     if (!context->attached || !frame || !context->configured || !valid_frame(*context, *frame))
         return context->fail("Invalid RR frame resources or constants");
     auto &ctx = *context;
     copy_matrix(ctx.options.worldToCameraView, frame->world_to_view);
-    if (mask && (!mask->image || !mask->view || mask->width != ctx.input.width ||
-                 mask->height != ctx.input.height || mask->format != VK_FORMAT_R8_UNORM ||
-                 mask->layout != VK_IMAGE_LAYOUT_GENERAL || mask->reserved ||
-                 !(mask->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
-                 mask->image == frame->images[SE_SL_OUTPUT].image))
-        return context->fail("Invalid RR disocclusion mask");
     copy_matrix(ctx.options.cameraViewToWorld, frame->view_to_world);
     int32_t result =
         context->check(ctx.set_options(ctx.viewport, ctx.options), "slDLSSDSetOptions");
@@ -421,32 +412,20 @@ extern "C" int32_t rr_evaluate(RrContext *context, const SeSlFrame *frame,
                                         sl::kBufferTypeSpecularAlbedo,
                                         sl::kBufferTypeScalingOutputColor,
                                         sl::kBufferTypeSpecularHitDistance,
-                                        sl::kBufferTypeSpecularMotionVectors,
-                                        sl::kBufferTypeReflectedAlbedo};
+                                        sl::kBufferTypeSpecularMotionVectors};
     std::array<sl::Resource, SE_SL_IMAGE_COUNT> resources;
     std::array<sl::ResourceTag, SE_SL_IMAGE_COUNT> tags;
-    std::array<const sl::BaseStructure *, SE_SL_IMAGE_COUNT + 2> inputs{};
+    std::array<const sl::BaseStructure *, SE_SL_IMAGE_COUNT> inputs{};
     inputs[0] = &ctx.viewport;
     uint32_t count = 1;
     for (uint32_t index = 0; index < SE_SL_IMAGE_COUNT; ++index) {
         if (index == SE_SL_SPECULAR_HIT_DISTANCE)
-            continue;
-        if (index == SE_SL_REFLECTED_ALBEDO && absent(frame->images[index]))
             continue;
         resources[index] = make_resource(frame->images[index]);
         const sl::Extent extent{0, 0, frame->images[index].width, frame->images[index].height};
         tags[index] = sl::ResourceTag(&resources[index], types[index],
                                       sl::ResourceLifecycle::eValidUntilEvaluate, &extent);
         inputs[count++] = &tags[index];
-    }
-    sl::Resource maskResource{};
-    sl::ResourceTag maskTag{};
-    if (mask) {
-        maskResource = make_resource(*mask);
-        const sl::Extent extent{0, 0, mask->width, mask->height};
-        maskTag = sl::ResourceTag(&maskResource, sl::kBufferTypeDisocclusionMask,
-                                  sl::ResourceLifecycle::eValidUntilEvaluate, &extent);
-        inputs[count++] = &maskTag;
     }
     ctx.evaluated = true;
     context->evaluating = true;

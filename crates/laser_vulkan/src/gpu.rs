@@ -1,13 +1,16 @@
-//! wgpu 只拥有 instance/surface；ash 拥有后端的 device 及其所有子资源。
+//! 独立程序由 wgpu 持有 instance/surface，ash 创建设备。宿主模式只借用 Vulkan 句柄，释放时归还设备。
 //! 不混用 wgpu 的提交/状态跟踪，因此无需在两个 API 间猜测资源状态。
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::Result;
 use crate::error::Error;
 use ash::{khr, vk, vk::Handle};
-use std::{ffi::CStr, sync::mpsc};
+#[cfg(feature = "standalone")]
+use std::ffi::CStr;
+use std::sync::mpsc;
 use winit::window::Window;
 
+#[cfg(feature = "standalone")]
 unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -47,8 +50,10 @@ struct DebugMessenger {
 pub struct Gpu {
     pub(crate) pending: crate::submission::Submission,
     // 这些 owner 最后自动析构。绝不手动 destroy wgpu 借出的 instance/surface。
+    #[cfg(feature = "standalone")]
     _surface_owner: Option<wgpu::Surface<'static>>,
     pub(crate) window: Option<Window>,
+    #[cfg(feature = "standalone")]
     _instance_owner: Option<wgpu::Instance>,
     _loader: Option<ash::Entry>,
     pub instance: ash::Instance,
@@ -61,6 +66,7 @@ pub struct Gpu {
     pub accel: khr::acceleration_structure::Device,
     pub queue: vk::Queue,
     pub(crate) queue_family: u32,
+    #[cfg(all(windows, feature = "streamline"))]
     pub(crate) rr_capable: bool,
     pub(crate) executable_statistics: bool,
 
@@ -69,6 +75,7 @@ pub struct Gpu {
     pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub scratch_alignment: u64,
     pub micromap_limits: Option<[u32; 2]>,
+    #[cfg(feature = "standalone")]
     pub shader_reorder: bool,
     debug: Option<DebugMessenger>,
     pub(crate) validation_events: Option<mpsc::Receiver<()>>,
@@ -81,6 +88,7 @@ impl Gpu {
     }
 
     /// 选择支持光线追踪的设备，可按窗口启用呈现并按需启用验证层。
+    #[cfg(feature = "standalone")]
     pub fn new(
         window: Option<Window>,
         validate: bool,
@@ -91,6 +99,7 @@ impl Gpu {
     }
 
     /// 当调用方声明内联 AABB 查询时，要求 VK_KHR_ray_query。
+    #[cfg(feature = "standalone")]
     pub(crate) fn new_with_ray_query(
         window: Option<Window>,
         validate: bool,
@@ -405,6 +414,7 @@ impl Gpu {
             let memory = instance.get_physical_device_memory_properties(physical);
             let mut gpu = Self {
                 queue_family: family,
+                #[cfg(all(windows, feature = "streamline"))]
                 rr_capable,
                 executable_statistics,
                 pending: Default::default(),
@@ -510,6 +520,7 @@ impl Gpu {
             swapchain_api: khr::swapchain::Device::new(&instance, &device),
             surface_api: khr::surface::Instance::new(&entry, &instance),
             memory: instance.get_physical_device_memory_properties(physical),
+            #[cfg(feature = "standalone")]
             shader_reorder: host.shader_reorder,
             micromap_limits: host
                 .opacity_micromap
@@ -519,9 +530,12 @@ impl Gpu {
             device,
             _loader: Some(entry),
             queue_family: host.family,
+            #[cfg(all(windows, feature = "streamline"))]
             rr_capable: false,
             executable_statistics: false,
+            #[cfg(feature = "standalone")]
             _instance_owner: None,
+            #[cfg(feature = "standalone")]
             _surface_owner: None,
             window: None,
             queue: vk::Queue::from_raw(host.queue),
@@ -568,7 +582,7 @@ impl Drop for Gpu {
                 pending.recycle(self);
             }
             self.device.destroy_command_pool(self.pool, None);
-            if self._instance_owner.is_some() {
+            if self._loader.is_none() {
                 self.device.destroy_device(None);
             }
             if let Some(debug) = &self.debug {
@@ -825,7 +839,7 @@ pub unsafe fn image_barrier(
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "standalone"))]
 mod tests {
     use super::*;
 

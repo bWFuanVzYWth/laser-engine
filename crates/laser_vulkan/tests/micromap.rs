@@ -1,7 +1,7 @@
 use laser_vulkan::{
     OpacityMap, RayDispatch, RayGeometry, RayOutput, RayProgram, Translation, TriangleScene,
 };
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use winit::dpi::PhysicalSize;
 
 #[test]
@@ -9,7 +9,7 @@ use winit::dpi::PhysicalSize;
 fn mixed_sided_instances_match_software_alpha_and_hit_kind()
 -> Result<(), Box<dyn std::error::Error>> {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("micromap.spv");
-    let compiled = Command::new(std::env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+    let compiled = shader_build::compiler()
         .arg("tests/micromap.slang")
         .args([
             "-target",

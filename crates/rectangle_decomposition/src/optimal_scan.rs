@@ -1,6 +1,7 @@
-//! 借用双缓冲逐行扫描；固定输出连续写入，sink 逐项交付。
+//! 借用双缓冲逐行扫描，按完成顺序写入工作区的矩形数组。
 use super::{
-    EDGE, EDGE_U8, PartitionScratch, Rows, SparseQuadError, build_runs_for_row, reserve_exact,
+    EDGE, EDGE_U8, MAX_RECTANGLES, PartitionScratch, Rows, SparseQuadError, build_runs_for_row,
+    reserve_exact,
 };
 use crate::optimal::fixed::FixedVec;
 use crate::optimal::types::{ActiveRect, RangeU8, Rectangle, Run};
@@ -87,111 +88,6 @@ impl<'a> RectScan<'a> {
 }
 
 impl RectScan<'_> {
-    /// 按边界递增、旧 active 次序返回矩形；内部错误保留原错误语义。
-    #[inline(always)]
-    pub(super) fn next_rect(&mut self) -> (result: Result<Option<Rectangle>, SparseQuadError>)
-        requires
-            old(self).valid(),
-        ensures
-            result.is_ok(),
-            final(self).valid(),
-            final(self).rows == old(self).rows,
-            final(self).vertical@ == old(self).vertical@,
-            match result {
-                Ok(Some(rectangle)) => final(self).emitted() == old(self).emitted().push(rectangle)
-                    && rectangle == old(self).expected()[old(self).emitted().len() as int],
-                Ok(None) => final(self).emitted() == old(self).emitted() && old(self).emitted()
-                    == old(self).expected(),
-                _ => false,
-            },
-    {
-        proof {
-            proof::valid_prefix(self);
-        }
-        let ghost original = self.frontier();
-        loop
-            invariant
-                proof::driver(self, original),
-                original == old(self).frontier(),
-                proof::same_inputs(self, old(self)),
-            decreases 64 - self.y,
-        {
-            let ghost round_y = self.y;
-            if self.y == 0 {
-                self.begin_boundary()?;
-            }
-            if self.y == EDGE_U8 {
-                let Some(_) = self.active.get(self.active_index) else {
-                    proof {
-                        proof::finished(self);
-                    }
-                    return Ok(None);
-                };
-                let result = self.close_active();
-                proof {
-                    proof::yielded(self, original, result);
-                }
-                return Ok(Some(result));
-            }
-            let ghost body_y = self.y;
-            while self.active_index < self.active.len() && self.run_index < self.runs.len()
-                invariant
-                    proof::driver(self, original),
-                    original == old(self).frontier(),
-                    0 < self.y < 64,
-                    self.y == body_y,
-                    round_y <= body_y,
-                    proof::same_inputs(self, old(self)),
-                decreases
-                        self.active@.len() - self.active_index + self.runs@.len() - self.run_index,
-            {
-                let active = self.active[self.active_index];
-                let run = self.runs[self.run_index];
-                proof {
-                    proof::merge_pair(self);
-                }
-                if active.match_key() == run.match_key() {
-                    self.continue_run();
-                } else if comes_first(active, run) {
-                    let result = self.close_active();
-                    proof {
-                        proof::yielded(self, original, result);
-                    }
-                    return Ok(Some(result));
-                } else {
-                    self.start_run(run);
-                }
-            }
-            if self.active.get(self.active_index).is_some() {
-                let result = self.close_active();
-                proof {
-                    proof::yielded(self, original, result);
-                }
-                return Ok(Some(result));
-            }
-            reserve_exact(self.next, self.runs.len().saturating_sub(self.run_index))?;
-            while self.run_index < self.runs.len()
-                invariant
-                    proof::driver(self, original),
-                    original == old(self).frontier(),
-                    0 < self.y < 64,
-                    self.active_index == self.active@.len(),
-                    self.y == body_y,
-                    round_y <= body_y,
-                    proof::same_inputs(self, old(self)),
-                decreases self.runs@.len() - self.run_index,
-            {
-                self.start_run(self.runs[self.run_index]);
-            }
-            proof {
-                proof::completed_merge(self);
-            }
-            // 交换借用，两个内联数组不搬移。
-            core::mem::swap(&mut self.active, &mut self.next);
-            self.begin_boundary()?;
-        }
-    }
-
     #[inline]
     fn start_run(&mut self, run: Run)
         requires
@@ -402,17 +298,18 @@ const fn comes_first(active: ActiveRect, run: Run) -> (result: bool)
 }
 
 impl RectScan<'_> {
-    /// 不暂停行合并，直接完成固定输出；仅 sink 使用逐项游标。
+    /// 按边界递增、旧 active 次序写入矩形。
     #[inline(always)]
-    pub(super) fn write_all<T: super::output::Rectangles>(&mut self, target: &mut T) -> (result:
+    pub(super) fn write_all(&mut self, target: &mut FixedVec<Rectangle, MAX_RECTANGLES>) -> (result:
         Result<usize, SparseQuadError>)
         requires
             super::output::writing(old(self), old(target)),
         ensures
             result is Ok,
             final(self).valid(),
-            result->Ok_0 == final(target).rectangles().len(),
-            final(target).rectangles() == old(self).expected(),
+            result->Ok_0 == final(target)@.len(),
+            final(target)@ == old(self).expected(),
+            final(target).valid(),
             final(self).emitted() == old(self).expected(),
             final(self).rows == old(self).rows,
             final(self).vertical@ == old(self).vertical@,
@@ -447,9 +344,9 @@ impl RectScan<'_> {
                 } else if comes_first(active, run) {
                     let rectangle = self.close_active();
                     proof {
-                        super::output::capacity(self, target.rectangles().len());
+                        super::output::capacity(self, target@.len());
                     }
-                    target.append(rectangle)?;
+                    target.push(rectangle);
                 } else {
                     self.start_run(run);
                 }
@@ -465,9 +362,9 @@ impl RectScan<'_> {
             {
                 let rectangle = self.close_active();
                 proof {
-                    super::output::capacity(self, target.rectangles().len());
+                    super::output::capacity(self, target@.len());
                 }
-                target.append(rectangle)?;
+                target.push(rectangle);
             }
             while self.run_index < self.runs.len()
                 invariant
@@ -495,9 +392,9 @@ impl RectScan<'_> {
         {
             let rectangle = self.close_active();
             proof {
-                super::output::capacity(self, target.rectangles().len());
+                super::output::capacity(self, target@.len());
             }
-            target.append(rectangle)?;
+            target.push(rectangle);
         }
         proof {
             proof::finished(self);
@@ -1869,35 +1766,6 @@ pub(in crate::optimal::sparse) proof fn valid_prefix(scan: &RectScan<'_>)
     );
 }
 
-pub(in crate::optimal::sparse) proof fn yielded(
-    scan: &RectScan<'_>,
-    original: nat,
-    result: crate::optimal::Rectangle,
-)
-    requires
-        scan.valid(),
-        original <= 4096,
-        scan.emitted() == scan_model::prefix(
-            scan.rows.labels(),
-            selection(scan.rows.labels(), scan.vertical@),
-            original,
-        ).push(result),
-    ensures
-        result == scan.expected()[scan_model::prefix(
-            scan.rows.labels(),
-            selection(scan.rows.labels(), scan.vertical@),
-            original,
-        ).len() as int],
-{
-    valid_prefix(scan);
-    let prefix = scan_model::prefix(
-        scan.rows.labels(),
-        selection(scan.rows.labels(), scan.vertical@),
-        original,
-    );
-    assert(scan.emitted()[prefix.len() as int] == result);
-}
-
 pub(in crate::optimal::sparse) proof fn finished(scan: &RectScan<'_>)
     requires
         scan.valid(),
@@ -1906,39 +1774,6 @@ pub(in crate::optimal::sparse) proof fn finished(scan: &RectScan<'_>)
     ensures
         scan.emitted() == scan.expected(),
 {
-}
-
-pub(in crate::optimal::sparse) open spec fn driver(scan: &RectScan<'_>, original: nat) -> bool {
-    scan.valid() && original <= 4096 && scan.emitted() == scan_model::prefix(
-        scan.rows.labels(),
-        selection(scan.rows.labels(), scan.vertical@),
-        original,
-    )
-}
-
-#[cfg(reject_scan_early_none)]
-fn reject_early_none(scan: &mut RectScan<'_>)
-    requires
-        old(scan).valid(),
-        old(scan).emitted().len() < old(scan).expected().len(),
-{
-    let result = scan.next_rect();
-    assert(result is Ok && result->Ok_0 is None);
-}
-
-#[cfg(reject_scan_next_value)]
-fn reject_next_value(scan: &mut RectScan<'_>)
-    requires
-        old(scan).valid(),
-        old(scan).emitted().len() < old(scan).expected().len(),
-{
-    let ghost expected = scan.expected()[scan.emitted().len() as int];
-    let result = scan.next_rect();
-    if let Ok(Some(rectangle)) = result {
-        assert(rectangle != expected);
-    } else {
-        assert(false);
-    }
 }
 
 #[cfg(reject_scan_missing_boundary)]

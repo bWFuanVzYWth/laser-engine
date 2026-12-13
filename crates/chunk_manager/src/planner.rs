@@ -63,9 +63,6 @@ pub enum PlanError {
     /// 状态无法继续转换；已经生成的本批请求仍须消费。
     #[error("chunk state transition failed: {0}")]
     State(#[from] StateError),
-    /// 保留原有空间索引错误的转换接口。当前就绪位图不产生此错误。
-    #[error("spatial planning index: {0}")]
-    Spatial(#[from] svdag::Error),
 }
 
 /// 按距离优先级交给宿主的异步构建和刷新请求。

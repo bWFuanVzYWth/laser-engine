@@ -14,7 +14,7 @@ use super::{
     EDGE, EDGE_U8, QuadLeaf64, SparseOptimalScratch64, SparseQuadError, cell_range_mask,
     validate_leaf_shape,
 };
-use crate::optimal::types::{PackedRectangles64, Rectangle};
+use crate::optimal::types::Rectangle;
 use crate::optimal::{get, get_mut, slice_mut};
 use vstd::prelude::verus;
 
@@ -122,68 +122,6 @@ impl SparseOptimalScratch64 {
         }
         self.prepare();
         self.decompose_rows_borrowed()
-    }
-
-    /// 连续标签切面的直接 sink 输出，库不分配堆内存或写入中间矩形数组。
-    /// 成功次数、失败调用与前缀语义同 [`Self::decompose_into`]。
-    ///
-    /// # Errors
-    /// sink 错误原样返回；已输出前缀不回滚。
-    pub fn decompose_labels_into<F>(
-        &mut self,
-        labels: &DenseLabels64,
-        sink: F,
-        #[cfg(verus_only)]
-        events: &mut Ghost<Seq<super::sink::proof::Event>>,
-    ) -> (result: Result<usize, SparseQuadError>) where
-        F: FnMut(Rectangle) -> Result<(), SparseQuadError>,
-
-        ensures
-            final(self).dense_delivery(labels@, final(events)@, result),
-    {
-        proof {
-            reveal(SparseOptimalScratch64::dense_delivery);
-            events@ = Seq::empty();
-            super::scratch_proof::establish(self);
-        }
-        self.rows.grid.rows = labels.rows;
-        proof {
-            assert(self.rows.grid@ =~= labels@);
-        }
-        self.prepare();
-        self.select_cuts();
-        self.sparse_partition_into(
-            sink,
-            #[cfg(verus_only)]
-            events,
-        )
-    }
-
-    /// 将连续标签切面的矩形直接写入调用方的 packed bounds / labels。
-    /// 入口先清空旧输出；成功时返回值、有效长度及 sink 成功次数相同。
-    ///
-    /// # Errors
-    /// 任意标签图均成功。
-    pub fn decompose_labels_packed(
-        &mut self,
-        labels: &DenseLabels64,
-        output: &mut PackedRectangles64,
-    ) -> (result: Result<usize, SparseQuadError>)
-        ensures
-            final(self).dense_packed(labels@, final(output), result),
-    {
-        proof {
-            reveal(SparseOptimalScratch64::dense_packed);
-            reveal(SparseOptimalScratch64::produced);
-            super::scratch_proof::establish(&*self);
-        }
-        output.clear();
-        self.rows.grid.rows = labels.rows;
-        proof {
-            assert(self.rows.grid@ =~= labels@);
-        }
-        self.prepare();
-        self.decompose_rows_packed(output)
     }
 }
 
@@ -1694,6 +1632,59 @@ proof fn scattered(l: Seq<u16>, y: int, prev: Seq<u64>, after: Seq<u64>, v: u64)
     }
 }
 
+proof fn repeat_boundary(l: Seq<u16>, y: int, base: u64)
+    requires
+        l.len() == 4096,
+        0 <= y < 64,
+        y == 0 ==> base == 0,
+        y > 0 ==> tips::boundary(l, false, y - 1, base),
+        forall|x: int| 0 <= x < 64 ==> !#[trigger] tips::changes(l, true, x, y),
+    ensures
+        tips::boundary(l, false, y, base),
+        y > 0 ==> tips::starts(l, false, y, 0),
+        forall|x: int| 0 < x < 64 && y > 0 ==> !#[trigger] tips::candidate(l, true, x, y),
+{
+    assert forall|p: u64| p < 64 implies (#[trigger] axis_owner::bit(base, p) <==> tips::changes(
+        l,
+        false,
+        y,
+        p as int,
+    )) by {
+        assert(!tips::changes(l, true, p as int, y));
+        if p > 0 {
+            assert(!tips::changes(l, true, p as int - 1, y));
+        }
+        if y == 0 {
+            assert(!axis_owner::bit(0, p)) by (bit_vector)
+                requires
+                    p < 64,
+            ;
+        } else {
+            assert(axis_owner::bit(base, p) == tips::changes(l, false, y - 1, p as int));
+        }
+    }
+    assert forall|x: int| 0 < x < 64 && y > 0 implies !#[trigger] tips::candidate(
+        l,
+        true,
+        x,
+        y,
+    ) by {
+        assert(!tips::changes(l, true, x - 1, y));
+        assert(!tips::changes(l, true, x, y));
+    }
+    if y > 0 {
+        assert forall|p: u64| 0 < p < 64 implies (#[trigger] axis_owner::bit(0, p)
+            <==> tips::candidate(l, false, y, p as int)) by {
+            assert(!axis_owner::bit(0, p)) by (bit_vector)
+                requires
+                    p < 64,
+            ;
+            assert(axis_owner::bit(base, p) == tips::changes(l, false, y - 1, p as int));
+            assert(axis_owner::bit(base, p) == tips::changes(l, false, y, p as int));
+        }
+    }
+}
+
 // 重复行没有起弦事件；沿用上一行分段，不必再比较行内标签。
 proof fn repeat(labels: &DenseLabels64, y: int, row: &[u16; 64], prev: &[u16; 64], base: u64)
     requires
@@ -1720,47 +1711,10 @@ proof fn repeat(labels: &DenseLabels64, y: int, row: &[u16; 64], prev: &[u16; 64
     assert forall|x: int| 0 <= x < 64 implies !#[trigger] tips::changes(labels@, true, x, y) by {
         assert(row@[x] == prev@[x]);
     }
-    assert forall|p: u64| p < 64 implies (#[trigger] axis_owner::bit(base, p) <==> tips::changes(
-        labels@,
-        false,
-        y,
-        p as int,
-    )) by {
-        if y == 0 {
-            assert(!axis_owner::bit(0, p)) by (bit_vector)
-                requires
-                    p < 64,
-            ;
-        } else {
-            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y - 1, p as int));
-            assert(row@[p as int] == prev@[p as int]);
-            if p > 0 {
-                assert(row@[p as int - 1] == prev@[p as int - 1]);
-            }
-        }
-    }
-    assert forall|x: int| 0 < x < 64 && y > 0 implies !#[trigger] tips::candidate(
-        labels@,
-        true,
-        x,
-        y,
-    ) by {
-        assert(!tips::changes(labels@, true, x - 1, y));
-        assert(!tips::changes(labels@, true, x, y));
-    }
-    if y > 0 {
-        assert forall|p: u64| 0 < p < 64 implies (#[trigger] axis_owner::bit(0, p)
-            <==> tips::candidate(labels@, false, y, p as int)) by {
-            assert(!axis_owner::bit(0, p)) by (bit_vector)
-                requires
-                    p < 64,
-            ;
-            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y - 1, p as int));
-            assert(axis_owner::bit(base, p) == tips::changes(labels@, false, y, p as int));
-        }
-    }
+    repeat_boundary(labels@, y, base);
 }
 
+#[verifier::spinoff_prover]
 pub(super) fn masks(
     labels: &DenseLabels64,
     rows: &mut [u64; 64],

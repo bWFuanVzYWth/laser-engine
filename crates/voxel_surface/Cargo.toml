@@ -8,14 +8,19 @@ name = "labpbr_surface"
 required-features = ["build"]
 
 [features]
-build = ["dep:laser_engine"]
+build = ["dep:shader_build", "dep:color"]
 geometry = ["dep:laser_vulkan", "dep:glam", "dep:rayon", "dep:bytemuck"]
 upload-bench = ["geometry"]
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }
 voxel_material = { path = "../voxel_material" }
-laser_engine = { path = "../..", features = ["shader-build"], optional = true }
-laser_vulkan = { path = "../laser_vulkan", optional = true }
+shader_build = { path = "../shader_build", optional = true }
+color = { path = "../color", optional = true }
+laser_vulkan = { default-features = false, path = "../laser_vulkan", optional = true }
 glam = { version = "0.30", optional = true }
 rayon = { version = "1.11", optional = true }
+
+[dev-dependencies]
+openpbr = { path = "../openpbr" }
+shader_math = { path = "../shader_math" }

@@ -24,13 +24,11 @@ public struct Params {
     public uint2 atlas_ticks;
     public uint has_materials;
     public uint roulette_start, seed, sample_group;
-    public uint4 *history_read;
+    public uint history_frames, alias_offset;
     public Camera previous_camera;
-    public uint4 *history_write;
-    public uint use_history, same_camera, history_frames, alias_offset;
     public uint view_fog_enabled, specular_chain;
-    public Air air;
     public float2 rr_jitter;
+    public Air air;
     public uint4 *view_fog;
 };
 [[vk::binding(5, 0)]] public ConstantBuffer<Params> params;

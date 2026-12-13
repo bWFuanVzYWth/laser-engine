@@ -7,7 +7,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 vstd.workspace = true
-svdag = { path = "../svdag" }
+svdag_view = { path = "../svdag_view" }
 thiserror.workspace = true
 
 [dev-dependencies]

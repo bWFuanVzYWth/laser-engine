@@ -5,10 +5,15 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "tools/nsight_trace", "experiment"]
+members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "tools/nsight_trace"]
 
-[profile.release-lto]
-inherits = "release"
+[profile.dev]
+opt-level = 3
+debug = "full"
+strip = "none"
+
+[profile.release]
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 debug = 0
@@ -26,10 +31,9 @@ pollster = "1.0.3"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 
 [dependencies]
-restir_pt = { path = "crates/restir_pt", optional = true }
 atmosphere = { path = "crates/atmosphere", features = ["vulkan"], optional = true }
 laser_compute = { path = "crates/laser_compute", optional = true }
-circular_bloom = { path = "crates/circular_bloom", optional = true }
+circular_bloom = { default-features = false, path = "crates/circular_bloom", optional = true }
 fft_bloom = { path = "crates/fft_bloom", features = ["vulkan"], optional = true }
 openpbr = { path = "crates/openpbr" }
 light_tree = { path = "crates/light_tree" }
@@ -45,22 +49,22 @@ sampling = { path = "crates/sampling" }
 
 laser_window = { path = "crates/laser_window", optional = true }
 laser_wgpu = { path = "crates/laser_wgpu", optional = true }
-laser_vulkan = { path = "crates/laser_vulkan", optional = true }
+laser_vulkan = { default-features = false, path = "crates/laser_vulkan", optional = true }
 streamline = { path = "crates/streamline", features = ["dlss-rr"], optional = true }
 laser_capture = { path = "crates/laser_capture", optional = true }
 
 shader_build = { path = "crates/shader_build", optional = true }
 
 [features]
-restir-pt = ["dep:restir_pt", "vulkan"]
 streamline = ["dep:streamline", "laser_vulkan?/streamline"]
 atmosphere = ["dep:atmosphere", "dep:laser_compute"]
-bloom = ["circular-bloom", "dep:fft_bloom"]
-circular-bloom = ["dep:laser_compute", "dep:circular_bloom", "laser_vulkan?/circular-bloom"]
+bloom = ["circular-bloom", "dep:laser_compute", "circular_bloom/wgpu", "dep:fft_bloom"]
+circular-bloom = ["dep:circular_bloom", "laser_vulkan?/circular-bloom"]
 shader-build = ["dep:shader_build"]
 window = ["dep:laser_window"]
-wgpu = ["dep:laser_wgpu"]
+wgpu = ["dep:laser_wgpu", "circular_bloom?/wgpu"]
 vulkan = ["dep:laser_vulkan"]
+vulkan-standalone = ["vulkan", "laser_vulkan/standalone"]
 vcm = ["dep:vcm", "vulkan"]
 vulkan-frame-timing = ["vulkan", "laser_vulkan/frame-timing"]
 capture = ["dep:laser_capture"]

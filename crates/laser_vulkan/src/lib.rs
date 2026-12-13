@@ -30,6 +30,7 @@ pub use timing::GpuStageTimes;
 mod raytracing;
 #[cfg(all(windows, feature = "streamline"))]
 mod reconstruction;
+#[cfg(feature = "standalone")]
 mod reorder;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
@@ -94,7 +95,7 @@ pub struct RayProgram<'a> {
 /// 一条 RT 管线使用的程序和 closest-hit 特化键。键的下标即该管线的 SBT 命中记录号。
 pub struct RayProgramVariants<'a> {
     pub(crate) program: RayProgram<'a>,
-    pub(crate) miss_constants: &'a [u32],
+    pub(crate) indexed_passes: bool,
     pub(crate) main_extent: Option<[u32; 2]>,
     pub(crate) pre_trace_extent: Option<[u32; 2]>,
     pub(crate) compute_before: Option<(usize, &'a [u8], [u32; 2])>,
@@ -125,7 +126,7 @@ impl<'a> RayProgram<'a> {
         const { assert!(N > 0 && N - 1 <= u32::MAX as usize / 4) }
         RayProgramVariants {
             program: self,
-            miss_constants: &[],
+            indexed_passes: false,
             following: &[],
             single: None,
             main_extent: None,
@@ -163,17 +164,19 @@ impl<'a> RayProgramVariants<'a> {
         self
     }
 
-    /// 从 SpecId 0 起连续设置主通道及同一 miss 模块的后续通道常量。
-    /// 独立的 Guide 和 pre-trace miss 模块保留其默认常量。
-    pub fn with_miss_constants(mut self, values: &'a [u32]) -> Self {
-        self.miss_constants = values;
-        self
-    }
-
     /// 按序追加全屏 raygen pass，复用 miss、hit 和描述符。相邻 pass 之间同步 shader 读写。
     /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
     pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
         self.following = following;
+        self.indexed_passes = false;
+        self
+    }
+
+    /// 为多次派发共用的 raygen 追加从零开始的通道号，SpecId 紧接原有常量。
+    /// 单次派发替代入口、导引与前置通道不接收通道号。
+    pub fn with_indexed_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
+        self.following = following;
+        self.indexed_passes = true;
         self
     }
 
@@ -192,32 +195,8 @@ impl<'a> RayProgramVariants<'a> {
         self
     }
 
-    /// 在后续 ray pass 前插入使用同一 compute_main 的固定派发序列。shader 使用绑定 5、
-    /// 10 和 16 字节推送常量。序列不能为空，派发间同步工作区的读写。
-    pub fn with_compute_sequence_before(
-        mut self,
-        index: usize,
-        shader: &'a [u8],
-        dispatches: &'a [RayComputeDispatch],
-    ) -> Self {
-        self.compute_before = Some((index, shader, [0; 2]));
-        self.compute_dispatches = dispatches;
-        self
-    }
-
-    /// 可选的 RR 光追管线。两阶段入口名与主管线相同，共用材质键、miss 和覆盖判定。
-    /// 图像和身份缓冲的写入契约见 [`Self::with_guide_stages`]。
-    pub fn with_reconstruction_guides(mut self, guides: Option<(&'a [u8], &'a [u8])>) -> Self {
-        self.guides = guides.map(|(raygen, closest)| [raygen, self.program.miss, closest]);
-        self
-    }
-
     /// 为具有独立载荷的 RR 管线指定 raygen、miss、closest-hit。覆盖判定沿用主管线。
     /// Guide 必须写绑定 12..=17 的几何／反照率／两路运动；绑定 11 由主 PT 写入颜色。
-    /// 仅在调用 [`RayDispatch::prepare_reconstruction_with_auxiliary`] 后，还须写绑定 32 的
-    /// RGBA32F 反射终点反照率和绑定 33 的 R8_UNORM 历史失效掩码。此时绑定 34/35 为只读／
-    /// 可写 uint4 身份记录；首项存 jitter.xy 浮点位模式和有效位 z，随后每像素两项由应用
-    /// 解释 T/R 身份。提交成功后交换，应用不得跨帧保留裸引用。
     pub fn with_guide_stages(mut self, guides: Option<[&'a [u8]; 3]>) -> Self {
         self.guides = guides;
         self
@@ -228,11 +207,6 @@ impl<'a> RayProgramVariants<'a> {
     pub fn with_pre_trace_pass(mut self, stages: Option<[&'a [u8]; 3]>) -> Self {
         self.pre_trace = stages;
         self
-    }
-
-    /// 将各 SBT 记录的同一组 SpecId 同时传给 any-hit。默认仅特化 closest-hit。
-    pub fn specialize_any_hit(self) -> Self {
-        self.specialize_any_hit_prefix(usize::MAX)
     }
 
     /// any-hit 仅读取键的前 count 列。相同前缀的记录共享同一个阶段。
@@ -291,18 +265,3 @@ pub struct BorrowedDevice {
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};
-
-#[cfg(feature = "streamline")]
-impl BorrowedDevice {
-    /// 描述借入设备的 RR 图形/计算队列。index 是 queue 在本 family 内的编号。
-    /// 宿主创建逻辑设备时须启用 Streamline 所需扩展与特性。
-    pub fn streamline_init(&self, queue_index: u32) -> streamline::Init {
-        streamline::Init {
-            instance: self.instance,
-            physical_device: self.physical,
-            device: self.device,
-            queue_family: self.family,
-            queue_index,
-        }
-    }
-}

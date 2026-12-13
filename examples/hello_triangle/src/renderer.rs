@@ -1,4 +1,4 @@
-use laser_wgpu::{spirv_source, upload_buffer};
+use laser_wgpu::upload_buffer;
 
 use laser_window::winit::window::Window;
 use wgpu::ErrorFilter::{Internal, OutOfMemory, Validation};
@@ -149,25 +149,14 @@ async fn create_render_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
 ) -> Result<wgpu::RenderPipeline> {
-    let vertex_source = spirv_source(
-        "vertex shader",
-        include_bytes!(concat!(env!("OUT_DIR"), "/triangle.vert.spv")),
-    )?;
-    let fragment_source = spirv_source(
-        "fragment shader",
-        include_bytes!(concat!(env!("OUT_DIR"), "/triangle.frag.spv")),
-    )?;
-
     let memory = device.push_error_scope(OutOfMemory);
     let internal = device.push_error_scope(Internal);
     let validation = device.push_error_scope(Validation);
-    let vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("triangle vertex"),
-        source: vertex_source,
-    });
-    let fragment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("triangle fragment"),
-        source: fragment_source,
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("triangle"),
+        source: wgpu::ShaderSource::Wgsl(
+            include_str!(concat!(env!("OUT_DIR"), "/triangle.wgsl")).into(),
+        ),
     });
 
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -175,7 +164,7 @@ async fn create_render_pipeline(
         layout: None,
 
         vertex: wgpu::VertexState {
-            module: &vertex_shader,
+            module: &shader,
             entry_point: Some("vertex_main"),
             compilation_options: Default::default(),
             buffers: &[Some(Vertex::layout())],
@@ -191,7 +180,7 @@ async fn create_render_pipeline(
         multisample: wgpu::MultisampleState::default(),
 
         fragment: Some(wgpu::FragmentState {
-            module: &fragment_shader,
+            module: &shader,
             entry_point: Some("fragment_main"),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
@@ -210,5 +199,21 @@ async fn create_render_pipeline(
     match memory.await.or(internal.await).or(validation.await) {
         Some(source) => Err(Error::CreatePipeline(source)),
         None => Ok(pipeline),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn wgsl_pipeline_uses_both_entry_points() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, _) = adapter.request_device(&Default::default()).await.unwrap();
+            super::create_render_pipeline(&device, wgpu::TextureFormat::Bgra8UnormSrgb)
+                .await
+                .unwrap();
+        });
     }
 }

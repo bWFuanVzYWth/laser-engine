@@ -63,23 +63,11 @@ const TARGETS: &[(&str, &[&str])] = &[
     ),
     (
         "optimal::sparse::scan::proof",
-        &[
-            "reject_scan_early_none",
-            "reject_scan_next_value",
-            "reject_scan_missing_boundary",
-        ],
+        &["reject_scan_missing_boundary"],
     ),
     (
         "optimal::sparse::output::negative_checks",
-        &["reject_output_aos_count", "reject_output_packed_value"],
-    ),
-    (
-        "optimal::sparse::sink::proof",
-        &[
-            "reject_sink_count",
-            "reject_sink_error",
-            "reject_sink_argument",
-        ],
+        &["reject_output_aos_count"],
     ),
     (
         "optimal::graph::negative_checks",
@@ -191,15 +179,6 @@ const TARGETS: &[(&str, &[&str])] = &[
     (
         "chord_graph",
         &["reject_mark_matched_index", "reject_uncovered_matching"],
-    ),
-    (
-        "packed",
-        &[
-            "reject_packed_clear_contents",
-            "reject_packed_full_push",
-            "reject_packed_iter_order",
-            "reject_packed_iter_length",
-        ],
     ),
     (
         "partition_checks",

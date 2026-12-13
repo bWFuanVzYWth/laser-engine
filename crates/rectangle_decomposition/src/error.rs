@@ -7,12 +7,6 @@ verus! {
 #[derive(Debug)]
 #[cfg_attr(not(verus_only), derive(thiserror::Error))]
 pub enum SparseQuadError {
-    /// 调用方 sink 无法保留输出容量；内核自身不申请堆内存。
-    #[cfg_attr(not(verus_only), error("矩形输出分配失败"))]
-    Allocation(
-        #[cfg_attr(not(verus_only), from)]
-        std::collections::TryReserveError,
-    ),
     /// 输入或内部阶段超过固定网格推导的容量上界。
     #[cfg_attr(not(verus_only), error("矩形分解容量超限"))]
     CapacityOverflow,

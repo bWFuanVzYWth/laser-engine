@@ -10,9 +10,9 @@ fn dispatch<const N: usize>(
     groups: [u32; 2],
     records: usize,
 ) -> Result<Vec<[u32; N]>, Box<dyn Error>> {
-    let compiled = shader_build::compiler(Path::new(env!("OUT_DIR")))
+    let compiled = shader_build::compiler()
         .arg(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")
                 .join(shader),
         )

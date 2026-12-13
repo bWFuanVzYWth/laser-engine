@@ -28,11 +28,8 @@ pub use atmosphere;
 pub use circular_bloom;
 #[cfg(feature = "bloom")]
 pub use fft_bloom;
-#[cfg(any(feature = "bloom", feature = "circular-bloom", feature = "atmosphere"))]
+#[cfg(any(feature = "bloom", feature = "atmosphere"))]
 pub use laser_compute as compute;
 
 #[cfg(feature = "streamline")]
 pub use streamline;
-
-#[cfg(feature = "restir-pt")]
-pub use restir_pt;

@@ -1,23 +1,18 @@
-use laser_engine::shader_build;
-
 use crate::SHADER_DIR;
 /// 为调用方的 first_hit.slang 编译游戏与回放共用的光追入口。
 pub fn compile() -> shader_build::Result<()> {
-    compile_program(
-        "shaders/first_hit.slang",
-        &[(laser_engine::color::SHADER_DIR, "color")],
-    )
+    compile_program("shaders/first_hit.slang", &[(color::SHADER_DIR, "color")])
 }
 /// 为指定渲染入口编译独立的四阶段管线，并跟踪导入的引擎模块。
 pub fn compile_program(source: &str, modules: &[(&str, &str)]) -> shader_build::Result<()> {
     compile_ray_programs(source, modules, false)
 }
 
-/// 编译标准光追程序，并按需为同一积分器附加浮点累积输出。
+/// 编译标准光追程序，并按需附加 PT 的导引、雾和双路径入口。
 pub fn compile_ray_programs(
     source: &str,
     modules: &[(&str, &str)],
-    accumulate: bool,
+    path_trace: bool,
 ) -> shader_build::Result<()> {
     let compiled: Vec<_> = modules
         .iter()
@@ -37,7 +32,7 @@ pub fn compile_ray_programs(
         options.extend(["-I", dir]);
     }
     println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
-    if shader_build::emits_debug_info(&out) {
+    if shader_build::emits_debug_info() {
         println!("cargo:rustc-cfg=shader_debug_info");
     }
     println!("cargo:rerun-if-changed={SHADER_DIR}");
@@ -53,7 +48,7 @@ pub fn compile_ray_programs(
         )
     };
     compile("closest_hit_main", "closesthit", "", &options)?;
-    if accumulate {
+    if path_trace {
         let mut fog = options.clone();
         fog.push("-DVIEW_FOG_PASS=1");
         compile("closest_hit_main", "closesthit", "_fog", &fog)?;
@@ -62,9 +57,6 @@ pub fn compile_ray_programs(
         guides.push("-DOPTICAL_GUIDES=1");
         compile("closest_hit_main", "closesthit", "_guides", &guides)?;
         compile("miss_main", "miss", "_guides", &guides)?;
-        let mut hdr = options.clone();
-        hdr.push("-DACCUMULATE=1");
-        compile("closest_hit_main", "closesthit", "_hdr", &hdr)?;
     }
     compile("miss_main", "miss", "", &options)?;
     for (omm, suffix, ser_suffix) in [(false, "", "_ser"), (true, "_omm", "_omm_ser")] {
@@ -76,18 +68,10 @@ pub fn compile_ray_programs(
         }
         compile("any_hit_main", "anyhit", suffix, &options)?;
 
-        if accumulate {
-            for (offline, rr, extra) in [
-                (false, false, "_fog"),
-                (true, false, "_fog_hdr"),
-                (false, true, "_fog_rr"),
-                (true, true, "_fog_hdr_rr"),
-            ] {
+        if path_trace {
+            for (rr, extra) in [(false, "_fog"), (true, "_fog_rr")] {
                 let mut fog = options.clone();
                 fog.push("-DVIEW_FOG_PASS=1");
-                if offline {
-                    fog.push("-DACCUMULATE=1");
-                }
                 if rr {
                     fog.push("-DRR_COLOR=1");
                 }
@@ -115,33 +99,19 @@ pub fn compile_ray_programs(
         ]);
         for (name, flags) in [(suffix, &options), (ser_suffix, &ser)] {
             compile("raygen_main", "raygeneration", name, flags)?;
-            if accumulate {
+            if path_trace {
                 let mut rr = flags.clone();
                 rr.push("-DRR_COLOR=1");
                 compile("raygen_main", "raygeneration", &format!("{name}_rr"), &rr)?;
-                rr.push("-DACCUMULATE=1");
-                compile(
-                    "raygen_main",
-                    "raygeneration",
-                    &format!("{name}_hdr_rr"),
-                    &rr,
-                )?;
-                let mut hdr = flags.clone();
-                hdr.push("-DACCUMULATE=1");
-                compile("raygen_main", "raygeneration", &format!("{name}_hdr"), &hdr)?;
-                for (output, flag) in [("hdr", "-DACCUMULATE=1"), ("rr", "-DRR_COLOR=1")] {
-                    for (lane, define) in
-                        [(0, "-DPRIMARY_SPLIT_LANE=0"), (1, "-DPRIMARY_SPLIT_LANE=1")]
-                    {
-                        let mut split = flags.clone();
-                        split.extend([flag, define]);
-                        compile(
-                            "raygen_main",
-                            "raygeneration",
-                            &format!("{name}_primary{lane}_{output}"),
-                            &split,
-                        )?;
-                    }
+                for (output, flags) in [("hdr", flags), ("rr", &rr)] {
+                    let mut split = flags.clone();
+                    split.push("-DPRIMARY_SPLIT=1");
+                    compile(
+                        "raygen_main",
+                        "raygeneration",
+                        &format!("{name}_primary_{output}"),
+                        &split,
+                    )?;
                 }
             }
         }

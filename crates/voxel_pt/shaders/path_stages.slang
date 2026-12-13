@@ -1,26 +1,14 @@
 // 由 path_trace.slang 引入。阶段函数的返回值限定跨阶段保留的数据。
 func path_sampler(uint frame) -> sampling::CyclesPure {
-#if ACCUMULATE
     return sampling::CyclesPure(DispatchRaysIndex().xy, frame, 0xc6c9dc26u ^ params.seed,
                                 params.sample_group);
-#else
-    return sampling::CyclesPure(DispatchRaysIndex().xy, frame, 0xc6c9dc26u, 256);
-#endif
 }
 func path_sampler() -> sampling::CyclesPure {
-#if defined(AB_FIXED_SAMPLE)
-    return path_sampler(AB_FIXED_SAMPLE);
-#else
     return path_sampler(params.frame);
-#endif
 }
 // PT 与 Fog 使用相同维度和同一样本编号；分支、阴影与反弹不推进波长样本。
 func wavelength_sample(sampling::CyclesPure sampler) -> WavelengthSample {
-    let hero =
-        SPECTRAL_STRATEGY == 2
-            ? min(uint(sampler.sample_1d(0x40000002u) * SPECTRAL_CHANNELS), SPECTRAL_CHANNELS - 1u)
-            : 0u;
-    return {sampler.sample_1d(0x40000001u), hero};
+    return {sampler.sample_1d(0x40000001u)};
 }
 
 // 当前光滑介质仅有空气、水和玻璃。相机初始介质与每次透射均走同一入口。

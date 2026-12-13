@@ -15,10 +15,10 @@ fn reconstruct_and_reconfigure() -> device::Result<()> {
         assert!(runtime.configure([0, 1080], Quality::Dlaa).is_err());
         let native = runtime.configure(output, Quality::Dlaa)?;
         assert_eq!(native, output);
-        device.frames(runtime, native, false, 0)?;
+        device.frames(runtime, native, 0)?;
         let scaled = runtime.configure(output, Quality::Quality)?;
         assert!(scaled[0] < output[0] && scaled[1] < output[1]);
-        device.frames(runtime, scaled, true, 1)?;
+        device.frames(runtime, scaled, 1)?;
         runtime.close()?;
         runtime.close()?;
         Ok(())

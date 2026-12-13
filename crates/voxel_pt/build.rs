@@ -1,9 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 与 Slang 的默认包宽度共享唯一配置源；不能让宿主分配量与 Fog/Guide 的 stride 漂移。
-    let config = format!(
-        "{}/spectrum_config.slangh",
-        laser_engine::openpbr::SHADER_DIR
-    );
+    let config = format!("{}/spectrum_config.slangh", openpbr::SHADER_DIR);
     println!("cargo:rerun-if-changed={config}");
     let source = std::fs::read_to_string(config)?;
     let channels: u32 = source
@@ -12,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("missing default SPECTRAL_CHANNELS")?
         .trim()
         .parse()?;
-    if !(3..=9).contains(&channels) {
+    if channels != 4 {
         return Err("unsupported default SPECTRAL_CHANNELS".into());
     }
     let layout = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
@@ -32,15 +29,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (atmosphere::SHADER_DIR, "atmosphere_spectrum"),
         (offline_pt::SHADER_DIR, "offline_pt"),
         (voxel_material::SHADER_DIR, "mers"),
-        (laser_engine::openpbr::SHADER_DIR, "api"),
-        (laser_engine::color::SHADER_DIR, "color"),
-        (laser_engine::color::SHADER_DIR, "rgb_spectrum"),
-        (laser_engine::color::SHADER_DIR, "visible_wavelengths"),
-        (laser_engine::light_tree::SHADER_DIR, "light_tree"),
-        (laser_engine::pt::SHADER_DIR, "pt"),
-        (laser_engine::shader_math::SHADER_DIR, "math"),
-        (laser_engine::sampling::SHADER_DIR, "sampling"),
-        (laser_engine::brdf::SHADER_DIR, "brdf"),
+        (openpbr::SHADER_DIR, "api"),
+        (color::SHADER_DIR, "color"),
+        (color::SHADER_DIR, "rgb_spectrum"),
+        (color::SHADER_DIR, "visible_wavelengths"),
+        (light_tree::SHADER_DIR, "light_tree"),
+        (pt::SHADER_DIR, "pt"),
+        (shader_math::SHADER_DIR, "math"),
+        (sampling::SHADER_DIR, "sampling"),
+        (brdf::SHADER_DIR, "brdf"),
     ];
     voxel_surface::compile_ray_programs("shaders/path_trace.slang", &modules, true)?;
 
@@ -52,9 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "-I",
             vcm::SHADER_DIR,
             "-DOFFLINE_PHOTONS=1",
-            "-DACCUMULATE=1",
             "-DSPECTRAL_CHANNELS=1",
-            "-DSPECTRAL_STRATEGY=1",
             "-emit-spirv-directly",
         ];
         for (dir, _) in modules {
@@ -74,7 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if suffix == "emit" {
                 mode.push("-DPHOTON_EMIT=1");
             }
-            laser_engine::shader_build::compile_entry(
+            shader_build::compile_entry(
                 &layout,
                 "shaders/offline_vcm.slang",
                 entry,

@@ -28,7 +28,7 @@ target/release/render_analysis noise run_a run_b reference.exr --threshold 0.25 
 
 ### Cornell Box 连续 256 帧实测
 
-在仓库根目录运行以下 PowerShell 命令。每个采集目录须为新目录。两个渲染器从冷启动开始，ReSTIR 保留 reservoir 历史，常规路径追踪器保留完整的采样索引。
+以下复现命令适用于归档前的引擎提交 `a51c834`，在该版本的仓库根目录运行。每个采集目录须为新目录。两个渲染器从冷启动开始，ReSTIR 保留 reservoir 历史，常规路径追踪器保留完整的采样索引。
 
 ```powershell
 cargo build --release -p cornell_box -p cornell_box_restir -p render_analysis

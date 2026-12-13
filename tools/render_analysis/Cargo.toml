@@ -1,7 +1,11 @@
 [package]
+build = "../native_link.rs"
 name = "render_analysis"
 version = "0.1.0"
 edition = "2024"
+
+[build-dependencies]
+shader_build = { path = "../../crates/shader_build" }
 
 [dependencies]
 clap.workspace = true

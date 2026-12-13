@@ -19,11 +19,6 @@ pub enum Error {
         #[source]
         source: wgpu::Error,
     },
-    #[error("invalid {stage} SPIR-V bytecode ({byte_len} bytes)")]
-    InvalidShaderBinary {
-        stage: &'static str,
-        byte_len: usize,
-    },
     #[error("failed to create or upload buffer ({0})")]
     UploadBuffer(#[source] wgpu::Error),
     #[error("failed to acquire surface texture ({0})")]

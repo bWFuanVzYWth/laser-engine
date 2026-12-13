@@ -461,7 +461,7 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
     let value = vcm_camera(wave, vcm::RadiusField(params.iteration), accepted);
     SpectralPacket packet = SpectralPacket(0.);
     packet_set(packet, 0, value);
-    let rgb = spectral::sampled_to_linear_bt709(packet, wave.nm, wave.key.u, wave.key.hero);
+    let rgb = spectral::sampled_to_linear_bt709(packet, wave.nm, wave.key.u);
     let pixel = DispatchRaysIndex().xy;
     let target = uint2(pixel.x, DispatchRaysDimensions().y - 1u - pixel.y);
     // 诊断图统计通过几何与 BSDF 检查的太阳/面光源合并次数，以及至少命中一次的路径占比。

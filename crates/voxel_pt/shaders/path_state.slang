@@ -3,7 +3,6 @@ enum PathStatus {
     Shadow,
     Scatter,
     Dielectric,
-    Guide,
     Miss,
     SolarShadow,
     EmitterShadow,
@@ -13,7 +12,7 @@ enum PathStatus {
 
 // 24 个 32-bit 标量 / 96 B：仅在 trace_material 边界传递。
 // emission_mis 为查询输入。环境查询复用几何槽位传入波长采样键/PDF，miss 返回光谱；
-// closest-hit 覆写真实几何。Guide 与普通阴影 miss 仍只返回 status/distance。
+// closest-hit 覆写真实几何。普通阴影 miss 仍只返回 status/distance。
 struct MaterialHit {
     PathStatus status;
     pt::SurfacePoint endpoint;
@@ -29,10 +28,9 @@ struct MaterialHit {
 // 波长固定于整条路径。miss 只需采样键；不能让 N 个波长扩大命中 payload。
 struct WavelengthSample {
     float u;
-    uint hero;
 };
 
-// 3N+12 个标量（N=4时96 B）：消光保留16 B系数，按需展开，不跨查询保存光谱包结果。
+// 消光保留16 B系数，按需展开，不跨查询保存光谱包结果。
 // pdf_weights之和为1；closest-hit不接收这些数据。
 struct PathState {
     SpectralPacket wavelengths, throughput, pdf_weights;

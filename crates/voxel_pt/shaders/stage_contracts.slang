@@ -1,10 +1,6 @@
-// 消融用 callable 的固定索引；生产使用同一阶段结构体内联，不保存 BSDF 或资源指针。
-static const uint STAGE_FINISH = 0, STAGE_LOCAL = 1, STAGE_EMISSION_MIS = 2;
-static const uint STAGE_OPAQUE = 3, STAGE_LAMBERT = 4, STAGE_DIELECTRIC = 5, STAGE_SOURCE = 6;
 struct FinishCall {
     SpectralPacket nm, radiance;
     float sample_u;
-    uint hero;
     float3 rgb;
 };
 struct LocalCall {

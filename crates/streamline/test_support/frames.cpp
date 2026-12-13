@@ -15,8 +15,8 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
                               PFN_vkGetPhysicalDeviceMemoryProperties memory_properties,
                               VkPhysicalDevice physical, VkDevice device, uint32_t family,
                               void *runtime,
-                              int (*evaluate)(void *, const SeSlFrame *, const SeSlImage *),
-                              SeSlSize size, bool use_mask, uint64_t iterations,
+                              int (*evaluate)(void *, const SeSlFrame *),
+                              SeSlSize size, uint64_t iterations,
                               uint64_t *elapsed_ns) try {
     const auto create_image =
         reinterpret_cast<PFN_vkCreateImage>(get_proc(device, "vkCreateImage"));
@@ -94,13 +94,13 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
                                 VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT,
                                 VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                                 VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT,
-                                VK_FORMAT_R16G16_SFLOAT,       VK_FORMAT_R16G16B16A16_SFLOAT};
+                                VK_FORMAT_R16G16_SFLOAT};
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     for (uint32_t i = 0; i < SE_SL_IMAGE_COUNT; ++i) {
         auto &desc = frame.images[i];
         desc.width = i == 6 ? 1920 : size.width;
         desc.height = i == 6 ? 1080 : size.height;
-        desc.format = i == SE_SL_SPECULAR_HIT_DISTANCE ? VK_FORMAT_R8_UNORM : formats[i];
+        desc.format = formats[i];
         desc.layout = VK_IMAGE_LAYOUT_GENERAL;
         desc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -174,8 +174,7 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
         {{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN(),
           std::numeric_limits<float>::quiet_NaN(), 0}},
         {{0, 0, 0, 0}},
-        {{0, 0, 0, 0}},
-        {{.5f, .5f, .5f, 1}}}; // 静态场景，两种稠密运动均为零像素。
+        {{0, 0, 0, 0}}}; // 静态场景，两种稠密运动均为零像素。
     for (uint32_t i = 0; i < SE_SL_IMAGE_COUNT; ++i) {
         VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -209,7 +208,6 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
     };
     finish();
     frame.command = (uint64_t)cmd;
-    const auto mask = frame.images[SE_SL_SPECULAR_HIT_DISTANCE];
     frame.images[SE_SL_SPECULAR_HIT_DISTANCE] = {};
     int result = 0;
     // 首帧预热；后续帧的录制、提交与等待计入基准。读回和资源创建放在计时区外。
@@ -226,7 +224,7 @@ extern "C" int rr_test_frames(PFN_vkGetDeviceProcAddr get_proc,
                 &dependency, 0, nullptr, 0, nullptr);
         frame.index = static_cast<uint32_t>(i);
         frame.reset = i == 0;
-        result = evaluate(runtime, &frame, use_mask ? &mask : nullptr);
+        result = evaluate(runtime, &frame);
         if (result)
             break;
         finish();

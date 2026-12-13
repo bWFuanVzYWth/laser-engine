@@ -11,7 +11,6 @@ import sampling;
 import surface;
 
 namespace lighting {
-[[vk::constant_id(0)]] const uint MIS_BALANCE = 0;
 public static const float FAR_DISTANCE = 1e6;
 static const uint LIGHT_SELECT = 1, LIGHT_AREA = 4, SUN_AREA = 6;
 
@@ -30,10 +29,10 @@ public func mis_weight(float pdf, float other) -> float {
         return 0.;
     if (pdf >= other) {
         let ratio = other / pdf;
-        return rcp(1. + (MIS_BALANCE != 0 ? ratio : ratio * ratio));
+        return rcp(1. + (ratio * ratio));
     }
     let ratio = pdf / other;
-    let relative = MIS_BALANCE != 0 ? ratio : ratio * ratio;
+    let relative = ratio * ratio;
     return relative / (1. + relative);
 }
 

@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 laser_window = { path = "../../crates/laser_window" }
 laser_wgpu = { path = "../../crates/laser_wgpu" }
-wgpu = { workspace = true, features = ["spirv"] }
+wgpu = { workspace = true, features = ["wgsl", "webgpu"] }
 pollster = { workspace = true }
 bytemuck = { workspace = true }
 thiserror = { workspace = true }

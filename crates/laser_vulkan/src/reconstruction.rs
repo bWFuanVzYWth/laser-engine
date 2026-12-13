@@ -1,11 +1,11 @@
-//! 默认光追写七张 RR 输入图，辅助导引显式启用后再写两张；Streamline 直接写测光和显示使用的 film。
+//! 光追写七张 RR 输入图，Streamline 直接写测光和显示使用的 film。
 use crate::{
     Error, Result,
     gpu::{Buffer, Gpu, Image, color_range, image_barrier},
 };
 use ash::{vk, vk::Handle};
 use streamline::{Frame, FrameImages, Resource, Runtime};
-const FORMATS: [vk::Format; 9] = [
+const FORMATS: [vk::Format; 7] = [
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R32_SFLOAT,
     vk::Format::R32G32_SFLOAT,
@@ -13,20 +13,16 @@ const FORMATS: [vk::Format; 9] = [
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R16G16B16A16_SFLOAT,
     vk::Format::R32G32_SFLOAT,
-    vk::Format::R32G32B32A32_SFLOAT,
-    vk::Format::R8_UNORM,
 ];
-const BINDINGS: [u32; 9] = [11, 12, 13, 14, 15, 16, 17, 32, 33];
+const BINDINGS: [u32; 7] = [11, 12, 13, 14, 15, 16, 17];
 pub(crate) enum Readback {
     Motion,
-    Auxiliary,
     Noisy,
 }
 impl Readback {
     pub fn bytes_per_pixel(&self) -> u64 {
         match self {
             Self::Motion => 16,
-            Self::Auxiliary => 17,
             Self::Noisy => 8,
         }
     }
@@ -41,10 +37,6 @@ struct Targets {
     quality: streamline::Quality,
     input: vk::Extent2D,
     images: Vec<Image>,
-    // 两条光路各占 uint4；首个 uint4 保存 jitter 和有效位。提交成功后才交换。
-    history: Option<[Buffer; 2]>,
-    write: usize,
-    set: vk::DescriptorSet,
     tags: FrameImages,
     initialized: bool,
 }
@@ -69,15 +61,10 @@ impl Reconstruction {
             frame: None,
         })
     }
-    pub(crate) fn matches(
-        &self,
-        extent: vk::Extent2D,
-        quality: streamline::Quality,
-        auxiliary: bool,
-    ) -> bool {
-        self.targets.as_ref().is_some_and(|t| {
-            t.extent == extent && t.quality == quality && t.history.is_some() == auxiliary
-        })
+    pub(crate) fn matches(&self, extent: vk::Extent2D, quality: streamline::Quality) -> bool {
+        self.targets
+            .as_ref()
+            .is_some_and(|t| t.extent == extent && t.quality == quality)
     }
     fn targets(&self) -> Result<&Targets> {
         self.targets
@@ -90,20 +77,12 @@ impl Reconstruction {
     pub(crate) fn copy_readback(&self, gpu: &mut Gpu, dst: &Buffer, kind: Readback) -> Result<()> {
         match kind {
             Readback::Motion => self.copy_motion(gpu, dst),
-            Readback::Auxiliary => self.copy_auxiliary(gpu, dst),
             Readback::Noisy => self.copy_images(gpu, dst, [(0, 0)]),
         }
     }
     pub(crate) fn copy_motion(&self, gpu: &mut Gpu, dst: &Buffer) -> Result<()> {
         let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
         self.copy_images(gpu, dst, [(0, 2), (n * 8, 6)])
-    }
-    pub(crate) fn copy_auxiliary(&self, gpu: &mut Gpu, dst: &Buffer) -> Result<()> {
-        if self.targets()?.history.is_none() {
-            return Err(Error::InvalidInput("RR auxiliary guides are disabled"));
-        }
-        let n = u64::from(self.targets()?.input.width) * u64::from(self.targets()?.input.height);
-        self.copy_images(gpu, dst, [(0, 7), (n * 16, 8)])
     }
     fn copy_images<const N: usize>(
         &self,
@@ -179,7 +158,6 @@ impl Reconstruction {
         set: vk::DescriptorSet,
         extent: vk::Extent2D,
         quality: streamline::Quality,
-        auxiliary: bool,
     ) -> Result<()> {
         self.frame = None;
         self.targets = None;
@@ -191,12 +169,12 @@ impl Reconstruction {
             "DLSS RR {quality:?}: {width}x{height} -> {}x{}",
             extent.width, extent.height
         );
-        let count = if auxiliary { 9 } else { 7 };
+        let count = FORMATS.len();
         let mut images = Vec::with_capacity(count);
-        let mut tags = [Resource::default(); 9];
-        for (i, format) in FORMATS.into_iter().take(count).enumerate() {
+        let mut tags = [Resource::default(); 7];
+        for (i, format) in FORMATS.into_iter().enumerate() {
             let mut usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-            if matches!(i, 0 | 2 | 6 | 7 | 8) {
+            if matches!(i, 0 | 2 | 6) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
             let image = Image::new(gpu, input, format, usage)?;
@@ -229,27 +207,12 @@ impl Reconstruction {
             diffuse_albedo,
             specular_albedo,
             specular_motion,
-            reflected_albedo,
-            _,
         ] = tags;
-        let history = if auxiliary {
-            let bytes = 16 + u64::from(width) * u64::from(height) * 32;
-            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
-            Some([
-                Buffer::new(gpu, bytes, usage, false)?,
-                Buffer::new(gpu, bytes, usage, false)?,
-            ])
-        } else {
-            None
-        };
         self.targets = Some(Targets {
             extent,
             quality,
             input,
             images,
-            history,
-            write: 0,
-            set,
             initialized: false,
             tags: FrameImages {
                 noisy,
@@ -259,7 +222,6 @@ impl Reconstruction {
                 diffuse_albedo,
                 specular_albedo,
                 specular_motion,
-                reflected_albedo,
                 ..Default::default()
             },
         });
@@ -276,44 +238,8 @@ impl Reconstruction {
         if t.extent != extent || self.frame.is_none() {
             return Err(Error::InvalidInput("missing RR frame or stale extent"));
         }
-        if let Some(history) = &t.history {
-            let infos = [&history[1 - t.write], &history[t.write]].map(|buffer| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(buffer.raw)
-                    .range(vk::WHOLE_SIZE)
-            });
-            let writes: [_; 2] = std::array::from_fn(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(t.set)
-                    .dst_binding(34 + i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(std::slice::from_ref(&infos[i]))
-            });
-            unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
-        }
         // 首次成功提交才接管布局；录制失败后可重新从 UNDEFINED 开始。
         if !t.initialized {
-            if let Some(history) = &t.history {
-                unsafe {
-                    for buffer in history {
-                        gpu.device
-                            .cmd_fill_buffer(cmd, buffer.raw, 0, vk::WHOLE_SIZE, 0);
-                    }
-                    gpu.device.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(
-                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                            )],
-                        &[],
-                        &[],
-                    );
-                }
-            }
             let barriers: Vec<_> = t
                 .images
                 .iter()
@@ -347,9 +273,6 @@ impl Reconstruction {
     pub(crate) fn submitted(&mut self) {
         if let Some(t) = &mut self.targets {
             t.initialized = true;
-            if t.history.is_some() {
-                t.write = 1 - t.write;
-            }
         }
     }
 
@@ -387,17 +310,7 @@ impl Reconstruction {
                 &[],
                 &[],
             );
-            let mask = t.images.get(8).map(|image| {
-                resource(
-                    image,
-                    t.input,
-                    FORMATS[8],
-                    vk::ImageUsageFlags::STORAGE
-                        | vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_SRC,
-                )
-            });
-            if let Err(err) = self.runtime.evaluate(&frame, mask.as_ref()) {
+            if let Err(err) = self.runtime.evaluate(&frame) {
                 self.targets = None;
                 return Err(err.source.into());
             }

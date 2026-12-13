@@ -15,9 +15,6 @@ for (uint overlay = 0;; ++overlay) {
                        spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
     ray.TMin = asfloat(asuint(hit.distance) + 1);
 }
-#if AB_VALIDATE
-ab_record(ray, 0u, hit.distance);
-#endif
 if (hit.status == PathStatus.Miss) {
     radiance =
         radiance + path.throughput * load_environment(hit) *
@@ -37,16 +34,12 @@ if (hit.status == PathStatus.Dielectric) {
 }
 if (bounce + 1 == MAX_BOUNCES || !any(path.throughput > 0.))
     PATH_END;
-#if ACCUMULATE
 let start = params.roulette_start;
-#else
-let start = ROULETTE_START;
-#endif
 if (bounce + 1 >= start) {
     let eta = path.medium_ior / initial_ior;
     let importance =
         saturate(float(SPECTRAL_CHANNELS) * packet_peak(path.throughput) * (eta * eta));
-    let survival = ROULETTE_LINEAR != 0 ? importance : sqrt(importance);
+    let survival = sqrt(importance);
     if (sampler.sample_1d((bounce << 3) | ROULETTE) >= survival)
         PATH_END;
     path.throughput = path.throughput / survival;

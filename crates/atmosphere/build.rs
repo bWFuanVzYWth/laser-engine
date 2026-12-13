@@ -9,7 +9,7 @@ fn main() -> shader_build::Result<()> {
     let out = shader_build::output_dir(&imports)?;
     table_build::pack("medium", 12474, 1, 32, &out)?;
     pack_params(&out)?;
-    let status = shader_build::compiler(&out)
+    let status = shader_build::compiler()
         .arg(out.join("atmosphere_spectrum_nodes.slang"))
         .arg("-o")
         .arg(out.join("atmosphere_spectrum_nodes.slang-module"))
@@ -31,7 +31,7 @@ fn main() -> shader_build::Result<()> {
         "atmosphere_terrain_composite",
     ] {
         let source = module.strip_prefix("atmosphere_").unwrap();
-        let mut compiler = shader_build::compiler(&out);
+        let mut compiler = shader_build::compiler();
         compiler
             .arg(format!("shaders/{source}.slang"))
             .args(["-I", "shaders", "-I"])

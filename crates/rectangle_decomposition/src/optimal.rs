@@ -22,12 +22,11 @@
 //! 每个 worker 独占 [`SparseOptimalScratch64`]，内部不分配、不调度；所有数组
 //! 已初始化并保留到所有者销毁。x86_64 上 scratch 约 134 KiB，按引用复用，
 //! 核算 worker 栈、输入、输出和并发数量；移到堆上也需考虑构造时的栈临时值。
-//! [`PackedRectangles64`] 是调用方持有的 SoA 输出；借用切片保留原内核的 AoS
-//! 输出路径，供已有消费者及布局基准使用。输出顺序确定；不承诺跨版本保留具体最优切法。
+//! 两种输入均借用工作区的矩形切片。输出顺序确定；不承诺跨版本保留具体最优切法。
 //!
 //! # 验证规范
 //!
-//! 以下规范由生产同源 Verus 入口检查，覆盖稀疏／连续输入的 borrowed、packed 与 sink 六个分解入口。
+//! 以下规范由生产同源 Verus 入口检查，覆盖稀疏／连续输入的两个借用输出入口。
 //! 目标覆盖全部合法 64×64 标签图，不限于无孔洞、单分量或小尺寸输入。
 //! 集成测试入口为 `cargo test -p rectangle_decomposition --test formal -- --ignored`，固定工具链并检查正式装配、局部性质及违规反例。
 //! 普通 Cargo 不运行证明器；验证入口共享模块，验证单元数不能直接相加。
@@ -53,29 +52,27 @@
 //! 1. **精确覆盖与输入边界**：稀疏／连续输入均构造同一 `L` 的行列变化位图；
 //!    chord 与切线不改变标签域，扫描分区既不遗漏也不重叠。非法叶子在交付输出前拒绝。
 //! 2. **容量、安全与终止**：全部合法输入都成功，不能以 `CapacityOverflow`、panic 或
-//!    `invariant_failed` 退出；sink 返回错误除外。全部输入路径均应有界、无越界、
+//!    `invariant_failed` 退出。全部输入路径均应有界、无越界、
 //!    算术溢出或非法移位。尤其须证明无检查的固定缓冲写入不会触及 abort 路径。
 //! 3. **全局最优性**：冲突图准确表示同标签内部弦的闭端点相交关系。
 //!    最大独立集给出任意合法分解的矩形数下界，逐行扫描的实际计数达到该下界。
 //!    归约直接按每个顶点的同色象限计数，不假设 Euler 公式、孔数或连通性。
-//! 4. **表示与复用**：同一输入的 borrowed、成功 sink 与 packed 解码得到相同序列；
+//! 4. **表示与复用**：两种入口直接借用相同的矩形数组。
 //!    Kőnig 可达闭包的极值性质确定选线，实际扫描序列仅由 `L` 决定；
 //!    相同 `L` 的叶子排列、合法分块和连续输入也得到相同序列。历史 scratch 内容不影响结果或错误。
 //!
 //! 32-lane `u16` SIMD 比较的位掩码由最小标准库适配绑定；
 //! 调用方的切片、移位及边界 32 的拼接从实际代码证明。
-//! `verus_std_ext` 集中六项可信绑定：固定 vstd 缺失的 `u64`／`u128::count_ones`，
-//! `u16` 片段 fill、64×64 `u16` flatten、32-lane SIMD 比较，以及单次 Rust `FnMut` dispatch。
-//! 后四者只委托标准库比较／借用／赋值或单次调用，不包含输入、搜索或分解算法。
+//! `verus_std_ext` 为本算法提供五项可信绑定：固定 vstd 缺失的 `u64`／`u128::count_ones`，
+//! `u16` 片段 fill、64×64 `u16` flatten以及 32-lane SIMD 比较。
+//! 后三者只委托标准库比较／借用／赋值，不包含输入、搜索或分解算法。
 //! 有限位和与界限另经检查，不假设算法容量或结果。
 //! Rust 借用、标准库／编译器与足够的宿主栈空间属于可信边界；
-//! callback 绑定不规定闭包返回值或状态；参数和实际返回事件由已验证驱动逐次记录。
-//! 调用方标签映射、sink 自身及其分配行为不在内核结论中。sink 须逐次终止并正常返回，
 //! panic／进程退出不属于错误返回或复用保证。性能和无堆分配约束需另行审查及实测。
 //!
 //! ## 证明装配
 //!
-//! `implementation` 入口直接装配真实 `src/lib.rs`，检查六个分解入口及其完整生产调用链。
+//! `implementation` 入口直接装配真实 `src/lib.rs`，检查两个分解入口及其完整生产调用链。
 //! 其它入口复用同源模块检查局部性质和违规反例，验证单元数不可相加。
 //!
 //! 输入证明覆盖单位叶子、混合 LOD 及连续标签，含完整形状／重叠校验。
@@ -83,8 +80,7 @@
 //! 端点捷径给出独立集的直接计数上界。单向搜索在整轮无改配时交付等大覆盖证书，
 //! 分层收尾则由最后一次反向搜索给出证书。两者均逐次检查改配合法性和终止。
 //! 三条路径在根侧均恰好选出所有最大独立集共有的弦，另一侧由极大性确定。
-//! 竖切位图与实际 `RectScan` 连接同一数学扫描序列，AoS／packed 直接消费；
-//! sink 首错停止、原错误与计数由实际事件前缀刻画。失败后仍可复用工作区。
+//! 竖切位图与实际 `RectScan` 连接同一数学扫描序列，直接写入工作区，失败后仍可复用。
 //!
 //! 几何下界对任意真实 [`Rectangle`] 分区计数，同色 cut 链及冲突删除见证产生独立集；
 //! 实际扫描达到同一角点下界，推出全部合法 64×64 输入的全局最优性。
@@ -94,13 +90,12 @@
 //! 标准库 abort 的不返回行为属于最小适配边界，不假设未验证调用者满足前提。
 //!
 //! ```
-//! use rectangle_decomposition::{DenseLabels64, PackedRectangles64, SparseOptimalScratch64};
+//! use rectangle_decomposition::{DenseLabels64, SparseOptimalScratch64};
 //! let mut labels = DenseLabels64::new();
 //! labels.rows_mut()[0][0] = 7;
 //! let mut scratch = SparseOptimalScratch64::new();
-//! let mut output = PackedRectangles64::new();
-//! scratch.decompose_labels_packed(&labels, &mut output)?;
-//! assert_eq!(output.labels(), &[7]);
+//! let output = scratch.decompose_labels_borrowed(&labels)?;
+//! assert_eq!(output.len(), 1);
 //! # Ok::<(), rectangle_decomposition::SparseQuadError>(())
 //! ```
 
@@ -122,6 +117,6 @@ mod sparse;
 mod types;
 
 pub use sparse::{DenseLabels64, QuadLeaf64, SparseOptimalScratch64, SparseQuadError};
-pub use types::{PackedRectangles64, RangeU8, Rectangle};
+pub use types::{RangeU8, Rectangle};
 
 pub(crate) use crate::index::*;

@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     task::Poll,
 };
-use svdag::ZOrder20x3;
+use svdag_view::ZOrder20x3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Job {

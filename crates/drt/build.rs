@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shader_build::compile_module(module, &[(color::SHADER_DIR, "color")])?;
     }
     println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
-    if shader_build::emits_debug_info(&out) {
+    if shader_build::emits_debug_info() {
         println!("cargo:rustc-cfg=shader_debug_info");
     }
     let options = [

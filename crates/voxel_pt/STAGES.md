@@ -1,9 +1,9 @@
 # 路径着色阶段与状态契约
 
-入口 `shaders/path_trace.slang`；`stage_dispatch.slang` 组织数据交接，`callable_stages.slang` 实现阶段计算，`path_stages.slang` 保留采样器、表面准备和天空求值，状态在 `path_state.slang` 与 `stage_contracts.slang`。
+入口 `shaders/path_trace.slang`；`stage_dispatch.slang` 组织数据交接，`stage_functions.slang` 实现阶段计算，`path_stages.slang` 保留采样器、表面准备和天空求值，状态在 `path_state.slang` 与 `stage_contracts.slang`。
 编译期波长包 BSDF 核在引擎 `openpbr/shaders/mers_hwss.slang`；重建、大气采样和传感器积分在 `hwss.slang`。
 
-生产默认全部内联，不安装 callable SBT，保留主材质追踪的 SER。阶段结构体是普通函数的值参数，不代表硬件寄存器隔离。`AB_INLINE`、`AB_STUB`、`AB_VALIDATE`、`AB_FIXED_SAMPLE` 和 `AB_SKIP_REORDER` 只供显式消融编译；生产只使用默认内联，未启用常量输出、路径签名、固定样本或关闭重排。
+阶段函数内联到 raygen。实时原生输出与离线累积共用命中载荷和程序，`history_frames` 控制累积。RR 使用独立的半精度输出。两条首表面路径共用一份 SPIR-V，在创建管线时通过特化常量 1 指定路径编号。特化常量 0 控制镜面链采样。
 
 ## 光线重建的深度与运动
 
@@ -33,9 +33,9 @@
 
 表面使用 `L_air + T_air * L_surface`；未命中时 SkyView 已含完整积分，只减去近场被遮挡的直接与多重散射，保持远场天空不变。近场上限为 1024 m，并裁到真实首交／球层边界。水下相机跳过空气通道，折射或反射后的次级线段沿用原有 PT。
 
-工作区由 `RayDispatch` 独占，按 **RR 输入分辨率**分配。默认四通道每像素两个 `uint4` / 32 B，保存同一波长包的 FP32 透射率及带天空修正符号的入射光。Guide 临时借用第一项发布真实深度，Fog 消费后完成原生四节点向 PT 波长包的投影并覆写整份记录，阶段间有显式内存依赖。PT 在路径查询结束后一次消费；不将雾数据带入路径循环，不改变轮盘赌策略。
+工作区由 `RayDispatch` 独占，按 **RR 输入分辨率**分配。四通道每像素两个 `uint4` / 32 B，保存同一波长包的 FP32 透射率及带天空修正符号的入射光。Guide 临时借用第一项发布真实深度，Fog 消费后完成原生四节点向 PT 波长包的投影并覆写整份记录，阶段间有显式内存依赖。PT 在路径查询结束后一次消费；不将雾数据带入路径循环，不改变轮盘赌策略。
 
-主视线大气透视由宿主的 `view_fog` 控制。批量光谱探针的自定义 raygen 不安装该前置通道，避免用一份亚像素记录作用于一次派发中的多个独立相机样本。
+主视线大气透视由宿主的 `view_fog` 控制。
 
 天空光谱表的编码为 `log(max(L, 1e-30))`，采样后用 `exp` 反解，不能再减编码下限。午夜节点贴近下限时，相减会制造远小于真实下限的 FP32 舍入残差，随后四节点的红端对数外推会将错误比值放大；这条路径也影响关闭雾的天空和间接光。
 

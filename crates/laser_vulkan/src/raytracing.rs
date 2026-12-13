@@ -378,29 +378,6 @@ impl QuadTemplate {
             (u64::from(self.blas.instance_flags.as_raw()) << 24) | u64::from(self.hit_record),
         ]
     }
-    pub(crate) fn new(
-        gpu: &mut Gpu,
-        triangles: &[[[f32; 4]; 3]],
-        attributes: &[u8],
-        opaque: bool,
-    ) -> Result<Self> {
-        if attributes.is_empty() {
-            return Err(Error::InvalidInput("empty geometry attributes"));
-        }
-        Ok(Self {
-            micromap: vk::MicromapEXT::null(),
-            quad_count: triangles.len().div_ceil(2) as u32,
-            lights: None,
-            hit_record: 0,
-            record_count: 1,
-            blas: RtScene::upload_blas(gpu, triangles, opaque)?,
-            attributes: Buffer::upload(
-                gpu,
-                attributes,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            )?,
-        })
-    }
 }
 pub struct RtScene {
     // TLAS 必须先于其引用的 BLAS 销毁。
@@ -637,20 +614,6 @@ impl RtScene {
             blas,
             attributes,
         })
-    }
-
-    pub(crate) fn upload_blas(
-        gpu: &mut Gpu,
-        triangles: &[[[f32; 4]; 3]],
-        opaque: bool,
-    ) -> Result<TriangleBlas> {
-        let count = u32::try_from(triangles.len())
-            .ok()
-            .filter(|&n| n > 0 && n <= u32::MAX / 3)
-            .ok_or(Error::InvalidInput("invalid BLAS triangle count"))?;
-        let input = gpu.input(bytemuck::cast_slice(triangles), 16)?;
-        let blas = Self::build_blas(gpu, input.address(), count, opaque)?;
-        Ok(blas)
     }
 
     pub(crate) fn from_geometry(
@@ -899,6 +862,7 @@ pub struct RtPipeline {
     pub(crate) following: Vec<RayPass>,
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) compute_dispatches: Vec<crate::RayComputeDispatch>,
+    #[cfg(all(windows, feature = "streamline"))]
     pub(crate) guides: Option<RayPass>,
     pub(crate) pre_trace: Option<RayPass>,
     pub layout: vk::PipelineLayout,
@@ -1063,23 +1027,6 @@ impl RtPipeline {
                         .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
                 }));
             }
-            if reconstruction {
-                bindings.extend(
-                    [
-                        (32, vk::DescriptorType::STORAGE_IMAGE),
-                        (33, vk::DescriptorType::STORAGE_IMAGE),
-                        (34, vk::DescriptorType::STORAGE_BUFFER),
-                        (35, vk::DescriptorType::STORAGE_BUFFER),
-                    ]
-                    .map(|(binding, ty)| {
-                        vk::DescriptorSetLayoutBinding::default()
-                            .binding(binding)
-                            .descriptor_type(ty)
-                            .descriptor_count(1)
-                            .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
-                    }),
-                );
-            }
             bindings.extend(
                 [
                     (18, vk::DescriptorType::STORAGE_BUFFER),
@@ -1152,12 +1099,11 @@ impl RtPipeline {
                 },
                 vk::DescriptorPoolSize {
                     ty: types[1],
-                    descriptor_count: 1 + u32::from(use_display) + 9 * u32::from(reconstruction),
+                    descriptor_count: 1 + u32::from(use_display) + 7 * u32::from(reconstruction),
                 },
                 vk::DescriptorPoolSize {
                     ty: types[3],
                     descriptor_count: 5
-                        + 2 * u32::from(reconstruction)
                         + u32::from(multipass)
                         + 2 * u32::from(cfg!(feature = "atmosphere")),
                 },
@@ -1215,7 +1161,7 @@ impl RtPipeline {
             )?;
 
             let layout = scopeguard::guard(layout, |v| device.destroy_pipeline_layout(v, None));
-            let mut build = |raygen: &[u8]| {
+            let mut build = |raygen: &[u8], settings: &[u32]| {
                 RayPass::new(
                     gpu,
                     *layout,
@@ -1223,17 +1169,32 @@ impl RtPipeline {
                     any_hit,
                     [raygen, program.miss, program.closest_hit],
                     program.callables,
-                    variants.miss_constants,
+                    settings,
                 )
             };
-            let main = build(program.raygen)?;
-            let single = variants.single.map(&mut build).transpose()?;
-            let following = variants
-                .following
-                .iter()
-                .copied()
-                .map(build)
-                .collect::<Result<Vec<_>>>()?;
+            let mut indexed = Vec::new();
+            let settings = if variants.indexed_passes {
+                indexed.extend_from_slice(program.specialization);
+                indexed.push(0);
+                indexed.as_slice()
+            } else {
+                program.specialization
+            };
+            let main = build(program.raygen, settings)?;
+            let single = variants
+                .single
+                .map(|shader| build(shader, program.specialization))
+                .transpose()?;
+            let mut following = Vec::with_capacity(variants.following.len());
+            for &shader in variants.following {
+                let settings = if let Some(index) = indexed.last_mut() {
+                    *index += 1;
+                    indexed.as_slice()
+                } else {
+                    program.specialization
+                };
+                following.push(build(shader, settings)?);
+            }
             let guides = variants
                 .guides
                 .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[], &[]))
@@ -1300,6 +1261,7 @@ impl RtPipeline {
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
                 compute_dispatches: variants.compute_dispatches.to_vec(),
+                #[cfg(all(windows, feature = "streamline"))]
                 guides,
                 pre_trace,
                 meter,
@@ -1419,10 +1381,9 @@ impl RayPass {
         any_hit: Option<&[u8]>,
         [raygen, miss, closest_hit]: [&[u8]; 3],
         callables: &[crate::CallableShader<'_>],
-        miss_constants: &[u32],
+        settings: &[u32],
     ) -> Result<Self> {
         let device = gpu.device.clone();
-        let program = &variants.program;
         let hit_constants = variants.hit_constants.clone();
         let hit_count = hit_constants.len().max(1) as u32;
         unsafe {
@@ -1460,7 +1421,6 @@ impl RayPass {
                         .name(name)
                 })
                 .collect();
-            let settings = program.specialization;
             let constant_entries = |count| {
                 (0..count)
                     .map(|id| vk::SpecializationMapEntry {
@@ -1475,13 +1435,6 @@ impl RayPass {
                 .map_entries(&entries)
                 .data(bytemuck::cast_slice(settings));
             stages[0] = stages[0].specialization_info(&spec);
-            let miss_entries = constant_entries(miss_constants.len() as u32);
-            let miss_spec = vk::SpecializationInfo::default()
-                .map_entries(&miss_entries)
-                .data(bytemuck::cast_slice(miss_constants));
-            if !miss_constants.is_empty() {
-                stages[1] = stages[1].specialization_info(&miss_spec);
-            }
             let unused = vk::SHADER_UNUSED_KHR;
             let closest = stages.pop().unwrap();
             let specialize_any =

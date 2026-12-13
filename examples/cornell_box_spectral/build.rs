@@ -1,6 +1,7 @@
 use std::{env, process::Command};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    shader_build::configure_native_link();
     let modules = [
         (offline_pt::SHADER_DIR, "offline_pt"),
         (laser_engine::pt::SHADER_DIR, "pt"),
@@ -14,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         laser_engine::openpbr::SHADER_DIR
     );
     println!("cargo:rustc-check-cfg=cfg(shader_debug_info)");
-    if shader_build::emits_debug_info(&out) {
+    if shader_build::emits_debug_info() {
         println!("cargo:rustc-cfg=shader_debug_info");
     }
     println!("cargo:rerun-if-env-changed=SPIRV_VAL");

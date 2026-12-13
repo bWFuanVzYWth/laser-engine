@@ -17,15 +17,13 @@ static const float VIEW_FOG_RANGE_KM = 1.024;
 // 四波段物理解只在 Fog 内存活。发布时投影到与 PT 完全相同的波长样本。
 func publish_view_transport(uint index, atmosphere::ViewFog transport) {
     FogPacket result = {SpectralPacket(1.), SpectralPacket(0.)};
-#if SPECTRAL_SAMPLES_PER_DISPATCH == 1
     if (any(transport.tau.low > 0.) || any(transport.light.low > 0.)) {
         let sample = wavelength_sample(path_sampler());
-        let nm = spectral::wavelengths(sample.u, sample.hero);
+        let nm = spectral::wavelengths(sample.u);
         spectral::project_atmosphere_transport(transport.light, transport.tau, nm,
                                                result.transmission, result.light);
         result.light = result.light * ((transport.sky ? -1. : 1.) / float(SPECTRAL_CHANNELS));
     }
-#endif
     store_fog_packet(params.view_fog, index, result);
 }
 func evaluate_view_transport(uint2 pixel, uint index) -> atmosphere::ViewFog {

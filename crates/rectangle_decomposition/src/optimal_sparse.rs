@@ -10,8 +10,7 @@ use crate::optimal::fixed::FixedVec;
 use crate::optimal::matching::{ChordBuffer, MatchingScratch};
 
 use crate::optimal::types::{
-    ActiveRect, EffectiveChord, Orientation, PackedRectangles64, RangeU8, Rectangle, Run,
-    ValuedChord,
+    ActiveRect, EffectiveChord, Orientation, RangeU8, Rectangle, Run, ValuedChord,
 };
 
 #[cfg(verus_only)]
@@ -28,8 +27,6 @@ use runs::build_runs_for_row;
 mod output;
 #[path = "optimal_scan.rs"]
 mod scan;
-#[path = "optimal_sink.rs"]
-mod sink;
 pub use dense::DenseLabels64;
 use vstd::prelude::{Ghost, Seq, int, verus};
 
@@ -76,12 +73,12 @@ pub use crate::error::SparseQuadError;
 /// # 契约
 ///
 /// 全部入口共用 [`crate::optimal`] 的 `Partition` 与 `Opt` 规范。
-/// 任意 `DenseLabels64` 和满足 [`QuadLeaf64`] 输入域的列表，在 sink 均成功时成功，
-/// 内核的 `CapacityOverflow` 对这些输入不可达；sink 可原样返回任意错误变体。
-/// 非法列表返回对应输入错误，不调用 sink；同时违反多项约束时不约定错误优先级。
+/// 任意 `DenseLabels64` 和满足 [`QuadLeaf64`] 输入域的列表均能成功，
+/// 内核的 `CapacityOverflow` 对这些输入不可达。
+/// 非法列表返回对应输入错误，同时违反多项约束时不约定错误优先级。
 /// 输入不变，成功及任意错误返回后均可直接再次调用任何分解入口，无需 reset。
 /// 借用结果只在当前 scratch 借用期内有效；不承诺保留失败前的内部结果。
-/// 相同输入及相同 sink 行为在任意正常返回历史之后产生相同序列与错误，不依赖残留缓存。
+/// 相同输入在任意正常返回历史之后产生相同序列与错误，不依赖残留缓存。
 /// 固定数组只允许读取本次已写入或由有效长度／占用位明确保留的内容。
 pub struct SparseOptimalScratch64 {
     rows: Rows,
@@ -166,120 +163,6 @@ impl SparseOptimalScratch64 {
         }
         self.load(leaves)?;
         self.decompose_rows_borrowed()
-    }
-
-    /// 对 sparse leaves 分解，每个完成的矩形直接交给调用方。
-    ///
-    /// 输出顺序与 `decompose_borrowed` 相同；不写入 scratch 的矩形数组。
-    /// 库不分配堆内存，sink 的资源行为由调用方决定。
-    ///
-    /// # Errors
-    ///
-    /// 输入错误在调用 sink 前返回。sink 错误会立即终止分区并原样返回；
-    /// 已交给 sink 的前缀及失败调用产生的副作用不回滚。后续调用可继续复用 scratch。
-    ///
-    /// 记同一输入的完整 borrowed 结果为 `R`。sink 全部成功时，
-    /// 调用序列等于 `R`，返回值等于调用次数。
-    /// 第 k 次调用（从 0 开始）失败时，仅调用 `R[0]..=R[k]`，其中此前 k 次成功；
-    /// 原样返回该错误且不再调用 sink。失败调用的外部副作用由 sink 自身决定。
-    pub fn decompose_into<F>(
-        &mut self,
-        leaves: &[QuadLeaf64],
-        sink: F,
-        #[cfg(verus_only)]
-        events: &mut Ghost<Seq<sink::proof::Event>>,
-    ) -> (result: Result<usize, SparseQuadError>) where
-        F: FnMut(Rectangle) -> Result<(), SparseQuadError>,
-
-        ensures
-            final(self).sparse_delivery(leaves@, final(events)@, result),
-    {
-        proof {
-            reveal(SparseOptimalScratch64::sparse_delivery);
-            events@ = Seq::empty();
-            scratch_proof::establish(self);
-        }
-        self.load(leaves)?;
-        self.select_cuts();
-        self.sparse_partition_into(
-            sink,
-            #[cfg(verus_only)]
-            events,
-        )
-    }
-
-    /// 将矩形直接写入调用方的 bounds / labels `SoA` 输出。
-    ///
-    /// 调用开始时清空输出；整个调用不分配堆内存，也不经过 `AoS` 中间结果。
-    ///
-    /// # Errors
-    ///
-    /// 输入非法时返回错误，输出为空。
-    pub fn decompose_packed(
-        &mut self,
-        leaves: &[QuadLeaf64],
-        output: &mut PackedRectangles64,
-    ) -> (result: Result<usize, SparseQuadError>)
-        ensures
-            final(self).sparse_packed(leaves@, final(output), result),
-    {
-        proof {
-            reveal(SparseOptimalScratch64::sparse_packed);
-            reveal(SparseOptimalScratch64::produced);
-            scratch_proof::establish(&*self);
-        }
-        output.clear();
-        self.load(leaves)?;
-        self.decompose_rows_packed(output)
-    }
-
-    // 两种输入复用同一 packed 扫描核，避免重复单态化。
-    #[inline(never)]
-    fn decompose_rows_packed(&mut self, output: &mut PackedRectangles64) -> (result: Result<
-        usize,
-        SparseQuadError,
-    >)
-        requires
-            old(self).axes_ready(),
-            old(output).valid(),
-            old(output)@ == Seq::empty(),
-        ensures
-            final(self).valid(),
-            final(output).valid(),
-            final(self).rows == old(self).rows,
-            match result {
-                Ok(count) => count == final(output)@.len() && final(self).produced(
-                    old(self).rows.labels(),
-                    final(output)@,
-                ),
-                Err(_) => false,
-            },
-    {
-        proof {
-            reveal(SparseOptimalScratch64::produced);
-        }
-        self.select_cuts();
-        let cut_boundaries = build_cut_masks(
-            self.chord_groups.vertical.as_slice(),
-            self.matching.selected_vertical(),
-            &mut self.vertical_cut_masks,
-        )?;
-        proof {
-            scratch_proof::prepare_output(self, cut_boundaries);
-        }
-        let count = {
-            let mut scanner = scan::RectScan::new(
-                &self.rows,
-                &self.vertical_cut_masks,
-                cut_boundaries,
-                &mut self.partition,
-            )?;
-            output::write_packed(&mut scanner, output)?
-        };
-        proof {
-            scratch_proof::establish(&*self);
-        }
-        Ok(count)
     }
 
     fn decompose_rows_borrowed(&mut self) -> (result: Result<&[Rectangle], SparseQuadError>)
@@ -389,54 +272,6 @@ impl SparseOptimalScratch64 {
             scratch_proof::establish(&*self);
         }
         Ok(self.rectangles.as_slice())
-    }
-}
-
-impl SparseOptimalScratch64 {
-    fn sparse_partition_into<F>(
-        &mut self,
-        sink: F,
-        #[cfg(verus_only)]
-        events: &mut Ghost<Seq<sink::proof::Event>>,
-    ) -> (result: Result<usize, SparseQuadError>) where
-        F: FnMut(Rectangle) -> Result<(), SparseQuadError>,
-
-        requires
-            old(self).valid(),
-            old(self).rows.valid(),
-            old(self).rows.boundaries_complete(),
-            old(self).cuts_ready(),
-            old(events)@ == Seq::empty(),
-        ensures
-            final(self).valid(),
-            final(self).rows == old(self).rows,
-            sink::proof::delivery(final(self).canonical(), final(events)@, result),
-            crate::partition::optimal(old(self).rows.labels(), final(self).canonical()),
-            final(self).canonical() == crate::partition::optimality::result_for(
-                old(self).rows.labels(),
-            ),
-    {
-        let cut_boundaries = build_cut_masks(
-            self.chord_groups.vertical.as_slice(),
-            self.matching.selected_vertical(),
-            &mut self.vertical_cut_masks,
-        )?;
-        proof {
-            scratch_proof::prepare_output(self, cut_boundaries);
-        }
-        let result = partition_rows(
-            &self.rows,
-            &self.vertical_cut_masks,
-            cut_boundaries,
-            &mut self.partition,
-            sink,
-            #[cfg(verus_only)]
-            events,
-        );
-        proof {
-            scratch_proof::establish(self);
-        }
-        result
     }
 }
 
@@ -612,58 +447,6 @@ impl PartitionScratch {
             next_active: FixedVec::new(ActiveRect::new(0, 0, 0, 0)),
         }
     }
-}
-
-/// 验证目标：有效轴区间及非冲突选线产生满足 `Partition(L,R)` 的完成序列。
-/// 每个扫描边界之前，已交付矩形与活跃矩形在已扫描单元上构成精确、不重叠覆盖；
-/// 活跃矩形仅在标签、x 范围相同且没有水平切线穿过时延长；活跃项的 x 范围非空，
-/// y 起点不晚于当前扫描行；交付矩形的宽高均为正。
-/// 未标记的行边界不能有标签区间或竖直切线变化，跳行与逐行扫描等价。
-/// 对最大独立集选线，还须证明最终数量达到几何下界，不能由覆盖不变量代替。
-/// 每行 runs／活跃项至多 64，最终交付至多 4096 项；计数只包含 sink 成功调用。
-fn partition_rows<F>(
-    rows: &Rows,
-    vertical_cut_masks: &FixedVec<u128, EDGE>,
-    cut_boundaries: u64,
-    scratch: &mut PartitionScratch,
-    sink: F,
-    #[cfg(verus_only)]
-    events: &mut Ghost<Seq<sink::proof::Event>>,
-) -> (result: Result<usize, SparseQuadError>) where
-    F: FnMut(Rectangle) -> Result<(), SparseQuadError>,
-
-    requires
-        scan::proof::ready(rows, vertical_cut_masks@, cut_boundaries),
-        old(scratch).runs.valid(),
-        old(scratch).active.valid(),
-        old(scratch).next_active.valid(),
-        old(events)@ == Seq::empty(),
-    ensures
-        final(scratch).runs.valid(),
-        final(scratch).active.valid(),
-        final(scratch).next_active.valid(),
-        sink::proof::delivery(
-            crate::partition::scan_model::canonical(
-                rows.labels(),
-                scan::proof::selection(rows.labels(), vertical_cut_masks@),
-            ),
-            final(events)@,
-            result,
-        ),
-{
-    let mut scanner = scan::RectScan::new(rows, vertical_cut_masks, cut_boundaries, scratch)?;
-    let result = sink::write(
-        &mut scanner,
-        sink,
-        #[cfg(verus_only)]
-        events,
-    );
-    proof {
-        FixedVec::establish(&scratch.runs);
-        FixedVec::establish(&scratch.active);
-        FixedVec::establish(&scratch.next_active);
-    }
-    result
 }
 
 /// 水平选择只参与最优性证明。按竖弦编号直接写入端点事件，不保存额外的切线数组。
@@ -2014,24 +1797,6 @@ impl SparseOptimalScratch64 {
     }
 
     #[verifier::opaque]
-    pub open(in crate::optimal::sparse) spec fn sparse_packed(
-        &self,
-        leaves: Seq<super::QuadLeaf64>,
-        output: &crate::optimal::PackedRectangles64,
-        result: Result<usize, super::SparseQuadError>,
-    ) -> bool {
-        self.valid() && output.valid() && result.is_ok() == super::input_proof::valid(leaves)
-            && match result {
-            Ok(count) => count == output@.len() && self.produced(
-                super::input_proof::labels(leaves),
-                output@,
-            ),
-            Err(error) => super::input_proof::checked(leaves, Err(error)) && output@ == Seq::empty()
-                && super::failure_proof::failure_for(leaves) == Some(error),
-        }
-    }
-
-    #[verifier::opaque]
     pub open(in crate::optimal::sparse) spec fn dense_borrowed(
         &self,
         labels: Seq<u16>,
@@ -2039,19 +1804,6 @@ impl SparseOptimalScratch64 {
     ) -> bool {
         self.valid() && match result {
             Ok(rectangles) => rectangles@ == self.rectangles@ && self.produced(labels, rectangles@),
-            Err(_) => false,
-        }
-    }
-
-    #[verifier::opaque]
-    pub open(in crate::optimal::sparse) spec fn dense_packed(
-        &self,
-        labels: Seq<u16>,
-        output: &crate::optimal::PackedRectangles64,
-        result: Result<usize, super::SparseQuadError>,
-    ) -> bool {
-        self.valid() && output.valid() && match result {
-            Ok(count) => count == output@.len() && self.produced(labels, output@),
             Err(_) => false,
         }
     }

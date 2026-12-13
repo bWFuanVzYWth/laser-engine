@@ -10,8 +10,7 @@ mod index;
 pub mod optimal;
 
 pub use optimal::{
-    DenseLabels64, PackedRectangles64, QuadLeaf64, RangeU8, Rectangle, SparseOptimalScratch64,
-    SparseQuadError,
+    DenseLabels64, QuadLeaf64, RangeU8, Rectangle, SparseOptimalScratch64, SparseQuadError,
 };
 
 /// 切面的固定边长。

@@ -1,18 +1,25 @@
 fn main() -> shader_build::Result<()> {
+    shader_build::configure_native_link();
     let out = shader_build::output_dir(&[])?;
-    for (entry, stage, filename) in [
-        ("vertex_main", "vertex", "triangle.vert.spv"),
-        ("fragment_main", "fragment", "triangle.frag.spv"),
-    ] {
-        shader_build::compile_entry(
-            &out,
+    let status = shader_build::compiler()
+        .args([
             "shaders/triangle.slang",
-            entry,
-            stage,
-            "sm_6_0",
-            &[],
-            filename,
-        )?;
+            "-target",
+            "wgsl",
+            "-entry",
+            "vertex_main",
+            "-stage",
+            "vertex",
+            "-entry",
+            "fragment_main",
+            "-stage",
+            "fragment",
+            "-o",
+        ])
+        .arg(out.join("triangle.wgsl"))
+        .status()?;
+    if !status.success() {
+        return Err(format!("failed to compile triangle WGSL ({status})").into());
     }
     Ok(())
 }

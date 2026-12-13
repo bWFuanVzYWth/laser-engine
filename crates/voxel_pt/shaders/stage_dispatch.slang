@@ -5,11 +5,7 @@ func stage_source(float3 rgb, SpectralPacket nm, uint kind) -> SpectralPacket {
     data.rgb = rgb;
     data.kind = kind;
 
-#if AB_INLINE & 64
     execute_source(data);
-#else
-    CallShader(STAGE_SOURCE, data);
-#endif
 
     return data.value;
 }
@@ -23,36 +19,28 @@ func stage_arrival(MaterialHit hit, inout PathState path) -> SpectralPacket {
         EmissionMisCall data = {hit.endpoint,        hit.area,      hit.quad, hit.instance,
                                 path.previous_point, path.bsdf_pdf, 1.};
 
-#if AB_INLINE & 4
         execute_mis(data);
-#else
-        CallShader(STAGE_EMISSION_MIS, data);
-#endif
 
         weight = data.weight;
     }
     return path.throughput * stage_source(hit.color * hit.intensity, path.wavelengths, 0) * weight;
 }
-func stage_dielectric<let primary_split_lane : int = -1>(MaterialHit hit, sampling::CyclesPure rng,
-                                                         uint bounce, inout PathState path,
-                                                         inout RayDesc ray) {
+func stage_dielectric<let primary_split : bool = false>(MaterialHit hit, sampling::CyclesPure rng,
+                                                        uint bounce, inout PathState path,
+                                                        inout RayDesc ray) {
     DielectricCall data = {};
     data.incoming = ray.Direction;
     data.normal =
         dot(ray.Direction, hit.endpoint.normal) < 0. ? hit.endpoint.normal : -hit.endpoint.normal;
     data.ratio = dielectric::ratio(path.medium_ior, hit.ior, hit.thin);
     // 与粗糙表面一致，第 0 路反射，第 1 路进入材质。离散事件只需选半区，不消耗随机维度。
-    data.random = primary_split_lane >= 0 ? (primary_split_lane == 0 ? 0.75 : 0.25)
-                                          : rng.sample_1d((bounce << 3) | BSDF_COMPONENT);
+    data.random = primary_split ? (PRIMARY_SPLIT_LANE == 0 ? 0.75 : 0.25)
+                                : rng.sample_1d((bounce << 3) | BSDF_COMPONENT);
 
-#if (AB_INLINE & 32) || PRIMARY_SPLIT_LANE >= 0
-    if (primary_split_lane >= 0)
+    if (primary_split)
         execute_dielectric<true>(data);
     else
         execute_dielectric(data);
-#else
-    CallShader(STAGE_DIELECTRIC, data);
-#endif
 
     if (data.transmitted != 0) {
         path.extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
@@ -64,20 +52,16 @@ func stage_dielectric<let primary_split_lane : int = -1>(MaterialHit hit, sampli
     ray.Direction = data.outgoing;
     ray.TMin = 0.;
 }
-func stage_surface<let primary_split_lane : int = -1>(MaterialHit hit, sampling::CyclesPure rng,
-                                                      uint bounce, inout PathState path,
-                                                      inout RayDesc ray,
-                                                      inout SpectralPacket radiance) -> bool {
+func stage_surface<let primary_split : bool = false>(MaterialHit hit, sampling::CyclesPure rng,
+                                                     uint bounce, inout PathState path,
+                                                     inout RayDesc ray,
+                                                     inout SpectralPacket radiance) -> bool {
     let view = -ray.Direction;
     // 不透明 delta 导体无连续 NEE；在创建 BSDF 前即可作同一支持域判定。
     let delta_metal = hit.ior > 0. && hit.metalness == 1. && hit.roughness * hit.roughness < 1e-4;
     LocalCall local = {hit.endpoint, rng, bounce << 3, {}};
     if (!delta_metal) {
-#if AB_INLINE & 2
         execute_local(local);
-#else
-        CallShader(STAGE_LOCAL, local);
-#endif
     }
     DirectLightWork sun = {};
     if (!delta_metal && params.air.sun_enabled != 0. &&
@@ -106,7 +90,6 @@ func stage_surface<let primary_split_lane : int = -1>(MaterialHit hit, sampling:
     vertex.random = float3(rng.sample_2d((bounce << 3) | BSDF_UV),
                            rng.sample_1d((bounce << 3) | BSDF_COMPONENT));
     vertex.keep_sampling = uint(bounce + 1 < MAX_BOUNCES);
-#if AB_INLINE & 24
     // 至少还要容纳一次介质命中和一次 miss。开关同时控制采样与主路径分工，
     // 不能以本次辅助样本是否命中来决定是否扣除主路径的太阳盘。
     pt::AxisSpecularChain disk = {params.sun, params.air.disk};
@@ -117,7 +100,7 @@ func stage_surface<let primary_split_lane : int = -1>(MaterialHit hit, sampling:
         chain =
             sample_chain(disk, hit.endpoint, view, path.medium_ior, hit.thin <= 0., rng, bounce);
     SpectralPacket factor;
-    execute_vertex<primary_split_lane>(vertex, chain, factor);
+    execute_vertex<primary_split>(vertex, chain, factor);
     if (specular_chain_enabled()) {
         if (vertex.continuing != 0)
             path.chain.scatter(use_chain && vertex.next_pdf > 0. &&
@@ -126,9 +109,6 @@ func stage_surface<let primary_split_lane : int = -1>(MaterialHit hit, sampling:
             radiance = radiance + trace_specular_chain(disk, hit.endpoint, chain.direction,
                                                        path.throughput * factor, path, rng, bounce);
     }
-#else
-    CallShader(hit.ior == 0. ? STAGE_LAMBERT : STAGE_OPAQUE, vertex);
-#endif
     // 贡献按旧吞吐折叠；路径可以提前更新，但可见性及光源谱消费只保留紧凑结果。
     SpectralShadow lamp = {
         local.work.light.origin, local.work.light.direction,

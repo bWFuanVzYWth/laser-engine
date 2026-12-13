@@ -1,6 +1,6 @@
 // miss 的输入复用未命中时无效的几何槽位；不扩大 MaterialHit，不传入吞吐或 BSDF。
 func set_environment_query(inout MaterialHit hit, WavelengthSample sample, float pdf = 0.) {
-    hit.endpoint.position = float3(sample.u, float(sample.hero), pdf);
+    hit.endpoint.position = float3(sample.u, 0., pdf);
 }
 // 只写 N 个有效槽位，不构造/回写九项临时数组。
 // 命中分支只消费 closest-hit 写回的真实几何；miss 不承诺其余槽位的值。
@@ -30,7 +30,7 @@ func load_environment(MaterialHit hit) -> SpectralPacket {
 func evaluate_environment(inout MaterialHit hit) {
     let path = hit.status == PathStatus.Scatter;
     let input = hit.endpoint.position;
-    let nm = spectral::wavelengths(input.x, uint(input.y));
+    let nm = spectral::wavelengths(input.x);
     let direction = WorldRayDirection();
     let chord = direction - params.sun;
     // 普通 PT 的负 PDF 标记只排除圆盘，天空与所有阴影查询保持原有语义。

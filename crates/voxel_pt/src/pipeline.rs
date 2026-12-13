@@ -6,8 +6,8 @@ use voxel_surface::DecodeKey;
 /// 主光追的样本与输出契约。只有双路径模式使用绑定 10 作为临时辐射缓冲。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameMode {
+    /// 单路径。原生输出由 history_frames 控制累积，RR 的时域历史由 SDK 管理。
     Single,
-    Accumulate,
     /// 首表面路径分裂。两路共用相机点和波长包，后续各自沿普通路径传播。
     PrimarySplit,
 }
@@ -40,25 +40,21 @@ pub struct Stages<'a> {
 }
 
 impl<'a> Stages<'a> {
-    /// 按设备实际启用的特性选取变体。累积模式使用 HDR 命中载荷，允许同时输出 RR 导引。
+    /// 按设备实际启用的特性选取变体。单路径和双路径共用命中载荷。
     pub fn path_trace(features: RayFeatures, mode: FrameMode, rr: bool, fog: bool) -> Self {
         let RayFeatures {
             opacity_micromap: omm,
             shader_reorder: ser,
         } = features;
-        let accumulate = mode == FrameMode::Accumulate || (mode == FrameMode::PrimarySplit && !rr);
         let mut program = crate::program(omm, ser);
-        if accumulate {
-            program.closest_hit = crate::ACCUMULATED_HIT;
-            program.raygen = crate::accumulated_raygen(omm, ser);
-        }
         if rr {
-            program.raygen = crate::rr_raygen(omm, ser, accumulate);
+            program.raygen = crate::rr_raygen(omm, ser);
         }
         let following = if mode == FrameMode::PrimarySplit {
-            let pair = crate::primary_split_raygens(omm, ser, rr);
-            program.raygen = pair[0];
-            &pair[1..]
+            let shader = crate::primary_split_raygen(omm, ser, rr);
+            program.raygen = shader[0];
+            program.specialization = &[0];
+            &shader[..]
         } else {
             &[][..]
         };
@@ -71,7 +67,7 @@ impl<'a> Stages<'a> {
                 crate::ANY_HIT
             },
             guides: rr.then(|| crate::optical_guides(omm)),
-            fog: fog.then(|| crate::view_fog(omm, accumulate, rr)),
+            fog: fog.then(|| crate::view_fog(omm, rr)),
         }
     }
 
@@ -81,28 +77,30 @@ impl<'a> Stages<'a> {
     pub fn interactive(
         features: RayFeatures,
         rr: bool,
-        sampling: &'a [u32; 4],
+        sampling: &'a [u32; 1],
         keys: &'a [[u32; 4]],
     ) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
         let mut stages = Self::path_trace(features, FrameMode::PrimarySplit, rr, true);
         stages.program.specialization = sampling;
         let single = if rr {
-            crate::rr_raygen(features.opacity_micromap, features.shader_reorder, false)
+            crate::rr_raygen(features.opacity_micromap, features.shader_reorder)
         } else {
-            crate::accumulated_raygen(features.opacity_micromap, features.shader_reorder)
+            crate::program(features.opacity_micromap, features.shader_reorder).raygen
         };
         let (program, any_hit) = stages.specialize(keys);
         (program.with_single_pass(single), any_hit)
     }
 
-    /// 一行常量对应一个 SBT 槽位。miss 仅使用 MIS 常量，any-hit 仅使用 UV 前缀。
+    /// 一行常量对应一个 SBT 槽位。any-hit 仅使用 UV 前缀。
     pub fn specialize(self, keys: &'a [[u32; 4]]) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
-        let miss = self.program.specialization.get(..1).unwrap_or_default();
+        let program = self.program.with_hit_constants(keys);
+        let program = if self.following.is_empty() {
+            program
+        } else {
+            program.with_indexed_ray_passes(self.following)
+        };
         (
-            self.program
-                .with_hit_constants(keys)
-                .with_ray_passes(self.following)
-                .with_miss_constants(miss)
+            program
                 .with_guide_stages(self.guides)
                 .with_pre_trace_pass(self.fog)
                 .specialize_any_hit_prefix(DecodeKey::UV_CONSTANTS),

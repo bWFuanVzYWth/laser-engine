@@ -1,5 +1,5 @@
 use laser_vulkan::{RayDispatch, RayOutput, RayProgram, TriangleScene};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use winit::dpi::PhysicalSize;
 
 fn texel(i: usize, second: bool) -> [f32; 4] {
@@ -95,7 +95,7 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shader_tables.spv");
     assert!(
-        Command::new(std::env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+        shader_build::compiler()
             .args([
                 "tests/shader_tables.slang",
                 "-target",
@@ -104,7 +104,6 @@ fn tables_preserve_axes_filtering_scalars_and_inflight_replacement()
                 "spirv_1_5",
                 "-emit-spirv-directly",
                 "-fvk-use-entrypoint-name",
-                "-O3",
                 "-o"
             ])
             .arg(&out)

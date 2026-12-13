@@ -13,9 +13,7 @@ fn main() {
             .benchmark_group("streamline/1080p")
             .sample_size(10)
             .bench_function("quality", |b| {
-                b.iter_custom(|iterations| {
-                    device.frames(runtime, input, false, iterations).unwrap()
-                });
+                b.iter_custom(|iterations| device.frames(runtime, input, iterations).unwrap());
             });
         Ok(())
     })

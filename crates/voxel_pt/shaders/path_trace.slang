@@ -29,16 +29,12 @@ import pt;
 import sampling;
 import surface;
 
-#if ACCUMULATE
 import offline_pt;
-#endif
 [[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> film;
 
 [[vk::constant_id(3)]] const uint HIT_MATERIAL = mers::ALL;
-[[vk::constant_id(1)]] const uint ROULETTE_LINEAR = 0;
-// ID 按阶段独立。closest-hit 的 3 是材质掩码，raygen 的 3 是镜面链开关。
-[[vk::constant_id(3)]] const uint SPECULAR_CHAIN = 0;
+[[vk::constant_id(0)]] const uint SPECULAR_CHAIN = 0;
 
 // 0/1 为静态特化，2 由交互会话逐帧控制。
 func specular_chain_enabled() -> bool {
@@ -51,42 +47,22 @@ func can_decode(uint capability) -> bool {
 
 // 必须保留的安全兜底；不能因光谱通道数或无偏积分要求移除。
 static const uint MAX_BOUNCES = 64;
-static const uint ROULETTE_START = 2;
 static const uint CAMERA_JITTER = 0, BSDF_UV = 2, ROULETTE = 3, BSDF_COMPONENT = 5;
 
 #include "environment_miss.slang"
 #include "path_state.slang"
 #include "stage_contracts.slang"
-#ifndef PRIMARY_SPLIT_LANE
-#define PRIMARY_SPLIT_LANE -1
-#endif
-#ifndef AB_VALIDATE
-#define AB_VALIDATE 0
+#if PRIMARY_SPLIT
+// 两条管线共享字节码。第一条路径写临时辐射，第二条路径求均值并交给显示或 RR。
+[[vk::constant_id(1)]] const uint PRIMARY_SPLIT_LANE = 0;
+#else
+static const uint PRIMARY_SPLIT_LANE = 0;
 #endif
 #ifndef OPTICAL_GUIDES
 #define OPTICAL_GUIDES 0
 #endif
 #ifndef VIEW_FOG_PASS
 #define VIEW_FOG_PASS 0
-#endif
-#if AB_VALIDATE
-func ab_init() {
-    film[DispatchRaysIndex().xy] = float4(0., 0., 2166136., 3747613.);
-}
-func ab_record(RayDesc ray, uint tag, float distance) {
-    let pixel = DispatchRaysIndex().xy;
-    uint4 state = uint4(film[pixel]);
-    if (tag == 0)
-        state.x += 1;
-    else
-        state.y += 1;
-    uint2 h = state.zw;
-    h = (h ^ asuint(ray.Origin.xy)) * uint2(16777619u, 2246822519u);
-    h = (h ^ asuint(ray.Direction.xy)) * uint2(3266489917u, 668265263u);
-    h = (h ^ asuint(float2(ray.Direction.z, distance))) * uint2(16777619u, 2246822519u);
-    state.zw = h & 0xffffffu;
-    film[pixel] = float4(state);
-}
 #endif
 
 #include "view_fog_record.slang"
@@ -101,9 +77,6 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
     if (source == PathStatus.EmitterShadow)
         shadow.color = rgb;
     RayDesc ray = {light.origin, 0., light.direction, light.limit};
-#if AB_VALIDATE
-    ab_record(ray, 1u, ray.TMax);
-#endif
     TraceRay(scene,
              SURFACE_RAY_FLAGS | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
                  RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
@@ -121,9 +94,9 @@ func visible_emitter(SpectralShadow light, WavelengthSample sample, float3 rgb) 
     return query_light(light, sample, PathStatus.EmitterShadow, rgb);
 }
 
-#include "callable_stages.slang"
 #include "path_stages.slang"
 #include "stage_dispatch.slang"
+#include "stage_functions.slang"
 #include "trace_specular_chain.slang"
 
 void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
@@ -223,15 +196,6 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     hit.distance = RayTCurrent();
     return;
 #else
-#if ACCUMULATE
-    if (hit.status == PathStatus.Guide) {
-        let face = load_hit_face(InstanceID(), PrimitiveIndex(), can_decode(mers::STATIC_GEOMETRY));
-        hit.endpoint.position = WorldRayOrigin() + RayTCurrent() * WorldRayDirection();
-        hit.instance = InstanceID();
-        hit.quad = face.first_quad + face.quad;
-        return;
-    }
-#endif
     let emission_mis = hit.emission_mis != 0;
     decode_hit(hit, attr, emission_mis);
     hit.distance = RayTCurrent();
@@ -258,8 +222,7 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
                      hit.status == PathStatus.EmitterShadow;
         let beam = (face.flags & FEATURE_BEAM) != 0;
         if ((!casts_shadow && (shadow || VIEW_FOG_PASS)) ||
-            (beam && (HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE || hit.status == PathStatus.Guide ||
-                      OPTICAL_GUIDES))) {
+            (beam && (HitKind() != HIT_KIND_TRIANGLE_FRONT_FACE || OPTICAL_GUIDES))) {
             IgnoreHit();
             return;
         }
@@ -294,13 +257,11 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
 }
 
 #if !OPTICAL_GUIDES
-#if PRIMARY_SPLIT_LANE >= 0
-func trace_vertex<let primary_split_lane : int = -1>(sampling::CyclesPure sampler, uint bounce,
-                                                     float initial_ior, inout PathState path,
-                                                     inout RayDesc ray,
-                                                     inout SpectralPacket radiance) -> bool {
+#if PRIMARY_SPLIT
+func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
+                  inout PathState path, inout RayDesc ray, inout SpectralPacket radiance) -> bool {
 #define PATH_END return false
-#define PATH_LANE <primary_split_lane>
+#define PATH_LANE <true>
 #include "path_vertex.slang"
 #undef PATH_LANE
 #undef PATH_END
@@ -309,15 +270,8 @@ func trace_vertex<let primary_split_lane : int = -1>(sampling::CyclesPure sample
 #endif
 
 func trace_path(uint frame) -> float3 {
-#if AB_VALIDATE
-    ab_init();
-#endif
-#if defined(AB_FIXED_SAMPLE)
-    let sampler = path_sampler(AB_FIXED_SAMPLE);
-#else
     let sampler = path_sampler(frame);
-#endif
-#if PRIMARY_SPLIT_LANE >= 0
+#if PRIMARY_SPLIT
     // 同一像素两条路径共用相机点、波长包和已投影的视距雾；散射和灯光使用独立索引。
     let camera_sampler = path_sampler();
 #else
@@ -330,16 +284,16 @@ func trace_path(uint frame) -> float3 {
 #endif
     PathState path = {};
     path.wavelength_sample = wavelength_sample(camera_sampler);
-    path.wavelengths = spectral::wavelengths(path.wavelength_sample.u, path.wavelength_sample.hero);
+    path.wavelengths = spectral::wavelengths(path.wavelength_sample.u);
     path.throughput = path.pdf_weights = SpectralPacket(1. / float(SPECTRAL_CHANNELS));
     let medium = params.camera.origin.w != 0. ? dielectric::water() : dielectric::AIR;
     path.extinction = medium_extinction(medium.xyz, medium.w);
     path.medium_ior = medium.w;
     let initial_ior = path.medium_ior;
     SpectralPacket radiance = SpectralPacket(0.);
-#if PRIMARY_SPLIT_LANE >= 0
+#if PRIMARY_SPLIT
     // 首面在循环外，后续反弹只实例化普通提案。
-    if (trace_vertex<PRIMARY_SPLIT_LANE>(sampler, 0, initial_ior, path, ray, radiance))
+    if (trace_vertex(sampler, 0, initial_ior, path, ray, radiance))
         for (uint bounce = 1; bounce < MAX_BOUNCES; ++bounce) {
 #else
     for (uint bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
@@ -354,58 +308,8 @@ func trace_path(uint frame) -> float3 {
     finish.nm = path.wavelengths;
     finish.radiance = radiance;
     finish.sample_u = path.wavelength_sample.u;
-    finish.hero = path.wavelength_sample.hero;
-#if AB_INLINE & 1
     execute_finish(finish);
-#else
-    CallShader(STAGE_FINISH, finish);
-#endif
     return finish.rgb;
-}
-#endif
-
-#if ACCUMULATE
-// 历史记录由两个 uint4 构成，第一项保存线性 RGB 均值和累计权重，第二项标识静态曲面。
-func reproject(uint2 pixel, uint2 size, float3 sample_value) -> float4 {
-    // 稳定的中心可见性独立于颜色射线的亚像素抖动，避免轮廓的历史只累积单侧材质。
-    let ray = camera_ray(params.camera);
-    var guide : MaterialHit = {PathStatus.Guide};
-    trace_material(ray, guide);
-    let sky = guide.status == PathStatus.Miss;
-    let key = sky ? uint2(0xffffffffu, 0) : uint2(guide.instance, guide.quad);
-    let camera = params.previous_camera;
-    let delta = sky ? ray.Direction : guide.endpoint.position - camera.origin.xyz;
-    let z = dot(delta, camera.forward.xyz);
-    float4 sum = float4(sample_value, 1.);
-    if (params.history_frames != 0 && z > 0.) {
-        let ndc = float2(dot(delta, camera.right.xyz) / dot(camera.right.xyz, camera.right.xyz),
-                         -dot(delta, camera.up.xyz) / dot(camera.up.xyz, camera.up.xyz)) /
-                  z;
-        let coord =
-            params.same_camera != 0 ? float2(pixel) : (0.5 * ndc + 0.5) * float2(size) - 0.5;
-        if (all(coord > -1.) && all(coord < float2(size))) {
-            let base = int2(floor(coord));
-            let f = frac(coord);
-            [unroll] for (int y = 0; y < 2; ++y) {
-                [unroll] for (int x = 0; x < 2; ++x) {
-                    let q = base + int2(x, y);
-                    if (any(q < 0) || any(q >= int2(size)))
-                        continue;
-                    let i = 2u * (uint(q.y) * size.x + uint(q.x));
-                    if (any(params.history_read[i + 1].xy != key))
-                        continue;
-                    let h = asfloat(params.history_read[i]);
-                    let weight = (x == 0 ? 1. - f.x : f.x) * (y == 0 ? 1. - f.y : f.y) * h.w;
-                    sum += float4(h.xyz, 1.) * weight;
-                }
-            }
-        }
-    }
-    let result = float4(sum.xyz / sum.w, sum.w);
-    let i = 2u * (pixel.y * size.x + pixel.x);
-    params.history_write[i] = asuint(result);
-    params.history_write[i + 1] = uint4(key, 0, 0);
-    return result;
 }
 #endif
 
@@ -418,47 +322,36 @@ func reproject(uint2 pixel, uint2 size, float3 sample_value) -> float4 {
 #elif OPTICAL_GUIDES
 #include "rr_guides.slang"
 #else
-#if PRIMARY_SPLIT_LANE >= 0
+#if PRIMARY_SPLIT
 [[vk::binding(10, 0)]] RWStructuredBuffer<float4> primary_radiance;
 #endif
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
-#if PRIMARY_SPLIT_LANE >= 0
+#if PRIMARY_SPLIT
     let index = pixel.y * DispatchRaysDimensions().x + pixel.x;
     let radiance = trace_path(params.frame * 2u + PRIMARY_SPLIT_LANE);
-#elif SPECTRAL_SAMPLES_PER_DISPATCH == 1
-    let radiance = trace_path(params.frame);
 #else
-    // 高spp参考批量执行，减少每样本CPU提交；每条路径仍有独立序列索引和64跳保护。
-    float3 radiance = 0.;
-    [loop] for (uint sample = 0; sample < SPECTRAL_SAMPLES_PER_DISPATCH; ++sample) radiance +=
-        trace_path(params.frame * SPECTRAL_SAMPLES_PER_DISPATCH + sample);
-    radiance /= float(SPECTRAL_SAMPLES_PER_DISPATCH);
+    let radiance = trace_path(params.frame);
 #endif
     let target = uint2(pixel.x, DispatchRaysDimensions().y - 1 - pixel.y);
-#if PRIMARY_SPLIT_LANE == 0
-    primary_radiance[index] = float4(radiance, 1.);
-#else
-#if PRIMARY_SPLIT_LANE == 1
+#if PRIMARY_SPLIT
+    if (PRIMARY_SPLIT_LANE == 0) {
+        primary_radiance[index] = float4(radiance, 1.);
+        return;
+    }
     let linear = (primary_radiance[index].rgb + radiance) * 0.5;
 #else
     let linear = radiance;
 #endif
-#if AB_VALIDATE
-    // 数量/签名由 trace_path 写出；此处不覆盖。诊断图不进入 RR 或性能采样。
-#elif RR_COLOR
+#if RR_COLOR
     // 两条首面路径先在有符号线性域求均值，最后才在 RR 的宽色域中执行 FP16 钳制。
     let wide = color::LinearBt709(linear).to_linear_bt2020().value();
     let v = select(isfinite(wide), clamp(wide, 0., 65504.), float3(0.));
     rr_noisy[pixel] = float4(v, 1.);
-#elif ACCUMULATE && PRIMARY_SPLIT_LANE < 0
-    if (params.use_history != 0)
-        film[target] = reproject(pixel, DispatchRaysDimensions().xy, linear);
-    else
-        offline_pt::accumulate(film, target, uint2(params.history_frames, 0), linear);
+#elif !PRIMARY_SPLIT
+    offline_pt::accumulate(film, target, uint2(params.history_frames, 0), linear);
 #else
     film[target] = float4(linear, 1.);
-#endif
 #endif
 }
 #endif

@@ -10,7 +10,6 @@ import closure_reflection;
 import contract_flags;
 
 namespace dielectric {
-[[vk::constant_id(2)]] const uint FRESNEL_LINEAR = 0;
 // w 为绝对折射率。仅玻璃用 xyz 传递 RGB 消光系数，水由固定 IOR 识别并查实测谱。
 public static const float WATER_IOR = 1.333;
 public static const float4 AIR = float4(0., 0., 0., 1.);
@@ -76,8 +75,7 @@ public func sample_gap<let equal_branch_mass : bool = false>(float3 direction, f
 public func scatter<let equal_branch_mass : bool = false>(float3 direction, float3 normal,
                                                           float eta, float u, out float3 outgoing,
                                                           out float3 weight,
-                                                          bool sqrt_proposal = FRESNEL_LINEAR == 0)
-    -> bool {
+                                                          bool sqrt_proposal = true) -> bool {
     if (eta == 0.) {
         float w, pdf;
         let transmit =

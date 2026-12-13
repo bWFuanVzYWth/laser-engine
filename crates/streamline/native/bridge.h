@@ -47,7 +47,6 @@ enum {
     SE_SL_OUTPUT,
     SE_SL_SPECULAR_HIT_DISTANCE,
     SE_SL_SPECULAR_MOTION,
-    SE_SL_REFLECTED_ALBEDO,
     SE_SL_IMAGE_COUNT
 };
 
@@ -63,7 +62,6 @@ typedef struct SeSlFrame {
     // output 为输出尺寸，其余为 SDK 查询的输入尺寸。
     // RGBA16F noisy/output/albedo/normal+roughness，R32F 正 view depth，RG16F motion。
     // 显式 specular motion 必需，distance 可全零且永不同时 tag 给 SDK。
-    // 可选 reflected albedo 支持 RGBA16F / RGBA32F。
     SeSlImage images[SE_SL_IMAGE_COUNT];
 } SeSlFrame;
 
@@ -73,7 +71,7 @@ int32_t rr_initialize(RrContext *, const SeSlApplication *, bool early, const wc
 const wchar_t *rr_interposer_path(const RrContext *);
 int32_t rr_attach(RrContext *, const SeSlInit *);
 int32_t rr_configure(RrContext *, uint32_t, uint32_t, uint32_t, SeSlSize *);
-int32_t rr_evaluate(RrContext *, const SeSlFrame *, const SeSlImage *mask);
+int32_t rr_evaluate(RrContext *, const SeSlFrame *);
 int32_t rr_release(RrContext *);
 int32_t rr_shutdown(RrContext *);
 const char *rr_error(const RrContext *);

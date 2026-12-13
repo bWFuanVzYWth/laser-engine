@@ -200,22 +200,6 @@ async fn configure_surface(
     }
 }
 
-/// 校验 SPIR-V 字节并构造 wgpu 着色器源。
-pub fn spirv_source(
-    stage: &'static str,
-    bytes: &'static [u8],
-) -> Result<wgpu::ShaderSource<'static>> {
-    let (words, remainder) = bytes.as_chunks::<4>();
-    let has_magic = matches!(words.first(), Some([3, 2, 0x23, 7] | [7, 0x23, 2, 3]));
-    if words.len() < 5 || !remainder.is_empty() || !has_magic {
-        return Err(Error::InvalidShaderBinary {
-            stage,
-            byte_len: bytes.len(),
-        });
-    }
-    Ok(wgpu::util::make_spirv(bytes))
-}
-
 /// 创建指定用途的 GPU 缓冲区并以上传数据初始化。
 pub async fn upload_buffer(
     device: &wgpu::Device,

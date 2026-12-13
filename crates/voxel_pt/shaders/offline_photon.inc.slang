@@ -48,7 +48,7 @@ func photon_wave() -> PhotonWave {
     let key = wavelength_sample(sampling::CyclesPure(
         uint2(0u), params.iteration.frame.x,
         params.iteration.frame.w ^ 0x25b84ef1u ^ params.iteration.frame.z, 64u));
-    return {key, spectral::wavelengths(key.u, key.hero)};
+    return {key, spectral::wavelengths(key.u)};
 }
 
 struct PhotonMedium {

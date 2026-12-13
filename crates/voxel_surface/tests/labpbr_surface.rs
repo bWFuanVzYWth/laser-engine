@@ -9,16 +9,15 @@ fn labpbr_reflection_color_is_reinterpreted_only_for_the_thin_lobe() {
         std::process::id(),
         env::consts::EXE_SUFFIX
     ));
-    let compilation = Command::new(env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+    let compilation = shader_build::compiler()
         .args([
-            "-O3",
             "tests/thin_subsurface.slang",
             "-I",
             voxel_surface::SHADER_DIR,
             "-I",
-            laser_engine::openpbr::SHADER_DIR,
+            openpbr::SHADER_DIR,
             "-I",
-            laser_engine::shader_math::SHADER_DIR,
+            shader_math::SHADER_DIR,
             "-target",
             "exe",
             "-o",

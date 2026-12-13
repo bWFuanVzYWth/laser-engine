@@ -68,14 +68,14 @@ impl Bloom {
                 pipelines: Vec::with_capacity(5),
                 view: None,
             };
-            let mut shaders = circular_bloom::Filter::SHADERS;
+            let mut shaders = circular_bloom::SHADERS;
             if format == vk::Format::R16G16B16A16_SFLOAT {
-                shaders[4] = circular_bloom::Filter::COMPOSITE_FP16;
+                shaders[4] = circular_bloom::COMPOSITE_FP16;
             }
-            for shader in shaders {
+            for (spirv, entry) in shaders {
                 result
                     .pipelines
-                    .push(create_pipeline(device, layout, shader.spirv, shader.entry)?);
+                    .push(create_pipeline(device, layout, spirv, entry)?);
             }
             Ok(result)
         }
@@ -172,7 +172,7 @@ impl View {
         source: vk::ImageView,
         format: vk::Format,
     ) -> Result<Self> {
-        const LEVELS: usize = circular_bloom::Filter::LEVEL_COUNT;
+        const LEVELS: usize = circular_bloom::LEVEL_COUNT;
         let mut images = Vec::with_capacity(LEVELS);
         let mut nominal = [extent.width, extent.height].map(|n| n.div_ceil(2));
         let mut extents = Vec::with_capacity(LEVELS);

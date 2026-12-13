@@ -557,6 +557,7 @@ impl RayDispatch {
         self.gpu.window.as_ref()
     }
     /// 初始化渐进式光线追踪，传入窗口时启用交换链呈现。
+    #[cfg(feature = "standalone")]
     pub fn new<'a, 'shader>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
@@ -586,6 +587,7 @@ impl RayDispatch {
     }
 
     /// 按传入顺序建立实例，每个实例拥有独立 BLAS，可选 any-hit 处理覆盖率。
+    #[cfg(feature = "standalone")]
     pub fn new_instanced<'a, 'shader>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
@@ -612,6 +614,7 @@ impl RayDispatch {
     }
 
     /// 选择设备后，若设备可用则仅创建 OMM 变体；否则使用普通程序。
+    #[cfg(feature = "standalone")]
     pub fn new_instanced_with_micromap<'a, 'shader, P: Into<RayProgramVariants<'shader>>>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
@@ -657,6 +660,7 @@ impl RayDispatch {
 
     /// 创建设备后以实际启用的特性选择一次 SPIR-V 和命中变体。shader_debug_info
     /// 须涵盖候选 shader 的调试信息，供 Vulkan 1.2 提前启用非语义指令扩展。
+    #[cfg(feature = "standalone")]
     pub fn new_instanced_with_features<'a, 'shader, 'hit, P: Into<RayProgramVariants<'shader>>>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
@@ -684,6 +688,7 @@ impl RayDispatch {
         )
     }
 
+    #[cfg(feature = "standalone")]
     fn new_instanced_configured<'a, 'shader, 'hit, P: Into<RayProgramVariants<'shader>>>(
         window: Option<Window>,
         size: PhysicalSize<u32>,
@@ -1063,22 +1068,6 @@ impl RayDispatch {
         } else if let Some(atlas) = &self.atlas {
             self.bind_atlases([atlas.view; 3]);
         }
-    }
-    /// 上传局部三角形构建 BLAS，并保存着色器通过设备地址读取的属性缓冲。
-    pub fn build_geometry(
-        &mut self,
-        triangles: &[[[f32; 4]; 3]],
-        attributes: &[u8],
-    ) -> Result<crate::RayGeometry> {
-        self.prepare(|this| {
-            let geometry = crate::raytracing::QuadTemplate::new(
-                &mut this.gpu,
-                triangles,
-                attributes,
-                this.opaque,
-            )?;
-            this.store_geometry(geometry)
-        })
     }
 
     /// 四个局部 xyz 顶点定义一个 quad，设备共用 012、023 索引前缀。
@@ -1769,7 +1758,7 @@ impl RayDispatch {
         })
     }
 
-    /// 按当前 HDR 输出尺寸和选定档位配置七输入 RR，返回 SDK 输入尺寸；不分配或提交辅助导引。
+    /// 按当前 HDR 输出尺寸和选定档位配置七输入 RR，返回 SDK 输入尺寸。
     /// # Safety
     /// 调用方独占进程 Streamline 生命周期；借入的设备必须启用 DEVICE_EXTENSIONS 及对应特性。
     #[cfg(all(windows, feature = "streamline"))]
@@ -1778,27 +1767,6 @@ impl RayDispatch {
         app: streamline::Application<'_>,
         quality: streamline::Quality,
     ) -> Result<[u32; 2]> {
-        unsafe { self.prepare_reconstruction_mode(app, quality, false) }
-    }
-    /// 显式启用反射终点反照率与历史失效掩码，分配额外两张输入图和双份身份缓冲。
-    /// Guide 须完整写入绑定 32..=35，契约见 [`crate::RayProgramVariants::with_guide_stages`]。
-    /// # Safety
-    /// 同 [`Self::prepare_reconstruction`]，且应用保证辅助 Guide 与本次选择匹配。
-    #[cfg(all(windows, feature = "streamline"))]
-    pub unsafe fn prepare_reconstruction_with_auxiliary(
-        &mut self,
-        app: streamline::Application<'_>,
-        quality: streamline::Quality,
-    ) -> Result<[u32; 2]> {
-        unsafe { self.prepare_reconstruction_mode(app, quality, true) }
-    }
-    #[cfg(all(windows, feature = "streamline"))]
-    unsafe fn prepare_reconstruction_mode(
-        &mut self,
-        app: streamline::Application<'_>,
-        quality: streamline::Quality,
-        auxiliary: bool,
-    ) -> Result<[u32; 2]> {
         if self.film.format != vk::Format::R16G16B16A16_SFLOAT {
             return Err(Error::InvalidInput("RR requires reconstruction output"));
         }
@@ -1806,7 +1774,7 @@ impl RayDispatch {
         if self
             .reconstruction
             .as_ref()
-            .is_none_or(|rr| !rr.matches(extent, quality, auxiliary))
+            .is_none_or(|rr| !rr.matches(extent, quality))
         {
             self.complete_frame()?;
             if self.reconstruction.is_none() {
@@ -1818,7 +1786,6 @@ impl RayDispatch {
                 self.pipeline.set,
                 extent,
                 quality,
-                auxiliary,
             )?;
         }
         let rr = self.reconstruction.as_ref().unwrap();
@@ -1829,11 +1796,6 @@ impl RayDispatch {
     #[cfg(all(windows, feature = "streamline"))]
     pub fn read_reconstruction_motion(&mut self) -> Result<Vec<u8>> {
         self.read_reconstruction_planes(crate::reconstruction::Readback::Motion)
-    }
-    /// 诊断读回反射终点反照率 RGBA32F，随后为 R8_UNORM 历史失效掩码；均为左上原点。
-    #[cfg(all(windows, feature = "streamline"))]
-    pub fn read_reconstruction_auxiliary(&mut self) -> Result<Vec<u8>> {
-        self.read_reconstruction_planes(crate::reconstruction::Readback::Auxiliary)
     }
     /// 诊断读回降噪前的 RR 原始颜色输入，左上原点、线性 BT.2020 RGBA16F；尺寸等于 RR 输入。
     #[cfg(all(windows, feature = "streamline"))]
@@ -1994,18 +1956,6 @@ impl RayDispatch {
             self.sky.as_mut().unwrap().finish_initialization()?;
         }
         Ok(())
-    }
-
-    /// 使用启动时求得的光学厚度计算太阳盘线性 Rec.2020 辐亮度。
-    /// 须先调用 sky_view；height_km、mu、scale 与当前观察者一致。
-    #[cfg(feature = "atmosphere")]
-    pub fn sky_sun_radiance(&self, height_km: f32, mu: f32, scale: f32) -> Result<[f32; 3]> {
-        let sky = self
-            .sky
-            .as_ref()
-            .filter(|s| !s.tau.is_empty())
-            .ok_or(Error::InvalidInput("sky is not initialized"))?;
-        Ok(sky.sun_radiance(height_km, mu, scale))
     }
 
     /// 当前四波段太阳盘辐亮度，返回一组四通道；与原生SkyView使用同一物理源和tau。

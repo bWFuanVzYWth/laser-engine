@@ -6,12 +6,12 @@ edition = "2024"
 [dependencies]
 egui = { version = "0.36", optional = true, default-features = false }
 egui-ash-renderer = { version = "0.13", optional = true }
-circular_bloom = { path = "../circular_bloom", optional = true }
+circular_bloom = { default-features = false, path = "../circular_bloom", optional = true }
 atmosphere = {path="../atmosphere", optional=true}
 streamline = { path = "../streamline", features = ["dlss-rr"], optional = true }
 drt = { path = "../drt" }
 pipeline_build = { path = "../pipeline_build" }
-wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
+wgpu = { optional = true, version = "=30.0.2", default-features = false, features = ["std", "vulkan"] }
 ash = "0.38"
 half = "2"
 scopeguard = "1.2"
@@ -25,6 +25,7 @@ light_tree = { path = "../light_tree" }
 shader_build = { path = "../shader_build" }
 
 [dev-dependencies]
+shader_build = { path = "../shader_build" }
 criterion.workspace = true
 laser_compute = { path = "../laser_compute" }
 pollster.workspace = true
@@ -32,12 +33,31 @@ pollster.workspace = true
 [[bench]]
 name = "light_tree"
 harness = false
+required-features = ["standalone"]
 
 [features]
+default = ["standalone"]
+standalone = ["dep:wgpu"]
 egui = ["dep:egui", "dep:egui-ash-renderer"]
 circular-bloom = ["dep:circular_bloom"]
 frame-timing = []
-display-tests = []
+display-tests = ["standalone"]
+
+[[test]]
+name = "callable"
+required-features = ["standalone"]
+
+[[test]]
+name = "light_forest"
+required-features = ["standalone"]
+
+[[test]]
+name = "micromap"
+required-features = ["standalone"]
+
+[[test]]
+name = "shader_tables"
+required-features = ["standalone"]
 
 [[test]]
 name = "display"

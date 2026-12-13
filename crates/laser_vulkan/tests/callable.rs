@@ -1,5 +1,5 @@
 use laser_vulkan::{CallableShader, RayDispatch, RayOutput, RayProgram, TriangleScene};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 use winit::dpi::PhysicalSize;
 
 #[test]
@@ -7,7 +7,7 @@ use winit::dpi::PhysicalSize;
 fn shared_callable_records_survive_hit_specialization_and_different_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("callable.spv");
-    let status = Command::new(std::env::var_os("SLANGC").unwrap_or_else(|| "slangc".into()))
+    let status = shader_build::compiler()
         .arg("tests/callable.slang")
         .args([
             "-target",
