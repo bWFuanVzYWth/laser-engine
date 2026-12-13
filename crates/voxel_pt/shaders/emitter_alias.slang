@@ -49,21 +49,23 @@ public func proposal<let draw : bool>(Face face, uint instance, inout float2 q, 
         offset = table[0];
     } else {
         let header = table + 5 * uv.source;
-        if (header[0] == 0)
+        let headerData = loadAligned<4>((uint4 *)header);
+        if (headerData.x == 0)
             return 1.;
         var centroid = float2(0.5);
         if (split)
             centroid = uv.other_diagonal ? float2(side ? 2. / 3. : 1. / 3.)
                                          : (side ? float2(2., 1.) : float2(1., 2.)) / 3.;
         let center = uv.base + centroid.x * uv.du + centroid.y * uv.dv;
-        let tile = uint2(clamp(center, 0., float2(header[0] - 1, header[1] - 1))) >> header[2];
-        offset = table[header[4] + tile.y * header[3] + tile.x];
+        let tile = uint2(clamp(center, 0., float2(headerData.xy - 1u))) >> headerData.z;
+        offset = table[header[4] + tile.y * headerData.w + tile.x];
     }
     if (offset == 0)
         return 1.;
     let desc = table + offset;
-    let base = float2(desc[0], desc[1]);
-    let size = uint2(desc[2], desc[3]);
+    let bounds = loadAligned<4>((uint4 *)desc);
+    let base = float2(bounds.xy);
+    let size = bounds.zw;
     let n = size.x * size.y;
     let jacobian = (split ? 0.5 : 1.) * abs(det);
     let fraction = 0.96875 * saturate(jacobian / float(n));
@@ -71,7 +73,8 @@ public func proposal<let draw : bool>(Face face, uint instance, inout float2 q, 
     if (draw && choice.x < fraction) {
         let x = choice.y * float(n);
         let slot = min(uint(x), n - 1);
-        let pixel = frac(x) < asfloat(entries[3 * slot]) ? slot : entries[3 * slot + 1];
+        let alias = loadAligned<4>((uint2 *)(entries + 3 * slot));
+        let pixel = select(frac(x) < asfloat(alias.x), slot, alias.y);
         let target = base + float2(pixel % size.x, pixel / size.x) + jitter - uv.base;
         local = float2(cross2(target, uv.dv), cross2(uv.du, target)) / det;
         if (any(local < 0.) || any(local >= 1.))

@@ -60,10 +60,10 @@ public func load_face(instance : uint, primitive : uint) -> Face {
     if (words[0] == 0xffffffffu) {
         let map = words[1];
         let slot = map != 0 ? words[map + quad] : 0;
-        let desc = words + 4 + 4 * slot;
-        first = desc[1];
+        let desc = loadAligned<4>((uint2 *)(words + 4 + 4 * slot));
+        first = desc.y;
         quad -= first;
-        words = words + desc[0];
+        words = words + desc.x;
     }
     let fixedRect = (words[0] >> 30) == 2;
     return {words,
@@ -149,8 +149,9 @@ public func load_coverage_face(uint instance, uint primitive) -> Face {
 
 func fixed_rect_pixel(Face face, uint primitive, float2 bary) -> int2 {
     let r = face.rectangle();
-    let tile = tile_position(uint2(r[2], r[3]), primitive, bary);
-    return rectangle_texel(r[1], r[4], r[5], tile.uv);
+    let data = loadAligned<4>((uint4 *)(r + 2));
+    let tile = tile_position(data.xy, primitive, bary);
+    return rectangle_texel(r[1], data.z, data.w, tile.uv);
 }
 
 // 无图集的面沿用直接颜色来源 3，水单独标记以便相机和光照共享介质解码。
@@ -203,7 +204,7 @@ public func light_extent(Face face) -> uint2 {
     if ((face.flags & TILED) == 0 && !face.fixedRect)
         return 1;
     let r = face.fixedRect ? face.rectangle() : face.words + 1 + face.count + 8 * face.quad;
-    return face.fixedRect ? uint2(r[2], r[3]) : uint2(r[1], r[2]);
+    return loadAligned<4>((uint2 *)(r + (face.fixedRect ? 2 : 1)));
 }
 public func bone_pixels(uint instance) -> uint * {
     let ranges = frameData.Load3(0);
@@ -243,8 +244,9 @@ public func light_uv<let attribute_words : uint, let hit_record : bool>(Face fac
             coords = leaf + 2;
         }
         if ((mapping & 2) != 0) {
-            let a = float2(coords[0] & 65535, coords[0] >> 16);
-            let span = float2(coords[1] & 65535, coords[1] >> 16) - a;
+            let ends = loadAligned<4>((uint2 *)coords);
+            let a = float2(ends.x & 65535, ends.x >> 16);
+            let span = float2(ends.y & 65535, ends.y >> 16) - a;
             let swap = (mapping & 4) != 0;
             return {a,
                     swap ? float2(0, span.y) : float2(span.x, 0),
@@ -253,16 +255,18 @@ public func light_uv<let attribute_words : uint, let hit_record : bool>(Face fac
                     0,
                     false};
         }
-        let a = asfloat(uint2(coords[4], coords[5]));
-        let b = asfloat(uint2(coords[6], coords[7]));
-        let d = asfloat(uint2(coords[10], coords[11]));
-        let c = asfloat(uint2(coords[8], coords[9]));
-        return {float2(coords[0], coords[1]) + a, b - a, d - a, (c - d) - (b - a), 0, mapping != 0};
+        let origin = loadAligned<4>((uint2 *)coords);
+        let ab = asfloat(loadAligned<4>((uint4 *)(coords + 4)));
+        let cd = asfloat(loadAligned<4>((uint4 *)(coords + 8)));
+        let du = ab.zw - ab.xy;
+        return {float2(origin) + ab.xy, du, cd.zw - ab.xy, (cd.xy - cd.zw) - du, 0, mapping != 0};
     }
-    var a = asfloat(uint2(record[0], record[1]));
-    var du = asfloat(uint2(record[2], record[3])) - a;
-    var dv = asfloat(uint2(record[6], record[7])) - a;
-    var warp = (asfloat(uint2(record[4], record[5])) - asfloat(uint2(record[6], record[7]))) - du;
+    let ab = asfloat(loadAligned<4>((uint4 *)record));
+    let cd = asfloat(loadAligned<4>((uint4 *)(record + 4)));
+    var a = ab.xy;
+    var du = ab.zw - a;
+    var dv = cd.zw - a;
+    var warp = (cd.xy - cd.zw) - du;
     uint source = src == TextureSource.Bone ? 3u : 0u;
     if (source == 3) {
         let skin = bone_pixels(instance);

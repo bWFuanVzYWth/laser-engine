@@ -8,8 +8,8 @@ struct VertexResult {
 
 bool accepts_direct(MaterialHit hit, float3 geometric, pt::LightDirection light) {
     let side = dot(geometric, light.direction);
-    return light.pdf > 0. && dot(hit.normal_or_extinction, light.direction) * side > 0. &&
-           (hit.thin > 0. || side > 0.);
+    let same_side = dot(hit.normal_or_extinction, light.direction) * side > 0.;
+    return all(bool3(light.pdf > 0., same_side, any(bool2(hit.thin > 0., side > 0.))));
 }
 
 func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPacket nm,
@@ -33,9 +33,9 @@ func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPa
     let g = hit.endpoint.normal;
     let geometric = select(bool3(dot(g, view) < 0.), -g, g);
     // 低位优先。两种直接光先消费旧 posterior，链的独占贡献与更新后的 PDF 无关。
-    var mask = (accepts_direct(hit, geometric, lamp) ? 1u : 0u) |
-               (accepts_direct(hit, geometric, sun) ? 2u : 0u) | (proposal.valid ? 4u : 0u) |
-               (accepts_direct(hit, geometric, chain) ? 8u : 0u);
+    var mask = uint(accepts_direct(hit, geometric, lamp)) |
+               (uint(accepts_direct(hit, geometric, sun)) << 1) | (uint(proposal.valid) << 2) |
+               (uint(accepts_direct(hit, geometric, chain)) << 3);
     let weights = openpbr::hwss::direction_weights(bsdf, primary_split);
     [loop] while (mask != 0u) {
         let slot = uint(firstbitlow(mask));
@@ -68,7 +68,7 @@ func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPa
         let valid = all(bool4(all(isfinite(value.response)), !any(value.response < 0.),
                               all(isfinite(value.pdf)), all(isfinite(outgoing))));
         let support = openpbr::kernel::geometric_event_support(geometric, view, outgoing, events);
-        if (!valid || !support)
+        if (!all(bool2(valid, support)))
             continue;
         let density = spectral::advance_density(posterior, value.pdf);
         if (!(density > 0.))

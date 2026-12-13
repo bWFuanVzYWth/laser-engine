@@ -26,9 +26,13 @@ public struct Tree {
     }
     // 最深层只有双叶分支需要槽位。之前各段长度为 1 或 2，
     // begin 减去此前段数恰好等于此前双叶分支数。
+    /// 构建时按树的叶数求末层宽度。逐层遍历在循环外只求一次。
     public uint branch(uint heap, uint begin) {
-        let width = 1u << firstbithigh(count);
-        return heap < width ? heap - 1 : width - 1 + begin - (heap - width);
+        return branch(heap, begin, 1u << firstbithigh(count));
+    }
+    /// width 必须是小于等于 count 的最大二次幂。
+    public uint branch(uint heap, uint begin, uint width) {
+        return select(heap < width, heap - 1u, width - 1u + begin - (heap - width));
     }
     public float4 *pair(uint packet) {
         return metrics + 2 + 2 * packet;
@@ -65,7 +69,7 @@ public struct Placement {
 
 [[vk::binding(9, 0)]] StructuredBuffer<Tree> world;
 public bool has_lights() {
-    return world[0].count != 0 || world[1].count != 0;
+    return (world[0].count | world[1].count) != 0;
 }
 public struct LightSample {
     public uint instance, quad, userData;
@@ -89,18 +93,25 @@ uint split(float2 distance2, float2 power, uint2 leaves, uint count) {
 struct Interval {
     uint rank, selector, count;
 };
-func walk<let local : bool, let affine : bool, let reverse : bool>(Tree tree, Placement transform,
-                                                                   float3 p, uint rank,
-                                                                   uint selector, uint count)
-    -> Interval {
+func walk<let local : bool, let reverse : bool>(Tree tree, Placement transform, float3 p, uint rank,
+                                                uint selector, uint count) -> Interval {
     uint heap = 1, begin = 0, n = tree.count, descendants = tree.leaves();
-    while (n > 1) {
+    let width = 1u << firstbithigh(n);
+    // 只有一般仿射需逐层变换质心。共用取数和区间更新，避免为两类局部树各展开整段循环。
+    let affine = local && transform.transformKind() == 2;
+    let radius_scale = select(affine, transform.areaScale, 1.);
+    [loop] while (n > 1) {
         let half = n / 2;
-        let pair = tree.pair(tree.branch(heap, begin));
+        let pair = tree.pair(tree.branch(heap, begin, width));
         let a = loadAligned<16>(pair);
         let b = loadAligned<16>(pair + 1);
-        let da = (affine ? transform.apply(a.xyz) : a.xyz) - p;
-        let db = (affine ? transform.apply(b.xyz) : b.xyz) - p;
+        float3 da = a.xyz, db = b.xyz;
+        if (affine) {
+            da = transform.apply(da);
+            db = transform.apply(db);
+        }
+        da -= p;
+        db -= p;
         var distance2 = float2(dot(da, da), dot(db, db));
         uint2 leaves;
         if (local) {
@@ -110,8 +121,7 @@ func walk<let local : bool, let affine : bool, let reverse : bool>(Tree tree, Pl
                 float2 radii = b.ww;
                 if (n == 2 && b.w < 0)
                     radii = float2(tree.radius2(begin), tree.radius2(begin + 1));
-                distance2 +=
-                    (affine ? transform.areaScale : 1.) * float2(radii.x, n == 2 ? radii.y : 0.);
+                distance2 += radius_scale * float2(radii.x, select(n == 2, radii.y, 0.));
             }
         } else {
             let left = asuint(b.w);
@@ -119,34 +129,28 @@ func walk<let local : bool, let affine : bool, let reverse : bool>(Tree tree, Pl
         }
         let power = select(bool2(asint(a.w) < 0), float2(abs(a.w), 1.), float2(1., a.w));
         let l = split(distance2, power, leaves, count);
-        if (reverse ? rank >= begin + half : selector >= l) {
-            descendants = leaves.y;
-            begin += half;
-            selector -= l;
-            count -= l;
-            heap = 2 * heap + 1;
-            n -= half;
-        } else {
-            descendants = leaves.x;
-            count = l;
-            heap = 2 * heap;
-            n = half;
-        }
+        let right = reverse ? rank >= begin + half : selector >= l;
+        if (!local)
+            descendants = select(right, leaves.y, leaves.x);
+        begin += select(right, half, 0u);
+        if (!reverse)
+            selector -= select(right, l, 0u);
+        count = select(right, count - l, l);
+        heap = (heap << 1) | uint(right);
+        n = select(right, n - half, half);
     }
     return {begin, selector, count};
 }
 // 平移和相似变换下两子距离具有共同尺度，变换一次接收点即可在局部空间划分区间。
 func walk_local<let reverse : bool>(Placement placement, float3 receiver, uint rank, uint selector,
                                     uint count) -> Interval {
-    if (placement.transformKind() == 2)
-        return walk<true, true, reverse>(placement.local, placement, receiver, rank, selector,
-                                         count);
-    var p = receiver - placement.offset();
-    if (placement.transformKind() == 1)
+    let kind = placement.transformKind();
+    var p = kind == 2 ? receiver : receiver - placement.offset();
+    if (kind == 1)
         p = (p.x * placement.rows[0].xyz + p.y * placement.rows[1].xyz +
              p.z * placement.rows[2].xyz) /
             placement.areaScale;
-    return walk<true, false, reverse>(placement.local, placement, p, rank, selector, count);
+    return walk<true, reverse>(placement.local, placement, p, rank, selector, count);
 }
 // 静态覆盖和动态实例独立构建；混合根在接收点处按同一评分合并两段选择区间。
 uint static_slots(float3 receiver, Tree fixedTree, Tree movingTree) {
@@ -198,11 +202,11 @@ public LightSample select_light(float3 receiver, float u) {
     let top = fixed ? fixedTree : movingTree;
     if (top.count == 0)
         return result;
-    if (!fixed)
-        selector -= slots;
-    let identity = ((Placement *)top.records)[0];
-    let upper = walk<false, false, false>(top, identity, receiver, 0, selector,
-                                          fixed ? slots : SELECTORS - slots);
+    selector -= select(fixed, 0u, slots);
+    // 上层质心已在世界空间，忽略变换字段，不读取任意实例作为占位。
+    Placement identity = {top};
+    let upper = walk<false, false>(top, identity, receiver, 0, selector,
+                                   select(fixed, slots, SELECTORS - slots));
     let placement = ((Placement *)top.records)[upper.rank];
     let lower = walk_local<false>(placement, receiver, 0, upper.selector, upper.count);
     return decode_light(placement, lower.rank, float(lower.count) / SELECTORS);
@@ -248,8 +252,8 @@ LightSample resolve<let with_vertices : bool>(float3 receiver, uint instance, ui
     if (leaf == tree.count)
         return result;
     let slots = static_slots(receiver, fixedTree, movingTree);
-    let upper = walk<false, false, true>(top, placement, receiver, region, 0,
-                                         fixed ? slots : SELECTORS - slots);
+    let upper = walk<false, true>(top, placement, receiver, region, 0,
+                                  select(fixed, slots, SELECTORS - slots));
     let lower = walk_local<true>(placement, receiver, leaf, 0, upper.count);
     result.pmf = float(lower.count) / SELECTORS;
     if (with_vertices && result.pmf > 0.)

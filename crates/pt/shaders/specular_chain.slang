@@ -51,8 +51,11 @@ public struct AxisSpecularChain {
         if (ior == 1.)
             return support_only ? float(in_images(w)) : image_pdf(w);
         float sum = 0.;
-        [unroll] for (uint a = 0; a < 3; ++a) {
-            var air = ior * w;
+        // 反解三轴共用一处镜像计数和逆映射，避免每轴再各自展开八镜像循环。
+        let momentum = ior * w;
+        let jacobian = (ior * ior / 3.) * abs(w);
+        [loop] for (uint a = 0; a < 3; ++a) {
+            var air = momentum;
             air[a] = 0.;
             let c2 = 1. - dot(air, air);
             if (c2 <= 0.)
@@ -64,7 +67,7 @@ public struct AxisSpecularChain {
                 if (in_images(air))
                     return 1.;
             } else {
-                sum += image_pdf(air) * (ior * ior * abs(w[a]) / (3. * c));
+                sum += image_pdf(air) * (jacobian[a] / c);
             }
         }
         return sum;

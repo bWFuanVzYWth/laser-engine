@@ -34,7 +34,7 @@ func attributes(face : Face) -> uint * {
     return face.words + base + ATTRIBUTE_WORDS * face.quad;
 }
 func vertex(p : uint *) -> float3 {
-    return asfloat(uint3(p[0], p[1], p[2]));
+    return asfloat(loadAligned<4>((uint3 *)p));
 }
 
 /// 解码阶段的 9 个标量 / 36 B 临时量，供命中点、法线和面积 PDF 共用；不进入 payload。

@@ -13,7 +13,7 @@ namespace openpbr {
 namespace kernel {
 /// eta 为出射与入射 IOR 之比，cosine 非负。返回 s、p 振幅并复用 Snell 根 eta*cos(theta_t)。
 public func dielectric_amplitudes(eta : float, cosine : float, out transmitted : float) -> float2 {
-    let discriminant = cosine * cosine + (eta - 1.) * (eta + 1.);
+    let discriminant = fma(cosine, cosine, (eta - 1.) * (eta + 1.));
     transmitted = sqrt(max(0., discriminant));
     if (eta == 1.)
         return float2(0.);

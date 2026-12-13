@@ -37,8 +37,8 @@ struct Pair {
 };
 func normalize_pair(SpectralPacket a, SpectralPacket b) -> Pair {
     // 两项均非负。零和意味着分子同时为零，分母下界已覆盖该情况。
-    let divisor = max(a + b, SpectralPacket(1e-30));
-    return {a / divisor, b / divisor};
+    let inverse = SpectralPacket(1.) / max(a + b, SpectralPacket(1e-30));
+    return {a * inverse, b * inverse};
 }
 func mix_pair(float weight, SpectralPacket a, SpectralPacket b) -> Pair {
     if (weight == 0.)
@@ -155,18 +155,22 @@ public func evaluate(float3 wi, float3 wo, State s, DirectionWeights weights) ->
         let cosine = abs(wo.z) * math::FRAC_1_PI;
         let lambert = wi.z >= 0. && wo.z > 0. ? cosine : 0.;
         let side = reflected ? 0.6666666865348816 : 0.3333333134651184;
-        let base = (1. - s.subsurface) * s.color * lambert +
-                   s.subsurface * s.subsurface_color * (cosine * side);
-        let diffuse = mix_pair(s.subsurface, s.color, s.subsurface_color);
-        let base_pdf = diffuse.first * lambert + diffuse.second * (cosine * side);
+        var base = s.color * lambert;
+        var base_pdf = SpectralPacket(lambert);
+        if (s.subsurface > 0.) {
+            let subsurface_pdf = cosine * side;
+            base = (1. - s.subsurface) * base + s.subsurface * s.subsurface_color * subsurface_pdf;
+            let diffuse = mix_pair(s.subsurface, s.color, s.subsurface_color);
+            base_pdf = diffuse.first * lambert + diffuse.second * subsurface_pdf;
+        }
         result.pdf = weights.interior * base_pdf + weights.glossy * r.pdf;
         let specular = kernel::dielectric_reflectance(s.ior, r.micro_cosine) * r.factor *
                        s.dielectric_energy.x;
-        result.response = (1. - s.dielectric_energy.y) * base + specular;
-        result.flags = r.flags | (any((1. - s.dielectric_energy.y) * base > 0.)
-                                      ? (reflected ? kernel::LOBE_DIFFUSE_REFLECTION
-                                                   : kernel::LOBE_DIFFUSE_TRANSMISSION)
-                                      : 0u);
+        let interior = (1. - s.dielectric_energy.y) * base;
+        result.response = interior + specular;
+        let lobe =
+            select(reflected, kernel::LOBE_DIFFUSE_REFLECTION, kernel::LOBE_DIFFUSE_TRANSMISSION);
+        result.flags = r.flags | select(any(interior > 0.), lobe, 0u);
     }
     // 导体只在需要时求值，不能让多通道 metal 响应跨整个介电层计算存活。
     if (s.metalness > 0.) {

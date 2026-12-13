@@ -59,9 +59,9 @@ func evaluate_polynomial(float3 coefficients, SpectralPacket nm) -> SpectralPack
     return result;
 #endif
 }
-/// RGB为线性Rec.2020反射率；仅查表一次。
+/// 输入为 [0,1] 线性 Rec.2020 反射率，调用方在准备材质时完成钳制。
 public func reflectance(float3 rgb, SpectralPacket nm) -> SpectralPacket {
-    let coefficients = color::spectrum::reflectance_coefficients(Lut(), saturate(rgb));
+    let coefficients = color::spectrum::reflectance_coefficients(Lut(), rgb);
     return evaluate_polynomial(coefficients, nm);
 }
 /// 16 B 的消光或无界系数。正尺度表示 RGB 重建谱，零为无吸收，负值仅由纯水专用常量保留。
@@ -83,7 +83,7 @@ public func unbounded_coefficients(float3 rgb) -> CoefficientSpectrum {
     let scale = 2. * max(1e-4, max(rgb.x, max(rgb.y, rgb.z)));
     return {color::spectrum::reflectance_coefficients(Lut(), saturate(rgb / scale)), scale};
 }
-/// 按需展开无界系数，逐 lane 算术与原 coefficient 相同。
+/// 仅介质消光允许负尺度标记。普通系数直接求多项式。
 public func evaluate_coefficient(CoefficientSpectrum value, SpectralPacket nm) -> SpectralPacket {
     SpectralPacket result = SpectralPacket(0.);
     if (value.scale < 0.) {
@@ -94,9 +94,11 @@ public func evaluate_coefficient(CoefficientSpectrum value, SpectralPacket nm) -
     }
     return evaluate_polynomial(value.polynomial, nm) * value.scale;
 }
-/// 非负无界系数，不乘照明体。
+/// 按非负 RGB 重建无界光谱，不乘照明体。负通道由归一化后的钳制归零。
 public func coefficient(float3 rgb, SpectralPacket nm) -> SpectralPacket {
-    return evaluate_coefficient(unbounded_coefficients(rgb), nm);
+    // RGB 光源的尺度必非负。介质专用的负尺度查水谱分支在这里不可达。
+    let c = unbounded_coefficients(rgb);
+    return evaluate_polynomial(c.polynomial, nm) * c.scale;
 }
 /// 空气是精确恒等输运，不展开光谱包或执行 exp；其余介质保持原来的 Beer 衰减。
 public func transmittance(CoefficientSpectrum extinction, SpectralPacket nm, float distance)
@@ -105,15 +107,20 @@ public func transmittance(CoefficientSpectrum extinction, SpectralPacket nm, flo
         return SpectralPacket(1.);
     return exp(-evaluate_coefficient(extinction, nm) * distance);
 }
-/// RGB发光体重建谱乘D65；原生大气不走此入口。
+/// RGB 发光体重建谱乘 D65。原生大气有独立的插值路径。
 /// 太空太阳也使用同一D65参考；最终传感器不再额外适应白点。
 public func emission(float3 rgb, SpectralPacket nm) -> SpectralPacket {
-    let power = coefficient(max(rgb, 0.), nm);
+    let power = coefficient(rgb, nm);
+#if SPECTRAL_CHANNELS == 4
+    let d65 = float4(observer(nm.x).w, observer(nm.y).w, observer(nm.z).w, observer(nm.w).w);
+    return power * d65;
+#else
     SpectralPacket result = SpectralPacket(0.);
 #define F(i) packet_set(result, i, packet_lane(power, i) * observer(packet_lane(nm, i)).w);
     PACKET_EACH(F)
 #undef F
     return result;
+#endif
 }
 /// 四节点保存完整多重散射辐亮度；先重建传输系数，再乘完整D65谱，不经过RGB压缩。
 /// 必须除以求解使用的同一太阳源谱；直接log-log插值D65辐亮度会重新引入白点误差。
@@ -179,6 +186,16 @@ public func to_linear_bt709(SpectralPacket radiance, SpectralPacket nm) -> float
 }
 /// 由采样键消费同一波长包；PBRT 复用 CDF 值求 PDF。
 public func sampled_to_linear_bt709(SpectralPacket radiance, SpectralPacket nm, float u) -> float3 {
+#if SPECTRAL_CHANNELS == 4
+    let up = frac(u + float4(0., 0.25, 0.5, 0.75));
+    let pdf = color::spectrum::visible_sample_pdf(up);
+    let x = observer(nm.x).xyz;
+    let y = observer(nm.y).xyz;
+    let z = observer(nm.z).xyz;
+    let w = observer(nm.w).xyz;
+    let v = radiance / pdf;
+    let xyz = fma(w, v.w, fma(z, v.z, fma(y, v.y, x * v.x)));
+#else
     float3 xyz = 0.;
 #define F(i)                                                                                       \
     {                                                                                              \
@@ -188,6 +205,7 @@ public func sampled_to_linear_bt709(SpectralPacket radiance, SpectralPacket nm, 
     }
     PACKET_EACH(F)
 #undef F
+#endif
     return xyz_to_linear_bt709(xyz);
 }
 /// 仅归一化整条路径的方向密度，不重复计入波长PDF。

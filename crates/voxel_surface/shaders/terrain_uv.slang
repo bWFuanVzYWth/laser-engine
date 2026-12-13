@@ -16,7 +16,7 @@ public func tile_position(uint2 extent, uint primitive, float2 bary) -> Tile {
 }
 
 public func locate_tile(rect : uint *, primitive : uint, bary : float2) -> Tile {
-    return tile_position(uint2(rect[1], rect[2]), primitive, bary);
+    return tile_position(loadAligned<4>((uint2 *)(rect + 1)), primitive, bary);
 }
 
 // 规则由 terrain::rectangle 按先序编码，multipart 的每个子模型从同一个 nextLong 开始。
@@ -36,9 +36,10 @@ public func select_uv(uint *rules, uint offset, uint *rect, uint2 cell, UvRules 
     var node = rules + offset;
     if ((!supported.weighted && !supported.multipart) || node[0] == FIXED_UV)
         return offset;
-    var pos = int3(rect[5], rect[6], rect[7]);
-    pos[rect[3]] += int(cell.x);
-    pos[rect[4]] += int(cell.y);
+    let axes = loadAligned<4>((uint2 *)(rect + 3));
+    var pos = asint(loadAligned<4>((uint3 *)(rect + 5)));
+    pos[axes.x] += int(cell.x);
+    pos[axes.y] += int(cell.y);
     var state = position_seed(pos);
     while (node[0] != FIXED_UV) {
         if (supported.multipart && (!supported.weighted || node[0] == MULTIPART)) {
@@ -75,14 +76,14 @@ public func rectangle_texel(mapping : uint, first : uint, last : uint, uv : floa
 // 非矩形或亚像素 UV 保留四个局部纹素坐标与采样边界。
 public func leaf_texel(node : uint *, tile : Tile, supported : UvRules) -> int2 {
     let mapping = node[1];
+    let first = loadAligned<4>((uint2 *)(node + 2));
     if (!supported.quad || (supported.rectangle && (mapping & 2) != 0))
-        return rectangle_texel(mapping, node[2], node[3], tile.uv);
-    let origin = int2(node[2], node[3]);
-    let last = int2(node[4], node[5]);
-    let a = asfloat(uint2(node[6], node[7]));
-    let b = asfloat(uint2(node[8], node[9]));
-    let c = asfloat(uint2(node[10], node[11]));
-    let d = asfloat(uint2(node[12], node[13]));
+        return rectangle_texel(mapping, first.x, first.y, tile.uv);
+    let origin = int2(first);
+    let last = asint(loadAligned<4>((uint2 *)(node + 4)));
+    let ab = asfloat(loadAligned<4>((uint4 *)(node + 6)));
+    let cd = asfloat(loadAligned<4>((uint4 *)(node + 10)));
+    float2 a = ab.xy, b = ab.zw, c = cd.xy, d = cd.zw;
     let f = tile.uv;
     float2 local;
     if (mapping == 0)
@@ -97,17 +98,17 @@ public func leaf_texel(node : uint *, tile : Tile, supported : UvRules) -> int2 
 public func mapping_axes(uint mapping, uint *coords, Tile tile, out float2 du, out float2 dv,
                          UvRules shape) {
     if (!shape.quad || (shape.rectangle && (mapping & 2) != 0)) {
-        let span = float2(int2(coords[1] & 65535u, coords[1] >> 16) -
-                          int2(coords[0] & 65535u, coords[0] >> 16));
+        let ends = loadAligned<4>((uint2 *)coords);
+        let span =
+            float2(int2(ends.y & 65535u, ends.y >> 16) - int2(ends.x & 65535u, ends.x >> 16));
         let swap = (mapping & 4) != 0;
         du = swap ? float2(0, span.y) : float2(span.x, 0);
         dv = swap ? float2(span.x, 0) : float2(0, span.y);
         return;
     }
-    let a = asfloat(uint2(coords[4], coords[5]));
-    let b = asfloat(uint2(coords[6], coords[7]));
-    let c = asfloat(uint2(coords[8], coords[9]));
-    let d = asfloat(uint2(coords[10], coords[11]));
+    let ab = asfloat(loadAligned<4>((uint4 *)(coords + 4)));
+    let cd = asfloat(loadAligned<4>((uint4 *)(coords + 8)));
+    float2 a = ab.xy, b = ab.zw, c = cd.xy, d = cd.zw;
     if ((mapping & 1) == 0) {
         du = tile.uv.x >= tile.uv.y ? b - a : c - d;
         dv = tile.uv.x >= tile.uv.y ? c - b : d - a;

@@ -19,15 +19,15 @@ public struct SpectrumInterval {
 // 固定下标让节点比值的 log 在编译期求值，不在每个波长上构建/索引常量数组。
 func interval_constants(uint index) -> float2 {
 #define RANGE(i)                                                                                   \
-    float2(SPECTRAL_NODES_NM[i], rcp(log(SPECTRAL_NODES_NM[i + 1] / SPECTRAL_NODES_NM[i])))
+    float2(SPECTRAL_NODES_NM[i], rcp(log2(SPECTRAL_NODES_NM[i + 1] / SPECTRAL_NODES_NM[i])))
     return select(bool2(index < 2u), select(bool2(index == 0u), RANGE(0), RANGE(1)), RANGE(2));
 #undef RANGE
 }
-/// 保留原端点外推与稳定的 log(nm/a)，只预计算固定节点区间的倒数跨度。
+/// 保留原端点外推与稳定的 log2(nm/a)，只预计算固定节点区间的倒数跨度。
 public func spectrum_interval(float nm) -> SpectrumInterval {
     let k = uint(nm >= SPECTRAL_NODES_NM[1]) + uint(nm >= SPECTRAL_NODES_NM[2]);
     let span = interval_constants(k);
-    return {k, log(nm / span.x) * span.y};
+    return {k, log2(nm / span.x) * span.y};
 }
 // 相邻两个值一起选择；不把动态向量下标降成 local memory 的索引访问。
 func adjacent_values(Spectrum value, uint index) -> float2 {
@@ -37,10 +37,10 @@ func adjacent_values(Spectrum value, uint index) -> float2 {
 /// 调用方已确认至少一个正节点；零端点仍沿用线性延续，不能以 epsilon 替代。
 public func interpolate_nonzero_spectrum(Spectrum radiance, SpectrumInterval interval) -> float {
     let pair = adjacent_values(radiance, interval.index);
-    if (pair.x <= 0. || pair.y <= 0.)
+    if (min(pair.x, pair.y) <= 0.)
         return max(lerp(pair.x, pair.y, interval.weight), 0.);
-    return exp(
-        lerp(log(max(pair.x, 1.17549435e-38)), log(max(pair.y, 1.17549435e-38)), interval.weight));
+    let l = log2(max(pair, 1.17549435e-38));
+    return exp2(fma(l.y - l.x, interval.weight, l.x));
 }
 /// 四节点非负物理系数的 log-log 插值，零谱返回零；可用于消光光学深度。
 /// 辐亮度须先转为太阳传输系数，不能直接插值 D65 辐亮度节点。

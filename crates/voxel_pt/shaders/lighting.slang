@@ -1,6 +1,5 @@
 module lighting;
 
-import brdf;
 import emitter;
 import emitter_alias;
 import light_tree;
@@ -49,13 +48,16 @@ public func emission_weight(pt::SurfacePoint hit, float area, uint quad, uint in
     return pt::power_heuristic(bsdf_pdf * cosine * area, choice * r2);
 }
 
+/// 在指定单位方向的圆盘内均匀采样。直接列出两个候选坐标轴与 sun 的叉积。
 public func sun_direction(float3 sun, sampling::CyclesPure rng, uint domain) -> float3 {
     let uv = rng.sample_2d(domain | SUN_AREA);
     let height = uv.x * params.air.disk;
     let radius = sqrt(height * (2. - height));
-    let tangent = normalize(cross(abs(sun.y) < 0.9 ? float3(0., 1., 0.) : float3(1., 0., 0.), sun));
+    let tangent = normalize(
+        select(bool3(abs(sun.y) < 0.9), float3(sun.z, 0., -sun.x), float3(0., -sun.z, sun.y)));
     let phi = 2. * math::PI * uv.y;
-    return sun * (1. - height) + radius * (cos(phi) * tangent + sin(phi) * cross(sun, tangent));
+    let radial = fma(cos(phi), tangent, sin(phi) * cross(sun, tangent));
+    return fma(radius, radial, sun * (1. - height));
 }
 
 /// 返回 BSDF 所见的未偏移方向。只有 pdf 为正时 shadow 才是可追踪的可见性射线。

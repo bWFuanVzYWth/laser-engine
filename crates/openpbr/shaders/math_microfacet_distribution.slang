@@ -24,7 +24,7 @@ public func ggx_distribution<let isotropic : bool = false>(microfacet : Microfac
                                                            half_vector : float3) -> float {
     if (isotropic) {
         let alpha2 = microfacet.alpha.x * microfacet.alpha.x;
-        let d = dot(half_vector.xy, half_vector.xy) + alpha2 * half_vector.z * half_vector.z;
+        let d = fma(alpha2 * half_vector.z, half_vector.z, dot(half_vector.xy, half_vector.xy));
         let value = alpha2 / (math::PI * d * d);
         return value * half_vector.z > 1.0e-20 ? value : 0.0;
     }
@@ -36,13 +36,16 @@ public func ggx_distribution<let isotropic : bool = false>(microfacet : Microfac
 }
 
 /// G2/(4|cos_i|) 的约分形式；避免掠射时先产生无穷 lambda 再计算 0/0。
+func smith_factor(float incident, float outgoing, float projected_incident,
+                  float projected_outgoing) -> float {
+    let denominator = fma(incident, projected_outgoing, outgoing * projected_incident);
+    return denominator > 0. ? 0.5 * outgoing / denominator : 0.;
+}
+/// GGX 反射的 G2/(4|cos_i|)，wi 和 wo 使用同一局部坐标系。
 public func reflection_factor(microfacet : Microfacet, wi : float3, wo : float3) -> float {
-    let incident : float = abs(wi.z);
-    let outgoing : float = abs(wo.z);
-    let projected_incident : float = length(float3(microfacet.alpha * wi.xy, wi.z));
-    let projected_outgoing : float = length(float3(microfacet.alpha * wo.xy, wo.z));
-    let denominator : float = incident * projected_outgoing + outgoing * projected_incident;
-    return denominator > 0 ? 0.5 * outgoing / denominator : 0;
+    let li = length(float3(microfacet.alpha * wi.xy, wi.z));
+    let lo = length(float3(microfacet.alpha * wo.xy, wo.z));
+    return smith_factor(abs(wi.z), abs(wo.z), li, lo);
 }
 
 func stirling_correction(value : float) -> float {
@@ -97,7 +100,7 @@ func reflection_bound(float a, float3 wi) -> float {
     let s = 1. + length(wi.xy);
     let a2 = a * a;
     let s2 = s * s;
-    return (s2 - a2 * s2) / (s2 + a2 * wi.z * wi.z);
+    return fma(-a2, s2, s2) / fma(a2 * wi.z, wi.z, s2);
 }
 
 public func sample_ggx_vndf(microfacet : Microfacet, wi : float3, sample_value : float2,
@@ -106,9 +109,10 @@ public func sample_ggx_vndf(microfacet : Microfacet, wi : float3, sample_value :
     let phi : float = (2.0 * math::PI) * sample_value.x;
     let a = saturate(min(microfacet.alpha.x, microfacet.alpha.y));
     let k = reflect_only ? reflection_bound(a, wi) : 1.;
-    let z : float = lerp(1.0, -k * visible_half.z, sample_value.y);
-    let sine : float = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
-    let half_vector : float3 = float3(sine * cos(phi), sine * sin(phi), z) + visible_half;
+    let z = fma(fma(-k, visible_half.z, -1.), sample_value.y, 1.);
+    let sine : float = sqrt(saturate(fma(-z, z, 1.)));
+    let xy = fma(sine, float2(cos(phi), sin(phi)), visible_half.xy);
+    let half_vector = float3(xy, z + visible_half.z);
     return normalize(float3(microfacet.alpha * half_vector.xy, max(0.0, half_vector.z)));
 }
 
@@ -127,12 +131,15 @@ public func ggx_pdf_from_distribution(microfacet : Microfacet, wi : float3, half
     return 2.0 * distribution * dot(wi, half_vector) / (k * wi.z + length_v);
 }
 
-/// 反射方向 PDF；消去微法线到方向的 Jacobian 中共同的 dot(wi,h)，包括其零极限。
-public func ggx_reflection_pdf(microfacet : Microfacet, wi : float3, reflect_only : bool,
-                               distribution : float) -> float {
-    let a = min(microfacet.alpha.x, microfacet.alpha.y);
-    let k = reflect_only ? reflection_bound(a, wi) : 1.;
-    return distribution / (2 * (k * wi.z + length(float3(microfacet.alpha * wi.xy, wi.z))));
+// 有界 VNDF 反射中，G2 与方向 PDF 共用入射投影长度。
+// PDF 消去微法线到方向的 Jacobian 中共同的 dot(wi,h)，包括其零极限。
+func reflection_terms(Microfacet microfacet, float3 wi, float3 wo, float distribution) -> float2 {
+    let li = length(float3(microfacet.alpha * wi.xy, wi.z));
+    let lo = length(float3(microfacet.alpha * wo.xy, wo.z));
+    let k = reflection_bound(min(microfacet.alpha.x, microfacet.alpha.y), wi);
+    let factor = smith_factor(wi.z, wo.z, li, lo);
+    let pdf = distribution / (2. * fma(k, wi.z, li));
+    return float2(distribution * factor, pdf);
 }
 
 public struct ReflectionEvaluation {
@@ -172,9 +179,10 @@ public func evaluate_reflection_impl<let continuous : bool, let isotropic : bool
     half_vector *= rsqrt(length_squared);
     result.micro_cosine = dot(wi, half_vector);
     let distribution : float = ggx_distribution<isotropic>(microfacet, half_vector);
-    result.factor = distribution * reflection_factor(microfacet, wi, wo);
+    let terms = reflection_terms(microfacet, wi, wo, distribution);
+    result.factor = terms.x;
     result.flags = LOBE_SPECULAR_REFLECTION;
-    result.pdf = ggx_reflection_pdf(microfacet, wi, true, distribution);
+    result.pdf = terms.y;
     return result;
 }
 
@@ -214,10 +222,10 @@ public func sample_reflection_impl<let continuous : bool, let isotropic : bool =
         result.proposal.response.flags = LOBE_DELTA_REFLECTION;
         result.proposal.pdf = 1.0;
     } else {
-        result.proposal.response.value =
-            float3(distribution * reflection_factor(microfacet, wi, wo));
+        let terms = reflection_terms(microfacet, wi, wo, distribution);
+        result.proposal.response.value = float3(terms.x);
         result.proposal.response.flags = LOBE_SPECULAR_REFLECTION;
-        result.proposal.pdf = ggx_reflection_pdf(microfacet, wi, true, distribution);
+        result.proposal.pdf = terms.y;
     }
     return result;
 }

@@ -1,6 +1,6 @@
 # Nsight Trace 离线分析
 
-优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)、[WRPV v11 与镜面链 SER](reports/2026-12-13-v11-ser.md)、[主路径指令构成与局部光源查询](reports/2026-12-13-raygen.md)、[主 PT 首尾、访存与莫顿序实测](reports/2026-12-13-memory.md)、[介质长路径和等时间采样](reports/2026-12-14-medium.md)、[Slang 运输与命中解码优化](reports/2026-12-14-slang.md)。
+优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)、[WRPV v11 与镜面链 SER](reports/2026-12-13-v11-ser.md)、[主路径指令构成与局部光源查询](reports/2026-12-13-raygen.md)、[主 PT 首尾、访存与莫顿序实测](reports/2026-12-13-memory.md)、[介质长路径和等时间采样](reports/2026-12-14-medium.md)、[Slang 运输与命中解码优化](reports/2026-12-14-slang.md)、[Slang 局部指令与访存](reports/2026-12-14-slang-local.md)。
 
 ## 新捕获与证据冻结
 
