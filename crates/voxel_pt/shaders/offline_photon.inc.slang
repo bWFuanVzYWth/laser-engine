@@ -281,8 +281,10 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
         let transmitted = proposal.wo.z < 0.;
         let reverse =
             openpbr::kernel::refractive_delta_mass(proposal.wo, fresnel, openpbr::kernel::LOBE_ALL);
-        if (transmitted)
+        if (transmitted) {
+            beta *= packet_lane(pigment_filter(hit, wave.nm), 0);
             medium = photon_medium(float4(hit.normal_or_extinction, hit.ior), wave);
+        }
         result = {openpbr::kernel::to_world(frame, proposal.wo),
                   beta * proposal.response.value.x / proposal.pdf, proposal.pdf,
                   transmitted ? reverse.y : reverse.x, true};

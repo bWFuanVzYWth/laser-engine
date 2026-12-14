@@ -32,6 +32,22 @@ func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
     if (hit.status == PathStatus.Overlay)
         return false;
     radiance = radiance + surface_emission(hit, path);
+    let a = hit.pigment_alpha();
+    if (a > 0.) {
+        let u = sampler.sample_1d(0x40001000u | bounce);
+        if (!primary_split) {
+            if (u < a * a)
+                select_pigment(hit, -ray.Direction);
+        } else if (PRIMARY_SPLIT_LANE != 0) {
+            path.throughput = path.throughput * (1. - a * a);
+        } else if (u < a) {
+            // 两条首面路径最后取均值。反射路以 a 的概率承担全部颜料，2a·a/2=a²。
+            select_pigment(hit, -ray.Direction);
+            path.throughput = path.throughput * (2. * a);
+        } else {
+            path.throughput = path.throughput * (1. + a);
+        }
+    }
     if (hit.status == PathStatus.Dielectric) {
         if (bounce + 1 == path_ray_limit())
             return false;

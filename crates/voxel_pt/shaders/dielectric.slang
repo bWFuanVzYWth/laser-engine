@@ -26,21 +26,49 @@ public func entry_at(SurfaceSample hit) -> uint {
         if (grid != 0) {
             let cell = uint2(hit.pixel) >> data[3];
             entry = data[grid + cell.y * data[2] + cell.x];
+            // 独立的边缘贴图可引用同一块玻璃的正面中心。
+            if (entry != 0 && (entry >> 30) == 0)
+                entry = data[entry + uint(params.seamless_glass != 0)];
         }
     }
     return entry;
 }
-public func interior(SurfaceSample hit, uint entry) -> float4 {
+/// 光学目录的 x 坐标占低 14 位，其上一位标记带表面颜料的玻璃。
+public func stained(uint entry) -> bool {
+    return (entry & (1u << 14)) != 0;
+}
+// 以黑色颜料的白底合成为基准，把光学厚度按 1:3 分给一格体吸收和表面染色。
+// 这是美术标定，非实测吸收率。
+static const float BULK_SHARE = 0.25;
+/// 从当前纹素的 alpha 求表面份额。透明和不透明端点分别保持 0 和 1。
+public func surface_coverage(float alpha) -> float {
+    return 1. - pow(1. - alpha, 1. - BULK_SHARE);
+}
+/// 返回透射目标介质和当前界面的线性颜料。出射也要计算色层，两面使用同一取色规则。
+public func boundary(SurfaceSample hit, uint entry, bool entering, out float4 pigment) -> float4 {
+    pigment = hit.texel;
     if ((entry >> 31) != 0)
-        return water();
-    // 同一染色玻璃使用 sprite 中点定义一格的透过率。透明中点表示无色玻璃。
+        return entering ? water() : AIR;
+    let uniform_color = stained(entry) && params.seamless_glass != 0;
+    if (!entering && !uniform_color)
+        return AIR;
+    // 体吸收只用精灵中点，避免边框改变整条介质段的密度。
     let pixel = entry != 0 ? int2(entry & 0x3fff, (entry >> 16) & 0x3fff) : hit.pixel;
     let reference = hit.atlas == 0
                         ? blockAtlas.Load(int3(pixel, 0))
                         : float4(color::LinearBt709(hit.texel.rgb).to_bt709().value(), hit.texel.a);
-    let t = reference.a == 0. ? float3(1.)
-                              : color::Bt709(0.6 + 0.4 * reference.rgb).to_linear_bt709().value();
-    return medium(t, 1.5);
+    if (uniform_color)
+        pigment = float4(color::Bt709(reference.rgb).to_linear_bt709().value(), reference.a);
+    if (!entering)
+        return AIR;
+    let a = stained(entry) ? reference.a : 0.4;
+    let t = reference.a == 0.
+                ? float3(1.)
+                : color::Bt709((1. - a) + a * reference.rgb).to_linear_bt709().value();
+    var glass = medium(t, 1.5);
+    if (stained(entry))
+        glass.xyz *= BULK_SHARE;
+    return glass;
 }
 // 只有建网显式配对的玻璃接缝才有空气夹层。零是只在界面采样时使用的
 // 标记，路径始终携带真实 IOR。水、外壁和未配对的重复命中仍走普通折射。

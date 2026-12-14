@@ -74,7 +74,8 @@ pub struct Params {
     pub materials: u64,
     /// 每条主路径最多追踪 1..=256 条射线，相机射线计为第一条。阴影等辅助查询不计入。
     pub max_path_rays: u32,
-    pub material_padding: u32,
+    /// 非零时玻璃外表面的颜料与覆盖率统一取正面纹理中心，体吸收仍按传播距离计算。
+    pub seamless_glass: u32,
     pub atlas_ticks: [u32; 2],
     pub has_materials: u32,
     pub roulette_start: u32,

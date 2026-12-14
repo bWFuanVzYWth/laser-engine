@@ -43,6 +43,14 @@ func vcm_material(uint slot) -> uint {
     return vcm::vcm_address(params.iteration.cache.z) + vcm::VCM_CONNECTION_BYTES * slot;
 }
 
+// 相机、光子和探测路径逐点抽取同一混合材质。单独使用高位采样域，
+// 在连接、合并和方向采样之前决定，后续 PDF 都以选中的材质为条件。
+void photon_pigment(inout MaterialHit hit, float3 view, offline_pt::PathSampler rng, uint depth) {
+    let a = hit.pigment_alpha();
+    if (a > 0. && rng.sample_1d(0u, depth | 0x10000000u) < a * a)
+        select_pigment(hit, view);
+}
+
 #if PHOTON_PROBE
 // 独立于相机成像和发射序列。在真实材质上随机游走，穿过镜面链后仍可留下探测点。
 [shader("raygeneration")] func raygen_main() {
@@ -64,10 +72,11 @@ func vcm_material(uint slot) -> uint {
     float beta = 1., unused = 0.;
     var probe = vcm::Probe();
     [loop] for (uint depth = 1u; depth <= frame.y && beta > 0.; ++depth) {
-        let hit = photon_trace(ray, wave, medium, 0., beta, unused, false);
+        var hit = photon_trace(ray, wave, medium, 0., beta, unused, false);
         if (hit.status == PathStatus.Miss || !(beta > 0.))
             break;
         let view = -ray.Direction;
+        photon_pigment(hit, view, rng, depth);
         PreparedSurface prepared = {};
         if (hit.status == PathStatus.Scatter)
             prepared = prepare_surface(hit, view, wave.nm);
@@ -132,6 +141,7 @@ func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
             bool delta_chain = true;
             [loop] for (uint depth = 1u; depth <= limit && beta > 0.; ++depth) {
                 let view = -ray.Direction;
+                photon_pigment(hit, view, rng, depth);
                 PreparedSurface prepared = {};
                 float eta2 = 0.;
                 if (hit.status == PathStatus.Scatter)
@@ -394,6 +404,7 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
         }
         if (depth > limit)
             break;
+        photon_pigment(hit, view, rng, depth);
         PreparedSurface prepared = {};
         if (hit.status == PathStatus.Scatter)
             prepared = prepare_surface(hit, view, wave.nm);

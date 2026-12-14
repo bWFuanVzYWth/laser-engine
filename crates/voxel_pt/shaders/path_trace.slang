@@ -147,11 +147,17 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
                       : 1.;
         return;
 #else
-        let transmitted = dot(hit.endpoint.normal, view) > 0. ? dielectric::interior(texel, entry)
-                                                              : dielectric::AIR;
+        float4 pigment;
+        let transmitted =
+            dielectric::boundary(texel, entry, dot(hit.endpoint.normal, view) > 0., pigment);
         hit.status = PathStatus.Dielectric;
         hit.ior = transmitted.w;
         hit.normal_or_extinction = transmitted.xyz;
+        // 接缝只记录进入侧，双向都只保留体吸收，避免从两侧看见不同的涂层。
+        if (dielectric::stained(entry) && hit.thin == 0.) {
+            hit.roughness = dielectric::surface_coverage(pigment.a);
+            hit.color = emitter::rec2020(pigment.rgb);
+        }
         if (chain)
             return;
         if (can_decode(mers::MASK_EMISSION))

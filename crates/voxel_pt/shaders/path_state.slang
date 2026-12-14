@@ -24,6 +24,11 @@ struct MaterialHit {
     uint instance, quad;
     float distance;
     uint emission_mis;
+
+    // 介质的底层界面始终光滑，复用 roughness 槽携带表面染色的等效 alpha。
+    func pigment_alpha() -> float {
+        return status == PathStatus.Dielectric ? roughness : 0.;
+    }
 };
 
 // 灯光阴影始终跳过 closest-hit，复用命中字段传递选点。miss 在写回光谱前消费它。

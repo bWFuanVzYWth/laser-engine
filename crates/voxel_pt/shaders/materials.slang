@@ -20,7 +20,7 @@ public struct Params {
     public float3 sun;
     public uint frame;
     public uint *materials;
-    public uint max_path_rays, material_padding;
+    public uint max_path_rays, seamless_glass;
     public uint2 atlas_ticks;
     public uint has_materials;
     public uint roulette_start, seed, sample_group;

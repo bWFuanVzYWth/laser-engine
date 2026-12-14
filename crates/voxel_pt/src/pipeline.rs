@@ -175,6 +175,7 @@ impl Params {
             frame,
             sample_group: 256,
             max_path_rays: 16,
+            seamless_glass: 1,
             roulette_start: 2,
             ..Self::zeroed()
         }

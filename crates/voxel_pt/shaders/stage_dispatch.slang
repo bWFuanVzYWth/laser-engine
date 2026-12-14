@@ -19,6 +19,7 @@ func stage_dielectric(bool primary_split, MaterialHit hit, sampling::CyclesPure 
     float weight, pdf;
     if (dielectric::scatter(ray.Direction, normal, ratio, u, primary_split, true, outgoing, weight,
                             pdf)) {
+        path.throughput = path.throughput * pigment_filter(hit, path.wavelengths);
         path.extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
         path.medium_ior = hit.ior;
     }

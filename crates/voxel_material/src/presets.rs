@@ -6,6 +6,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub enum Medium {
     Water,
     Glass,
+    /// 中点标定体吸收，表面按当前纹素的颜色和覆盖率混合颜料与抛光玻璃。
+    StainedGlass,
+    /// 独立的边缘贴图。无缝模式下改用同一玻璃正面的中心像素，坐标相对于整张方块图集。
+    GlassEdge {
+        face_center: [u32; 2],
+        stained: bool,
+    },
 }
 
 // 外部目录的每个已引用条目只验证一次。动画的两端帧均须位于完整平面中。
@@ -106,11 +113,26 @@ impl Atlas {
                         return Err("unexpected item medium".into());
                     }
                     let center = (x + w / 2) | ((y + h / 2) << 16);
-                    let flag = match kind {
-                        Medium::Water => 1 << 31,
-                        Medium::Glass => 1 << 30,
+                    // 中点横纵坐标各占 14 位。高两位均为零的非零项指向一对直接记录，
+                    // 依次为原纹理和无缝模式。普通方块不需要额外寻址。
+                    let glass = |stained: bool| (1 << 30) | (u32::from(stained) << 14);
+                    let entry = match kind {
+                        Medium::Water => center | (1 << 31),
+                        Medium::Glass => center | glass(false),
+                        Medium::StainedGlass => center | glass(true),
+                        Medium::GlassEdge {
+                            face_center: [u, v],
+                            stained,
+                        } => {
+                            if u >= width || v >= height || words.len() >= 1 << 30 {
+                                return Err("invalid glass edge reference".into());
+                            }
+                            let pair = words.len() as u32;
+                            words.extend([center | glass(stained), u | (v << 16) | glass(stained)]);
+                            pair
+                        }
                     };
-                    boundaries.push((x, y, w, h, center | flag));
+                    boundaries.push((x, y, w, h, entry));
                     alignment |= x | y | w | h;
                 }
                 if let Some(offset) = preset {

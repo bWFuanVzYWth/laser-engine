@@ -18,6 +18,26 @@ func medium_extinction(float3 rgb, float ior) -> spectral::CoefficientSpectrum {
     return spectral::unbounded_coefficients(rgb);
 }
 
+// 以平方近似从显示混合到线性能量的转换，黑底上的颜料份额为 a²。
+// 选中后复用 Lambert 的灯光、MIS 和后续反弹，保持入射介质。
+void select_pigment(inout MaterialHit hit, float3 view) {
+    hit.status = PathStatus.Scatter;
+    let n = hit.endpoint.normal;
+    hit.normal_or_extinction = dot(n, view) < 0. ? -n : n;
+    hit.ior = hit.roughness = 0.;
+}
+
+// 仅透射穿过色层。白底混色的线性透射率由两面分摊，扣除已分给漫反射的覆盖率。
+// 对剩余能量取上限，任意波长上玻璃与漫反射的总权重均不超过 1。
+func pigment_filter(MaterialHit hit, SpectralPacket nm) -> SpectralPacket {
+    let a = hit.pigment_alpha();
+    if (a == 0.)
+        return SpectralPacket(1.);
+    let base = color::LinearBt2020(hit.color).to_linear_bt709().value();
+    let t = saturate(lerp(float3(1.), sqrt(saturate(base)), a) / max(1. - a * a, 1e-6));
+    return spectral::reflectance(saturate(emitter::rec2020(t)), nm);
+}
+
 // 阶段二：只消费已解码值。PBR 至多查询一次能量表；完整状态在此函数返回前结束。
 func prepare_bsdf(MaterialHit hit, float3 wi, SpectralPacket nm) -> openpbr::hwss::State {
     let base = saturate(hit.color);

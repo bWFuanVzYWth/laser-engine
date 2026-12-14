@@ -26,7 +26,35 @@ fn optical_directory_has_no_bundled_planes() {
 }
 
 #[test]
+fn stained_glass_preserves_both_full_width_coordinates() {
+    let atlas = Atlas::new(
+        Sheet {
+            size: [16384, 16384],
+            sprites: vec![Sprite {
+                rect: [16128, 16128, 256, 256],
+                medium: Some(Medium::StainedGlass),
+                preset: None,
+            }],
+        },
+        Sheet::EMPTY,
+        &[],
+    )
+    .unwrap();
+    let words = atlas.gpu_words();
+    let entry = words[words[7] as usize + 64 * 64 - 1];
+    assert_eq!(entry & 0x3fff, 16256);
+    assert_eq!((entry >> 16) & 0x3fff, 16256);
+    assert_eq!(entry & 0xc000_c000, 0x4000_4000);
+}
+
+#[test]
 fn invalid_rectangles_media_and_records_are_rejected() {
+    let mut blocks = optical();
+    blocks.sprites[1].medium = Some(Medium::GlassEdge {
+        face_center: [32, 8],
+        stained: true,
+    });
+    assert!(Atlas::new(blocks, Sheet::EMPTY, &[]).is_err());
     let mut blocks = optical();
     blocks.sprites[1].rect[0] += 1;
     assert!(Atlas::new(blocks, Sheet::EMPTY, &[]).is_err());

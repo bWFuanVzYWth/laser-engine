@@ -51,10 +51,13 @@ SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoin
         float weight, pdf;
         if (dielectric::scatter(ray.Direction, n, dielectric::ratio(ior, hit.ior, hit.thin), u,
                                 false, favor_reflection, next, weight, pdf)) {
+            beta = beta * pigment_filter(hit, path.wavelengths);
             ior = hit.ior;
             extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
         }
-        beta = beta * weight;
+        // 辅助链只估计镜面事件，直接乘玻璃份额，不采样漫反射分支。
+        let a = hit.pigment_alpha();
+        beta = beta * (weight * (1. - a * a));
         if (!any(beta > 0.))
             break;
         ray = RayDesc(pt::offset_origin(hit.endpoint, next), 0., next, lighting::FAR_DISTANCE);
