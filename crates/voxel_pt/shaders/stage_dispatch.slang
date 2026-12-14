@@ -67,17 +67,17 @@ func stage_surface(bool primary_split, MaterialHit hit, sampling::CyclesPure rng
     SpectralShadow local = {shadow.origin, shadow.direction, lamp_beta, shadow.limit};
     SpectralShadow solar = {pt::offset_origin(hit.endpoint, sun.direction), sun.direction, sun_beta,
                             lighting::FAR_DISTANCE};
-    if (vertex.continuing) {
-        if (specular_chain_enabled())
-            path.chain.scatter(use_chain && vertex.next_pdf > 0. &&
-                               disk.covers(vertex.outgoing, path.medium_ior));
-        path.throughput = path.throughput * vertex.scatter_factor;
-        path.bsdf_pdf = vertex.next_pdf;
-        path.previous_point = hit.endpoint.position;
-        ray.Origin = pt::offset_origin(hit.endpoint, vertex.outgoing);
-        ray.Direction = vertex.outgoing;
-        ray.TMin = 0.;
-    }
+    // 终止时调用方丢弃下一跳，直接覆盖旧状态可避免它跨阴影查询存活。
+    // 镜面链只读取不变的介质、波长和上面已加权的贡献。
+    if (specular_chain_enabled())
+        path.chain.scatter(use_chain && vertex.next_pdf > 0. &&
+                           disk.covers(vertex.outgoing, path.medium_ior));
+    path.throughput = path.throughput * vertex.scatter_factor;
+    path.bsdf_pdf = vertex.next_pdf;
+    path.previous_point = hit.endpoint.position;
+    ray.Origin = pt::offset_origin(hit.endpoint, vertex.outgoing);
+    ray.Direction = vertex.outgoing;
+    ray.TMin = 0.;
     // 灯面解码和光源谱只在可见且有非零贡献时展开；不让展开 BSDF 或其提案跨光追调用。
     radiance = radiance + visible_emitter(local, path.wavelength_sample, shadow.emitter);
     radiance = radiance + visible_light(solar, path.wavelength_sample, true);

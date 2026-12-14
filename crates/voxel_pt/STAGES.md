@@ -71,7 +71,7 @@
 2. `trace_vertex` 按实际距离施加四通道 Beer 衰减。叠加层的距离各自从本段起点量起，只有最后一次命中更新吞吐。`surface_emission` 重建发光光谱并用旧路径 PDF 累计发光 MIS。
 3. `stage_surface` 先选局部灯与太阳方向，再由 `execute_vertex` 调用 `prepare_bsdf`。RGB 底色重建为四通道反射率。薄层 SSS 先做原 MERS 的 RGB 缩放，再独立重建。Lambert 不读能量表，PBR 至多读一次。
 4. `sample_direction` 只选择下一跳；`execute_vertex` 在方向循环外把金属和介电层的概率折合为材质内部与 GGX 两项权重。按位掩码从低到高取有效方向，共用一处连续 `evaluate`，分别求局部灯、阳光、下一跳的响应/PDF。存在镜面链提案时再求第四个方向。离散质量和 VNDF 导体采样的精确结果直接复用。灯族 MIS 消费旧的路径密度比例，不能先用下一跳密度覆盖。
-5. BSDF 阶段返回紧凑贡献后，`stage_surface` 用旧吞吐构造两份 `SpectralShadow`，随后更新下一跳。完整 BSDF 和展开提案不再跨阴影查询；代价是两份紧凑阴影状态同时存在。局部灯通过 `EmitterShadow` 将实例、三角形及重心坐标写入 `instance`、`quad` 和 `endpoint.normal.xy`，波长键独占 `endpoint.position.x`。阴影跳过 closest-hit，只有 miss 读取选点并解码该帧材质，随后用光谱结果覆写几何槽位。两次阴影查询结束后才跟踪镜面链，使用散射前的介质及已加权贡献。
+5. BSDF 阶段返回紧凑贡献后，`stage_surface` 用旧吞吐构造两份 `SpectralShadow` 并覆盖下一跳。终止路径丢弃下一跳，镜面链仅读取未改动的介质、波长及预先加权的贡献。阴影跳过 closest-hit，`roughness`、`ior` 在查询阶段分别传递波长键与 PDF，局部灯另用 `instance`、`quad`、`metalness`、`thin` 传入选点。光谱阴影把贡献权重写入几何槽位，只有 miss 解码灯面或日月辐射，乘入权重后原位写回。遮挡时只检查状态。两个阴影查询结束后才追踪镜面链。
 6. 玻璃/水经过 `stage_dielectric`，使用非色散 IOR、四通道吸收与原 eta 轮盘补偿。开启首表面路径分裂时，界面反射与进入材质两种提案都有效则各走一路，概率质量各为 1/2。仅一个事件可行时两路都采它，质量为 1。普通相机路径和后续反弹沿用所选菲涅尔策略，物理响应按实际概率补偿。
 7. miss 根据查询类型求背景/太阳原生谱或局部灯 RGB 重建，复用命中几何槽位返回光谱；普通阴影和 Guide 的 miss 只写状态和距离。`trace_path` 合并已投影的视距雾并执行 CIE XYZ 积分，转换线性 BT.709。Earth 与 RGB 灯共用 D65，不施加全局 Bradford 适应；原生大气四节点、一组 float4 仍完整求解所有高度与多重散射。生产默认 PBRT 四通道。
 

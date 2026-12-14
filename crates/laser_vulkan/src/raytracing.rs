@@ -1158,12 +1158,20 @@ impl RtPipeline {
             )?;
 
             let layout = scopeguard::guard(layout, |v| device.destroy_pipeline_layout(v, None));
+            let rows = &variants.hit_constants;
+            let entries = constant_entries(rows.clone().next().map_or(0, |r| r.len() as u32));
+            let hits = hit_specializations(rows.clone(), &entries);
+            let coverage = any_hit.map(|code| {
+                let prefix = variants.any_hit_constants.min(entries.len());
+                (code, hit_specializations(rows.clone(), &entries[..prefix]))
+            });
+            let coverage = coverage.as_ref().map(|(code, table)| (*code, table));
             let mut build = |raygen: &[u8], settings: &[u32]| {
                 RayPass::new(
                     gpu,
                     *layout,
-                    variants,
-                    any_hit,
+                    &hits,
+                    coverage,
                     [raygen, program.miss, program.closest_hit],
                     program.callables,
                     settings,
@@ -1194,11 +1202,20 @@ impl RtPipeline {
             }
             let guides = variants
                 .guides
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[], &[]))
+                .map(|stages| RayPass::new(gpu, *layout, &hits, coverage, stages, &[], &[]))
                 .transpose()?;
             let pre_trace = variants
                 .pre_trace
-                .map(|stages| RayPass::new(gpu, *layout, variants, any_hit, stages, &[], &[]))
+                .map(|(stages, specialize)| {
+                    let uniform;
+                    let closest = if specialize {
+                        &hits
+                    } else {
+                        uniform = hit_specializations(rows.clone(), &[]);
+                        &uniform
+                    };
+                    RayPass::new(gpu, *layout, closest, coverage, stages, &[], &[])
+                })
                 .transpose()?;
             let compute = variants
                 .compute_before
@@ -1215,6 +1232,15 @@ impl RtPipeline {
                 })
                 .transpose()?;
             use ash::vk::Handle;
+            let stacks = |pass: &RayPass, callables| {
+                crate::evidence::group_stack_sizes(
+                    gpu,
+                    pass.raw,
+                    hit_count,
+                    any_hit.is_some(),
+                    callables,
+                )
+            };
             let evidence = crate::evidence::Evidence::new(
                 gpu,
                 variants,
@@ -1223,8 +1249,11 @@ impl RtPipeline {
                     "main":format!("0x{:x}", main.raw.as_raw()),
                     "single":single.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                     "groupStackBytes": {
-                        "main": crate::evidence::group_stack_sizes(gpu,main.raw,hit_count,any_hit.is_some(),program.callables.len()),
-                        "guides": guides.as_ref().map(|p|crate::evidence::group_stack_sizes(gpu,p.raw,hit_count,any_hit.is_some(),0)),
+                        "main": stacks(&main,program.callables.len()),
+                        "single": single.as_ref().map(|p|stacks(p,program.callables.len())),
+                        "following": following.iter().map(|p|stacks(p,program.callables.len())).collect::<Vec<_>>(),
+                        "guides": guides.as_ref().map(|p|stacks(p,0)),
+                        "pre_trace": pre_trace.as_ref().map(|p|stacks(p,0)),
                     },
                     "compilerStatistics": {
                         "main": crate::evidence::compiler_statistics(gpu, main.raw)?,
@@ -1232,6 +1261,9 @@ impl RtPipeline {
                     },
                     "following":following.iter().map(|p|format!("0x{:x}",p.raw.as_raw())).collect::<Vec<_>>(),
                     "guides":guides.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
+                    "closestHitStages":hits.specs.len(),
+                    "anyHitStages":coverage.map_or(0, |(_, table)|table.specs.len()),
+                    "preTraceClosestHitStages":variants.pre_trace.map(|(_, specialize)|if specialize { hits.specs.len() } else { 1 }),
                     "pre_trace":pre_trace.as_ref().map(|p|format!("0x{:x}",p.raw.as_raw())),
                 }),
             )?;
@@ -1370,25 +1402,70 @@ impl Drop for RtPipeline {
     }
 }
 
+fn constant_entries(count: u32) -> Vec<vk::SpecializationMapEntry> {
+    (0..count)
+        .map(|id| vk::SpecializationMapEntry {
+            constant_id: id,
+            offset: id * 4,
+            size: 4,
+        })
+        .collect::<Vec<_>>()
+}
+
+// 同一管线的主路径、各次派发和导引复用此表。indices 始终与 SBT 等长。
+struct HitStages<'a> {
+    specs: Vec<vk::SpecializationInfo<'a>>,
+    indices: Vec<u32>,
+}
+
+// 阶段按键第一次出现的顺序编号。命中组保留原顺序，不能按去重后的序号建 SBT。
+fn hit_specializations<'a>(
+    rows: std::slice::ChunksExact<'a, u32>,
+    entries: &'a [vk::SpecializationMapEntry],
+) -> HitStages<'a> {
+    if entries.is_empty() || rows.len() == 0 {
+        return HitStages {
+            specs: vec![vk::SpecializationInfo::default()],
+            indices: vec![0; rows.len().max(1)],
+        };
+    }
+    let mut keys = std::collections::BTreeMap::new();
+    let mut specs = Vec::new();
+    let mut indices = Vec::with_capacity(rows.len());
+    for row in rows {
+        let key = &row[..entries.len()];
+        let index = keys.entry(key).or_insert_with(|| {
+            let index = specs.len() as u32;
+            specs.push(
+                vk::SpecializationInfo::default()
+                    .map_entries(entries)
+                    .data(bytemuck::cast_slice(key)),
+            );
+            index
+        });
+        indices.push(*index);
+    }
+    HitStages { specs, indices }
+}
+
 impl RayPass {
     fn new(
         gpu: &mut Gpu,
         layout: vk::PipelineLayout,
-        variants: &RayProgramVariants<'_>,
-        any_hit: Option<&[u8]>,
+        hits: &HitStages<'_>,
+        any_hit: Option<(&[u8], &HitStages<'_>)>,
         [raygen, miss, closest_hit]: [&[u8]; 3],
         callables: &[crate::CallableShader<'_>],
         settings: &[u32],
     ) -> Result<Self> {
         let device = gpu.device.clone();
-        let hit_constants = variants.hit_constants.clone();
-        let hit_count = hit_constants.len().max(1) as u32;
+        let hit_count = hits.indices.len() as u32;
         unsafe {
             let mut shaders = vec![
                 (raygen, c"raygen_main", vk::ShaderStageFlags::RAYGEN_KHR),
                 (miss, c"miss_main", vk::ShaderStageFlags::MISS_KHR),
             ];
-            if let Some(bytes) = any_hit {
+            if let Some((bytes, _)) = any_hit {
                 shaders.push((bytes, c"any_hit_main", vk::ShaderStageFlags::ANY_HIT_KHR));
             }
             shaders.push((
@@ -1418,15 +1495,6 @@ impl RayPass {
                         .name(name)
                 })
                 .collect();
-            let constant_entries = |count| {
-                (0..count)
-                    .map(|id| vk::SpecializationMapEntry {
-                        constant_id: id,
-                        offset: id * 4,
-                        size: 4,
-                    })
-                    .collect::<Vec<_>>()
-            };
             let entries = constant_entries(settings.len() as u32);
             let spec = vk::SpecializationInfo::default()
                 .map_entries(&entries)
@@ -1434,54 +1502,21 @@ impl RayPass {
             stages[0] = stages[0].specialization_info(&spec);
             let unused = vk::SHADER_UNUSED_KHR;
             let closest = stages.pop().unwrap();
-            let specialize_any =
-                any_hit.is_some() && variants.any_hit_constants > 0 && hit_constants.len() > 0;
-            let any = specialize_any.then(|| stages.pop().unwrap());
+            let any = any_hit.map(|(_, table)| (stages.pop().unwrap(), table));
             let first_hit_stage = stages.len() as u32;
-            let hit_entries = constant_entries(
-                hit_constants
-                    .clone()
-                    .next()
-                    .map_or(0, |row| row.len() as u32),
+            stages.extend(
+                hits.specs
+                    .iter()
+                    .map(|spec| closest.specialization_info(spec)),
             );
-            let prefix = variants.any_hit_constants.min(hit_entries.len());
-            let mut any_keys = std::collections::BTreeMap::new();
-            let mut any_specs = Vec::new();
-            let mut any_indices = Vec::new();
-            if specialize_any {
-                for row in hit_constants.clone() {
-                    let key = &row[..prefix];
-                    let index = *any_keys.entry(key).or_insert_with(|| {
-                        let index = any_specs.len() as u32;
-                        any_specs.push(
-                            vk::SpecializationInfo::default()
-                                .map_entries(&hit_entries[..prefix])
-                                .data(bytemuck::cast_slice(key)),
-                        );
-                        index
-                    });
-                    any_indices.push(index);
-                }
-            }
-            let hit_specs: Vec<_> = hit_constants
-                .map(|row| {
-                    vk::SpecializationInfo::default()
-                        .map_entries(&hit_entries)
-                        .data(bytemuck::cast_slice(row))
-                })
-                .collect();
-            if hit_specs.is_empty() {
-                stages.push(closest);
-            } else {
-                stages.extend(
-                    hit_specs
-                        .iter()
-                        .map(|spec| closest.specialization_info(spec)),
-                );
-            }
             let first_any_stage = stages.len() as u32;
-            if let Some(any) = any {
-                stages.extend(any_specs.iter().map(|spec| any.specialization_info(spec)));
+            if let Some((stage, table)) = any {
+                stages.extend(
+                    table
+                        .specs
+                        .iter()
+                        .map(|spec| stage.specialization_info(spec)),
+                );
             }
             // 前两组为 raygen 和 miss，其余组与 hit SBT 记录一一对应。
             let mut groups: Vec<_> = (0..2)
@@ -1494,18 +1529,14 @@ impl RayPass {
                         .intersection_shader(unused)
                 })
                 .collect();
-            groups.extend((0..hit_count).map(|record| {
+            groups.extend(hits.indices.iter().enumerate().map(|(record, &index)| {
                 vk::RayTracingShaderGroupCreateInfoKHR::default()
                     .ty(vk::RayTracingShaderGroupTypeKHR::TRIANGLES_HIT_GROUP)
                     .general_shader(unused)
-                    .closest_hit_shader(first_hit_stage + record)
-                    .any_hit_shader(if specialize_any {
-                        first_any_stage + any_indices[record as usize]
-                    } else if any_hit.is_some() {
-                        2
-                    } else {
-                        unused
-                    })
+                    .closest_hit_shader(first_hit_stage + index)
+                    .any_hit_shader(
+                        any.map_or(unused, |(_, table)| first_any_stage + table.indices[record]),
+                    )
                     .intersection_shader(unused)
             }));
             for callable in callables {
@@ -1630,5 +1661,34 @@ impl RayPass {
 impl Drop for RayPass {
     fn drop(&mut self) {
         unsafe { self.device.destroy_pipeline(self.raw, None) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_stages_share_equal_rows_without_renumbering_records() {
+        let words = [2, 7, 2, 9, 0, 7, 2, 7];
+        let entries = [vk::SpecializationMapEntry::default(); 2];
+        let closest = hit_specializations(words.chunks_exact(2), &entries);
+        assert_eq!(closest.indices, [0, 1, 2, 0]);
+        assert_eq!(closest.specs.len(), 3);
+        assert_eq!(closest.specs[1].data_size, 8);
+        assert_eq!(closest.specs[1].p_data, words[2..].as_ptr().cast());
+
+        let any = hit_specializations(words.chunks_exact(2), &entries[..1]);
+        assert_eq!(any.indices, [0, 0, 1, 0]);
+        assert_eq!(any.specs.len(), 2);
+        assert_eq!(any.specs[1].data_size, 4);
+        assert_eq!(any.specs[1].p_data, words[4..].as_ptr().cast());
+
+        let fog = hit_specializations(words.chunks_exact(2), &[]);
+        assert_eq!(fog.specs.len(), 1);
+        assert_eq!(fog.specs[0].map_entry_count, 0);
+        assert_eq!(fog.indices, [0; 4]);
+        let empty = hit_specializations([].chunks_exact(2), &entries);
+        assert_eq!(empty.indices, [0]);
     }
 }

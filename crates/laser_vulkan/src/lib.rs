@@ -104,7 +104,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) following: &'a [&'a [u8]],
     pub(crate) single: Option<&'a [u8]>,
     pub(crate) guides: Option<[&'a [u8]; 3]>,
-    pub(crate) pre_trace: Option<[&'a [u8]; 3]>,
+    pub(crate) pre_trace: Option<([&'a [u8]; 3], bool)>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
 }
@@ -117,8 +117,8 @@ pub struct RayComputeDispatch {
 }
 
 impl<'a> RayProgram<'a> {
-    /// 每行创建一个 closest-hit 变体。行号为 SBT 记录号，列号为模块内的 u32 SpecId。
-    /// 调用方负责按需收集和去重。空切片使用模块的默认常量，只创建记录 0。
+    /// 每行保留一个 SBT 记录号，列号为模块内的 u32 SpecId。
+    /// 相同行共享 closest-hit 阶段。空切片使用模块的默认常量，只创建记录 0。
     pub fn with_hit_constants<const N: usize>(
         self,
         rows: &'a [[u32; N]],
@@ -205,7 +205,14 @@ impl<'a> RayProgramVariants<'a> {
     /// 附加独立 raygen/miss/closest-hit 通道，顺序固定为 Guide → 本通道 → 主 PT。
     /// 共享材质记录、any-hit 和绑定布局；阶段间发布写入，调用方约定私有工作缓冲的记录格式。
     pub fn with_pre_trace_pass(mut self, stages: Option<[&'a [u8]; 3]>) -> Self {
-        self.pre_trace = stages;
+        self.pre_trace = stages.map(|s| (s, true));
+        self
+    }
+
+    /// 前置通道的 closest-hit 不依赖特化常量，所有记录共用默认入口。
+    /// 通道顺序、SBT 槽位和 any-hit 的前缀与 with_pre_trace_pass 相同。
+    pub fn with_uniform_pre_trace_pass(mut self, stages: Option<[&'a [u8]; 3]>) -> Self {
+        self.pre_trace = stages.map(|s| (s, false));
         self
     }
 

@@ -70,8 +70,10 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
         return SpectralPacket(0.);
     let spectral = source != PathStatus.Shadow;
     var shadow : MaterialHit = {source};
-    if (spectral)
+    if (spectral) {
         set_environment_query(shadow, sample);
+        store_environment(shadow, light.contribution);
+    }
     if (source == PathStatus.EmitterShadow)
         set_emitter_point(shadow, sample_point);
     RayDesc ray = {light.origin, 0., light.direction, light.limit};
@@ -81,7 +83,7 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
              0xff, 0, 1, 0, ray, shadow);
     if (shadow.status != PathStatus.Miss)
         return SpectralPacket(0.);
-    return spectral ? light.contribution * load_environment(shadow) : light.contribution;
+    return spectral ? load_environment(shadow) : light.contribution;
 }
 func visible_light(SpectralShadow light, WavelengthSample sample, bool solar) -> SpectralPacket {
     return query_light(light, sample, solar ? PathStatus.SolarShadow : PathStatus.Shadow, {});

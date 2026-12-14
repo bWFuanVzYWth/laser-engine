@@ -12,8 +12,8 @@ enum PathStatus {
 };
 
 // 24 个 32-bit 标量 / 96 B：主路径与阴影查询共享。
-// emission_mis 为查询输入。环境查询复用几何槽位传入波长采样键/PDF，miss 返回光谱；
-// closest-hit 覆写真实几何。普通阴影 miss 仍只返回 status/distance。
+// 主路径与光谱阴影用 roughness / ior 传入波长键和 PDF，命中时由 closest-hit 覆写。
+// 光谱阴影跳过 closest-hit，miss 原位将贡献权重替换为加权光谱。普通阴影只读状态。
 struct MaterialHit {
     PathStatus status;
     pt::SurfacePoint endpoint;
@@ -30,10 +30,11 @@ struct MaterialHit {
 func set_emitter_point(inout MaterialHit hit, lighting::EmitterPoint point) {
     hit.instance = point.instance;
     hit.quad = point.primitive;
-    hit.endpoint.normal.xy = point.bary;
+    hit.metalness = point.bary.x;
+    hit.thin = point.bary.y;
 }
 func emitter_point(MaterialHit hit) -> lighting::EmitterPoint {
-    return {hit.instance, hit.quad, hit.endpoint.normal.xy};
+    return {hit.instance, hit.quad, float2(hit.metalness, hit.thin)};
 }
 
 // 波长固定于整条路径。miss 只需采样键；不能让 N 个波长扩大命中 payload。

@@ -36,10 +36,46 @@ pub struct Stages<'a> {
     pub any_hit: &'a [u8],
     pub following: &'a [&'a [u8]],
     pub guides: Option<[&'a [u8]; 3]>,
+    /// 雾的 closest-hit 仅读取命中距离，不依赖材质特化常量。
     pub fog: Option<[&'a [u8]; 3]>,
 }
 
 impl<'a> Stages<'a> {
+    /// 在场景的材质目录确定后生成 SBT 常量。每个键仍占原来的一行，不能再排序或去重。
+    /// 合并只影响着色器选择。建网、属性布局和选灯仍使用原始 DecodeKey。
+    pub fn hit_constants(keys: &[DecodeKey]) -> Vec<[u32; 4]> {
+        use voxel_material::features::{
+            DIELECTRIC, FALLBACK, MASK_EMISSION, METALLIC, NATIVE_EMISSION, NONMETAL, PRESET,
+            STATIC_GEOMETRY, SUBSURFACE,
+        };
+
+        // 静态寻址、薄层和介质决定解码路径。保留无发光组以便完全裁掉反向灯面 PDF。
+        // 其余能力取组内并集，避免给整个场景打开不存在的动画、法线或插值。
+        let class = |[source, base, overlay, material]: [u32; 4]| {
+            let kind = material & (STATIC_GEOMETRY | SUBSURFACE | DIELECTRIC);
+            let emits = material & (MASK_EMISSION | NATIVE_EMISSION) != 0;
+            // 未提供图集分类的记录不能因合并开始寻址静态预设平面。
+            let classified = material & (PRESET | FALLBACK) != 0;
+            (source, base, overlay, kind, emits, classified)
+        };
+        let mut groups = std::collections::BTreeMap::new();
+        for key in keys {
+            let row = key.constants();
+            *groups.entry(class(row)).or_insert(0) |= row[3];
+        }
+        keys.iter()
+            .map(|key| {
+                let mut row = key.constants();
+                row[3] = groups[&class(row)];
+                // 单独的缺省纹素没有金属度标志。与纯金属合并时仍须读取逐纹素金属度。
+                if row[3] & (FALLBACK | METALLIC) == FALLBACK | METALLIC {
+                    row[3] |= NONMETAL;
+                }
+                row
+            })
+            .collect()
+    }
+
     /// 按设备实际启用的特性选取变体。单路径和双路径共用命中载荷。
     pub fn path_trace(features: RayFeatures, mode: FrameMode, rr: bool, fog: bool) -> Self {
         let RayFeatures {
@@ -91,7 +127,7 @@ impl<'a> Stages<'a> {
         (program.with_single_pass(single), any_hit)
     }
 
-    /// 一行常量对应一个 SBT 槽位。any-hit 仅使用 UV 前缀。
+    /// 一行常量对应一个 SBT 槽位。closest-hit 共享相同行，any-hit 仅使用 UV 前缀。
     pub fn specialize(self, keys: &'a [[u32; 4]]) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
         let program = self.program.with_hit_constants(keys);
         let program = if self.following.is_empty() {
@@ -102,7 +138,7 @@ impl<'a> Stages<'a> {
         (
             program
                 .with_guide_stages(self.guides)
-                .with_pre_trace_pass(self.fog)
+                .with_uniform_pre_trace_pass(self.fog)
                 .specialize_any_hit_prefix(DecodeKey::UV_CONSTANTS),
             Some(self.any_hit),
         )
@@ -178,5 +214,61 @@ impl Params {
         dispatch.set_reconstruction_frame(frame)?;
         self.rr_jitter = jitter;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voxel_material::features::*;
+    use voxel_surface::UvRule;
+
+    #[test]
+    fn hit_classes_use_only_reachable_features_and_preserve_slots() {
+        let rect = DecodeKey::tiled(UvRule::RECTANGLE, None);
+        let static_key = |mask| rect.with_material(mask, true, false);
+        let plain = static_key(PRESET | NONMETAL);
+        let animated = static_key(PRESET | NONMETAL | ANIMATED | INTERPOLATED);
+        let native = static_key(PRESET | NONMETAL | NATIVE_EMISSION);
+        let mask = static_key(PRESET | NONMETAL | MASK_EMISSION);
+        let keys = [
+            plain,
+            native,
+            animated,
+            mask,
+            static_key(PRESET | NONMETAL | SUBSURFACE),
+            static_key(FALLBACK | DIELECTRIC),
+            static_key(0),
+            DecodeKey::tiled(UvRule::QUAD, None).with_material(FALLBACK, false, false),
+            DecodeKey::tiled(UvRule::RECTANGLE, Some(UvRule::RECTANGLE))
+                .with_material(FALLBACK, false, false),
+            rect,
+            rect.with_material(ALL_DECODE, true, false),
+            DecodeKey::BLOCK.with_material(FALLBACK, false, false),
+        ];
+        let rows = Stages::hit_constants(&keys);
+        let mut expected = keys.map(DecodeKey::constants);
+        expected[0] = animated.constants();
+        expected[1][3] |= MASK_EMISSION;
+        expected[3] = expected[1];
+        assert_eq!(rows, expected);
+        assert!(plain.direct_mers());
+        assert!(!animated.direct_mers());
+        assert_eq!(Stages::hit_constants(&[plain]), [plain.constants()]);
+        assert!(Stages::hit_constants(&[]).is_empty());
+    }
+
+    #[test]
+    fn metallic_preset_does_not_force_fallback_to_metal() {
+        let rect = DecodeKey::tiled(UvRule::RECTANGLE, None);
+        let metal = rect.with_material(PRESET | METALLIC, false, false);
+        let fallback = rect.with_material(FALLBACK, false, false);
+        let rows = Stages::hit_constants(&[metal, fallback]);
+        assert_eq!(rows[0], rows[1]);
+        assert_eq!(
+            rows[0][3],
+            STATIC_GEOMETRY | PRESET | FALLBACK | METALLIC | NONMETAL
+        );
+        assert_eq!(Stages::hit_constants(&[metal]), [metal.constants()]);
     }
 }

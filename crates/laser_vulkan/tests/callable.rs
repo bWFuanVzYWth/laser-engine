@@ -32,8 +32,8 @@ fn shared_callable_records_survive_hit_specialization_and_different_payloads()
             entry: c"expand",
         },
     ];
-    let rows = [[0u32], [1], [2]];
-    for count in [1, 2, 3] {
+    let rows = [[0u32], [1], [2], [1]];
+    for count in 0..=rows.len() {
         let mut gpu = RayDispatch::new_instanced(
             None,
             PhysicalSize::new(4, 2),
