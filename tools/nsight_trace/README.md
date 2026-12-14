@@ -1,6 +1,6 @@
 # Nsight Trace 离线分析
 
-优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)、[WRPV v11 与镜面链 SER](reports/2026-12-13-v11-ser.md)、[主路径指令构成与局部光源查询](reports/2026-12-13-raygen.md)、[主 PT 首尾、访存与莫顿序实测](reports/2026-12-13-memory.md)、[介质长路径和等时间采样](reports/2026-12-14-medium.md)、[Slang 运输与命中解码优化](reports/2026-12-14-slang.md)、[Slang 局部指令与访存](reports/2026-12-14-slang-local.md)、[主 PT 架构、SER 与 Closest Hit](reports/2026-12-14-architecture.md)、[命中特化消融](reports/2026-12-14-specialization.md)、[按场景收窄与材质计算迁移](reports/2026-12-14-hit-classification.md)、[Raygen 栈构成与实测](reports/2026-12-14-raygen-stack.md)。
+优化跟进：[四项 PT 优化与采集验证](reports/2026-12-03-pt-optimization.md)、[运动 Guide 与 PT 状态优化](reports/2026-12-06-rt-state.md)、[WRPV v11 与镜面链 SER](reports/2026-12-13-v11-ser.md)、[主路径指令构成与局部光源查询](reports/2026-12-13-raygen.md)、[主 PT 首尾、访存与莫顿序实测](reports/2026-12-13-memory.md)、[介质长路径和等时间采样](reports/2026-12-14-medium.md)、[Slang 运输与命中解码优化](reports/2026-12-14-slang.md)、[Slang 局部指令与访存](reports/2026-12-14-slang-local.md)、[主 PT 架构、SER 与 Closest Hit](reports/2026-12-14-architecture.md)、[命中特化消融](reports/2026-12-14-specialization.md)、[按场景收窄与材质计算迁移](reports/2026-12-14-hit-classification.md)、[Raygen 栈构成与实测](reports/2026-12-14-raygen-stack.md)、[光学 Guide、雾与曝光](reports/2026-12-14-auxiliary.md)。
 
 ## 新捕获与证据冻结
 
@@ -29,7 +29,8 @@ Counters 模式关闭实时 Shader Profiler，以帧结束时启用 multi-pass�
 `pipelines.groupStackBytes` 记录各管线内 Vulkan 着色器组的栈需求（字节），借用的游戏设备也可记录。分别看 `main`、`single`、`following`、`guides` 和 `pre_trace`，不要相加或当成某条指令的活跃状态与溢出量。
 `pipelines.closestHitStages`、`anyHitStages` 和 `preTraceClosestHitStages` 记录去重后实际创建的阶段数。SBT 槽位仍按原来的常量行排列。
 独占设备的证据模式还按可用性请求 executable-properties 统计，原名/描述/值写到 `compilerStatistics`；当前 NVIDIA RT 管线可能返回空列表，不可当成零寄存器。
-离线对照可显式启用 `RayDispatch::set_stage_timing` 后读取 GPU pass 时间；默认关闭，不需要管理员权限。
+离线对照可显式启用 `RayDispatch::set_stage_timing` 后读取 GPU pass 时间。默认关闭，不需要管理员权限。
+`GpuStageTimes::metered_display` 覆盖提交内的可选泛光、自动曝光和显示变换，不含覆盖层和呈现。未执行测光显示链时只记录相邻时间戳的间隔。
 
 混淆 shader 用同捕获的冻结 SPIR-V 明确指定 `--xor-reference-blob` 派生映射，再用其他完整 SPIR-V hash 独立验证。
 `unavailableObjects` 给出 blob、字节数及同尺寸候选；尺寸相同不证明身份，SPIR-V 身份也不能代替 SBT/参数证据。

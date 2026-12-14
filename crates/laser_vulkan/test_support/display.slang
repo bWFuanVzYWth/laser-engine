@@ -20,6 +20,10 @@ struct Frame {
                                    float3(-0.3, 0.2, 0.7),
                                    float3(0, 1, 0)};
         hdr[pixel] = float4(patches[i % 8], 1);
+    } else if (frame.pattern == 5) {
+        // 左半幅逐列命中 256 个桶的中心，右半幅集中在第 96 桶。
+        let bin = pixel.x < 256 ? pixel.x : 96u;
+        hdr[pixel] = float4(float3(exp2(-16. + (float(bin) + 0.5) * (36. / 256.))), 1.);
     } else if (frame.pattern == 4) {
         // 仅右下角一个像素参与测光，丢掉最后一个图块会使整帧计量为空。
         let last = all(pixel + 1u == DispatchRaysDimensions().xy);

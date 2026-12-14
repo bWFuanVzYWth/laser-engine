@@ -345,7 +345,10 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
     float eta;
     guide_direction(ray.Direction, boundary, medium, eta);
     let shared = (glass || mirror) && eta == 0.;
-    let separate = !shared && any(front.specular > 0.) && params.history_frames != 0;
+    // 同一光心下，纯旋转和视场变化的重投影只依赖入射方向。首交已写入该运动，
+    // 无需为镜面运动再追一条光路。玻璃和镜面仍要追踪以确定深度、法线与反照率。
+    let separate = !shared && any(front.specular > 0.) && params.history_frames != 0 &&
+                   any(params.camera.origin.xyz != params.previous_camera.origin.xyz);
     if (glass || mirror)
         optical_path(boundary, first.distance, incident, false, false,
                      glass && !shared ? front.specular.x : -1.);

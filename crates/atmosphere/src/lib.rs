@@ -582,6 +582,31 @@ mod tests {
     }
 
     #[test]
+    fn earth_profile_matches_shader_height_intervals() {
+        // volume.slang 直接定位高度层。RGB 与原生光谱共用同一套分段等距网格。
+        for (p, bytes) in std::iter::once((Parameters::earth(), MEDIUM.as_slice())).chain(
+            SPECTRAL_MEDIA
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| (Parameters::spectral_group(i).unwrap(), data)),
+        ) {
+            assert_eq!(p.profile_height_count, 50);
+            assert_eq!(p.atmosphere_height_km, 120.);
+            let rows = bytes.as_chunks::<16>().0;
+            for i in 0..50 {
+                let offset = p.profile_offset as usize + i * 7;
+                let h = f32::from_le_bytes(rows[offset][..4].try_into().unwrap());
+                let expected = match i {
+                    0..=25 => i as f32,
+                    26..=35 => 25. + (i - 25) as f32 * 2.5,
+                    _ => 50. + (i - 35) as f32 * 5.,
+                };
+                assert_eq!(h, expected);
+            }
+        }
+    }
+
+    #[test]
     fn physical_profile_has_ordered_heights_and_nonnegative_coefficients() {
         let p = Parameters::earth();
         let data: Vec<[f32; 4]> = MEDIUM

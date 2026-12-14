@@ -213,24 +213,26 @@ public struct VolumeField {
         }
         return clamp(y, 0.0, 1.0);
     }
-    /// 在完整物理剖面中定位高度，返回可供多种系数共同复用的区间。
+    /// Earth 剖面在 0、25、50、120 km 之间依次每 1、2.5、5 km 一个节点。
+    /// 先取整数再除以 5，避免节点前一个浮点数乘倒数后舍入到下一区间。
     public func medium_profile_interval(height_km : float) -> MediumProfileInterval {
-        var lower_index = 0u;
-        var upper_index = p.profile_height_count - 1u;
-        while (upper_index - lower_index > 1u) {
-            let middle_index = (lower_index + upper_index) / 2u;
-            if (data[p.profile_offset + 7u * middle_index].x <= height_km) {
-                lower_index = middle_index;
-            } else {
-                upper_index = middle_index;
-            }
+        let h = clamp(height_km, 0., 120.);
+        uint i;
+        float t;
+        if (h < 25.) {
+            i = uint(h);
+            t = h - float(i);
+        } else if (h < 50.) {
+            let n = uint(2. * h) / 5u;
+            i = 15u + n;
+            t = (h - 2.5 * float(n)) * 0.4;
+        } else {
+            let n = min(uint(h) / 5u, 23u);
+            i = 25u + n;
+            t = (h - 5. * float(n)) * 0.2;
         }
-        let lower_offset = p.profile_offset + lower_index * 7u;
-        let upper_offset = p.profile_offset + upper_index * 7u;
-        let height_fraction = clamp((height_km - data[lower_offset].x) /
-                                        (data[upper_offset].x - data[lower_offset].x),
-                                    0.0, 1.0);
-        return {lower_offset, upper_offset, height_fraction};
+        let lower = p.profile_offset + 7u * i;
+        return {lower, lower + 7u, t};
     }
     /// 从同一剖面区间插值四波段总消光系数，单位 km^-1。
     public func extinction_at_interval(stencil : MediumProfileInterval) -> float4 {

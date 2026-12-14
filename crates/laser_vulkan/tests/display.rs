@@ -169,6 +169,35 @@ fn prime_hue_and_saturation_update_on_the_existing_meter() -> Result {
 
 #[test]
 #[ignore = "requires an idle Vulkan RT GPU"]
+fn exposure_clips_both_ends_across_all_bins() -> Result {
+    // 72 个图块需要两次归并。每端裁掉 2.56 列，两端保留桶为 2 和 253。
+    let size = [512, 576];
+    let mut gpu = fixture::renderer(size, DisplayTransform::Clamp, true, true)?;
+    gpu.set_exposure(PrimeDrtSettings::DEFAULT, 1.)?;
+    gpu.submit(bytemuck::cast_slice(&fixture::frame(5, 0.)))?;
+    let image = gpu.read_display()?;
+    gpu.close()?;
+
+    // 等量裁剪后左半幅仍关于 127.5 对称，右半幅的 96 桶全部保留。
+    let n = size[0] * size[1];
+    let retained = n - 2 * (n / 200);
+    let mean = 127.5 + (96. - 127.5) * f64::from(n / 2) / f64::from(retained);
+    let brightness = |bin: f64| -16. + (bin + 0.5) * (36. / 256.);
+    let bias = 2. * (2. * mean - 2. - 253.) / (253. - 2.);
+    let ev = 0.16f64.log2() - brightness(mean) + bias;
+    for bin in 0..256 {
+        let expected = srgb((brightness(bin as f64) + ev).exp2());
+        let actual = image[4 * bin];
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "bin={bin}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an idle Vulkan RT GPU"]
 fn exposure_trims_masked_hdr_and_adapts_after_resize() -> Result {
     // 含不满的边缘图块。缩放前恰好 64 行，缩放后 65 行，跨越原地归并的边界。
     let mut gpu = fixture::renderer([511, 511], DisplayTransform::Clamp, true, true)?;

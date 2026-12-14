@@ -43,7 +43,9 @@ groupshared uint columns[64][64];
     p.histogram[(group.y * tiles_x + group.x) * 64u + lane] = totals;
 }
 
-groupshared uint bins[256];
+groupshared uint offsets[2][64];
+groupshared float weights[64];
+groupshared uint2 limits[64];
 [shader("compute")][numthreads(64, 1, 1)] func update_main(uint3 group : SV_GroupID,
                                                            uint lane : SV_GroupIndex) {
     // 大图先按行号模 64 分组。每组独占第一行和后续同余行，归并后可原地写回第一行。
@@ -56,14 +58,47 @@ groupshared uint bins[256];
         p.histogram[group.x * 64u + lane] = sum;
         return;
     }
-    for (uint i = 0; i < 4; ++i)
-        bins[lane * 4u + i] = sum[i];
+    // 每线程先求连续四桶的包含式前缀和，再对 64 组总数扫描。每轮只写另一行，
+    // 避免依赖子组大小或线程的执行顺序。总像素数已由 Frame 校验可用 uint 表示。
+    uint4 counts = sum;
+    counts.yzw += counts.xyz;
+    counts.zw += counts.xy;
+    offsets[0][lane] = counts.w;
+    [unroll] for (uint i = 0u; i < 6; ++i) {
+        GroupMemoryBarrierWithGroupSync();
+        let step = 1u << i;
+        let src = i & 1;
+        offsets[1 - src][lane] =
+            offsets[src][lane] + (lane >= step ? offsets[src][lane - step] : 0u);
+    }
     GroupMemoryBarrierWithGroupSync();
+    let valid = offsets[0][63];
+    let begin = valid / 200u;
+    let end = valid - begin;
+    let retained = end - begin;
+    // 每桶的计数区间与 [begin, end) 求交，左右端都可能只留下部分样本。
+    let right = counts + (offsets[0][lane] - counts.w);
+    let clipped = clamp(right, begin, end) - clamp(right - sum, begin, end);
+    let index = lane * 4u + uint4(0, 1, 2, 3);
+    let bits = select(clipped > 0u, uint4(1, 2, 4, 8), uint4(0));
+    let mask = bits.x | bits.y | bits.z | bits.w;
+    weights[lane] = dot(float4(clipped), float4(index));
+    limits[lane] =
+        mask == 0 ? uint2(255, 0) : lane * 4u + uint2(firstbitlow(mask), firstbithigh(mask));
+    // 空组的 (255, 0) 是 min/max 的单位元。归并结束后只由线程 0 更新曝光。
+    [unroll] for (uint step = 32; step != 0; step >>= 1) {
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < step) {
+            weights[lane] += weights[lane + step];
+            limits[lane] = uint2(min(limits[lane].x, limits[lane + step].x),
+                                 max(limits[lane].y, limits[lane + step].y));
+        }
+    }
     if (lane != 0)
         return;
-    uint valid = 0;
-    for (uint i = 0; i < 256; ++i)
-        valid += bins[i];
+    let minimum_bin = limits[0].x;
+    let maximum_bin = limits[0].y;
+    let weighted_bins = weights[0];
     var state : drt::ExposureState = {};
     if (p.reset == 0)
         state = p.state[0];
@@ -76,28 +111,6 @@ groupshared uint bins[256];
         }
         return;
     }
-    let begin : uint = valid / 200;
-    let end = valid - begin;
-    var cursor : uint = 0;
-    var retained : uint = 0;
-    var weighted_bins : float = 0;
-    var minimum_bin : uint = 0;
-    var maximum_bin : uint = 0;
-    for (var bin : uint = 0; bin < 256; ++bin) {
-        let next : uint = cursor + bins[bin];
-        let low = max(cursor, begin);
-        let high = min(next, end);
-        if (high > low) {
-            if (retained == 0)
-                minimum_bin = bin;
-            maximum_bin = bin;
-            weighted_bins += float(bin) * float(high - low);
-            retained += high - low;
-        }
-        cursor = next;
-    }
-    if (retained == 0)
-        return;
     state.measured_log_brightness = drt::exposure_bin_log(weighted_bins / float(retained));
     let minimum = drt::exposure_bin_log(minimum_bin);
     let maximum = drt::exposure_bin_log(maximum_bin);

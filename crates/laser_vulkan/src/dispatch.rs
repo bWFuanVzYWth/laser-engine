@@ -2630,6 +2630,9 @@ impl RayDispatch {
                     Some(&push),
                 );
             }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 10);
+            }
             #[cfg(feature = "egui")]
             if let Some(overlay) = &mut self.overlay {
                 overlay.record(
