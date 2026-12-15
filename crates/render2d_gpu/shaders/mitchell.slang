@@ -51,6 +51,24 @@ func separatedPaths(uint2 range, uint2 corner) -> bool {
     return true;
 }
 
+// 代表实例只提供局部相位和几何。两个实例相差整数个子格时共享未着色的面积。
+[shader("compute")][numthreads(128, 1, 1)] func area_main(uint3 group : SV_GroupID,
+                                                          uint lane : SV_GroupIndex) {
+    let job = view.gridStart + 2u * group.x;
+    let id = view.tiles[job];
+    let item = view.instances[id];
+    let pitch = uint2(ceil(item.rect.zw * 4.0)) + 1u;
+    let i = view.tiles[job + 1] + lane;
+    if (i >= pitch.x * pitch.y)
+        return;
+    let cell = uint2(i % pitch.x, i / pitch.x);
+    let a = (frac(item.rect.xy * 4.0) - float2(cell)) * 0.25;
+    uint unused;
+    let area = pathCoverage(a, item.rect.zw, float2(0.25), uint(item.params.y), uint(item.params.z),
+                            uint(item.params.w), cell, unused);
+    ((float *)view.grid)[view.tiles[view.areaLookup + id] + i] = area;
+}
+
 func isolatedPath(uint2 range, float2 origin) -> float4 {
     for (var i = range.y; i > range.x;) {
         i -= view.refStride;
@@ -60,9 +78,17 @@ func isolatedPath(uint2 range, float2 origin) -> float4 {
         if (any(a >= 0.25) || any(a + size <= 0.0))
             continue;
         uint unused;
-        let area = pathCoverage(
-            a, size, float2(0.25), uint(item.params.y), uint(item.params.z), uint(item.params.w),
-            uint2(origin * 4.0) - asuint(int2(floor(item.rect.xy * 4.0))), unused);
+        let cell = uint2(origin * 4.0) - asuint(int2(floor(item.rect.xy * 4.0)));
+        float area;
+#ifdef REUSE_AREA
+        let addr = view.tiles[view.areaLookup + instanceAt(i)];
+        let pitch = uint2(ceil(size * 4.0)) + 1u;
+        if (addr != 0u && all(cell < pitch))
+            area = ((float *)view.grid)[addr + cell.y * pitch.x + cell.x];
+        else
+#endif
+            area = pathCoverage(a, size, float2(0.25), uint(item.params.y), uint(item.params.z),
+                                uint(item.params.w), cell, unused);
         let color = item.color * saturate(area * 16.0);
         if (color.a <= 0.0)
             return float4(0.0);
@@ -109,6 +135,51 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
     return same;
 }
 
+#ifdef SPATIAL
+// 两个 64 位掩码分别标志边界和实心。子节点按边界位的秩顺序紧凑存放。
+func cellState(uint addr, uint2 p) -> uint {
+    let i = (p.y >> 3u) * 8u + (p.x >> 3u);
+    let word = i >> 5u;
+    let bit = 1u << (i & 31u);
+    let mask = view.outlines[addr + word];
+    if ((mask & bit) == 0u)
+        return (view.outlines[addr + 2u + word] & bit) == 0u ? 1u : 2u;
+    let rank = countbits(mask & (bit - 1u)) + (word == 0u ? 0u : countbits(view.outlines[addr]));
+    let leaf = addr + 4u + 4u * rank + ((p.y >> 2u) & 1u);
+    let b = 1u << ((p.y & 3u) * 8u + (p.x & 7u));
+    if ((view.outlines[leaf] & b) != 0u)
+        return 0u;
+    return (view.outlines[leaf + 2u] & b) == 0u ? 1u : 2u;
+}
+
+// 支撑域宽 11 像素，限制每轴覆盖至多两个细格，四角即可穷尽所有相交格。
+func groupState(Instance item, uint2 corner) -> uint {
+    let table = uint(item.params.y);
+    if (table >= view.spatialEnd || any(item.rect.zw <= 352.0))
+        return 0u;
+    let addr = view.outlines[table - 1u];
+    if (addr == 0u)
+        return 0u;
+    let scale = 64.0 / item.rect.zw;
+    let lo = (float2(corner) - item.rect.xy - 1.5) * scale;
+    let hi = lo + 11.0 * scale;
+    if (any(lo < 0.0) || any(hi >= 64.0))
+        return 0u;
+    let a = uint2(lo);
+    let b = uint2(hi);
+    if (any(b - a > 1u))
+        return 0u;
+    return cellState(addr, a) & cellState(addr, b) & cellState(addr, uint2(a.x, b.y)) &
+           cellState(addr, uint2(b.x, a.y));
+}
+#endif
+
+#ifdef EDGE_ROWS
+#include "edge.slang"
+#define mitchell_main edge_main
+#elif defined(PATH_ONLY)
+#define mitchell_main path_main
+#endif
 [shader("compute")][numthreads(128, 1, 1)] func mitchell_main(uint3 group : SV_GroupID,
                                                               uint lane : SV_GroupIndex) {
     let work = group.x + group.z * 65535u;
@@ -119,9 +190,39 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
     let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
     let corner = uint2(view.tiles[header], view.tiles[header + 1]) + offset;
     let range = uint2(view.tiles[header + 2], view.tiles[header + 3]);
+#ifdef PATH_ONLY
+#ifdef SPATIAL
+    if (range.y - range.x == view.refStride) {
+        let item = view.instances[instanceAt(range.x)];
+        let state = groupState(item, corner);
+        if (state != 0u) {
+            if (lane < 64u) {
+                let dst = tile * 256u + (offset.y + lane / 8u) * 16u + offset.x + lane % 8u;
+                view.filtered[dst] = state == 2u ? packColor(item.color) : uint2(0u);
+            }
+            return;
+        }
+    }
+#endif
+    let solid = float4(0.0);
+    let isolated = true;
+    // 块的候选集可能完全错过当前组的支撑域。使用与子区域相同的求值顺序。
+    let lo = max(float2(corner) - 1.5, 0.0);
+    let lastOrigin = min(float2(corner) + 9.25, float2(view.extent) - 0.25);
+    var empty = true;
+    for (var i = range.x; i < range.y; i += view.refStride) {
+        let r = view.instances[instanceAt(i)].rect;
+        if (!any(r.xy - lastOrigin >= 0.25) && !any((r.xy - lo) + r.zw <= 0.0)) {
+            empty = false;
+            break;
+        }
+    }
+    let same = bool2(empty);
+#else
     float4 solid;
     bool isolated;
     let same = invariantAxes(range, corner, solid, isolated);
+#endif
     let x = lane % 8u;
     let y = lane / 8u;
     let dst = tile * 256u + (offset.y + y) * 16u + offset.x + x;
@@ -135,6 +236,9 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
     let width = same.x ? 1u : 44u;
     let height = same.y ? 1u : 44u;
 
+#ifdef EDGE_ROWS
+    edgeRows(range, corner, lane);
+#else
     for (var i = lane; i < width * height; i += 128u) {
         // 相邻线程处理同一像素的 4×4 子区域，减少字形边界的分支分歧。
         let block = i / 16u;
@@ -149,6 +253,7 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
         else
             samples[xy.y * width + xy.x] = packColor(resolvePixel(range, origin, 0.25));
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (any(same)) {
         // 仅变化轴需要重建。组内复用 44 个子区域，保留水平和垂直结果的 FP16 舍入。

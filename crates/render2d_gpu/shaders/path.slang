@@ -66,6 +66,30 @@ func control(uint addr, float2 origin, float2 size) -> float2 {
     return mad(size, asfloat(uint2(view.outlines[addr], view.outlines[addr + 1])), origin);
 }
 
+// 已排除完全落在左侧或右侧的边。保留逐格与逐边相同的局部坐标和升阶顺序。
+func partialArea(float2 first, float2 last, float2 origin, float2 size, float2 pixel, uint addr,
+                 uint degree, uint table, uint bands, uint grid, uint2 cell) -> float {
+    if (degree == 1u)
+        return lineArea(first, last, pixel);
+    let reverse = first.y > last.y;
+    let a = reverse ? last : first;
+    let d = reverse ? first : last;
+    var b = control(addr + 2, origin, size);
+    var c = b;
+    if (degree == 2u) {
+        // 精确升阶，保留原二次曲线的参数化。
+        c = lerp(d, b, 2.0 / 3.0);
+        b = lerp(a, b, 2.0 / 3.0);
+    } else {
+        let other = control(addr + 4, origin, size);
+        c = reverse ? b : other;
+        b = reverse ? other : b;
+    }
+    let integral = curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel,
+                             grid == 0u ? 0u : grid + (addr - table - 2u * bands) / 4u, cell);
+    return reverse ? -integral : integral;
+}
+
 // 若仅有一条非常量边，记录其有向控制点地址以识别相邻面。
 // 右侧整高贡献是常数。右侧部分高度的边也会使遮罩发生变化。
 func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands, uint grid,
@@ -100,24 +124,9 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
             }
             if (min(a.x, d.x) >= pixel.x) {
                 area += (reverse ? -dy : dy) * pixel.x;
-            } else if (degree == 1u) {
-                area += lineArea(first, last, pixel);
             } else {
-                var b = control(addr + 2, origin, size);
-                var c = b;
-                if (degree == 2u) {
-                    // 精确升阶，保留原二次曲线的参数化。
-                    c = lerp(d, b, 2.0 / 3.0);
-                    b = lerp(a, b, 2.0 / 3.0);
-                } else {
-                    let other = control(addr + 4, origin, size);
-                    c = reverse ? b : other;
-                    b = reverse ? other : b;
-                }
-                let integral =
-                    curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel,
-                              grid == 0u ? 0u : grid + (addr - table - 2u * bands) / 4u, cell);
-                area += reverse ? -integral : integral;
+                area += partialArea(first, last, origin, size, pixel, addr, degree, table, bands,
+                                    grid, cell);
             }
         }
     }

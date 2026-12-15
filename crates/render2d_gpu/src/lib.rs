@@ -8,6 +8,8 @@ mod cache;
 pub use cache::{TileCache, TilePlan};
 mod glyph;
 mod grid;
+pub use grid::AreaPlan;
+mod spatial;
 mod tiles;
 mod topology;
 /// 仅含矩形、圆角和边框时使用的 Mitchell 特化。
@@ -28,6 +30,27 @@ pub enum ReconstructionFilter {
 }
 /// Mitchell–Netravali 分块计算入口。
 pub const MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mitchell.spv"));
+
+/// 已验证互不遮挡且无局部裁剪的路径块。
+pub const PATH_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/path.spv"));
+
+/// 实验性独立路径入口，沿扫描行累加有向边贡献。
+pub const EDGE_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/edge.spv"));
+
+/// 查询字形空间分类的逐格入口。
+pub const SPATIAL_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spatial.spv"));
+/// 查询字形空间分类的逐边入口。
+pub const SPATIAL_EDGE_MITCHELL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/spatial_edge.spv"));
+
+/// 带有同帧面积复用的通用、独立路径、空间分类管线。
+pub const REUSE_MITCHELL: [&[u8]; 3] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/reuse.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/reuse_path.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/reuse_spatial.spv")),
+];
+/// 将重复路径的子格面积预计算到交点缓冲末尾。
+pub const AREA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/area.spv"));
 
 /// Mitchell 子区域与单调曲线的交点预计算。
 pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
@@ -90,6 +113,7 @@ pub struct Frame2d {
     partitions: Vec<(usize, Range<usize>)>,
     outline_id: u64,
     font: Option<render2d::text::TextSystemId>,
+    spatial: Option<spatial::Index>,
     keys: Vec<(OutlineKey, Option<glyph::Glyph>)>,
     scratch: Vec<OutlineSegment>,
     pieces: Vec<glyph::Piece>,
@@ -121,6 +145,17 @@ fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
     (!clip.is_empty() && r > x && b > y).then(|| [x, y, r - x, b - y])
 }
 impl Frame2d {
+    /// 实验性两级字形分类。仅在单位缩放的独立路径调度中使用。
+    pub fn with_spatial_index() -> Self {
+        Self {
+            spatial: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+    /// 已登记的字形数和分类表的有效字节数，不含 CPU 容器预留空间。
+    pub fn spatial_stats(&self) -> (usize, usize) {
+        self.spatial.as_ref().map_or((0, 0), spatial::Index::stats)
+    }
     /// 同时允许 CPU 场景复用和后端 Mitchell 图块复用。默认关闭。
     pub fn set_cache_enabled(&mut self, enabled: bool) {
         self.cache_enabled = enabled;
@@ -206,6 +241,9 @@ impl Frame2d {
             self.font = Some(text.id());
             self.words.clear();
             self.keys.clear();
+            if let Some(index) = &mut self.spatial {
+                *index = Default::default();
+            }
         }
         if extent.contains(&0) || !scale.is_finite() || scale <= 0. {
             return Err(Error::Invalid);

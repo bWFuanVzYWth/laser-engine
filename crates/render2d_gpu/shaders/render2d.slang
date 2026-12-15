@@ -23,6 +23,8 @@ struct View {
     uint dirtyCount;
     uint refStride;
     uint clipBase;
+    uint spatialEnd;
+    uint areaLookup;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 

@@ -18,7 +18,7 @@ use winit::{
 };
 
 const HELP: &str =
-    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll]
+    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase]
 Defaults: text, mitchell, continuous. Keys: 1-8 scene, Space filter, Esc exit.";
 
 struct App {
@@ -101,7 +101,7 @@ impl App {
                         };
                         self.index = n - 1;
                         if self.index != 4
-                            && matches!(self.motion.as_str(), "edit" | "tint" | "scroll")
+                            && matches!(self.motion.as_str(), "edit" | "tint" | "scroll" | "phase")
                         {
                             self.motion = "static".into();
                         }
@@ -209,7 +209,11 @@ fn main() -> Result<()> {
     }
     let mut text = fonts()?;
     let sequence = Sequence::new(SCENES[index], &motion, &mut text)?;
-    let mut frame = Frame2d::default();
+    let mut frame = if std::env::var("LASER_SPATIAL").as_deref() == Ok("1") {
+        Frame2d::with_spatial_index()
+    } else {
+        Frame2d::default()
+    };
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
     if let Some(bytes) = budget {

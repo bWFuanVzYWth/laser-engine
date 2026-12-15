@@ -745,3 +745,333 @@ fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> Te
     }
     Ok(())
 }
+
+// 直接比较线性半精度目标，避免最终显示编码掩盖覆盖误差。
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_edge_rows() -> TestResult<()> {
+    use render2d::OutlineSegment::{Cubic, Line, Quadratic};
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut normal = Overlay::new(&gpu)?;
+    normal.edge_rows = false;
+    let mut edges = Overlay::new(&gpu)?;
+    edges.edge_rows = true;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut frame = Frame2d::default();
+    for budget in [0, u64::MAX] {
+        frame.set_grid_budget(budget);
+        for phase in [0., 0.125, 0.37, 0.9375] {
+            let mut list = DrawList::new();
+            let mut c = list.canvas(Rect::new(0., 0., 513., 281.));
+            for (y, size) in [(0., 9.), (19., 20.), (50., 133.)] {
+                let layout = text.layout(
+                    "鬱O8",
+                    510.,
+                    TextStyle {
+                        font_size: size,
+                        line_height: size * 1.2,
+                        wrap: false,
+                        ..Default::default()
+                    },
+                )?;
+                c.text(
+                    &text.resolve(&layout).unwrap(),
+                    Point::new(phase - 1., y + phase),
+                    Color::linear(2., 0.15, 0.3, 0.71),
+                );
+            }
+            for x in [phase - 2., phase + 86., phase + 493.] {
+                let a = [x, 212.5];
+                let b = [x + 48.73, 251.0625];
+                let d = [x + 0.025, 285.];
+                c.fill_path(
+                    &[
+                        Cubic([a, [x, 212.5], [x + 48.73, 212.501], b]),
+                        Quadratic([b, [x + 48.6, 285.], d]),
+                        Line([d, a]),
+                    ],
+                    Color::WHITE,
+                );
+            }
+            frame.prepare(&list, &mut text, [513, 281], 1.)?;
+            let expected = render_linear(&mut gpu, &mut normal, &frame)?;
+            let actual = render_linear(&mut gpu, &mut edges, &frame)?;
+            assert!(edges.isolated > 0);
+            eprintln!("phase={phase} budget={budget}");
+            compare_reference(&frame, &expected, &actual, 61);
+        }
+    }
+    Ok(())
+}
+
+// 对单调曲线按四条格边切分。用 f64 二分求交，直接积分原次数的 Bernstein 多项式。
+fn reference_edge(p: [[f64; 2]; 4], n: usize) -> f64 {
+    if p[0][1].min(p[n][1]) >= 0.25 || p[0][1].max(p[n][1]) <= 0. || p[0][0].max(p[n][0]) <= 0. {
+        return 0.;
+    }
+    if p[0][0].min(p[n][0]) >= 0.25 {
+        return (p[n][1].clamp(0., 0.25) - p[0][1].clamp(0., 0.25)) * 0.25;
+    }
+    let eval = |t: f64| {
+        let mut q = p;
+        for l in (2..=n).rev() {
+            for i in 0..l {
+                for k in 0..2 {
+                    q[i][k] += t * (q[i + 1][k] - q[i][k]);
+                }
+            }
+        }
+        (
+            q[0][0] + t * (q[1][0] - q[0][0]),
+            q[0][1] + t * (q[1][1] - q[0][1]),
+            n as f64 * (q[1][1] - q[0][1]),
+        )
+    };
+    let mut cuts = [0., 1., 1., 1., 1., 1.];
+    let mut len = 2;
+    for k in 0..2 {
+        for v in [0., 0.25] {
+            if v <= p[0][k].min(p[n][k]) || v >= p[0][k].max(p[n][k]) {
+                continue;
+            }
+            let (mut lo, mut hi) = (0., 1.);
+            for _ in 0..54 {
+                let t = (lo + hi) * 0.5;
+                let (x, y, _) = eval(t);
+                if ([x, y][k] < v) == (p[0][k] < p[n][k]) {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            cuts[len] = (lo + hi) * 0.5;
+            len += 1;
+        }
+    }
+    cuts[..len].sort_unstable_by(f64::total_cmp);
+    let mut area = 0.;
+    for pair in cuts[..len].windows(2) {
+        let mid = (pair[0] + pair[1]) * 0.5;
+        let y = eval(mid).1;
+        if !(0.0..0.25).contains(&y) {
+            continue;
+        }
+        let half = (pair[1] - pair[0]) * 0.5;
+        let f = |t| {
+            let (x, _, dy) = eval(t);
+            x.clamp(0., 0.25) * dy
+        };
+        let d = half * 0.6_f64.sqrt();
+        area += half * (8. * f(mid) + 5. * (f(mid - d) + f(mid + d))) / 9.;
+    }
+    area
+}
+
+// 从上传前的 FP32 轮廓读取各边一次，绕过 GPU 分带筛选、交点表、扫描和 FP16 中间量。
+// 仅用于本测试的单位缩放、无裁剪且互相分离的路径。
+fn edge_reference(frame: &Frame2d, x: usize, y: usize) -> [f64; 3] {
+    let data: &[u32] = bytemuck::cast_slice(frame.outlines());
+    let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
+    let weights = [3925., 3067., 1813., 667., 41., -153., -119., -25.];
+    let weight = |i: usize| weights[7usize.saturating_sub(i).max(i.saturating_sub(8))] / 18432.;
+    let mut out = [0.; 3];
+    for item in items {
+        let v = item.map(f64::from);
+        let pos = [x as f64, y as f64];
+        if (0..2).any(|k| v[k] >= pos[k] + 2.5 || v[k] + v[k + 2] <= pos[k] - 1.5) {
+            continue;
+        }
+        let mut curves = vec![];
+        for band in 0..v[10] as usize {
+            let slot = v[9] as usize + band * 2;
+            for &tag in &data[data[slot] as usize..data[slot + 1] as usize] {
+                if ((tag >> 24) & 15) as usize != band {
+                    continue;
+                }
+                let addr = (tag & 0xffffff) as usize;
+                let n = (tag >> 30) as usize;
+                let mut points = [[0.; 2]; 4];
+                for j in 0..=n {
+                    for k in 0..2 {
+                        points[j][k] =
+                            v[k] + v[k + 2] * f32::from_bits(data[addr + 2 * j + k]) as f64;
+                    }
+                }
+                curves.push((points, n));
+            }
+        }
+        for j in 0..16 {
+            for i in 0..16 {
+                let o = [i, j].map(|a| a as f64 * 0.25 - 1.5);
+                let origin: [f64; 2] = std::array::from_fn(|k| {
+                    (pos[k] + o[k]).clamp(0., frame.extent()[k] as f64 - 0.25)
+                });
+                let mut area = 0.;
+                for &(p, n) in &curves {
+                    area += reference_edge(p.map(|q| [q[0] - origin[0], q[1] - origin[1]]), n);
+                }
+                for k in 0..3 {
+                    out[k] += weight(i) * weight(j) * v[k + 4] * (area.abs() * 16.).min(1.);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compare_reference(frame: &Frame2d, expected: &[u8], actual: &[u8], step: usize) {
+    assert_eq!(expected.len(), actual.len());
+    let width = frame.extent()[0] as usize;
+    let mut count = 0;
+    let mut peak = [0.0_f64; 2];
+    let mut squared = [0.0_f64; 2];
+    let mut changed = 0;
+    let mut changed_peak = [0.0_f64; 2];
+    for (i, (a, b)) in expected
+        .chunks_exact(8)
+        .zip(actual.chunks_exact(8))
+        .enumerate()
+    {
+        // 检查所有变化像素，同时抽查未变化的非空像素。
+        if a == b && (i % step != 0 || a[..6] == [0; 6]) {
+            continue;
+        }
+        changed += usize::from(a != b);
+        let reference = edge_reference(frame, i % width, i / width);
+        for (variant, px) in [a, b].iter().enumerate() {
+            for k in 0..3 {
+                let v = half::f16::from_le_bytes([px[k * 2], px[k * 2 + 1]]).to_f64();
+                let err = (v - reference[k]).abs();
+                assert!(err.is_finite());
+                peak[variant] = peak[variant].max(err);
+                if a != b {
+                    changed_peak[variant] = changed_peak[variant].max(err);
+                }
+                squared[variant] += err * err;
+            }
+        }
+        count += 1;
+    }
+    assert!(count > 0);
+    let rms = squared.map(|v| (v / (3 * count) as f64).sqrt());
+    eprintln!(
+        "changed={changed} checked={count} changed_peak={changed_peak:?} peak={peak:?} rms={rms:?}"
+    );
+    // 线性 HDR 测试色最高为 2，峰值容差覆盖中间 FP16 量化。
+    assert!(peak[1] < 0.003 && rms[1] <= rms[0] + 0.0001);
+    assert!(changed_peak[1] <= changed_peak[0] + 0.0005);
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_spatial() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut plain = Frame2d::default();
+    let mut indexed = Frame2d::with_spatial_index();
+    let mut reference = Overlay::new(&gpu)?;
+    reference.edge_rows = false;
+    for (size, label) in [(1500., "鬱"), (980., "O"), (650., "8")] {
+        let layout = text.layout(
+            label,
+            2100.,
+            TextStyle {
+                font_size: size,
+                raster_scale: 0.25,
+                line_height: size * 1.2,
+                wrap: false,
+                ..Default::default()
+            },
+        )?;
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 1585., 1813.)).text(
+            &text.resolve(&layout).unwrap(),
+            Point::new(0.375, 0.125),
+            Color::linear(1.5, 0.34, 0.5, 0.73),
+        );
+        let extent = [1585, 1813];
+        plain.prepare(&list, &mut text, extent, 1.)?;
+        indexed.prepare(&list, &mut text, extent, 1.)?;
+        let expected = render_linear(&mut gpu, &mut reference, &plain)?;
+        for edge in [false, true] {
+            let mut overlay = Overlay::new(&gpu)?;
+            overlay.edge_rows = edge;
+            let actual = render_linear(&mut gpu, &mut overlay, &indexed)?;
+            assert!(overlay.spatial && overlay.isolated > 0);
+            eprintln!(
+                "size={size} edge={edge} index={:?}",
+                indexed.spatial_stats()
+            );
+            compare_reference(&indexed, &expected, &actual, 4093);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_area_reuse() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let layout = text.layout(
+        "O8",
+        80.,
+        TextStyle {
+            font_size: 20.,
+            line_height: 26.,
+            wrap: false,
+            ..Default::default()
+        },
+    )?;
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., 768., 384.));
+    for row in 0..10 {
+        for col in 0..12 {
+            let x = 4.125 + col as f32 * 60. + (row % 3) as f32 * 0.25;
+            let y = 3.375 + row as f32 * 36.;
+            c.text(
+                &text.resolve(&layout).unwrap(),
+                Point::new(x, y),
+                Color::linear(1.5, 0.2, 0.4, 0.3 + col as f32 * 0.04),
+            );
+        }
+    }
+    let mut edited = list.clone();
+    edited
+        .canvas(Rect::new(0., 0., 768., 384.))
+        .fill_rect(Rect::new(12., 7., 5., 12.), Color::WHITE);
+    let mut reference = Overlay::new(&gpu)?;
+    reference.edge_rows = false;
+    reference.area_enabled = false;
+    for mut frame in [Frame2d::default(), Frame2d::with_spatial_index()] {
+        let mut overlay = Overlay::new(&gpu)?;
+        overlay.edge_rows = false;
+        overlay.area_enabled = true;
+        frame.set_cache_enabled(true);
+        for (step, scene) in [&list, &list, &edited, &list].into_iter().enumerate() {
+            frame.prepare(scene, &mut text, [768, 384], 1.)?;
+            let mut full = Frame2d::default();
+            full.prepare(scene, &mut text, [768, 384], 1.)?;
+            let a = render_linear(&mut gpu, &mut reference, &full)?;
+            let b = render_linear(&mut gpu, &mut overlay, &frame)?;
+            if step == 0 {
+                assert!(overlay.area_plan.count > 0);
+                compare_reference(&frame, &a, &b, 521);
+            } else {
+                assert_eq!(overlay.area_plan.count, 0);
+                assert!(overlay.work().0 < frame.tile_count());
+                assert!(a == b);
+            }
+        }
+    }
+    Ok(())
+}

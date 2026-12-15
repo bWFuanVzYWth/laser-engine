@@ -52,6 +52,79 @@ fn refs<'a>(
         })
 }
 
+impl Frame2d {
+    // 覆盖四组的滤波支撑域。与 separatedPaths 一样，所有相邻对必须沿同一轴分离。
+    fn isolated_tile(&self, data: &[u32], slot: u32, unclipped: bool) -> bool {
+        let h = &data[slot as usize * 4..][..4];
+        let mut end = [f32::NEG_INFINITY; 2];
+        let mut axes = [true; 2];
+        for [id, clip] in refs(data, h, self.tile_count(), self.reference_stride()) {
+            let item = &self.instances[id as usize];
+            if item.params[0] != 1. || item.rect.iter().any(|v| v.abs() > 65536.) {
+                return false;
+            }
+            if !unclipped {
+                let bounds = &data[clip as usize..][..4];
+                for k in 0..2 {
+                    if f32::from_bits(bounds[k]) > (h[k] as f32 - 1.5).max(0.)
+                        || f32::from_bits(bounds[k + 2])
+                            < (h[k] as f32 + 17.5).min(self.extent[k] as f32)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for k in 0..2 {
+                axes[k] &= end[k] <= item.rect[k];
+                end[k] = item.rect[k] + item.rect[k + 2] + 0.5;
+            }
+            if !axes[0] && !axes[1] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 对本帧计划中的物理槽分组，返回独立路径块数。混合时将新顺序追加到上传数据末尾。
+    /// 单一分组保留原调度，分配失败时全部走通用管线。
+    pub fn split_paths(&self, plan: &TilePlan<'_>, order: &mut Vec<u32>) -> u32 {
+        order.clear();
+        let n = plan.dirty_count as usize;
+        if n == 0
+            || self.scale != 1.
+            || self.rectangles_only
+            || plan.data.len() / 4 + n > u32::MAX as usize
+            || order.try_reserve(n).is_err()
+        {
+            return 0;
+        }
+        let data: &[u32] = bytemuck::cast_slice(plan.data);
+        let unclipped = self.batches.len() == 1
+            && self.batches[0].bounds == [0., 0., self.extent[0] as f32, self.extent[1] as f32];
+        order.resize(n, 0);
+        let mut front = 0;
+        let mut back = n;
+        for i in 0..n {
+            let slot = if plan.dirty_start == 0 {
+                i as u32
+            } else {
+                data[plan.dirty_start as usize + i]
+            };
+            if self.isolated_tile(data, slot, unclipped) {
+                order[front] = slot;
+                front += 1;
+            } else {
+                back -= 1;
+                order[back] = slot;
+            }
+        }
+        if front == n || front == 0 {
+            order.clear();
+        }
+        front as u32
+    }
+}
+
 impl TileCache {
     // 单字引用按实例编号递增。裁剪数组和轮廓相同时，公共实例前缀只需比较一次。
     fn common(&self, f: &Frame2d, stable: usize) -> u32 {
@@ -359,6 +432,39 @@ mod tests {
             .build(&f.instances, &f.batches, 1., f.extent, f.filter)
             .unwrap();
         f
+    }
+
+    #[test]
+    fn path_partition_respects_clip_spacing_and_physical_slots() {
+        for wide in [false, true] {
+            let mut f = frame(4, wide);
+            f.extent = [64, 16];
+            f.batches[0].bounds[2] = 64.;
+            for (item, x) in f.instances.iter_mut().zip([3., 7.5, 20., 36.]) {
+                item.rect[0] = x;
+                item.params[0] = 1.;
+            }
+            f.instances[2].params[0] = 0.;
+            f.tiles
+                .build(&f.instances, &f.batches, 1., f.extent, f.filter)
+                .unwrap();
+            let mut cache = TileCache::default();
+            let mut order = Vec::new();
+            assert_eq!(f.split_paths(&cache.plan(&f).unwrap(), &mut order), 2);
+            assert_eq!(order, [0, 2, 1]);
+            f.instances[1].rect[0] = 7.49;
+            f.instances[3].color[0] = 0.;
+            let plan = cache.plan(&f).unwrap();
+            assert_eq!(plan.dirty_count, 2);
+            assert_eq!(f.split_paths(&plan, &mut order), 1);
+            assert_eq!(order, [2, 0]);
+            f.batches[0].bounds[2] = 49.;
+            f.tiles
+                .build(&f.instances, &f.batches, 1., f.extent, f.filter)
+                .unwrap();
+            assert_eq!(f.split_paths(&cache.plan(&f).unwrap(), &mut order), 0);
+            assert!(order.is_empty());
+        }
     }
 
     #[test]

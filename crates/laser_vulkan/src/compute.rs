@@ -22,7 +22,18 @@ impl ComputePipeline {
                 None,
             )?;
             let layout = scopeguard::guard(layout, |h| gpu.device.destroy_pipeline_layout(h, None));
-            let pipeline = create_pipeline(&gpu.device, *layout, spirv, entry)?;
+            let pipeline = build_pipeline(
+                &gpu.device,
+                *layout,
+                spirv,
+                entry,
+                gpu.executable_statistics,
+            )?;
+            if gpu.executable_statistics
+                && let Ok(stats) = crate::evidence::compiler_statistics(gpu, pipeline)
+            {
+                eprintln!("Compute {entry:?} ({} SPIR-V bytes) {stats}", spirv.len());
+            }
             Ok(Self {
                 device: gpu.device.clone(),
                 layout: scopeguard::ScopeGuard::into_inner(layout),
@@ -47,6 +58,15 @@ pub(crate) fn create_pipeline(
     spirv: &[u8],
     entry: &std::ffi::CStr,
 ) -> Result<vk::Pipeline> {
+    build_pipeline(device, layout, spirv, entry, false)
+}
+fn build_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    spirv: &[u8],
+    entry: &std::ffi::CStr,
+    stats: bool,
+) -> Result<vk::Pipeline> {
     let code = ash::util::read_spv(&mut Cursor::new(spirv))?;
     unsafe {
         let module = device
@@ -60,6 +80,11 @@ pub(crate) fn create_pipeline(
             .create_compute_pipelines(
                 vk::PipelineCache::null(),
                 &[vk::ComputePipelineCreateInfo::default()
+                    .flags(if stats {
+                        vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    })
                     .stage(stage)
                     .layout(layout)],
                 None,

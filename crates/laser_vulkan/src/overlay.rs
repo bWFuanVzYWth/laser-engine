@@ -33,6 +33,8 @@ struct Push {
     dirty_count: u32,
     stride: u32,
     clip_base: u32,
+    spatial_end: u32,
+    area_lookup: u32,
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
@@ -75,7 +77,15 @@ pub(crate) struct Overlay {
     outline_id: u64,
     push: Push,
     tiles: Option<Buffer>,
-    mitchell: [Option<ComputePipeline>; 2],
+    mitchell: [Option<ComputePipeline>; 7],
+    spatial: bool,
+    area_enabled: bool,
+    area_plan: render2d_gpu::AreaPlan,
+    area_scratch: Vec<u32>,
+    area_pipeline: Option<ComputePipeline>,
+    edge_rows: bool,
+    isolated: u32,
+    order: Vec<u32>,
     rectangles_only: bool,
     grid_pipeline: Option<ComputePipeline>,
     grid: Option<Buffer>,
@@ -83,6 +93,24 @@ pub(crate) struct Overlay {
     count: u32,
 }
 impl Overlay {
+    // 管线索引、工作组列数、脏槽表内偏移。
+    fn dispatches(
+        reuse: bool,
+        spatial: bool,
+        isolated: u32,
+        rectangles_only: bool,
+        dirty: u32,
+    ) -> [(usize, u32, u32); 2] {
+        [
+            (if reuse { 5 } else { 2 } + spatial as usize, isolated, 0),
+            (
+                if reuse { 4 } else { rectangles_only as usize },
+                dirty - isolated,
+                isolated,
+            ),
+        ]
+    }
+
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let attachment = [vk::AttachmentDescription::default()
             .format(vk::Format::R16G16B16A16_SFLOAT)
@@ -149,7 +177,16 @@ impl Overlay {
             outline_id: 0,
             push: Push::default(),
             tiles: None,
-            mitchell: [None, None],
+            mitchell: Default::default(),
+            spatial: false,
+            area_enabled: std::env::var("LASER_AREA").as_deref() == Ok("1"),
+            area_plan: Default::default(),
+            area_scratch: Vec::new(),
+            area_pipeline: None,
+            edge_rows: std::env::var_os("LASER_EDGE_ROWS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            isolated: 0,
+            order: Vec::new(),
             rectangles_only: false,
             grid_pipeline: None,
             grid: None,
@@ -186,20 +223,6 @@ impl Overlay {
         let filtered = if frame.filter() == ReconstructionFilter::Mitchell {
             const _: () = assert!(Frame2d::TILE_SIDE == 16);
             self.rectangles_only = frame.rectangles_only();
-            let pipeline = &mut self.mitchell[self.rectangles_only as usize];
-            if pipeline.is_none() {
-                let shader = if self.rectangles_only {
-                    render2d_gpu::RECT_MITCHELL
-                } else {
-                    render2d_gpu::MITCHELL
-                };
-                *pipeline = Some(ComputePipeline::new(
-                    gpu,
-                    shader,
-                    c"mitchell_main",
-                    size_of::<Push>() as u32,
-                )?);
-            }
             let bytes = u64::from(frame.tile_count()) * 256 * 8;
             if self.filtered.as_ref().is_none_or(|b| b.size < bytes) {
                 self.cache = TileCache::default();
@@ -217,17 +240,77 @@ impl Overlay {
         let (grid_start, grid_count, bytes) = frame.grid_dispatch();
         let plan = self.cache.plan(frame);
         let cached = plan.is_some();
-        let TilePlan {
-            data,
-            grid_count,
-            dirty_start,
-            dirty_count,
-        } = plan.unwrap_or(TilePlan {
+        let plan = plan.unwrap_or(TilePlan {
             data: frame.tile_data(),
             grid_count,
             dirty_start: 0,
             dirty_count: if filtered == 0 { 0 } else { frame.tile_count() },
         });
+        self.isolated = frame.split_paths(&plan, &mut self.order);
+        self.spatial = frame.spatial_stats().0 > 0;
+        let TilePlan {
+            data,
+            grid_count,
+            dirty_start,
+            dirty_count,
+        } = plan;
+        let dirty_start = if self.order.is_empty() {
+            dirty_start
+        } else {
+            (data.len() / 4) as u32
+        };
+        self.area_plan = if self.area_enabled
+            && !self.edge_rows
+            && self.isolated >= 128
+            && dirty_count == frame.tile_count()
+            && grid_count > 0
+        {
+            frame.plan_areas(&mut self.order, &mut self.area_scratch)
+        } else {
+            Default::default()
+        };
+        let bytes = bytes + self.area_plan.bytes;
+        if self.area_plan.count > 0 && self.area_pipeline.is_none() {
+            self.area_pipeline = Some(ComputePipeline::new(
+                gpu,
+                render2d_gpu::AREA,
+                c"area_main",
+                size_of::<Push>() as u32,
+            )?);
+        }
+        for (index, count, _) in Self::dispatches(
+            self.area_plan.count != 0,
+            self.spatial,
+            self.isolated,
+            self.rectangles_only,
+            dirty_count,
+        ) {
+            if count == 0 || self.mitchell[index].is_some() {
+                continue;
+            }
+            let (shader, entry) = match index {
+                4..=6 => (
+                    render2d_gpu::REUSE_MITCHELL[index - 4],
+                    if index == 4 {
+                        c"mitchell_main"
+                    } else {
+                        c"path_main"
+                    },
+                ),
+                3 if self.edge_rows => (render2d_gpu::SPATIAL_EDGE_MITCHELL, c"edge_main"),
+                3 => (render2d_gpu::SPATIAL_MITCHELL, c"path_main"),
+                2 if self.edge_rows => (render2d_gpu::EDGE_MITCHELL, c"edge_main"),
+                2 => (render2d_gpu::PATH_MITCHELL, c"path_main"),
+                1 => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
+                _ => (render2d_gpu::MITCHELL, c"mitchell_main"),
+            };
+            self.mitchell[index] = Some(ComputePipeline::new(
+                gpu,
+                shader,
+                entry,
+                size_of::<Push>() as u32,
+            )?);
+        }
         if cached && dirty_count == 0 {
             // 仅顶点读取旧块头的原点，片元按槽号读取已完成的前景。
             self.push.filtered_count = frame.tile_count();
@@ -260,7 +343,7 @@ impl Overlay {
         };
         let instances = frame.instances();
         let outlines = frame.outlines();
-        let base = upload(gpu, &mut self.buffer, instances, 0)?;
+        let base = upload(gpu, &mut self.buffer, instances, 0, &[])?;
         let prefix = if self.outline_id == frame.outline_id() {
             self.copied
         } else {
@@ -269,7 +352,7 @@ impl Overlay {
         let glyphs = if outlines.is_empty() {
             base
         } else {
-            upload(gpu, &mut self.curves, outlines, prefix)?
+            upload(gpu, &mut self.curves, outlines, prefix, &[])?
         };
         self.outline_id = frame.outline_id();
         self.copied = frame.persistent_bytes();
@@ -277,11 +360,19 @@ impl Overlay {
             instances: base,
             outlines: glyphs,
             scale: [frame.scale(); 2],
-            tiles: upload(gpu, &mut self.tiles, data, 0)?,
+            tiles: upload(
+                gpu,
+                &mut self.tiles,
+                data,
+                0,
+                bytemuck::cast_slice(&self.order),
+            )?,
             dirty_start,
             dirty_count,
             stride: frame.reference_stride(),
             clip_base: frame.tile_count() * 4,
+            spatial_end: (frame.persistent_bytes() / 4) as u32,
+            area_lookup: self.area_plan.lookup,
             side: Frame2d::TILE_SIDE as f32,
             filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
             filtered,
@@ -337,21 +428,36 @@ impl Overlay {
         }
         let dirty = self.push.dirty_count;
         if dirty != 0 {
-            let filter = self.mitchell[self.rectangles_only as usize]
-                .as_ref()
-                .unwrap();
             let d = &target.device;
             unsafe {
-                let jobs = self.push.grid_count;
-                if jobs > 0 {
-                    let grid = self.grid_pipeline.as_ref().unwrap();
+                for (pipeline, start, jobs) in [
+                    (
+                        &self.grid_pipeline,
+                        self.push.grid_start,
+                        self.push.grid_count,
+                    ),
+                    (
+                        &self.area_pipeline,
+                        self.area_plan.start,
+                        self.area_plan.count,
+                    ),
+                ] {
+                    if jobs == 0 {
+                        continue;
+                    }
+                    let grid = pipeline.as_ref().unwrap();
+                    let push = Push {
+                        grid_start: start,
+                        grid_count: jobs,
+                        ..self.push
+                    };
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, grid.pipeline);
                     d.cmd_push_constants(
                         cmd,
                         grid.layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
-                        bytemuck::bytes_of(&self.push),
+                        bytemuck::bytes_of(&push),
                     );
                     d.cmd_dispatch(cmd, jobs.min(65535), jobs.div_ceil(65535), 1);
                     d.cmd_pipeline_barrier(
@@ -366,15 +472,33 @@ impl Overlay {
                         &[],
                     );
                 }
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);
-                d.cmd_push_constants(
-                    cmd,
-                    filter.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&self.push),
-                );
-                d.cmd_dispatch(cmd, dirty.min(65535), 4, dirty.div_ceil(65535));
+                // 两批写入互斥的物理槽，共用后续片元读取屏障。
+                for (index, count, offset) in Self::dispatches(
+                    self.area_plan.count != 0,
+                    self.spatial,
+                    self.isolated,
+                    self.rectangles_only,
+                    dirty,
+                ) {
+                    if count == 0 {
+                        continue;
+                    }
+                    let filter = self.mitchell[index].as_ref().unwrap();
+                    let push = Push {
+                        dirty_count: count,
+                        dirty_start: self.push.dirty_start + offset,
+                        ..self.push
+                    };
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);
+                    d.cmd_push_constants(
+                        cmd,
+                        filter.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    d.cmd_dispatch(cmd, count.min(65535), 4, count.div_ceil(65535));
+                }
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -503,8 +627,14 @@ impl Target {
 }
 
 // 前帧 fence 已完成。扩容时复制整个前缀，映射失败时保留原缓冲和原代次。
-fn upload(gpu: &Gpu, slot: &mut Option<Buffer>, bytes: &[u8], prefix: usize) -> Result<u64> {
-    let size = bytes.len() as u64;
+fn upload(
+    gpu: &Gpu,
+    slot: &mut Option<Buffer>,
+    bytes: &[u8],
+    prefix: usize,
+    tail: &[u8],
+) -> Result<u64> {
+    let size = bytes.len() as u64 + tail.len() as u64;
     let replacement = if slot.as_ref().is_none_or(|old| old.size < size) {
         Some(Buffer::new(
             gpu,
@@ -521,11 +651,13 @@ fn upload(gpu: &Gpu, slot: &mut Option<Buffer>, bytes: &[u8], prefix: usize) -> 
         prefix
     };
     let buffer = replacement.as_ref().or(slot.as_ref()).unwrap();
-    if start < bytes.len() {
+    if start < bytes.len() || !tail.is_empty() {
         let ptr = buffer.map_upload()?.as_ptr();
         unsafe {
             ptr.add(start)
                 .copy_from_nonoverlapping(bytes[start..].as_ptr(), bytes.len() - start);
+            ptr.add(bytes.len())
+                .copy_from_nonoverlapping(tail.as_ptr(), tail.len());
             gpu.device.unmap_memory(buffer.memory);
         }
     }

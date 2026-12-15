@@ -27,7 +27,11 @@ fn main() -> Result<()> {
     gpu.set_stage_timing(true)?;
     gpu.set_exposure(drt::PrimeDrtSettings::DEFAULT, 0.)?;
     let input = fixture::frame(3, 1.);
-    let mut overlay = Frame2d::default();
+    let mut overlay = if std::env::var("LASER_SPATIAL").as_deref() == Ok("1") {
+        Frame2d::with_spatial_index()
+    } else {
+        Frame2d::default()
+    };
     overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
     if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
         overlay.set_grid_budget(s.parse()?);
@@ -41,9 +45,9 @@ fn main() -> Result<()> {
             "static".into()
         }
     });
-    let selection = std::env::var("LASER_SCENE")
-        .ok()
-        .or_else(|| matches!(motion.as_str(), "edit" | "scroll" | "tint").then(|| "text".into()));
+    let selection = std::env::var("LASER_SCENE").ok().or_else(|| {
+        matches!(motion.as_str(), "edit" | "scroll" | "tint" | "phase").then(|| "text".into())
+    });
     if let Some(name) = &selection
         && !SCENES.contains(&name.as_str())
     {
@@ -64,6 +68,13 @@ fn main() -> Result<()> {
                 let prepared = Instant::now();
                 gpu.set_overlay(&overlay)?;
                 let uploaded = Instant::now();
+                if n == 0 {
+                    eprintln!(
+                        "{name} {filter:?} first prepare {:?} index {:?}",
+                        prepared - start,
+                        overlay.spatial_stats()
+                    );
+                }
                 gpu.submit(bytemuck::cast_slice(&input))?;
                 gpu.wait_for_frame()?;
                 let elapsed = start.elapsed();
@@ -82,6 +93,15 @@ fn main() -> Result<()> {
             }
             let (_, jobs, bytes) = overlay.grid_dispatch();
             eprintln!("{name} {filter:?} grid jobs={jobs} bytes={bytes}");
+            if filter == ReconstructionFilter::Mitchell
+                && std::env::var("LASER_AREA").as_deref() == Ok("1")
+            {
+                let plan = overlay.plan_areas(&mut Vec::new(), &mut Vec::new());
+                eprintln!(
+                    "{name} full area candidate jobs={} bytes={}",
+                    plan.count, plan.bytes
+                );
+            }
             let hash = Sha256::digest(gpu.read_display()?)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))

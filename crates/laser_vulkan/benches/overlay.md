@@ -62,7 +62,7 @@ cargo build -p laser_vulkan --features display-tests,overlay --example overlay -
 
 - 启动参数示例为 `--scene text --filter mitchell`，也是默认值。可加 `--frames 120` 限制成功提交的帧数。
 - 数字键 1–8 依次选择 `hud`、`layers`、`cards`、`bars`、`text`、`large`、`tiny`、`overdraw`。空格切换 Mitchell 和 Box，Esc 退出。切换后等几帧再抓取，避开首次资源扩容和上传。
-- 有曲线预计算任务时先执行 `grid_main`，之后的 Mitchell 重建入口是 `mitchell_main`，对应 Y 方向有 4 个工作组的 dispatch。随后的 `vkCmdDraw` 按块合成，每个实例 6 个顶点。Box 直接在绘制阶段求值。
+- 有曲线预计算任务时先执行 `grid_main`，Mitchell 按物理槽分组。单位缩放下沿同一轴分离、裁剪覆盖整个滤波支撑域的路径块走 `path_main`，其余块走 `mitchell_main`。每次调度的 Y 方向有 4 个工作组。随后的 `vkCmdDraw` 按块合成，每个实例 6 个顶点。Box 直接在绘制阶段求值。
 - 窗口路径还包含交换链 blit 和 FIFO 呈现。比较 GPU 工作量时可以选取上述覆盖层命令，整帧时间包含呈现等待。
 
 ## 曲线求交对照
@@ -119,7 +119,89 @@ i9-14900KF，RTX 4090，驱动 616.56，Cargo bench 优化构建。A 为 0ef85be
 
 密集文字三轮的 Mitchell P95 分别为 33.90 → 23.31、38.08 → 41.63、32.48 → 38.68 ms。两版均有成串慢帧，最大值 62.04 → 60.78 ms。中位数稳定改善，长尾仍需结合 GPU 队列跟踪定位。仅文字覆盖层的中位数就超过 60 Hz 的 16.67 ms 预算。
 
+## 同帧面积复用
+
+`LASER_AREA=1` 为重复出现的小型路径增加 `area_main`。它在交点求解之后按 1/4 像素子格存储 FP32 面积。颜色、透明度、遮挡和 Mitchell 重建仍按实例计算。实例使用同一个非零交点表头才共享面积，这要求轮廓、尺寸和两轴子格相位完全相同。该优化与跨帧脏块缓存分开控制。部分重绘仍使用原求值器。
+
+实验只处理完整重建、单位缩放、独立块至少 128 个、单个外框不超过 64×64 px 且重复至少 8 次的情况。逐边模式不启用。额外面积缓冲的有效数据上限为 8 MiB，与交点表共用 `LASER_GRID_BYTES` 预算。后端按二次幂扩容，实际分配包括预留空间。无任务时不调度额外着色器。日志的 full area candidate 仅表示完整更新时的候选量。
+
+```powershell
+$env:LASER_CACHE = 0
+$env:LASER_SCENE = 'text'
+foreach ($motion in 'static','phase') {
+    $env:LASER_MOTION = $motion
+    foreach ($reuse in 0,1) {
+        $env:LASER_AREA = "$reuse"
+        cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+    }
+}
+Remove-Item Env:LASER_MOTION,Env:LASER_SCENE,Env:LASER_AREA
+cargo test -p laser_vulkan --features overlay --lib overlay_area_reuse -- --ignored --nocapture
+```
+
+窗口 example 支持 `--scene text --motion phase`。它固定排版，为 1152 个文本起点设置不同的子格相位。该场景会增加交点表开销，适合在同一场景内比较开关。
+
+2026-12-16，RTX 4090，4K release，关闭跨帧缓存。按关、开、开、关运行，每轮预热 24 帧后采集 80 帧。时间均为 ms。
+
+| 场景 | GPU P50 关 / 开 | GPU P95 关 / 开 | 整体 P50 关 / 开 | 面积字节 |
+|---|---:|---:|---:|---:|
+| text | 3.524 / 2.027 | 4.463 / 2.559 | 4.985 / 3.484 | 975872 |
+| tiny | 0.517 / 0.204 | 0.522 / 0.207 | 1.041 / 0.700 | 184320 |
+| large | 2.225 / 2.226 | 2.710 / 2.826 | 2.677 / 2.698 | 0 |
+
+另测 phase 单轮各 80 帧，无复用任务，GPU P50 为 3.995 / 3.987 ms。对应交点表有效数据约 56.5 MiB，超过本实验的扫描上限。上述结果只覆盖当前合成负载。局部曲线列表原型在 9 px 密集小字上退化，未纳入运行管线。
+
+## 字形空间分类实验
+
+`LASER_SPATIAL=1` 在登记持久字形时构建两级 8×8 掩码，随轮廓上传。每个节点 16 字节，另有一个 4 字节根地址。基准首次准备日志记录累计建表字形数和索引有效字节。不同场景可能共享已登记的字形，测首次成本时用 `LASER_SCENE` 选择单一场景并重新启动。
+
+单位缩放、单个独立字形且两轴外框均大于 352 px 时，GPU 查询整个 11×11 像素滤波支撑域。每轴至多跨两个细格且所有相交格一致时，直接输出透明或填充色。超出条件、遇到轮廓或表缺失均保留原求值。小字也会构建索引，便于观察额外开销。实验默认关闭，可与逐边积分独立组合。
+
+```powershell
+$env:LASER_SCENE = 'large'
+$env:LASER_CACHE = 0
+foreach ($spatial in 0,1) {
+    foreach ($edge in 0,1) {
+        $env:LASER_SPATIAL = "$spatial"
+        $env:LASER_EDGE_ROWS = "$edge"
+        cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+    }
+}
+Remove-Item Env:LASER_SPATIAL,Env:LASER_EDGE_ROWS,Env:LASER_SCENE
+cargo test -p laser_vulkan --features overlay --lib overlay_spatial -- --ignored --nocapture
+```
+
+### 2026-12-16 空间分类对照
+
+RTX 4090，release，3840×2160，关闭场景缓存。按表中顺序跑一遍再逆序跑一遍，每次预热 24 帧、记录 80 帧。下表是每组 160 帧合并后的 Mitchell 覆盖层 GPU 耗时，单位 ms。
+
+| 算法 | text P50 | large P50 | large P95 | tiny P50 |
+|---|---:|---:|---:|---:|
+| 逐格 | 3.525 | 2.223 | 3.027 | 0.519 |
+| 空间分类与逐格 | 3.527 | 1.302 | 1.965 | 0.520 |
+| 逐边 | 4.163 | 1.234 | 1.687 | 0.772 |
+| 空间分类与逐边 | 4.173 | 0.820 | 1.149 | 0.775 |
+
+四种组合的八个场景和两种滤波器末帧 RGBA8 哈希一致。独立进程各六次启动 large，首轮 Box 准备含首次登记字形，CPU 中位数约从 497 µs 增至 529 µs。该字形的分类索引占 1044 字节。逐边仍会增加普通文字和小字的耗时，两个实验开关均默认关闭。
+
+## 逐边积分实验
+
+在创建 Vulkan 覆盖层之前设置 `LASER_EDGE_ROWS=1`，独立路径块将使用 `edge_main`。每个线程处理一行 44 个子格，记录每条边的整宽贡献终点和边界格积分，从右向左扫描后复用原 Mitchell 重建。整行扫描改变浮点累加顺序。默认仍使用逐格算法。其余管线和缓存策略保持不变。
+
+同一个 release 二进制可用于交替对照。保留 `text`、`tiny` 和 `large` 三种尺度，比较全量重建的 GPU 时间。Vulkan 测试读取线性 FP16 附件，在所有差异像素和部分相同像素上用 CPU 双精度重新求交、积分及滤波。参考输入为打包后的 FP32 几何，误差衡量范围为光栅化和重建。测试使用分离路径、单位比例和黑色背景。
+
+```powershell
+$env:LASER_CACHE = 0
+$env:LASER_EDGE_ROWS = 1
+cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+Remove-Item Env:LASER_EDGE_ROWS
+cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+cargo test -p laser_vulkan --features overlay --lib overlay_edge_rows -- --ignored
+```
+
 ## 优化与校验
+
+设置 `LASER_SHADER_EVIDENCE_DIR` 后，支持 Vulkan 管线可执行统计的设备会向标准错误输出计算管线的驱动编译统计。对比耗时时关闭该选项。
 
 每个 8×8 输出组检查完整支撑域，包含两侧各 1.5 像素的相邻区域。若所有图层沿某轴均处于裁剪框内、远离圆角和边框内缘，该轴只计算一个子区域，并在卷积中复用。两轴都满足时从 1936 次降到 1 次。一般路径按 4×4 子区域安排相邻线程，提高求交分支的一致性。核权重、负瓣、积分精度、两次卷积和 FP16 存储均保留。
 

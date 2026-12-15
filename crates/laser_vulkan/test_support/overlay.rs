@@ -27,10 +27,12 @@ impl Sequence {
             "blink" => 2,
             "cursor" => 16,
             "edit" | "tint" if name == "text" => 2,
+            "phase" if name == "text" => 1,
             "scroll" if name == "text" => 16,
             _ => {
                 return Err(
-                    "expected static, blink, cursor or (text only) edit, tint, scroll".into(),
+                    "expected static, blink, cursor or (text only) edit, tint, scroll, phase"
+                        .into(),
                 );
             }
         };
@@ -97,8 +99,10 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
             let (nx, ny) = if name == "hud" { (1, 8) } else { (16, 72) };
             for row in 0..ny {
                 for col in 0..nx {
-                    let x = 12.25 + 240. * col as f32;
-                    let y = 2.375 + 30. * row as f32
+                    // 同一排版，1152 个不同的子格相位，检查复用未命中开销。
+                    let phase = if motion == "phase" { row * nx + col } else { 0 };
+                    let x = 12.25 + 240. * col as f32 + (phase % 32) as f32 / 128.;
+                    let y = 2.375 + 30. * row as f32 + (phase / 32) as f32 / 256.
                         - if motion == "scroll" {
                             step as f32 * 0.75
                         } else {

@@ -17,7 +17,7 @@ type Point = [f64; 2];
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
     pub(super) degree: usize,
-    points: [Point; 4],
+    pub(super) points: [Point; 4],
 }
 
 impl Piece {
@@ -60,7 +60,7 @@ impl Piece {
     }
 
     // de Casteljau 同时构造左右段，共用切点，避免段间裂缝。
-    fn split(self, t: f64) -> (Self, Self) {
+    pub(super) fn split(self, t: f64) -> (Self, Self) {
         let mut work = self.points;
         let mut l = self;
         let mut r = self;
@@ -132,7 +132,29 @@ impl Frame2d {
             1.,
             &mut self.pieces,
         )?;
+        // 空间分类仅对持久字形有效，表前一字为根地址，零表示回退。
+        if let Some(index) = &mut self.spatial {
+            self.words.push(0);
+            index.bytes += 4;
+        }
         let glyph = pack(&mut self.words, &mut self.pieces, &mut self.order)?;
+        if let (Some(index), Some(g)) = (&mut self.spatial, glyph) {
+            // 读取实际上传的归一化控制点，保留分带省去的水平边。
+            let base = g.table as usize + 2 * g.bands as usize;
+            for (piece, raw) in self
+                .pieces
+                .iter_mut()
+                .zip(self.words[base..].chunks_exact(8))
+            {
+                for (point, xy) in piece.points.iter_mut().zip(raw.chunks_exact(2)) {
+                    *point = [
+                        f32::from_bits(xy[0]) as f64 * 64.,
+                        f32::from_bits(xy[1]) as f64 * 64.,
+                    ];
+                }
+            }
+            index.add(&mut self.words, g.table, &self.pieces);
+        }
         self.keys.insert(pos, (key, glyph));
         Ok(glyph)
     }

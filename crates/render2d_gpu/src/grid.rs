@@ -169,11 +169,137 @@ pub(super) fn schedule(
     Ok(grid)
 }
 
+/// 同帧覆盖率调度，所有地址均为字偏移。每条任务处理 128 个 FP32 面积。
+#[derive(Default)]
+pub struct AreaPlan {
+    /// 每个实例对应一个输出首地址，零表示未复用。
+    pub lookup: u32,
+    /// 每条任务两个字，依次为代表实例和局部起点。
+    pub start: u32,
+    /// 工作组总数。
+    pub count: u32,
+    /// 交点缓冲尾部的附加字节。
+    pub bytes: u64,
+}
+
+impl super::Frame2d {
+    /// 只供完整 Mitchell 更新使用。追加至槽号表之后，失败不改变已有调度。
+    /// 共享的交点表头已验证轮廓、尺寸和四分之一像素相位相同，颜色独立。
+    pub fn plan_areas(&self, order: &mut Vec<u32>, scratch: &mut Vec<u32>) -> AreaPlan {
+        const CAP: u32 = 2 * 1024 * 1024;
+        // 限制临时量，并遵守调用端的交点缓冲总预算。
+        let available = self
+            .grid_budget
+            .unwrap_or(u64::MAX)
+            .saturating_sub(u64::from(self.grid.slots) * 8);
+        let cap = (available / 4).min(u64::from(CAP)) as u32;
+        let n = self.instances.len();
+        let slots = self.grid.slots as usize;
+        let prefix = self.tiles.data.len() + order.len();
+        let mut plan = AreaPlan::default();
+        if cap < 128
+            || self.scale != 1.
+            || slots == 0
+            || slots > 262144
+            || !(8..=262144).contains(&n)
+            || prefix + n + 32768 > u32::MAX as usize
+            || scratch
+                .try_reserve(slots.saturating_sub(scratch.len()))
+                .is_err()
+        {
+            return plan;
+        }
+        scratch.clear();
+        scratch.resize(slots, 0);
+        for item in &self.instances {
+            if item.params[0] == 1. && item.params[3] > 0. {
+                scratch[item.params[3] as usize] += 1;
+            }
+        }
+        if !scratch.iter().any(|&v| v >= 8) || order.try_reserve(n + 32768).is_err() {
+            return plan;
+        }
+        let offset = order.len();
+        order.resize(offset + n, 0);
+        let base = 2 * self.grid.slots;
+        let mut next = base;
+        for (id, item) in self.instances.iter().enumerate() {
+            if item.params[0] != 1. || item.params[3] == 0. {
+                continue;
+            }
+            let slot = &mut scratch[item.params[3] as usize];
+            if *slot < 8 {
+                continue;
+            }
+            if *slot & (1 << 31) == 0 {
+                let [_, _, w, h] = item.rect;
+                if w > 64. || h > 64. {
+                    *slot = 0;
+                    continue;
+                }
+                let cells = ((4. * w).ceil() as u32 + 1) * ((4. * h).ceil() as u32 + 1);
+                let words = cells.next_multiple_of(128);
+                if next - base + words > cap {
+                    *slot = 0;
+                    continue;
+                }
+                *slot = next | (1 << 31);
+                for j in (0..words).step_by(128) {
+                    order.extend([id as u32, j]);
+                }
+                next += words;
+            }
+            order[offset + id] = *slot & 0x7fff_ffff;
+        }
+        if next == base {
+            order.truncate(offset);
+            return plan;
+        }
+        plan.lookup = prefix as u32;
+        plan.start = (prefix + n) as u32;
+        plan.count = ((order.len() - offset - n) / 2) as u32;
+        plan.bytes = u64::from(next - base) * 4;
+        plan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::glyph;
 
+    #[test]
+    fn areas_preserve_prefix_and_respect_budget() {
+        let mut f = crate::Frame2d::default();
+        f.scale = 1.;
+        f.grid.slots = 12;
+        f.tiles.data = vec![0; 20];
+        f.instances = vec![
+            Instance {
+                rect: [0., 0., 5., 7.],
+                color: [1.; 4],
+                params: [1., 0., 1., 1.]
+            };
+            16
+        ];
+        for item in &mut f.instances[8..] {
+            item.params[3] = 7.;
+        }
+        let mut scratch = Vec::new();
+        let mut order = vec![4, 2];
+        f.grid_budget = Some(96 + 2559);
+        assert_eq!(f.plan_areas(&mut order, &mut scratch).count, 0);
+        assert_eq!(order, [4, 2]);
+        f.grid_budget = Some(96 + 2560);
+        let plan = f.plan_areas(&mut order, &mut scratch);
+        assert_eq!(
+            (plan.lookup, plan.start, plan.count, plan.bytes),
+            (22, 38, 5, 2560)
+        );
+        assert_eq!(order[2..10], [24; 8]);
+        assert_eq!(order[10..18], [0; 8]);
+        assert_eq!(order[18..], [0, 0, 0, 128, 0, 256, 0, 384, 0, 512]);
+    }
     #[test]
     fn translated_instances_share_only_exact_grid_phases() {
         use render2d::OutlineSegment::Cubic;
