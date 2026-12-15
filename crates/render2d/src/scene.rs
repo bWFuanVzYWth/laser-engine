@@ -1,4 +1,7 @@
-pub use color::{LinearBt709, PremulLinearBt709 as Color, Srgb8};
+pub use color::{
+    Coverage, DisplayLinearBt709, LinearBt709, Opacity, PremulLinearBt709 as Color, Srgb8,
+    Transmittance,
+};
 use geometry2d::*;
 use std::ops::Range;
 
@@ -382,7 +385,7 @@ impl<'a> Canvas<'a> {
         });
     }
 
-    /// 填充平行四边形。传入原点和两条有向边，顶点由 GPU 展开。
+    /// 填充平行四边形。传入原点和两条有向边，由 GPU 积分四条边。
     pub fn parallelogram(&mut self, origin: Point, u: Point, v: Point, color: Color) {
         let rect = Rect::new(
             origin.x + u.x.min(0.) + v.x.min(0.),

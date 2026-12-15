@@ -10,7 +10,7 @@ RWTexture2D<float4> output_image;
     composite.GetDimensions(w, h);
     if (id.x < w && id.y < h) {
         let pixel = composite[id.xy];
-        let encoded = color::LinearBt709(saturate(pixel.rgb)).to_bt709();
+        let encoded = color::DisplayLinearBt709(pixel.rgb).encode_sdr();
         output_image[id.xy] = float4(encoded.value(), pixel.a);
     }
 }

@@ -11,18 +11,22 @@ struct View {
     uint *outlines;
     float2 scale;
     float2 transform;
-    float4 clip;
+    uint *tiles;
+    float side;
+    uint filteredCount;
+    uint2 *filtered;
+    uint2 extent;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 
+#include "composite.slang"
 #include "coverage.slang"
+#include "mitchell.slang"
 #include "path.slang"
 
 struct VertexOutput {
     var position : float4 : SV_Position;
-    [[vk::location(1)]] nointerpolation var rect : float4 : TEXCOORD1;
-    [[vk::location(3)]] nointerpolation var color : float4 : COLOR0;
-    [[vk::location(4)]] nointerpolation var params : float4 : TEXCOORD3;
+    [[vk::location(1)]] nointerpolation var range : uint2 : TEXCOORD1;
 };
 
 [shader("vertex")] func vertex_main(vertex_id:uint : SV_VulkanVertexID,
@@ -31,59 +35,20 @@ struct VertexOutput {
         : float2[6] = {
               float2(0, 0), float2(1, 0), float2(0, 1), float2(0, 1), float2(1, 0), float2(1, 1),
     };
-    let instance = view.instances[instance_id];
-    let rect = instance.rect * view.scale.xyxy;
-    var params = instance.params;
-    var start = rect.xy;
-    var size = rect.zw;
-    if (instance.params.x == 2.0) {
-        params.yz *= view.scale;
-        start += min(rect.zw, 0.0) + min(params.yz, 0.0);
-        size = abs(rect.zw) + abs(params.yz);
-    }
-    let pos = start - 1.0 + corners[vertex_id] * (size + 2.0);
-    return {float4(pos * view.transform - 1.0, 0.0, 1.0), rect, instance.color, params};
+    let base = 4 * instance_id;
+    let origin = float2(view.tiles[base], view.tiles[base + 1]);
+    let pos = origin + corners[vertex_id] * view.side;
+    if (view.filteredCount != 0u)
+        return {float4(pos * view.transform - 1.0, 0.0, 1.0), uint2(instance_id, 0)};
+    return {float4(pos * view.transform - 1.0, 0.0, 1.0),
+            uint2(view.tiles[base + 2], view.tiles[base + 3])};
 }
 
     [shader("fragment")] float4 fragment_main(VertexOutput input)
     : SV_Target0 {
-    let lo = max(input.position.xy - 0.5, view.clip.xy);
-    let hi = min(input.position.xy + 0.5, view.clip.zw);
-    let pixel = hi - lo;
-    if (any(pixel <= 0.0))
-        return 0.0;
-    let a = input.rect.xy - lo;
-    let size = input.rect.zw;
-    var area = 0.0;
-    if (input.params.x == 0.0) {
-        let radius = min(input.params.y * view.scale.x, min(size.x, size.y) * 0.5);
-        let width = input.params.z * view.scale.x;
-        area = boxArea(a, a + size, radius, pixel);
-        if (width > 0.0)
-            area -= boxArea(a + width, a + size - width, max(radius - width, 0.0), pixel);
-    } else if (input.params.x == 2.0) {
-        let b = a + input.rect.zw;
-        let d = a + input.params.yz;
-        let c = b + input.params.yz;
-        area = abs(lineArea(a, b, pixel) + lineArea(b, c, pixel) + lineArea(c, d, pixel) +
-                   lineArea(d, a, pixel));
-    } else if (input.params.x == 3.0) {
-        // 各面占据互斥的子像素区域。先加权求和，最后只混合一次。
-        var sum = float4(0.0);
-        for (var i = uint(input.params.y); i < uint(input.params.z); i += 10u) {
-            let origin = control(i + 2, -lo, view.scale);
-            let extent = control(i + 4, float2(0.0), view.scale);
-            if (any(origin >= pixel) || any(origin + extent <= 0.0))
-                continue;
-            let coverage =
-                pathCoverage(origin, extent, pixel, view.outlines[i], view.outlines[i + 1]);
-            let color = asfloat(uint4(view.outlines[i + 6], view.outlines[i + 7],
-                                      view.outlines[i + 8], view.outlines[i + 9]));
-            sum += color * min(coverage, pixel.x * pixel.y);
-        }
-        return sum;
-    } else {
-        area = pathCoverage(a, size, pixel, uint(input.params.y), uint(input.params.z));
+    if (view.filteredCount != 0u) {
+        let local = uint2(input.position.xy) % 16u;
+        return unpackColor(view.filtered[input.range.x * 256u + local.y * 16u + local.x]);
     }
-    return input.color * clamp(area, 0.0, pixel.x * pixel.y);
+    return resolvePixel(input.range, input.position.xy - 0.5, 1.0);
 }

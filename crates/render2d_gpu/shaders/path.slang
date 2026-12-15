@@ -61,7 +61,12 @@ func control(uint addr, float2 origin, float2 size) -> float2 {
     return origin + size * asfloat(uint2(view.outlines[addr], view.outlines[addr + 1]));
 }
 
-func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands) -> float {
+// 若仅有一条非常量边，记录其有向控制点地址以识别相邻面。
+// 右侧整高贡献是常数。右侧部分高度的边也会使遮罩发生变化。
+func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands, out uint edge)
+    -> float {
+    edge = 0;
+    var multiple = false;
     let rows =
         min(uint2(saturate((float2(0.0, pixel.y) - origin.y) / size.y) * float(bands)), bands - 1);
     var area = 0.0;
@@ -84,6 +89,10 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
             let dy = min(d.y, pixel.y) - max(a.y, 0.0);
             if (dy <= 0.0)
                 continue;
+            if (min(a.x, d.x) < pixel.x || dy < pixel.y) {
+                multiple = multiple || edge != 0u;
+                edge = (tag & 0xc0ffffffu) | (reverse ? 0x01000000u : 0u);
+            }
             if (min(a.x, d.x) >= pixel.x) {
                 area += (reverse ? -dy : dy) * pixel.x;
             } else if (degree == 1u) {
@@ -106,5 +115,9 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
             }
         }
     }
+    if (multiple)
+        edge = 0;
+    else if (area < 0.0 && edge != 0u)
+        edge |= 0x02000000u;
     return abs(area);
 }

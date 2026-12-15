@@ -54,7 +54,9 @@ mod route;
 
 pub use build::*;
 pub use input::{ActionId, SnapshotId, SpaceEpoch, ViewId};
-pub use render2d::{Color, FillRule, LinearBt709, OutlineSegment, Point, Rect, Srgb8};
+pub use render2d::{
+    Color, DisplayLinearBt709, FillRule, LinearBt709, Opacity, OutlineSegment, Point, Rect, Srgb8,
+};
 pub use route::*;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]

@@ -7,6 +7,33 @@ namespace color {
 // 线性互转矩阵由各自基色及共同的 D65 白点推导。
 // https://www.itu.int/rec/R-REC-BT.709 · https://www.itu.int/rec/R-REC-BT.2020
 // https://www.w3.org/TR/css-color-4/#predefined-sRGB
+// 场景与显示采用相同原色时仍须经过 DRT。底层矩阵继续复用 LinearBt709。
+public struct SceneLinearBt709 {
+    private float3 rgb;
+    public __init(float3 v) {
+        rgb = v;
+    }
+    public func exposed(float exposure) -> SceneLinearBt709 {
+        return SceneLinearBt709(rgb * exposure);
+    }
+    public func components() -> LinearBt709 {
+        return LinearBt709(rgb);
+    }
+};
+
+public struct DisplayLinearBt709 {
+    private float3 rgb;
+    public __init(float3 v) {
+        rgb = v;
+    }
+    public func value() -> float3 {
+        return rgb;
+    }
+    public func encode_sdr() -> Bt709 {
+        return LinearBt709(saturate(rgb)).to_bt709();
+    }
+};
+
 public struct Bt709 {
     private float3 _color;
 

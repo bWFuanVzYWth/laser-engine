@@ -5,11 +5,24 @@ use render2d::{
 };
 use std::ops::Range;
 mod glyph;
+mod tiles;
 mod topology;
 /// 二维实例展开入口。
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
 /// 解析面积覆盖入口。
 pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.spv"));
+
+/// 线性预乘颜色重建。Mitchell 在所有二维遮挡完成后、与背景合成之前执行。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReconstructionFilter {
+    /// 单像素方框积分。
+    Box,
+    /// B=C=1/3，半径 2 物理像素，每轴 4 个解析子区域。
+    #[default]
+    Mitchell,
+}
+/// Mitchell–Netravali 分块计算入口。
+pub const MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mitchell.spv"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -50,8 +63,10 @@ pub enum Error {
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
+    filter: ReconstructionFilter,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
+    tiles: tiles::Tiles,
     words: Vec<u32>,
     transient: Option<usize>,
     paths: Vec<(usize, Range<usize>, render2d::PathStyle)>,
@@ -66,6 +81,18 @@ pub struct Frame2d {
     scale: f32,
 }
 impl Frame2d {
+    /// 设置重建核。更换时分块边界发生变化，须重新 prepare，保留轮廓缓存。
+    pub fn set_filter(&mut self, filter: ReconstructionFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.extent = [0; 2];
+        }
+    }
+    /// 当前帧采用的重建核。
+    pub fn filter(&self) -> ReconstructionFilter {
+        self.filter
+    }
+
     /// 失败后帧无效，调用方可以修正输入后重试。
     pub fn prepare(
         &mut self,
@@ -75,6 +102,7 @@ impl Frame2d {
         scale: f32,
     ) -> Result<(), Error> {
         self.extent = [0; 2];
+        self.tiles.count = 0;
         self.instances.clear();
         self.batches.clear();
         self.paths.clear();
@@ -238,6 +266,8 @@ impl Frame2d {
                 instance.params = [3., start as f32, cursor as f32, 0.];
             }
         }
+        self.tiles
+            .build(&self.instances, &self.batches, scale, extent, self.filter)?;
         self.extent = extent;
         self.scale = scale;
         Ok(())
@@ -273,7 +303,21 @@ impl Frame2d {
     pub fn outlines(&self) -> &[u8] {
         bytemuck::cast_slice(&self.words)
     }
-    /// 按顺序执行的绘制批次。
+    /// 每个块占据的物理像素边长。
+    pub const TILE_SIDE: u32 = tiles::SIDE;
+    /// 非空块数量。每块一次实例化绘制，块内由着色器按顺序合成。
+    pub fn tile_count(&self) -> u32 {
+        if self.extent.contains(&0) {
+            0
+        } else {
+            self.tiles.count
+        }
+    }
+    /// 每帧重建的块头、裁剪框和实例索引。与持久轮廓前缀分开上传。
+    pub fn tile_data(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.tiles.data)
+    }
+    /// 原始绘制顺序与裁剪，供检查和其他后端使用。
     pub fn batches(&self) -> &[Batch] {
         &self.batches
     }
@@ -313,6 +357,24 @@ mod tests {
         assert_eq!(f.batches()[1].clip, [6, 8, 2, 4]);
         assert_eq!(f.batches()[2].range, 3..4);
         assert_eq!(f.instances().len(), 4 * 48);
+    }
+    #[test]
+    fn default_filter_expands_tiles_and_switching_invalidates_prepared_frame() {
+        let mut frame = Frame2d::default();
+        let mut text = fonts();
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 32., 32.))
+            .fill_rect(Rect::new(15., 15., 1., 1.), Color::WHITE);
+        assert_eq!(frame.filter(), ReconstructionFilter::Mitchell);
+        frame.prepare(&list, &mut text, [32, 32], 1.).unwrap();
+        assert_eq!(frame.tile_count(), 4);
+        frame.set_filter(ReconstructionFilter::Box);
+        assert_eq!(frame.tile_count(), 0);
+        assert_eq!(frame.extent(), [0; 2]);
+        frame.prepare(&list, &mut text, [32, 32], 1.).unwrap();
+        assert_eq!(frame.tile_count(), 1);
+        frame.set_filter(ReconstructionFilter::Box);
+        assert_eq!(frame.tile_count(), 1);
     }
     #[test]
     fn fractional_clips_with_same_scissor_stay_separate() {

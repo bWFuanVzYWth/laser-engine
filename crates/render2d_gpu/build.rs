@@ -11,5 +11,14 @@ fn main() -> shader_build::Result<()> {
             &format!("{stage}.spv"),
         )?;
     }
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "mitchell_main",
+        "compute",
+        "spirv_1_5",
+        &[],
+        "mitchell.spv",
+    )?;
     Ok(())
 }

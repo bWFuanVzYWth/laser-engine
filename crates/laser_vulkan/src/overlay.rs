@@ -1,8 +1,9 @@
 //! 在显示变换后叠加二维图元，避免 UI 进入曝光、辉光和重建历史。
+use crate::compute::ComputePipeline;
 use crate::gpu::{Buffer, color_range};
 use crate::{Result, gpu::Gpu};
 use ash::vk;
-use render2d_gpu::{Batch, Frame2d};
+use render2d_gpu::{Frame2d, ReconstructionFilter};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -11,7 +12,11 @@ struct Push {
     outlines: u64,
     scale: [f32; 2],
     transform: [f32; 2],
-    clip: [f32; 4],
+    tiles: u64,
+    side: f32,
+    filtered_count: u32,
+    filtered: u64,
+    extent: [u32; 2],
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
@@ -51,7 +56,10 @@ pub(crate) struct Overlay {
     copied: usize,
     outline_id: u64,
     push: Push,
-    jobs: Vec<Batch>,
+    tiles: Option<Buffer>,
+    mitchell: Option<ComputePipeline>,
+    filtered: Option<Buffer>,
+    count: u32,
 }
 impl Overlay {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
@@ -117,20 +125,47 @@ impl Overlay {
             copied: 0,
             outline_id: 0,
             push: Push::default(),
-            jobs: Vec::new(),
+            tiles: None,
+            mitchell: None,
+            filtered: None,
+            count: 0,
         })
     }
     pub(crate) fn detach(&mut self) {
         self.target.detach();
     }
     pub(crate) fn discard(&mut self) {
-        self.jobs.clear();
+        self.count = 0;
     }
     pub(crate) fn update(&mut self, gpu: &Gpu, frame: &Frame2d) -> Result<()> {
-        self.jobs.clear();
-        if frame.batches().is_empty() {
+        self.count = 0;
+        if frame.tile_count() == 0 {
             return Ok(());
         }
+        // Box 无计算管线和中间缓冲开销，首次启用 Mitchell 时才创建。
+        let filtered = if frame.filter() == ReconstructionFilter::Mitchell {
+            const _: () = assert!(Frame2d::TILE_SIDE == 16);
+            if self.mitchell.is_none() {
+                self.mitchell = Some(ComputePipeline::new(
+                    gpu,
+                    render2d_gpu::MITCHELL,
+                    c"mitchell_main",
+                    size_of::<Push>() as u32,
+                )?);
+            }
+            let bytes = u64::from(frame.tile_count()) * 256 * 8;
+            if self.filtered.as_ref().is_none_or(|b| b.size < bytes) {
+                self.filtered = Some(Buffer::new(
+                    gpu,
+                    bytes.next_power_of_two(),
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    false,
+                )?);
+            }
+            self.filtered.as_ref().unwrap().address()
+        } else {
+            0
+        };
         let instances = frame.instances();
         let outlines = frame.outlines();
         let base = upload(gpu, &mut self.buffer, instances, 0)?;
@@ -150,10 +185,14 @@ impl Overlay {
             instances: base,
             outlines: glyphs,
             scale: [frame.scale(); 2],
-            clip: [0.; 4],
+            tiles: upload(gpu, &mut self.tiles, frame.tile_data(), 0)?,
+            side: Frame2d::TILE_SIDE as f32,
+            filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
+            filtered,
+            extent: frame.extent(),
             transform: frame.extent().map(|s| 2. / s as f32),
         };
-        self.jobs.extend_from_slice(frame.batches());
+        self.count = frame.tile_count();
         Ok(())
     }
     pub(crate) fn record(
@@ -162,7 +201,7 @@ impl Overlay {
         extent: vk::Extent2D,
         image: vk::Image,
     ) -> Result<()> {
-        if self.jobs.is_empty() {
+        if self.count == 0 {
             return Ok(());
         }
         let target = &mut self.target;
@@ -191,6 +230,32 @@ impl Overlay {
                 .layers(1);
             target.framebuffer = unsafe { target.device.create_framebuffer(&info, None)? };
         }
+        if self.push.filtered_count != 0 {
+            let filter = self.mitchell.as_ref().unwrap();
+            let d = &target.device;
+            unsafe {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);
+                d.cmd_push_constants(
+                    cmd,
+                    filter.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::bytes_of(&self.push),
+                );
+                d.cmd_dispatch(cmd, self.count.min(65535), 4, self.count.div_ceil(65535));
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                    &[],
+                );
+            }
+        }
         let begin = vk::RenderPassBeginInfo::default()
             .render_pass(target.pass)
             .framebuffer(target.framebuffer)
@@ -211,32 +276,25 @@ impl Overlay {
                     .height(extent.height as f32)
                     .max_depth(1.)],
             );
-            for batch in &self.jobs {
-                self.push.clip = batch.bounds;
-                d.cmd_push_constants(
-                    cmd,
-                    target.layout,
-                    STAGES,
-                    0,
-                    bytemuck::bytes_of(&self.push),
-                );
-                let [x, y, width, height] = batch.clip;
-                d.cmd_set_scissor(
-                    cmd,
-                    0,
-                    &[vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: x as i32,
-                            y: y as i32,
-                        },
-                        extent: vk::Extent2D { width, height },
-                    }],
-                );
-                d.cmd_draw(cmd, 6, batch.range.len() as u32, 0, batch.range.start);
-            }
+            d.cmd_push_constants(
+                cmd,
+                target.layout,
+                STAGES,
+                0,
+                bytemuck::bytes_of(&self.push),
+            );
+            d.cmd_set_scissor(
+                cmd,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D::default(),
+                    extent,
+                }],
+            );
+            d.cmd_draw(cmd, 6, self.count, 0, 0);
             d.cmd_end_render_pass(cmd);
         }
-        self.jobs.clear();
+        self.count = 0;
         Ok(())
     }
 }

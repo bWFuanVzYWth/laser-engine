@@ -20,4 +20,4 @@ mod spectrum_gpu;
 pub use spectrum_gpu::GpuRgbSpectrum;
 
 mod display;
-pub use display::{LinearBt709, PremulLinearBt709, Srgb8};
+pub use display::*;

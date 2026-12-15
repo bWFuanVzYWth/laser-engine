@@ -155,7 +155,7 @@ fn scene(text: &mut TextSystem) -> TestResult<DrawList> {
     Ok(list)
 }
 
-fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<Vec<u8>> {
+fn render_linear(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<Vec<u8>> {
     let [width, height] = frame.extent();
     let extent = vk::Extent2D { width, height };
     let target = Image::new(
@@ -248,8 +248,12 @@ fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<V
     submitted.recycle(gpu);
     overlay.detach();
     status?;
+    Ok(readback.read()?)
+}
+
+fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<Vec<u8>> {
     // 直接读取合成域的半精度结果，独立在 CPU 编码供原有 PNG 对照。
-    let bytes = readback.read()?;
+    let bytes = render_linear(gpu, overlay, frame)?;
     Ok(bytes
         .chunks_exact(2)
         .enumerate()
@@ -279,6 +283,7 @@ fn overlay_quality() -> TestResult<()> {
     )?;
     let list = scene(&mut text)?;
     let mut frame = Frame2d::default();
+    frame.set_filter(ReconstructionFilter::Box);
     let mut native = Vec::new();
     for scale in [1, 8] {
         let w = W * scale;
@@ -308,6 +313,21 @@ fn overlay_quality() -> TestResult<()> {
             enc.write_header()?.write_image_data(&bytes)?;
         }
     }
+    frame.set_filter(ReconstructionFilter::Mitchell);
+    frame.prepare(&list, &mut text, [W, H], 1.)?;
+    let filtered = render(&mut gpu, &mut overlay, &frame)?;
+    if let Some(dir) = std::env::var_os("LASER_UI_PROBES") {
+        let path = std::path::PathBuf::from(dir).join("mitchell.png");
+        let mut enc =
+            png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), W, H);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+        enc.write_header()?.write_image_data(&filtered)?;
+    }
+    assert_ne!(filtered, native);
+    frame.set_filter(ReconstructionFilter::Box);
+    frame.prepare(&list, &mut text, [W, H], 1.)?;
+    assert_eq!(render(&mut gpu, &mut overlay, &frame)?, native);
     // 相同容量下替换逐帧路径。持久字形前缀仍驻留，不能跳过路径尾部上传。
     let prefix = frame.persistent_bytes();
     assert!(prefix > 0 && prefix < frame.outlines().len());
@@ -328,6 +348,8 @@ fn overlay_quality() -> TestResult<()> {
         let data = render(&mut gpu, &mut overlay, &frame)?;
         assert!(data[(10 * 16 + 10) * 4].abs_diff(expected) <= 1);
     }
+    check_visibility(&mut gpu, &mut overlay, &mut text)?;
+    check_mitchell(&mut gpu, &mut overlay, &mut text)?;
     drop(overlay);
     let errors = gpu.validation_events.take().unwrap();
     drop(gpu);
@@ -424,4 +446,148 @@ fn compare(native: &[u8], dense: &[u8]) {
             100. * (actual / reference - 1.)
         );
     }
+}
+
+// 完全使用普通绘制命令。读取原始 FP16，检验子像素位置、层序及批次边界。
+fn check_visibility(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> TestResult<()> {
+    use render2d::OutlineSegment::{Line, Quadratic};
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., 32., 4.));
+    let red = Color::linear(1., 0., 0., 1.);
+    let green = Color::linear(0., 1., 0., 1.);
+    for x in [0., 1., 2., 3.] {
+        c.fill_rect(Rect::new(x, 0., 0.5, 1.), red);
+    }
+    c.fill_rect(Rect::new(0.5, 0., 0.5, 1.), green);
+    c.fill_rect(Rect::new(1., 0., 0.5, 1.), green);
+    c.fill_rect(Rect::new(2.25, 0., 0.5, 1.), green);
+    c.fill_rect(Rect::new(3., 0., 0.5, 1.), green.opacity(0.25));
+    c.clipped(Rect::new(4., 0., 0.375, 1.))
+        .fill_rect(Rect::new(4., 0., 1., 1.), red);
+    c.clipped(Rect::new(4.375, 0., 0.625, 1.))
+        .fill_rect(Rect::new(4., 0., 1., 1.), green);
+    for x in [5., 6.] {
+        let a = [x, 0.];
+        let b = [x + 1., 0.];
+        let d = [x + 1., 1.];
+        let e = [x, 1.];
+        if x == 5. {
+            c.fill_path(&[Line([a, b]), Line([b, d]), Line([d, a])], red);
+            c.fill_path(&[Line([a, d]), Line([d, e]), Line([e, a])], green);
+        } else {
+            let q = [x, 0.5];
+            c.fill_path(&[Quadratic([a, q, d]), Line([d, e]), Line([e, a])], red);
+            c.fill_path(&[Line([a, b]), Line([b, d]), Quadratic([d, q, a])], green);
+        }
+    }
+    for color in [red, green] {
+        c.rounded_rect(Rect::new(7., 0., 1., 1.), 0.5, color);
+    }
+    // 透明层夹在部分覆盖的两层之间，前景没有覆盖右半像素。
+    c.fill_rect(Rect::new(8., 0., 0.5, 1.), red);
+    c.fill_rect(Rect::new(8., 0., 1., 1.), Color::linear(0., 0., 1., 0.5));
+    c.fill_rect(Rect::new(8., 0., 0.5, 1.), green);
+    // 处理跨块、负方向基向量以及重复图元。
+    for color in [red, green] {
+        c.parallelogram(
+            Point::new(16.75, 0.),
+            Point::new(-1.5, 0.),
+            Point::new(0., 1.),
+            color,
+        );
+    }
+    // 不共享边的交叉遮罩。两条对角线相交，重合的三角区面积为 1/4。
+    let a = [9., 0.];
+    let b = [10., 0.];
+    let d = [10., 1.];
+    let e = [9., 1.];
+    c.fill_path(&[Line([a, b]), Line([b, d]), Line([d, a])], red);
+    c.fill_path(&[Line([a, b]), Line([b, e]), Line([e, a])], green);
+    // 选择非二进制分数验证按几何边界切分，不依赖固定采样网格。
+    c.fill_rect(Rect::new(10., 0., 0.6, 1.), red);
+    c.fill_rect(Rect::new(10.2, 0., 0.7, 1.), green.opacity(0.5));
+    let mut frame = Frame2d::default();
+    frame.set_filter(ReconstructionFilter::Box);
+    frame.prepare(&list, text, [32, 4], 1.)?;
+    let data = render_linear(gpu, overlay, &frame)?;
+    for (x, expected) in [
+        (0, [0.5, 0.5, 0.]),
+        (1, [0., 0.5, 0.]),
+        (2, [0.25, 0.5, 0.]),
+        (3, [0.375, 0.125, 0.]),
+        (4, [0.375, 0.625, 0.]),
+        (5, [0.5, 0.5, 0.]),
+        (6, [1. / 3., 2. / 3., 0.]),
+        (7, [0., std::f32::consts::FRAC_PI_4, 0.]),
+        (8, [0., 0.5, 0.25]),
+        (9, [0.25, 0.5, 0.]),
+        (10, [0.4, 0.35, 0.]),
+        (15, [0., 0.75, 0.]),
+        (16, [0., 0.75, 0.]),
+    ] {
+        let actual: [f32; 3] = std::array::from_fn(|channel| {
+            let i = x * 8 + channel * 2;
+            half::f16::from_le_bytes([data[i], data[i + 1]]).to_f32()
+        });
+        eprintln!("visibility {x}: {actual:?}");
+        let tolerance = if matches!(x, 6 | 7 | 10) {
+            0.0005
+        } else {
+            0.00001
+        };
+        for i in 0..3 {
+            assert!(
+                (actual[i] - expected[i]).abs() < tolerance,
+                "pixel {x}: {actual:?} expected {expected:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// 用独立的 f64 核原函数验证 GPU 线性读回，包含负瓣、边界延拓和跨块访问。
+fn check_mitchell(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> TestResult<()> {
+    fn primitive(x: f64) -> f64 {
+        let t = x.abs().min(2.);
+        x.signum()
+            * if t <= 1. {
+                7. * t.powi(4) / 24. - 2. * t.powi(3) / 3. + 8. * t / 9.
+            } else {
+                0.5 - 7. * (2. - t).powi(4) / 72. + (2. - t).powi(3) / 9.
+            }
+    }
+    let mut list = DrawList::new();
+    let mut canvas = list.canvas(Rect::new(0., 0., 35., 33.));
+    // 竖向阶跃在块边界，横向细线仅半像素。
+    canvas.fill_rect(Rect::new(16., 0., 19., 33.), Color::WHITE);
+    canvas.fill_rect(Rect::new(0., 16.25, 10., 0.5), Color::WHITE);
+    let mut frame = Frame2d::default();
+    frame.prepare(&list, text, [35, 33], 1.)?;
+    let read = render_linear(gpu, overlay, &frame)?;
+    let value = |x: usize, y: usize| {
+        let i = 8 * (y * 35 + x);
+        half::f16::from_le_bytes([read[i], read[i + 1]]).to_f64()
+    };
+    for y in 0..33 {
+        for x in 12..35 {
+            let expected = 0.5 + primitive(x as f64 + 0.5 - 16.);
+            assert!(
+                (value(x, y) - expected).abs() < 0.001,
+                "step ({x},{y}) {} vs {expected}",
+                value(x, y)
+            );
+        }
+        let expected = primitive(16.75 - y as f64 - 0.5) - primitive(16.25 - y as f64 - 0.5);
+        assert!(
+            (value(4, y) - expected).abs() < 0.0005,
+            "line {y}: {} vs {expected}",
+            value(4, y)
+        );
+    }
+    eprintln!(
+        "Mitchell step: {:?}, 0.5px line: {:?}",
+        (13..19).map(|x| value(x, 5)).collect::<Vec<_>>(),
+        (14..19).map(|y| value(4, y)).collect::<Vec<_>>()
+    );
+    Ok(())
 }

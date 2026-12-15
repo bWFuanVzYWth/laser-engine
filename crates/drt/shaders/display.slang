@@ -30,9 +30,9 @@ RWTexture2D<float4> display_image;
     if (id.x < w && id.y < h) {
 #if RR_FILM
         let wide = color::LinearBt2020(hdr[uint2(id.x, h - 1 - id.y)].xyz);
-        let input = wide.to_linear_bt709().value();
+        let input = color::SceneLinearBt709(wide.to_linear_bt709().value());
 #else
-        let input = hdr[id.xy].xyz;
+        let input = color::SceneLinearBt709(hdr[id.xy].xyz);
 #endif
 #if METERED
         var parameters = frame.prime;
@@ -43,19 +43,19 @@ RWTexture2D<float4> display_image;
 #endif
 #if defined(DISPLAY_PRIME)
 #if LINEAR_DISPLAY
-        let mapped = drt::prime_drt(color::LinearBt709(input), parameters);
+        let mapped = drt::prime_drt(input, parameters);
 #else
-        let encoded = drt::prime_drt_encoded(color::LinearBt709(input), parameters);
+        let encoded = drt::prime_drt_encoded(input.components(), parameters);
 #endif
 #else
 #if METERED
-        let linear = color::LinearBt709(input * parameters.exposure_multiplier);
+        let linear = input.exposed(parameters.exposure_multiplier);
 #else
-        let linear = color::LinearBt709(input);
+        let linear = input;
 #endif
         let mapped = drt::DISPLAY_MAP(linear);
 #if !LINEAR_DISPLAY
-        let encoded = mapped.to_bt709();
+        let encoded = mapped.encode_sdr();
 #endif
 #endif
 #if LINEAR_DISPLAY

@@ -35,12 +35,8 @@ struct Film {
 
 // 与 color.slang 的 LinearBt2020::to_linear_bt709 一致。仅截图或离屏读回时转换。
 fn rr_to_bt709([r, g, b, a]: [f32; 4]) -> [f32; 4] {
-    [
-        1.660491002 * r - 0.587641139 * g - 0.072849863 * b,
-        -0.124550475 * r + 1.132899897 * g - 0.008349422 * b,
-        -0.018150763 * r - 0.100578898 * g + 1.118729661 * b,
-        a,
-    ]
+    let color::SceneLinearBt709([r, g, b]) = color::SceneLinearBt2020([r, g, b]).into();
+    [r, g, b, a]
 }
 
 fn metered_display(transform: drt::DisplayTransform, rr: bool) -> crate::DisplayProgram<'static> {
