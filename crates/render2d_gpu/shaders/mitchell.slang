@@ -24,6 +24,27 @@ func convolve(uint start, uint stride) -> float4 {
     return sum;
 }
 
+// 整个滤波支撑域都在直边之间时，沿该轴的所有子区域相同。
+// 逐层求交，包含裁剪、圆角和边框内缘。曲线与斜边保留完整二维计算。
+func invariantAxes(uint2 range, uint2 corner) -> bool2 {
+    let lo = max(float2(corner) - 1.5, 0.0);
+    let hi = min(float2(corner) + 9.5, float2(view.extent));
+    var same = bool2(true);
+    for (var i = range.x; i < range.y; i += 2u) {
+        let item = view.instances[view.tiles[i]];
+        if (item.params.x != 0.0)
+            return bool2(false);
+        let clip = clipAt(i, lo);
+        let a = item.rect.xy * view.scale - lo;
+        let b = a + item.rect.zw * view.scale;
+        let inset = max(item.params.y, item.params.z) * view.scale.x;
+        same = same & (max(a + inset, clip.xy) <= 0.0) & (min(b - inset, clip.zw) >= hi - lo);
+        if (!any(same))
+            break;
+    }
+    return same;
+}
+
 [shader("compute")][numthreads(128, 1, 1)] func mitchell_main(uint3 group : SV_GroupID,
                                                               uint lane : SV_GroupIndex) {
     let tile = group.x + group.z * 65535u;
@@ -33,30 +54,41 @@ func convolve(uint start, uint stride) -> float4 {
     let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
     let corner = uint2(view.tiles[header], view.tiles[header + 1]) + offset;
     let range = uint2(view.tiles[header + 2], view.tiles[header + 3]);
-    for (var i = lane; i < 44u * 44u; i += 128u) {
-        let local = float2(i % 44u, i / 44u) * 0.25 - 1.5;
+    let same = invariantAxes(range, corner);
+    let width = same.x ? 1u : 44u;
+    let height = same.y ? 1u : 44u;
+    let columns = same.x ? 1u : 8u;
+    for (var i = lane; i < width * height; i += 128u) {
+        // 相邻线程处理同一像素的 4×4 子区域，减少字形边界的分支分歧。
+        let block = i / 16u;
+        let xy = same.x   ? uint2(0u, i)
+                 : same.y ? uint2(i, 0u)
+                          : uint2(block % 11u, block / 11u) * 4u + uint2(i % 4u, (i / 4u) % 4u);
+        let local = float2(xy) * 0.25 - 1.5;
         // 视口边缘延拓最外侧子区域，内部裁剪框仍参与几何积分。
         let origin = clamp(float2(corner) + local, 0.0, float2(view.extent) - 0.25);
-        samples[i] = packColor(resolvePixel(range, origin, 0.25));
+        samples[xy.y * width + xy.x] = packColor(resolvePixel(range, origin, 0.25));
     }
     GroupMemoryBarrierWithGroupSync();
     uint2 rows[3];
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
-        if (i < 44u * 8u)
-            rows[k] = packColor(convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u));
+        if (i < height * columns)
+            rows[k] =
+                packColor(convolve(same.x ? i : (i / 8u) * 44u + (i % 8u) * 4u, same.x ? 0u : 1u));
     }
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
-        if (i < 44u * 8u)
+        if (i < height * columns)
             samples[i] = rows[k];
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane < 64u) {
         let x = lane % 8u;
         let y = lane / 8u;
-        let value = convolve(y * 32u + x, 8u);
+        let value =
+            convolve((same.y ? 0u : y * 4u * columns) + (same.x ? 0u : x), same.y ? 0u : columns);
         view.filtered[tile * 256u + (offset.y + y) * 16u + offset.x + x] = packColor(value);
     }
 }

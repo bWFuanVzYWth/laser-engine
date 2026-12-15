@@ -589,5 +589,30 @@ fn check_mitchell(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -
         (13..19).map(|x| value(x, 5)).collect::<Vec<_>>(),
         (14..19).map(|y| value(4, y)).collect::<Vec<_>>()
     );
+    // 被不透明底色遮住的斜边仅用于强制完整二维求值。逐位比较线性 FP16。
+    let mut draw = |full: bool| -> TestResult<Vec<u8>> {
+        let mut list = DrawList::new();
+        let bounds = Rect::new(0., 0., 101., 79.);
+        let mut c = list.canvas(bounds);
+        if full {
+            c.parallelogram(
+                Point::new(-2., 0.),
+                Point::new(104., 0.),
+                Point::new(1., 79.),
+                Color::WHITE,
+            );
+        }
+        c.fill_rect(bounds, Color::linear(0.125, 0.25, 0.5, 1.));
+        let rect = Rect::new(3.25, 4.5, 94., 70.);
+        c.rounded_rect(rect, 12., Color::WHITE.opacity(0.375));
+        c.border(rect, 12., 2.25, Color::WHITE);
+        c.clipped(Rect::new(25.375, 18.75, 60., 45.))
+            .fill_rect(bounds, Color::linear(0.5, 0.25, 0., 0.5));
+        frame.prepare(&list, text, [101, 79], 1.)?;
+        render_linear(gpu, overlay, &frame)
+    };
+    let expected = draw(true)?;
+    let actual = draw(false)?;
+    assert!(actual == expected, "axis reuse changed linear output");
     Ok(())
 }
