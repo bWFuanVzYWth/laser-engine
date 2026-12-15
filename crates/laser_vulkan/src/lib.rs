@@ -14,7 +14,7 @@ mod evidence;
 mod gpu;
 mod instances;
 mod micromap;
-#[cfg(feature = "egui")]
+#[cfg(feature = "overlay")]
 mod overlay;
 mod shader_tables;
 #[cfg(feature = "atmosphere")]

@@ -1,0 +1,251 @@
+//! 字形与路径按双轴极值拆成单调段，保留原始阶数。带表和曲线偏移均以 u32 为单位。
+use super::{Error, Frame2d};
+use render2d::{
+    OutlineSegment,
+    text::{OutlineKey, TextSystem},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Glyph {
+    pub origin: [f32; 2],
+    pub size: [f32; 2],
+    pub table: u32,
+    pub bands: u32,
+}
+
+type Point = [f64; 2];
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Piece {
+    degree: usize,
+    points: [Point; 4],
+}
+
+impl Piece {
+    pub(super) fn new(segment: OutlineSegment) -> Self {
+        let p = segment.points();
+        let mut points = [[0.; 2]; 4];
+        for (dst, src) in points.iter_mut().zip(p) {
+            *dst = src.map(f64::from)
+        }
+        Self {
+            degree: p.len() - 1,
+            points,
+        }
+    }
+
+    fn bounds(&self, axis: usize) -> (f64, f64) {
+        let a = self.points[0][axis];
+        let b = self.points[self.degree][axis];
+        (a.min(b), a.max(b))
+    }
+
+    // de Casteljau 同时构造左右段，共用切点，避免段间裂缝。
+    fn split(self, t: f64) -> (Self, Self) {
+        let mut work = self.points;
+        let mut l = self;
+        let mut r = self;
+        for k in 1..=self.degree {
+            let n = self.degree - k;
+            for j in 0..=n {
+                for axis in 0..2 {
+                    work[j][axis] = (work[j + 1][axis] - work[j][axis]).mul_add(t, work[j][axis]);
+                }
+            }
+            l.points[k] = work[0];
+            r.points[n] = work[n];
+        }
+        (l, r)
+    }
+
+    // 导数的 Bernstein 控制点为相邻差分。二次求根用共轭式避免相消。
+    fn extrema(&self, axis: usize) -> [f64; 2] {
+        let [p, q, r, s] = self.points.map(|v| v[axis]);
+        let (d, e, f) = (q - p, r - q, s - r);
+        let (a, b, c) = match self.degree {
+            1 => return [0.; 2],
+            2 => (0., e - d, d),
+            _ => (d - 2. * e + f, 2. * (e - d), d),
+        };
+        if a == 0. {
+            return [if b == 0. { 0. } else { -c / b }, 0.];
+        }
+        let disc = b.mul_add(b, -4. * a * c);
+        if disc <= 0. {
+            return [0.; 2];
+        }
+        let k = -0.5 * (b + disc.sqrt().copysign(b));
+        [k / a, c / k]
+    }
+    pub(super) fn monotone(self, out: &mut Vec<Self>) {
+        let [a, b] = self.extrema(0);
+        let [c, d] = self.extrema(1);
+        let mut cuts = [a, b, c, d];
+        cuts.sort_unstable_by(f64::total_cmp);
+        let mut suffix = self;
+        let mut start = 0.;
+        for end in cuts {
+            if end > start && end < 1. {
+                let (l, r) = suffix.split((end - start) / (1. - start));
+                out.push(l);
+                suffix = r;
+                start = end;
+            }
+        }
+        out.push(suffix);
+    }
+}
+
+impl Frame2d {
+    pub(super) fn glyph(
+        &mut self,
+        text: &mut TextSystem,
+        key: OutlineKey,
+    ) -> Result<Option<Glyph>, Error> {
+        let pos = match self.keys.binary_search_by_key(&key, |v| v.0) {
+            Ok(i) => return Ok(self.keys[i].1),
+            Err(i) => i,
+        };
+        text.outline(key, &mut self.scratch);
+        self.pieces.clear();
+        for &segment in &self.scratch {
+            Piece::new(segment).monotone(&mut self.pieces);
+        }
+        let glyph = pack(&mut self.words, &mut self.pieces, &mut self.order)?;
+        self.keys.insert(pos, (key, glyph));
+        Ok(glyph)
+    }
+}
+
+pub(super) fn pack(
+    words: &mut Vec<u32>,
+    curves: &mut [Piece],
+    order: &mut Vec<usize>,
+) -> Result<Option<Glyph>, Error> {
+    if curves.is_empty() {
+        return Ok(None);
+    }
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for curve in curves.iter() {
+        for p in &curve.points[..=curve.degree] {
+            if p.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Invalid);
+            }
+        }
+        for i in 0..2 {
+            let (a, b) = curve.bounds(i);
+            lo[i] = lo[i].min(a);
+            hi[i] = hi[i].max(b);
+        }
+    }
+    let size = [hi[0] - lo[0], hi[1] - lo[1]];
+    if size.contains(&0.) {
+        return Ok(None);
+    }
+    let bands = curves.len().div_ceil(4).clamp(1, 16);
+    // 实例以 f32 存表偏移，全部偏移限制在整数精确区间。
+    if words.len() + 2 * bands + curves.len() * (8 + bands) > 1 << 24 {
+        return Err(Error::Capacity);
+    }
+    let table = words.len();
+    words.resize(table + 2 * bands, 0);
+    let base = words.len();
+    for curve in curves.iter_mut() {
+        for j in 0..4 {
+            for i in 0..2 {
+                let v = if j <= curve.degree {
+                    ((curve.points[j][i] - lo[i]) / size[i]) as f32
+                } else {
+                    0.
+                };
+                curve.points[j][i] = v as f64;
+                words.push(v.to_bits());
+            }
+        }
+    }
+    // 水平边的 dy 为零。其余曲线按最大 x 降序放入连续的行带。
+    order.clear();
+    order.extend(0..curves.len());
+    order.sort_unstable_by(|&i, &j| curves[j].bounds(0).1.total_cmp(&curves[i].bounds(0).1));
+    for band in 0..bands {
+        let slot = table + 2 * band;
+        words[slot] = words.len() as u32;
+        for &i in order.iter() {
+            let (a, b) = curves[i].bounds(1);
+            let first = ((a as f32 * bands as f32) as usize).min(bands - 1);
+            if a != b && first <= band && b as f32 * bands as f32 >= band as f32 {
+                // 记录首带，像素跨带时只积分一次。
+                words.push(
+                    (curves[i].degree as u32) << 30 | (first as u32) << 24 | (base + 8 * i) as u32,
+                );
+            }
+        }
+        words[slot + 1] = words.len() as u32;
+    }
+    Ok(Some(Glyph {
+        origin: lo.map(|v| v as f32),
+        size: size.map(|v| v as f32),
+        table: table as u32,
+        bands: bands as u32,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn perpendicular_lines_are_binned_and_sorted() {
+        let mut curves = [
+            [[0., 0.], [0., 1.]],
+            [[1., 0.], [1., 1.]],
+            [[0., 0.], [1., 0.]],
+        ]
+        .map(|p| Piece::new(OutlineSegment::Line(p)));
+        let mut words = Vec::new();
+        pack(&mut words, &mut curves, &mut Vec::new()).unwrap();
+        assert_eq!(&words[..2], &[26, 28]);
+        assert_eq!(&words[26..], &[0x4000000a, 0x40000002]);
+    }
+    #[test]
+    fn split_preserves_cubic_and_shared_extrema() {
+        let c = Piece::new(OutlineSegment::Cubic([
+            [0., 0.],
+            [2., 3.],
+            [-1., -3.],
+            [1., 0.],
+        ]));
+        let mut pieces = Vec::new();
+        c.monotone(&mut pieces);
+        assert_eq!(pieces.len(), 5);
+        let mut cuts = vec![0., 1.];
+        cuts.extend(c.extrema(0));
+        cuts.extend(c.extrema(1));
+        cuts.sort_by(f64::total_cmp);
+        for (piece, range) in pieces.iter().zip(cuts.windows(2)) {
+            assert_eq!(piece.degree, 3);
+            for i in 0..=100 {
+                let t = i as f64 / 100.;
+                let p = piece.split(t).0.points[3];
+                let original = c.split(range[0] + t * (range[1] - range[0])).0.points[3];
+                for axis in 0..2 {
+                    let (a, b) = piece.bounds(axis);
+                    assert!((p[axis] - original[axis]).abs() < 1e-12);
+                    assert!(p[axis] >= a - 1e-14 && p[axis] <= b + 1e-14);
+                }
+            }
+        }
+        assert!(pieces.windows(2).all(|w| w[0].points[3] == w[1].points[0]));
+    }
+    #[test]
+    fn quadratic_and_degenerate_cubic_have_stable_extrema() {
+        for curve in [
+            OutlineSegment::Quadratic([[0., 0.], [1., 2.], [2., 0.]]),
+            OutlineSegment::Cubic([[0., 0.], [0., 1.], [1., 1.], [1., 0.]]),
+        ] {
+            let mut pieces = Vec::new();
+            Piece::new(curve).monotone(&mut pieces);
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(pieces[0].points[pieces[0].degree], pieces[1].points[0]);
+        }
+    }
+}

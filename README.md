@@ -10,6 +10,7 @@ Laser Engine 是一组用 Rust 和 Slang 实现的图形库。它提供原生和
 
 | 要查的问题 | 建议从这里读 |
 | --- | --- |
+| 如何将菜单叠加到光追结果 | [UI 输入、布局与提交时序](crates/ui/README.md)、[实例准备](crates/render2d_gpu/src/lib.rs)、[Vulkan 合成](crates/laser_vulkan/src/overlay.rs) |
 | 一个窗口从创建到呈现需要哪些对象 | [hello_triangle 的事件循环](examples/hello_triangle/src/main.rs)、[渲染器](examples/hello_triangle/src/renderer.rs)和[着色器构建脚本](examples/hello_triangle/build.rs) |
 | 已有三角网格，如何接入硬件光追或离屏累积 | [RGB Cornell Box](examples/cornell_box/src/renderer.rs) 展示场景、着色器、帧参数与 `RayDispatch` 的关系。[场景数据](scenes/cornell_box/assets/README.md)独立于积分器 |
 | RGB、光谱路径追踪和双向方法有什么差异 | [光谱 Cornell Box](examples/cornell_box_spectral/README.md)、[三棱镜与焦散](examples/dispersion_prism/README.md)和[等时间对照](tools/render_analysis/README.md) |

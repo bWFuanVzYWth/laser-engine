@@ -1,0 +1,12 @@
+[package]
+name = "render2d"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+geometry2d = { path = "../geometry2d" }
+color = { path = "../color" }
+text = { path = "../text", optional = true }
+thiserror.workspace = true

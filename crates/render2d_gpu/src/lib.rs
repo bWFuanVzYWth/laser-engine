@@ -1,0 +1,341 @@
+//! 有序二维批次。字形曲线与实例一同交接，帧可重试，不依赖前一帧是否提交。
+use render2d::{
+    Color, DrawList, DrawOp, OutlineSegment, Rect,
+    text::{OutlineKey, TextSystem},
+};
+use std::ops::Range;
+mod glyph;
+/// 二维实例展开入口。
+pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
+/// 解析面积覆盖入口。
+pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.spv"));
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Instance {
+    rect: [f32; 4],
+    basis: [f32; 4],
+    color: [f32; 4],
+    params: [f32; 4],
+}
+const _: () = assert!(size_of::<Instance>() == 64);
+
+/// 共用物理裁剪的连续实例。
+#[derive(Clone, Debug)]
+pub struct Batch {
+    /// 左上角与尺寸。
+    pub clip: [u32; 4],
+    /// 精确物理边界，依次为左、上、右、下。整数裁剪仅用于粗剔除。
+    pub bounds: [f32; 4],
+    /// 保留原透明绘制顺序。
+    pub range: Range<u32>,
+}
+/// 不可绘制的输入。
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Scene(#[from] render2d::SceneError),
+    #[error(transparent)]
+    Text(#[from] render2d::text::TextError),
+    #[error("invalid scale, extent or glyph owner")]
+    Invalid,
+    #[error("could not allocate outline identity")]
+    Identity,
+    #[error("2D frame exceeds capacity")]
+    Capacity,
+    #[error("external images are not registered")]
+    Image,
+}
+/// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
+#[derive(Default)]
+pub struct Frame2d {
+    instances: Vec<Instance>,
+    batches: Vec<Batch>,
+    words: Vec<u32>,
+    transient: Option<usize>,
+    paths: Vec<(usize, Range<usize>)>,
+    outline_id: u64,
+    font: Option<render2d::text::TextSystemId>,
+    keys: Vec<(OutlineKey, Option<glyph::Glyph>)>,
+    scratch: Vec<OutlineSegment>,
+    pieces: Vec<glyph::Piece>,
+    order: Vec<usize>,
+    extent: [u32; 2],
+    scale: f32,
+}
+impl Frame2d {
+    /// 失败后帧无效，调用方可以修正输入后重试。
+    pub fn prepare(
+        &mut self,
+        list: &DrawList,
+        text: &mut TextSystem,
+        extent: [u32; 2],
+        scale: f32,
+    ) -> Result<(), Error> {
+        self.extent = [0; 2];
+        self.instances.clear();
+        self.batches.clear();
+        self.paths.clear();
+        if let Some(start) = self.transient.take() {
+            self.words.truncate(start);
+        }
+        if self.font != Some(text.id())
+            || self.words.len() > 4 * 1024 * 1024
+            || self.keys.len() > 4096
+        {
+            self.outline_id = getrandom::u64().map_err(|_| Error::Identity)?;
+            self.font = Some(text.id());
+            self.words.clear();
+            self.keys.clear();
+        }
+        if extent.contains(&0) || !scale.is_finite() || scale <= 0. {
+            return Err(Error::Invalid);
+        }
+        list.validate()?;
+        for op in list.ops() {
+            let clip = match op {
+                DrawOp::Path { clip, .. }
+                | DrawOp::Shapes { clip, .. }
+                | DrawOp::Glyphs { clip, .. } => *clip,
+                DrawOp::Images { .. } => return Err(Error::Image),
+            };
+            let x = (clip.x * scale).floor() as u32;
+            let y = (clip.y * scale).floor() as u32;
+            let r = ((clip.right() * scale).ceil() as u32).min(extent[0]);
+            let b = ((clip.bottom() * scale).ceil() as u32).min(extent[1]);
+            if clip.is_empty() || r <= x || b <= y {
+                continue;
+            }
+            let start = self.instances.len() as u32;
+            match op {
+                DrawOp::Path { range, color, .. } => {
+                    // 预留原始绘制顺序，等所有字形缓存写完后再追加逐帧路径。
+                    self.paths.push((self.instances.len(), range.clone()));
+                    self.push(Rect::new(0., 0., 0., 0.), *color, [0.; 4]);
+                }
+                DrawOp::Shapes { range, .. } => {
+                    for i in range.clone() {
+                        let s = list.shapes()[i as usize];
+                        if let Some([origin, u, v]) = s.basis {
+                            self.instances.push(Instance {
+                                rect: [origin.x, origin.y, 0., 0.],
+                                basis: [u.x, u.y, v.x, v.y],
+                                color: s.color.0,
+                                params: [2., 0., 0., 0.],
+                            });
+                        } else {
+                            self.push(s.rect, s.color, [0., s.radius, s.border, 0.]);
+                        }
+                    }
+                }
+                DrawOp::Glyphs { range, .. } => {
+                    for i in range.clone() {
+                        let g = list.glyphs()[i as usize];
+                        if g.font_set != text.id() {
+                            return Err(Error::Invalid);
+                        }
+                        let em = f32::from_bits(g.cache_key.font_size_bits) / g.scale;
+                        if !em.is_finite() || em <= 0. {
+                            return Err(Error::Invalid);
+                        }
+                        let Some(t) = self.glyph(text, g.cache_key.into())? else {
+                            continue;
+                        };
+                        let rect = Rect::new(
+                            g.origin.x + t.origin[0] * em,
+                            g.origin.y + t.origin[1] * em,
+                            t.size[0] * em,
+                            t.size[1] * em,
+                        );
+                        self.push(rect, g.color, [1., t.table as f32, t.bands as f32, 0.]);
+                    }
+                }
+                DrawOp::Images { .. } => unreachable!(),
+            }
+            let end = u32::try_from(self.instances.len()).map_err(|_| Error::Capacity)?;
+            if end == start {
+                continue;
+            }
+            let bounds = [
+                clip.x * scale,
+                clip.y * scale,
+                clip.right() * scale,
+                clip.bottom() * scale,
+            ];
+            let clip = [x, y, r - x, b - y];
+            if let Some(last) = self
+                .batches
+                .last_mut()
+                .filter(|v| v.clip == clip && v.bounds == bounds)
+            {
+                last.range.end = end
+            } else {
+                self.batches.push(Batch {
+                    clip,
+                    bounds,
+                    range: start..end,
+                });
+            }
+        }
+        self.transient = Some(self.words.len());
+        for (index, range) in &self.paths {
+            self.pieces.clear();
+            for &segment in &list.segments()[range.clone()] {
+                glyph::Piece::new(segment).monotone(&mut self.pieces);
+            }
+            if let Some(t) = glyph::pack(&mut self.words, &mut self.pieces, &mut self.order)? {
+                let instance = &mut self.instances[*index];
+                instance.rect = [t.origin[0], t.origin[1], t.size[0], t.size[1]];
+                instance.params = [1., t.table as f32, t.bands as f32, 0.];
+            }
+        }
+        self.extent = extent;
+        self.scale = scale;
+        Ok(())
+    }
+    fn push(&mut self, rect: Rect, color: Color, params: [f32; 4]) {
+        self.instances.push(Instance {
+            rect: [rect.x, rect.y, rect.width, rect.height],
+            basis: [0.; 4],
+            color: color.0,
+            params,
+        })
+    }
+    /// 物理输出尺寸，无效帧为零。
+    pub fn extent(&self) -> [u32; 2] {
+        self.extent
+    }
+    /// 每逻辑像素的物理像素数。
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    /// 连续实例字节，按 64 字节步长读取。
+    pub fn instances(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.instances)
+    }
+    /// 后端只可跨帧复用此长度的字形前缀。后续路径字节每帧重写。
+    pub fn persistent_bytes(&self) -> usize {
+        self.transient.unwrap_or(self.words.len()) * size_of::<u32>()
+    }
+    /// 同一代中持久轮廓数据前缀永不改写，后端按已复制长度增量更新。
+    pub fn outline_id(&self) -> u64 {
+        self.outline_id
+    }
+    /// 曲线、分带表及曲线索引。
+    pub fn outlines(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.words)
+    }
+    /// 按顺序执行的绘制批次。
+    pub fn batches(&self) -> &[Batch] {
+        &self.batches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use render2d::{Point, text::TextStyle};
+    fn fonts() -> TextSystem {
+        TextSystem::new(
+            [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+            Default::default(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn ordered_batches_round_clip_outwards_and_merge_neighbors() {
+        let mut list = DrawList::new();
+        let clip = Rect::new(0.25, 1.25, 20., 20.);
+        let mut c = list.canvas(clip);
+        c.fill_rect(clip, Color::WHITE);
+        c.parallelogram(
+            Point::new(1., 2.),
+            Point::new(0., 1.),
+            Point::new(1., 1.),
+            Color::WHITE,
+        );
+        c.clipped(Rect::new(3., 4., 1., 2.))
+            .border(clip, 1., 1., Color::WHITE);
+        c.fill_rect(clip, Color::WHITE);
+        let mut f = Frame2d::default();
+        f.prepare(&list, &mut fonts(), [32, 32], 2.).unwrap();
+        assert_eq!(f.batches().len(), 3);
+        assert_eq!(f.batches()[0].clip, [0, 2, 32, 30]);
+        assert_eq!(f.batches()[0].range, 0..2);
+        assert_eq!(f.batches()[1].clip, [6, 8, 2, 4]);
+        assert_eq!(f.batches()[2].range, 3..4);
+        assert_eq!(f.instances().len(), 256);
+    }
+    #[test]
+    fn fractional_clips_with_same_scissor_stay_separate() {
+        let mut list = DrawList::new();
+        for x in [0.25, 0.75] {
+            let rect = Rect::new(x, 0., 4., 4.);
+            list.canvas(rect).fill_rect(rect, Color::WHITE);
+        }
+        let mut f = Frame2d::default();
+        f.prepare(&list, &mut fonts(), [8, 8], 1.).unwrap();
+        assert_eq!(f.batches.len(), 2);
+        assert_eq!(f.batches[0].clip, f.batches[1].clip);
+        assert_eq!(f.batches[1].bounds, [0.75, 0., 4.75, 4.]);
+    }
+    #[test]
+    fn outlines_ignore_size_dpi_and_pixel_phase() {
+        let mut t = fonts();
+        let mut f = Frame2d::default();
+        let mut reference = None;
+        for (size, scale) in [(12., 1.), (25., 1.25), (60., 2.)] {
+            let style = TextStyle {
+                font_size: size,
+                line_height: size * 1.2,
+                raster_scale: scale,
+                ..Default::default()
+            };
+            let layout = t.layout("鬱中O8", 400., style).unwrap();
+            let mut list = DrawList::new();
+            list.canvas(Rect::new(0., 0., 400., 120.)).text(
+                &t.resolve(&layout).unwrap(),
+                Point::new(0.25, 0.5),
+                Color::WHITE,
+            );
+            f.prepare(&list, &mut t, [800, 240], scale).unwrap();
+            assert_eq!(f.instances.len(), 4);
+            assert_eq!(f.keys.len(), 4);
+            assert_eq!(t.stats().raster_glyphs, 0);
+            assert_eq!(
+                f.outlines(),
+                reference
+                    .get_or_insert_with(|| f.outlines().to_vec())
+                    .as_slice()
+            );
+        }
+    }
+    #[test]
+    fn glyph_prefix_survives_skipped_frame_and_rejects_foreign_font() {
+        let mut t = fonts();
+        let mut f = Frame2d::default();
+        let mut list = DrawList::new();
+        let mut prefix = Vec::new();
+        for word in ["A", "AB", "A"] {
+            let l = t.layout(word, 80., TextStyle::default()).unwrap();
+            list.clear();
+            list.canvas(Rect::new(0., 0., 80., 40.)).text(
+                &t.resolve(&l).unwrap(),
+                Point::default(),
+                Color::WHITE,
+            );
+            let id = f.outline_id();
+            f.prepare(&list, &mut t, [80, 40], 1.).unwrap();
+            if !prefix.is_empty() {
+                assert_eq!(f.outline_id(), id);
+            }
+            assert!(!f.outlines().is_empty() && f.outlines().starts_with(&prefix));
+            prefix = f.outlines().to_vec();
+        }
+        assert!(matches!(
+            f.prepare(&list, &mut fonts(), [80, 40], 1.),
+            Err(Error::Invalid)
+        ));
+        assert_eq!(f.extent(), [0; 2]);
+    }
+}

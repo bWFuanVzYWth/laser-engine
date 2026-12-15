@@ -85,7 +85,7 @@ impl Film {
                     vk::Format::R8G8B8A8_UNORM,
                     vk::ImageUsageFlags::STORAGE
                         | vk::ImageUsageFlags::TRANSFER_SRC
-                        | if cfg!(feature = "egui") {
+                        | if cfg!(feature = "overlay") {
                             vk::ImageUsageFlags::COLOR_ATTACHMENT
                         } else {
                             vk::ImageUsageFlags::empty()
@@ -508,7 +508,7 @@ pub struct RayDispatch {
     pre_trace_storage: Option<Buffer>,
     pre_trace_enabled: bool,
     single_pass: bool,
-    #[cfg(feature = "egui")]
+    #[cfg(feature = "overlay")]
     overlay: Option<crate::overlay::Overlay>,
     film: Film,
     atlas: Option<Image>,
@@ -814,7 +814,7 @@ impl RayDispatch {
         {
             let mut required =
                 vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
-            if cfg!(feature = "egui") && use_display && format == vk::Format::R8G8B8A8_UNORM {
+            if cfg!(feature = "overlay") && use_display && format == vk::Format::R8G8B8A8_UNORM {
                 required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT
                     | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
             }
@@ -896,7 +896,7 @@ impl RayDispatch {
             pre_trace_storage: None,
             pre_trace_enabled: true,
             single_pass: false,
-            #[cfg(feature = "egui")]
+            #[cfg(feature = "overlay")]
             overlay: None,
             film,
             atlas: None,
@@ -1739,7 +1739,7 @@ impl RayDispatch {
         self.complete_frame()?;
         self.prepare(|this| {
             let next = Film::new(&mut this.gpu, this.film.extent, format, true)?;
-            #[cfg(feature = "egui")]
+            #[cfg(feature = "overlay")]
             if let Some(overlay) = &mut this.overlay {
                 overlay.detach();
             }
@@ -1984,7 +1984,7 @@ impl RayDispatch {
                     this.gpu.device.queue_wait_idle(this.gpu.queue)?;
                 }
             }
-            #[cfg(feature = "egui")]
+            #[cfg(feature = "overlay")]
             if this.swapchain.is_none() && this.overlay.is_some() {
                 // 离屏目标没有上面的呈现队列等待，拆下帧缓冲前必须完成旧绘制。
                 this.complete_frame()?;
@@ -1999,9 +1999,10 @@ impl RayDispatch {
                 this.film.format,
                 this.film.display.is_some(),
             )?;
-            #[cfg(feature = "egui")]
+            #[cfg(feature = "overlay")]
             if let Some(overlay) = &mut this.overlay {
                 overlay.detach();
+                overlay.discard();
             }
             this.gpu.retire(std::mem::replace(&mut this.film, film));
             this.swapchain = swap;
@@ -2307,6 +2308,10 @@ impl RayDispatch {
 
     /// 本帧没有可绘制的相机或附件时，仅提交已经准备好的上传和构建。
     pub fn skip_frame(&mut self) -> Result<FrameStatus> {
+        #[cfg(feature = "overlay")]
+        if let Some(overlay) = &mut self.overlay {
+            overlay.discard();
+        }
         if self.gpu.pending.has_work() {
             self.complete_frame()?;
             self.gpu
@@ -2633,12 +2638,12 @@ impl RayDispatch {
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 10);
             }
-            #[cfg(feature = "egui")]
+            #[cfg(feature = "overlay")]
             if let Some(overlay) = &mut self.overlay {
                 overlay.record(
                     cmd,
                     self.film.extent,
-                    self.film.display.as_ref().expect("metered display").view,
+                    self.film.display.as_ref().expect("metered display").raw,
                 )?;
             }
             if let Some((swapchain, index)) = image_index {
@@ -2651,8 +2656,9 @@ impl RayDispatch {
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     (
                         vk::PipelineStageFlags::COMPUTE_SHADER
-                            | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR,
-                        vk::AccessFlags::SHADER_WRITE,
+                            | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                     ),
                     (
                         vk::PipelineStageFlags::TRANSFER,
@@ -3132,30 +3138,25 @@ impl RayDispatch {
     }
 }
 
-#[cfg(feature = "egui")]
+#[cfg(feature = "overlay")]
 impl RayDispatch {
-    /// 将本帧 egui 网格绘制到自有设备的自动曝光显示目标。截图包含叠层，HDR 保持原样。
-    /// 接收同一上下文的连续纹理增量，等待上一帧后回收已释放的纹理。上传失败需重建会话。
-    pub fn set_egui(
-        &mut self,
-        scale: f32,
-        delta: egui::TexturesDelta,
-        jobs: Vec<egui::ClippedPrimitive>,
-    ) -> Result<()> {
-        let mut delta = scopeguard::guard(delta, |mut pending| pending.clear());
-        if self.meter.is_none() || !self.gpu.owns_device() || !scale.is_finite() || scale <= 0. {
+    /// 复制本帧二维实例；在上一帧完成后复用映射区。仅支持自有设备的测光显示目标。
+    pub fn set_overlay(&mut self, frame: &render2d_gpu::Frame2d) -> Result<()> {
+        let e = self.film.extent;
+        if self.meter.is_none()
+            || !self.gpu.owns_device()
+            || frame.extent() != [e.width, e.height]
+            || frame.extent().contains(&0)
+        {
             return Err(Error::InvalidInput(
-                "egui requires owned metered output and positive scale",
+                "overlay requires matching owned metered display",
             ));
         }
         self.complete_frame()?;
         if self.overlay.is_none() {
             self.overlay = Some(crate::overlay::Overlay::new(&self.gpu)?);
         }
-        self.overlay
-            .as_mut()
-            .unwrap()
-            .update(&self.gpu, scale, &mut delta, jobs)
+        self.overlay.as_mut().unwrap().update(&self.gpu, frame)
     }
 }
 

@@ -1,18 +1,18 @@
 //! 精确覆盖 UNORM8 输入的 sRGB 解码表，在资源建立时生成一次。
 
-/// 返回 IEC 61966-2-1 传递函数在 256 个 UNORM8 值上的取值。
-/// 输入颜色和乘色均为 8 位时，GPU 可用直接索引替代逐分量幂运算。
-pub fn decode_table() -> [f32; 256] {
-    std::array::from_fn(|i| {
-        let v = i as f64 / 255.;
-        (if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }) as f32
-    })
+/// 从 UNORM8 解码单通道 sRGB。
+pub fn decode(channel: u8) -> f32 {
+    let v = channel as f64 / 255.;
+    (if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }) as f32
 }
-
+/// 生成完整的 sRGB 解码表。
+pub fn decode_table() -> [f32; 256] {
+    std::array::from_fn(|i| decode(i as u8))
+}
 #[cfg(test)]
 mod tests {
     #[test]

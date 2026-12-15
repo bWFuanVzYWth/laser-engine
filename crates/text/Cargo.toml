@@ -1,0 +1,15 @@
+[package]
+name = "text"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+geometry2d = { path = "../geometry2d" }
+getrandom = "0.4"
+input = { path = "../input" }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+swash = "0.2.9"
+unicode-segmentation = "1.13.3"
+thiserror.workspace = true

@@ -1,0 +1,110 @@
+// 单调三次曲线与像素边界的交点。先平移目标，再用二分约束 Newton 迭代。
+func root(float4 p, float target) -> float {
+    p = (p - target) * (p.w < p.x ? -1.0 : 1.0);
+    if (p.x >= 0.0)
+        return 0.0;
+    if (p.w <= 0.0)
+        return 1.0;
+    var lo = 0.0;
+    var hi = 1.0;
+    var t = -p.x / (p.w - p.x);
+    for (int i = 0; i < 48; ++i) {
+        let q = lerp(p.xyz, p.yzw, t);
+        let s = lerp(q.xy, q.yz, t);
+        let value = lerp(s.x, s.y, t);
+        if (value == 0.0)
+            return t;
+        if (value < 0.0)
+            lo = t;
+        else
+            hi = t;
+        let mid = 0.5 * (lo + hi);
+        if (mid == lo || mid == hi)
+            return mid;
+        let slope = 3.0 * (s.y - s.x);
+        let next = slope > 0.0 ? t - value / slope : mid;
+        t = (i & 1) == 0 && next > lo && next < hi ? next : mid;
+    }
+    return t;
+}
+func valueAt(float4 p, float t) -> float {
+    let q = lerp(p.xyz, p.yzw, t);
+    let s = lerp(q.xy, q.yz, t);
+    return lerp(s.x, s.y, t);
+}
+func integrand(float4 x, float4 y, float t) -> float {
+    let dy = y.yzw - y.xyz;
+    let d = lerp(dy.xy, dy.yz, t);
+    return valueAt(x, t) * 3.0 * lerp(d.x, d.y, t);
+}
+
+// 已按 y 递增定向。x 在区间内单调，只有右侧饱和段和中段有贡献。
+func curveArea(float4 x, float4 y, float2 pixel) -> float {
+    let low = max(y.x, 0.0);
+    let high = min(y.w, pixel.y);
+    let begin = root(y, 0.0);
+    let end = root(y, pixel.y);
+    let left = clamp(root(x, 0.0), begin, end);
+    let right = clamp(root(x, pixel.x), begin, end);
+    let yr = right == begin ? low : (right == end ? high : clamp(valueAt(y, right), low, high));
+    let full = pixel.x * (x.w >= x.x ? high - yr : yr - low);
+    let mid = 0.5 * (left + right);
+    let span = 0.5 * abs(right - left);
+    // x(t)y'(t) 至多五次，三点 Gauss-Legendre 对该多项式精确。
+    let delta = span * sqrt(0.6);
+    return full + span / 9.0 *
+                      (8.0 * integrand(x, y, mid) +
+                       5.0 * (integrand(x, y, mid - delta) + integrand(x, y, mid + delta)));
+}
+
+func control(uint addr, float2 origin, float2 size) -> float2 {
+    return origin + size * asfloat(uint2(view.outlines[addr], view.outlines[addr + 1]));
+}
+
+func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands) -> float {
+    let rows =
+        min(uint2(saturate((float2(0.0, pixel.y) - origin.y) / size.y) * float(bands)), bands - 1);
+    var area = 0.0;
+    for (var row = rows.x; row <= rows.y; ++row) {
+        let slot = table + 2 * row;
+        let end = view.outlines[slot + 1];
+        for (var i = view.outlines[slot]; i < end; ++i) {
+            let tag = view.outlines[i];
+            if (row > rows.x && ((tag >> 24) & 15u) < row)
+                continue;
+            let addr = tag & 0xffffffu;
+            let degree = tag >> 30;
+            let first = control(addr, origin, size);
+            let last = control(addr + 2 * degree, origin, size);
+            if (max(first.x, last.x) <= 0.0)
+                break;
+            let reverse = first.y > last.y;
+            let a = reverse ? last : first;
+            let d = reverse ? first : last;
+            let dy = min(d.y, pixel.y) - max(a.y, 0.0);
+            if (dy <= 0.0)
+                continue;
+            if (min(a.x, d.x) >= pixel.x) {
+                area += (reverse ? -dy : dy) * pixel.x;
+            } else if (degree == 1u) {
+                area += lineArea(first, last, pixel);
+            } else {
+                var b = control(addr + 2, origin, size);
+                var c = b;
+                if (degree == 2u) {
+                    // 精确升阶，保留原二次曲线的参数化。
+                    c = lerp(d, b, 2.0 / 3.0);
+                    b = lerp(a, b, 2.0 / 3.0);
+                } else {
+                    let other = control(addr + 4, origin, size);
+                    c = reverse ? b : other;
+                    b = reverse ? other : b;
+                }
+                let integral =
+                    curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel);
+                area += reverse ? -integral : integral;
+            }
+        }
+    }
+    return abs(area);
+}

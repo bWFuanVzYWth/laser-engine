@@ -1,0 +1,14 @@
+[package]
+name = "render2d_gpu"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+getrandom = "0.4"
+render2d = { path = "../render2d", features = ["text"] }
+bytemuck.workspace = true
+thiserror.workspace = true
+[build-dependencies]
+shader_build = { path = "../shader_build" }

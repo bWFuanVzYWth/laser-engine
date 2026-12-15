@@ -4,8 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-egui = { version = "0.36", optional = true, default-features = false }
-egui-ash-renderer = { version = "0.13", optional = true }
+render2d_gpu = { path = "../render2d_gpu", optional = true }
 circular_bloom = { default-features = false, path = "../circular_bloom", optional = true }
 atmosphere = {path="../atmosphere", optional=true}
 streamline = { path = "../streamline", features = ["dlss-rr"], optional = true }
@@ -25,6 +24,8 @@ light_tree = { path = "../light_tree" }
 shader_build = { path = "../shader_build" }
 
 [dev-dependencies]
+render2d = { path = "../render2d", features = ["text"] }
+png = "0.18"
 shader_build = { path = "../shader_build" }
 criterion.workspace = true
 laser_compute = { path = "../laser_compute" }
@@ -38,7 +39,7 @@ required-features = ["standalone"]
 [features]
 default = ["standalone"]
 standalone = ["dep:wgpu"]
-egui = ["dep:egui", "dep:egui-ash-renderer"]
+overlay = ["dep:render2d_gpu"]
 circular-bloom = ["dep:circular_bloom"]
 frame-timing = []
 display-tests = ["standalone"]

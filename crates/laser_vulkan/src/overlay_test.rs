@@ -1,0 +1,333 @@
+//! 用同一份逻辑场景测试两种物理密度。设置 LASER_UI_PROBES 可保存原始读回图。
+use super::*;
+use crate::gpu::{Image, image_barrier};
+use render2d::{
+    Color, DrawList, Point, Rect,
+    text::{TextStyle, TextSystem},
+};
+type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const W: u32 = 640;
+const H: u32 = 320;
+
+fn scene(text: &mut TextSystem) -> TestResult<DrawList> {
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., W as f32, H as f32));
+    let black = Color::linear(0., 0., 0., 1.);
+    c.fill_rect(Rect::new(320., 0., 320., H as f32), Color::WHITE);
+    for (dx, color) in [(0., Color::WHITE), (320., black)] {
+        for (y, size) in [(8., 10.), (30., 13.), (56., 16.), (88., 24.), (132., 40.)] {
+            let layout = text.layout(
+                "Aa8 鬱永光 O0",
+                300.,
+                TextStyle {
+                    font_size: size,
+                    line_height: size * 1.25,
+                    wrap: false,
+                    ..Default::default()
+                },
+            )?;
+            c.text(
+                &text.resolve(&layout).unwrap(),
+                Point::new(dx + 12.25, y + 0.375),
+                color,
+            );
+        }
+        for (i, width) in [0.25, 0.5, 1., 1.5].into_iter().enumerate() {
+            c.fill_rect(
+                Rect::new(dx + 12., 198. + i as f32 * 12., 96., width),
+                color,
+            );
+        }
+        // 相同宽度，不同像素相位。前者中心正好落在同一导数对的两个采样点之间。
+        c.fill_rect(Rect::new(dx + 12., 244.75, 96., 0.5), color);
+        c.fill_rect(Rect::new(dx + 12., 250.25, 96., 0.5), color);
+        c.border(Rect::new(dx + 126.25, 198.25, 76., 38.), 10., 1., color);
+        c.parallelogram(
+            Point::new(dx + 220., 202.),
+            Point::new(80., 22.),
+            Point::new(0., 12.),
+            color,
+        );
+        c.clipped(Rect::new(dx + 12.75, 260.75, 63.5, 31.5))
+            .fill_rect(Rect::new(dx, 250., 92., 56.), color);
+        c.rounded_rect(
+            Rect::new(dx + 110.5, 260.5, 72., 32.),
+            10.,
+            color.opacity(0.5),
+        );
+        for i in 0..16 {
+            c.fill_rect(
+                Rect::new(dx + 210. + 6. * i as f32, 260., 6., 32.),
+                color.opacity((i + 1) as f32 / 16.),
+            );
+        }
+    }
+    // 单位像素内 y=t，右边界 x=t² 或 t³，左边界 x=0。
+    use render2d::OutlineSegment::*;
+    for (x, cubic) in [(20., false), (22., true)] {
+        let a = [x, 312.];
+        let b = [x + 1., 313.];
+        let d = [x, 313.];
+        let curve = if cubic {
+            Cubic([a, [x, 312. + 1. / 3.], [x, 312. + 2. / 3.], b])
+        } else {
+            Quadratic([a, [x, 312.5], b])
+        };
+        c.fill_path(&[curve, Line([b, d]), Line([d, a])], Color::WHITE);
+    }
+    c.rounded_rect(Rect::new(24., 312., 1., 1.), 0.5, Color::WHITE);
+    c.fill_path(
+        &[
+            Line([[26., 312.], [27., 312.]]),
+            Line([[27., 312.], [27., 313.]]),
+            Line([[27., 313.], [26., 313.]]),
+            Line([[26., 313.], [26., 312.]]),
+            Line([[26.25, 312.25], [26.25, 312.75]]),
+            Line([[26.25, 312.75], [26.75, 312.75]]),
+            Line([[26.75, 312.75], [26.75, 312.25]]),
+            Line([[26.75, 312.25], [26.25, 312.25]]),
+        ],
+        Color::WHITE,
+    );
+    Ok(list)
+}
+
+fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<Vec<u8>> {
+    let [width, height] = frame.extent();
+    let extent = vk::Extent2D { width, height };
+    let target = Image::new(
+        gpu,
+        extent,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::STORAGE,
+    )?;
+    let readback = Buffer::new(
+        gpu,
+        (width * height * 4) as u64,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        true,
+    )?;
+    overlay.update(gpu, frame)?;
+    let mut status = Ok(());
+    gpu.record(|g, cmd| unsafe {
+        use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
+        let d = &g.device;
+        image_barrier(
+            g,
+            cmd,
+            target.raw,
+            L::UNDEFINED,
+            L::GENERAL,
+            (S::TOP_OF_PIPE, A::empty()),
+            (S::TRANSFER, A::TRANSFER_WRITE),
+        );
+        d.cmd_clear_color_image(
+            cmd,
+            target.raw,
+            L::GENERAL,
+            &vk::ClearColorValue {
+                float32: [0., 0., 0., 1.],
+            },
+            &[color_range()],
+        );
+        status = overlay.record(cmd, extent, target.raw);
+        image_barrier(
+            g,
+            cmd,
+            target.raw,
+            L::GENERAL,
+            L::TRANSFER_SRC_OPTIMAL,
+            (S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE),
+            (S::TRANSFER, A::TRANSFER_READ),
+        );
+        d.cmd_copy_image_to_buffer(
+            cmd,
+            target.raw,
+            L::TRANSFER_SRC_OPTIMAL,
+            readback.raw,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })],
+        );
+        d.cmd_pipeline_barrier(
+            cmd,
+            S::TRANSFER,
+            S::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_access_mask(A::HOST_READ)],
+            &[],
+            &[],
+        );
+    })?;
+    let fence = unsafe {
+        gpu.device
+            .create_fence(&vk::FenceCreateInfo::default(), None)?
+    };
+    let mut submitted = Default::default();
+    gpu.submit_commands(&mut submitted, None, fence, None)?;
+    unsafe {
+        gpu.device.wait_for_fences(&[fence], true, u64::MAX)?;
+        gpu.device.destroy_fence(fence, None);
+    }
+    submitted.recycle(gpu);
+    overlay.detach();
+    status?;
+    Ok(readback.read()?)
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_quality() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut overlay = Overlay::new(&gpu)?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let list = scene(&mut text)?;
+    let mut frame = Frame2d::default();
+    let mut native = Vec::new();
+    for scale in [1, 8] {
+        let w = W * scale;
+        let h = H * scale;
+        frame.prepare(&list, &mut text, [w, h], scale as f32)?;
+        let bytes = render(&mut gpu, &mut overlay, &frame)?;
+        let px = |x, y| bytes[((y * w + x) * 4) as usize];
+        assert_eq!(px(0u32, 0u32), 0);
+        assert_eq!(px(w - 1, 0), 255);
+        assert!(px(140 * scale, 276 * scale).abs_diff(188) <= 1);
+        for row in [8, 30, 56, 88, 132] {
+            let ink = (row * scale..(row + 18) * scale)
+                .any(|y| (10 * scale..300 * scale).any(|x| px(x, y) > 128));
+            assert!(ink);
+        }
+        if scale == 1 {
+            native = bytes.clone();
+        } else {
+            compare(&native, &bytes);
+        }
+        if let Some(dir) = std::env::var_os("LASER_UI_PROBES") {
+            let path = std::path::PathBuf::from(dir).join(format!("quality-{scale}x.png"));
+            let mut enc =
+                png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+            enc.write_header()?.write_image_data(&bytes)?;
+        }
+    }
+    // 相同容量下替换逐帧路径。持久字形前缀仍驻留，不能跳过路径尾部上传。
+    let prefix = frame.persistent_bytes();
+    assert!(prefix > 0 && prefix < frame.outlines().len());
+    for (x, expected) in [(10., 188u8), (10.5, 225u8)] {
+        use render2d::OutlineSegment::Line;
+        let mut dynamic = DrawList::new();
+        dynamic.canvas(Rect::new(0., 0., 16., 16.)).fill_path(
+            &[
+                Line([[10., 10.], [11., 10.]]),
+                Line([[11., 10.], [x, 11.]]),
+                Line([[x, 11.], [10., 11.]]),
+                Line([[10., 11.], [10., 10.]]),
+            ],
+            Color::WHITE,
+        );
+        frame.prepare(&dynamic, &mut text, [16, 16], 1.)?;
+        assert_eq!(frame.persistent_bytes(), prefix);
+        let data = render(&mut gpu, &mut overlay, &frame)?;
+        assert!(data[(10 * 16 + 10) * 4].abs_diff(expected) <= 1);
+    }
+    drop(overlay);
+    let errors = gpu.validation_events.take().unwrap();
+    drop(gpu);
+    assert_eq!(errors.into_iter().count(), 0);
+    Ok(())
+}
+
+// 以黑底白色图元的线性亮度估计覆盖率，保留原始采样供肉眼检查。
+// 单像素解析解独立于高分辨率对照图，允许 sRGB8 量化误差。
+fn compare(native: &[u8], dense: &[u8]) {
+    let linear: [f64; 256] = std::array::from_fn(|i| {
+        let c = i as f64 / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    for (x, y, expected) in [
+        (20, 312, 1. / 3.),
+        (22, 312, 0.25),
+        (24, 312, std::f64::consts::FRAC_PI_4),
+        (26, 312, 0.75),
+        (12, 260, 0.0625),
+        (20, 244, 0.25),
+        (20, 245, 0.25),
+        (20, 250, 0.5),
+    ] {
+        let actual = linear[native[4 * (y * W as usize + x)] as usize];
+        assert!(
+            (actual - expected).abs() < 0.008,
+            "pixel ({x},{y}) expected {expected}, got {actual}"
+        );
+    }
+    for (name, xs, ys) in [
+        ("10px", 0..315, 0..29),
+        ("13px", 0..315, 29..55),
+        ("16px", 0..315, 55..85),
+        ("24px", 0..315, 85..125),
+        ("40px", 0..315, 125..188),
+        ("thin", 0..115, 190..241),
+        ("phase A", 16..104, 243..248),
+        ("phase B", 16..104, 248..254),
+        ("border", 115..210, 190..247),
+        ("quad", 210..315, 190..247),
+        ("clip", 0..92, 254..309),
+        ("rounded", 100..190, 254..309),
+    ] {
+        let mut sum = 0.;
+        let mut peak = 0f64;
+        let mut reference = 0.;
+        let mut actual = 0.;
+        let mut count = 0;
+        for y in ys {
+            for x in xs.clone() {
+                let a = linear[native[4 * (y * W as usize + x)] as usize];
+                let mut b = 0.;
+                for v in 8 * y..8 * y + 8 {
+                    for u in 8 * x..8 * x + 8 {
+                        b += linear[dense[4 * (v * 8 * W as usize + u)] as usize] / 64.;
+                    }
+                }
+                if a.max(b) > 0.001 {
+                    count += 1;
+                    sum += (a - b).abs();
+                }
+                peak = peak.max((a - b).abs());
+                actual += a;
+                reference += b;
+            }
+        }
+        assert!(reference > 0.);
+        assert!(
+            peak < 0.015 && sum / (count as f64) < 0.004,
+            "{name} coverage drift, peak {peak}"
+        );
+        eprintln!(
+            "{name}: mean {:.4}, max {peak:.4}, area {:+.2}%",
+            sum / count as f64,
+            100. * (actual / reference - 1.)
+        );
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "ui"
+version = "0.1.0"
+edition = "2024"
+authors = ["linlin"]
+license = "GPL-3.0-only"
+
+[dependencies]
+getrandom = "0.4"
+input = { path = "../input" }
+render2d = { path = "../render2d", features = ["text"] }
+smallvec = "1.16.4"
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "ui"
+harness = false
+

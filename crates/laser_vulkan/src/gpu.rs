@@ -82,7 +82,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    #[cfg(all(windows, feature = "streamline"))]
+    #[cfg(any(feature = "overlay", all(windows, feature = "streamline")))]
     pub(crate) fn owns_device(&self) -> bool {
         self._loader.is_none()
     }
@@ -158,8 +158,8 @@ impl Gpu {
                 khr::deferred_host_operations::NAME,
             ];
             let mut queue_flags = vk::QueueFlags::COMPUTE;
-            if surface_owner.is_some() || cfg!(feature = "egui") {
-                // 窗口 blit 和离屏 egui 绘制都需要图形队列。
+            if surface_owner.is_some() || cfg!(feature = "overlay") {
+                // 窗口 blit 和离屏二维 绘制都需要图形队列。
                 queue_flags |= vk::QueueFlags::GRAPHICS;
             }
             let mut selected = None;
@@ -743,6 +743,16 @@ impl Image {
         unsafe {
             let raw = gpu.device.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(
+                        if cfg!(feature = "overlay")
+                            && format == vk::Format::R8G8B8A8_UNORM
+                            && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                        {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        },
+                    )
                     .image_type(if volume {
                         vk::ImageType::TYPE_3D
                     } else {
