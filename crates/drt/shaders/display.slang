@@ -16,7 +16,12 @@ import metered_frame;
 #endif
 
 RWTexture2D<float4> hdr;
-[[vk::binding(2, 0)]] [[vk::image_format("rgba8")]]
+[[vk::binding(2, 0)]]
+#if LINEAR_DISPLAY
+[[vk::image_format("rgba16f")]]
+#else
+[[vk::image_format("rgba8")]]
+#endif
 RWTexture2D<float4> display_image;
 
 [shader("compute")][numthreads(8, 8, 1)] func display_main(uint3 id : SV_DispatchThreadID) {
@@ -37,15 +42,26 @@ RWTexture2D<float4> display_image;
         let parameters = PRIME_SDR_DEFAULTS;
 #endif
 #if defined(DISPLAY_PRIME)
+#if LINEAR_DISPLAY
+        let mapped = drt::prime_drt(color::LinearBt709(input), parameters);
+#else
         let encoded = drt::prime_drt_encoded(color::LinearBt709(input), parameters);
+#endif
 #else
 #if METERED
         let linear = color::LinearBt709(input * parameters.exposure_multiplier);
 #else
         let linear = color::LinearBt709(input);
 #endif
-        let encoded = drt::DISPLAY_MAP(linear).to_bt709();
+        let mapped = drt::DISPLAY_MAP(linear);
+#if !LINEAR_DISPLAY
+        let encoded = mapped.to_bt709();
 #endif
+#endif
+#if LINEAR_DISPLAY
+        display_image[id.xy] = float4(mapped.value(), 1.0);
+#else
         display_image[id.xy] = float4(encoded.value(), 1.0);
+#endif
     }
 }

@@ -52,10 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("-DMETERED=0", ""),
             ("-DMETERED=1", "_metered"),
             ("-DMETERED=1", "_rr"),
+            ("-DMETERED=1", "_linear"),
+            ("-DMETERED=1", "_linear_rr"),
         ] {
             let mut args = options.to_vec();
             args.extend([define, meter]);
-            if suffix == "_rr" {
+            if suffix.starts_with("_linear") {
+                args.push("-DLINEAR_DISPLAY=1");
+            }
+            if suffix.ends_with("_rr") {
                 args.push("-DRR_FILM=1");
             }
             shader_build::compile_entry(
@@ -69,6 +74,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
     }
+    shader_build::compile_entry(
+        &out,
+        "shaders/encode.slang",
+        "encode_main",
+        "compute",
+        "spirv_1_5",
+        &options,
+        "encode.spv",
+    )?;
     let mut rr = options.to_vec();
     rr.push("-DRR_FILM=1");
     shader_build::compile_entry(

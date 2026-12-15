@@ -18,3 +18,6 @@ pub mod rgb_spectrum;
 mod spectrum_gpu;
 #[cfg(feature = "gpu")]
 pub use spectrum_gpu::GpuRgbSpectrum;
+
+mod display;
+pub use display::{LinearBt709, PremulLinearBt709, Srgb8};

@@ -29,6 +29,7 @@ struct Film {
     color: Image,
     format: vk::Format,
     display: Option<Image>,
+    composite: Option<Image>,
     extent: vk::Extent2D,
 }
 
@@ -44,7 +45,9 @@ fn rr_to_bt709([r, g, b, a]: [f32; 4]) -> [f32; 4] {
 
 fn metered_display(transform: drt::DisplayTransform, rr: bool) -> crate::DisplayProgram<'static> {
     crate::DisplayProgram {
-        spirv: if rr {
+        spirv: if cfg!(feature = "overlay") {
+            transform.linear_metered_spirv(rr)
+        } else if rr {
             transform.reconstruction_spirv()
         } else {
             transform.metered_spirv()
@@ -61,6 +64,7 @@ impl Film {
         extent: vk::Extent2D,
         format: vk::Format,
         use_display: bool,
+        linear_ui: bool,
     ) -> Result<Self> {
         let sampled =
             if format == vk::Format::R16G16B16A16_SFLOAT || cfg!(feature = "circular-bloom") {
@@ -83,18 +87,25 @@ impl Film {
                     gpu,
                     extent,
                     vk::Format::R8G8B8A8_UNORM,
-                    vk::ImageUsageFlags::STORAGE
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | if cfg!(feature = "overlay") {
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        } else {
-                            vk::ImageUsageFlags::empty()
-                        },
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
+                )
+            })
+            .transpose()?;
+        let composite = linear_ui
+            .then(|| {
+                Image::new(
+                    gpu,
+                    extent,
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                 )
             })
             .transpose()?;
         gpu.record(|gpu, cmd| unsafe {
-            for image in std::iter::once(color.raw).chain(display.as_ref().map(|d| d.raw)) {
+            for image in std::iter::once(color.raw)
+                .chain(display.as_ref().map(|d| d.raw))
+                .chain(composite.as_ref().map(|d| d.raw))
+            {
                 image_barrier(
                     gpu,
                     cmd,
@@ -116,6 +127,7 @@ impl Film {
             color,
             format,
             display,
+            composite,
             extent,
         })
     }
@@ -243,17 +255,21 @@ fn create_render_targets(
     windowed: bool,
     format: vk::Format,
     use_display: bool,
+    linear_ui: bool,
 ) -> Result<(Film, Option<Swapchain>)> {
     if windowed {
         let swapchain = Swapchain::new(gpu, size)?;
-        let film = Film::new(gpu, swapchain.extent, format, use_display)?;
+        let film = Film::new(gpu, swapchain.extent, format, use_display, linear_ui)?;
         return Ok((film, Some(swapchain)));
     }
     let extent = vk::Extent2D {
         width: size.width,
         height: size.height,
     };
-    Ok((Film::new(gpu, extent, format, use_display)?, None))
+    Ok((
+        Film::new(gpu, extent, format, use_display, linear_ui)?,
+        None,
+    ))
 }
 
 /// 提交结果，用于通知调用方图像内容是否有效。
@@ -803,18 +819,24 @@ impl RayDispatch {
             ),
             crate::RayOutput::Hdr(display) => (vk::Format::R32G32B32A32_SFLOAT, display),
         };
+        let metered = matches!(
+            output,
+            crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
+        );
+        let linear_ui = metered && cfg!(feature = "overlay");
         let use_display = display_program.is_some();
         if gpu.window.is_some() && matches!(output, crate::RayOutput::Hdr(None)) {
             return Err(Error::InvalidInput(
                 "window presentation requires RGBA8 output",
             ));
         }
-        for format in
-            std::iter::once(format).chain(use_display.then_some(vk::Format::R8G8B8A8_UNORM))
+        for format in std::iter::once(format)
+            .chain(use_display.then_some(vk::Format::R8G8B8A8_UNORM))
+            .chain(linear_ui.then_some(vk::Format::R16G16B16A16_SFLOAT))
         {
             let mut required =
                 vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
-            if cfg!(feature = "overlay") && use_display && format == vk::Format::R8G8B8A8_UNORM {
+            if linear_ui && format == vk::Format::R16G16B16A16_SFLOAT {
                 required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT
                     | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
             }
@@ -838,11 +860,7 @@ impl RayDispatch {
         )?;
         let windowed = gpu.window.is_some();
         let (film, swapchain) =
-            create_render_targets(&mut gpu, size, windowed, format, use_display)?;
-        let metered = matches!(
-            output,
-            crate::RayOutput::AutoExposure(_) | crate::RayOutput::Reconstruction(_)
-        );
+            create_render_targets(&mut gpu, size, windowed, format, use_display, linear_ui)?;
         let pipeline = RtPipeline::new(&mut gpu, &program, any_hit, display_program, metered, rr)?;
         let aabb_query = program
             .aabb_query
@@ -1010,38 +1028,45 @@ impl RayDispatch {
     // 上一帧的描述符要保活到 fence。准备阶段只替换所有者，最终提交前才更新绑定。
     fn update_bindings(&mut self, host: Option<HostImages>) {
         if self.bindings_dirty {
+            let mapped = self.film.composite.as_ref().or(self.film.display.as_ref());
             self.pipeline.bind_resources(
                 &self.scene,
                 &self.params,
                 self.film.color.view,
-                self.film.display.as_ref().map(|d| d.view),
+                mapped.map(|d| d.view),
             );
+            let bind_pair = |set, input, output| {
+                let infos = [input, output].map(|view| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::GENERAL)
+                });
+                let writes = [0usize, 1].map(|i| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(1 + i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(std::slice::from_ref(&infos[i]))
+                });
+                unsafe {
+                    self.gpu.device.update_descriptor_sets(&writes, &[]);
+                }
+            };
+            if let Some(linear) = &self.film.composite {
+                bind_pair(
+                    self.pipeline.encode_set,
+                    linear.view,
+                    self.film.display.as_ref().unwrap().view,
+                );
+            }
             #[cfg(feature = "circular-bloom")]
-            if let Some(display) = &self.film.display {
+            if let Some(display) = mapped {
                 let input = if self.bloom_enabled {
                     self.bloom.as_ref().expect("enabled bloom").output()
                 } else {
                     self.film.color.view
                 };
-                let infos = [input, display.view].map(|view| {
-                    vk::DescriptorImageInfo::default()
-                        .image_view(view)
-                        .image_layout(vk::ImageLayout::GENERAL)
-                });
-                let writes: Vec<_> = infos
-                    .iter()
-                    .enumerate()
-                    .map(|(i, info)| {
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.pipeline.display_set)
-                            .dst_binding(1 + i as u32)
-                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                            .image_info(std::slice::from_ref(info))
-                    })
-                    .collect();
-                unsafe {
-                    self.gpu.device.update_descriptor_sets(&writes, &[]);
-                }
+                bind_pair(self.pipeline.display_set, input, display.view);
             }
             let binding = self
                 .dynamic_lights
@@ -1738,7 +1763,13 @@ impl RayDispatch {
         }
         self.complete_frame()?;
         self.prepare(|this| {
-            let next = Film::new(&mut this.gpu, this.film.extent, format, true)?;
+            let next = Film::new(
+                &mut this.gpu,
+                this.film.extent,
+                format,
+                true,
+                this.film.composite.is_some(),
+            )?;
             #[cfg(feature = "overlay")]
             if let Some(overlay) = &mut this.overlay {
                 overlay.detach();
@@ -1998,6 +2029,7 @@ impl RayDispatch {
                 windowed,
                 this.film.format,
                 this.film.display.is_some(),
+                this.film.composite.is_some(),
             )?;
             #[cfg(feature = "overlay")]
             if let Some(overlay) = &mut this.overlay {
@@ -2631,7 +2663,11 @@ impl RayDispatch {
             if let Some(push) = metered {
                 self.record_display(
                     cmd,
-                    self.film.display.as_ref().expect("metered display"),
+                    self.film
+                        .composite
+                        .as_ref()
+                        .or(self.film.display.as_ref())
+                        .expect("metered display"),
                     Some(&push),
                 );
             }
@@ -2643,8 +2679,44 @@ impl RayDispatch {
                 overlay.record(
                     cmd,
                     self.film.extent,
-                    self.film.display.as_ref().expect("metered display").raw,
+                    self.film.composite.as_ref().expect("linear UI").raw,
                 )?;
+            }
+            if let Some(linear) = &self.film.composite {
+                use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
+                for (image, access) in [
+                    (linear, A::SHADER_READ),
+                    (self.film.display.as_ref().unwrap(), A::SHADER_WRITE),
+                ] {
+                    image_barrier(
+                        gpu,
+                        cmd,
+                        image.raw,
+                        L::GENERAL,
+                        L::GENERAL,
+                        (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+                        (S::COMPUTE_SHADER, access),
+                    );
+                }
+                gpu.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline.layout,
+                    0,
+                    &[self.pipeline.encode_set],
+                    &[],
+                );
+                gpu.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline.encode,
+                );
+                gpu.device.cmd_dispatch(
+                    cmd,
+                    self.film.extent.width.div_ceil(8),
+                    self.film.extent.height.div_ceil(8),
+                    1,
+                );
             }
             if let Some((swapchain, index)) = image_index {
                 let display = self.output_image(cmd);

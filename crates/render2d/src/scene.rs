@@ -1,40 +1,6 @@
+pub use color::{LinearBt709, PremulLinearBt709 as Color, Srgb8};
 use geometry2d::*;
 use std::ops::Range;
-/// linear sRGB、premultiplied alpha；HDR 策略由调用者决定。
-///
-/// 构造函数不裁剪颜色；场景校验要求各分量有限、alpha 位于 `0..=1`，RGB 可超出 SDR 范围。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Color(
-    /// 已预乘的 `[r, g, b, a]`。
-    pub [f32; 4],
-);
-
-impl Color {
-    /// 不透明线性白。
-    pub const WHITE: Self = Self([1.0; 4]);
-    /// 全零透明色。
-    pub const TRANSPARENT: Self = Self([0.0; 4]);
-
-    /// 从未预乘的线性 RGB 与 alpha 构造，在线性域预乘。
-    pub const fn linear(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self([r * a, g * a, b * a, a])
-    }
-
-    /// 从未预乘的 8 位 sRGB 与线性 alpha 解码，再在线性域预乘。
-    pub fn srgb8(r: u8, g: u8, b: u8, a: u8) -> Self {
-        let [r, g, b] = [r, g, b].map(color::srgb8::decode);
-        Self::linear(r, g, b, a as f32 / 255.)
-    }
-
-    /// 同时缩放 RGB 与 alpha；乘数不裁剪，调用者维持有效 alpha。
-    pub fn opacity(self, alpha: f32) -> Self {
-        Self(self.0.map(|v| v * alpha))
-    }
-
-    fn valid(self) -> bool {
-        self.0.into_iter().all(f32::is_finite) && (0.0..=1.0).contains(&self.0[3])
-    }
-}
 
 /// GPU renderer 签发的图片身份，含所属 renderer 与槽代次，不能跨 renderer 使用。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -88,9 +54,33 @@ pub struct GlyphRequest {
     pub color: Color,
 }
 
+/// 闭合路径的内部判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    /// 绕数非零。反向内环产生孔洞。
+    NonZero,
+    /// 绕数为奇数。同向内环也产生孔洞。
+    EvenOdd,
+}
+/// 路径着色方式。宽度采用逻辑像素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathStyle {
+    /// 填充显式闭合的轮廓。
+    Fill(FillRule),
+    /// 圆头圆角等宽描边，允许开放路径。
+    Stroke(f32),
+}
+
 /// 引用对应连续实例数组的有序批次；range 以实例索引计，右端不含。
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawOp {
+    /// 不重叠的相邻色块。积分后整体与背景合成一次。
+    Partition {
+        /// [DrawList::faces] 中的范围。
+        range: Range<usize>,
+        /// 公共裁剪。
+        clip: Rect,
+    },
     /// 同裁剪的形状批次。
     Shapes {
         /// [`DrawList::shapes`] 中的实例范围。
@@ -98,10 +88,12 @@ pub enum DrawOp {
         /// 逻辑像素裁剪区域。
         clip: Rect,
     },
-    /// 一组共同填充的闭合轮廓。
+    /// 一组共同着色的轮廓。
     Path {
         /// [DrawList::segments] 中的有向边范围。
         range: Range<usize>,
+        /// 填充规则或描边参数。
+        style: PathStyle,
         /// 预乘填充色。
         color: Color,
         /// 逻辑像素裁剪区域。
@@ -117,7 +109,7 @@ pub enum DrawOp {
         clip: Rect,
     },
     #[cfg(feature = "text")]
-    /// 同裁剪的文字请求；GPU 准备时可因 atlas 页而拆批。
+    /// 同裁剪的文字请求。
     Glyphs {
         /// [`DrawList::glyphs`] 中的请求范围。
         range: Range<u32>,
@@ -132,6 +124,7 @@ pub struct DrawList {
     ops: Vec<DrawOp>,
     shapes: Vec<Shape>,
     segments: Vec<OutlineSegment>,
+    faces: Vec<(Range<usize>, Color)>,
     images: Vec<Image>,
     #[cfg(feature = "text")]
     glyphs: Vec<GlyphRequest>,
@@ -147,6 +140,7 @@ impl DrawList {
         self.ops.clear();
         self.shapes.clear();
         self.segments.clear();
+        self.faces.clear();
         self.images.clear();
         #[cfg(feature = "text")]
         self.glyphs.clear();
@@ -159,6 +153,10 @@ impl DrawList {
     pub fn shapes(&self) -> &[Shape] {
         &self.shapes
     }
+    /// 每项为简单闭合面的边范围及预乘色。
+    pub fn faces(&self) -> &[(Range<usize>, Color)] {
+        &self.faces
+    }
     /// 所有路径的逻辑像素坐标，保留原始曲线阶数。
     pub fn segments(&self) -> &[OutlineSegment] {
         &self.segments
@@ -170,6 +168,7 @@ impl DrawList {
     /// 数组保留容量的字节数，不含分配器开销及外部资源。
     pub fn retained_bytes(&self) -> usize {
         let bytes = self.ops.capacity() * size_of::<DrawOp>()
+            + self.faces.capacity() * size_of::<(Range<usize>, Color)>()
             + self.segments.capacity() * size_of::<OutlineSegment>()
             + self.shapes.capacity() * size_of::<Shape>()
             + self.images.capacity() * size_of::<Image>();
@@ -192,19 +191,35 @@ impl DrawList {
     pub fn validate(&self) -> Result<(), SceneError> {
         for op in &self.ops {
             let clip = match op {
-                DrawOp::Path { range, color, clip } => {
-                    if !color.valid() || !closed(&self.segments[range.clone()]) {
+                DrawOp::Path {
+                    range,
+                    style,
+                    color,
+                    clip,
+                } => {
+                    if !color.valid() || !valid_path(&self.segments[range.clone()], *style) {
                         return Err(SceneError::InvalidGeometry);
                     }
                     clip
                 }
-                DrawOp::Shapes { clip, .. } | DrawOp::Images { clip, .. } => clip,
+                DrawOp::Partition { clip, .. }
+                | DrawOp::Shapes { clip, .. }
+                | DrawOp::Images { clip, .. } => clip,
                 #[cfg(feature = "text")]
                 DrawOp::Glyphs { clip, .. } => clip,
             };
             if !clip.valid() {
                 return Err(SceneError::InvalidGeometry);
             }
+        }
+        if self.faces.iter().any(|(range, color)| {
+            !color.valid()
+                || !valid_path(
+                    &self.segments[range.clone()],
+                    PathStyle::Fill(FillRule::NonZero),
+                )
+        }) {
+            return Err(SceneError::InvalidGeometry);
         }
         if self.shapes.iter().any(|s| {
             !s.rect.valid()
@@ -234,7 +249,13 @@ impl DrawList {
     }
 }
 
-fn closed(segments: &[OutlineSegment]) -> bool {
+fn valid_path(segments: &[OutlineSegment], style: PathStyle) -> bool {
+    let stroke = matches!(style, PathStyle::Stroke(_));
+    if let PathStyle::Stroke(width) = style
+        && (!width.is_finite() || width <= 0.)
+    {
+        return false;
+    }
     let mut contour = None;
     for segment in segments {
         let points = segment.points();
@@ -242,6 +263,9 @@ fn closed(segments: &[OutlineSegment]) -> bool {
             return false;
         }
         let (start, prev) = contour.unwrap_or((points[0], points[0]));
+        if stroke {
+            continue;
+        }
         if prev != points[0] {
             return false;
         }
@@ -261,10 +285,48 @@ pub struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    /// 填充逻辑像素路径。每个轮廓须连续并显式闭合，端点精确相等。
-    /// 外轮廓方向一致，孔洞反向。调用方保证轮廓无自交或相互交叉。
-    /// [DrawList::validate] 校验闭合与有限性，不计算拓扑。
+    /// 相邻色块共用一个合成步骤。每个面是简单闭合路径，调用方保证面内部互不重叠。
+    /// 面之间允许共享直线或曲线。需要透明叠放的路径应分别调用 fill_path。
+    pub fn fill_partition(&mut self, faces: &[(&[OutlineSegment], Color)]) {
+        if self.clip.is_empty() {
+            return;
+        }
+        let start = self.list.faces.len();
+        for &(edges, color) in faces {
+            if edges.is_empty() {
+                continue;
+            }
+            let first = self.list.segments.len();
+            self.list.segments.extend_from_slice(edges);
+            self.list
+                .faces
+                .push((first..self.list.segments.len(), color));
+        }
+        if self.list.faces.len() > start {
+            self.list.ops.push(DrawOp::Partition {
+                range: start..self.list.faces.len(),
+                clip: self.clip,
+            });
+        }
+    }
+    /// 使用非零绕数填充。各轮廓须连续且显式闭合。
     pub fn fill_path(&mut self, segments: &[OutlineSegment], color: Color) {
+        self.fill_path_with_rule(segments, FillRule::NonZero, color);
+    }
+    /// 按指定规则填充，允许自交和重叠。每个轮廓的末端须与起点精确相等。
+    pub fn fill_path_with_rule(
+        &mut self,
+        segments: &[OutlineSegment],
+        rule: FillRule,
+        color: Color,
+    ) {
+        self.path(segments, PathStyle::Fill(rule), color);
+    }
+    /// 以正的逻辑宽度描边。端点不连续处另起子路径，回到起点时闭合。
+    pub fn stroke_path(&mut self, segments: &[OutlineSegment], width: f32, color: Color) {
+        self.path(segments, PathStyle::Stroke(width), color);
+    }
+    fn path(&mut self, segments: &[OutlineSegment], style: PathStyle, color: Color) {
         if segments.is_empty() || self.clip.is_empty() {
             return;
         }
@@ -272,6 +334,7 @@ impl<'a> Canvas<'a> {
         self.list.segments.extend_from_slice(segments);
         self.list.ops.push(DrawOp::Path {
             range: start..self.list.segments.len(),
+            style,
             color,
             clip: self.clip,
         });
@@ -417,6 +480,16 @@ impl<'a> Canvas<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stroke_requires_finite_positive_width_and_accepts_open_curves() {
+        let mut list = DrawList::new();
+        let edge = OutlineSegment::Quadratic([[0., 0.], [0., 1.], [1., 1.]]);
+        for width in [0., -1., f32::INFINITY, f32::NAN, 0.125] {
+            list.clear();
+            Canvas::new(&mut list).stroke_path(&[edge], width, Color::WHITE);
+            assert_eq!(list.validate().is_ok(), width == 0.125);
+        }
+    }
     #[test]
     fn path_requires_finite_closed_contours() {
         use OutlineSegment::*;

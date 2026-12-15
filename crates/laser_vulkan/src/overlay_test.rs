@@ -89,6 +89,69 @@ fn scene(text: &mut TextSystem) -> TestResult<DrawList> {
         ],
         Color::WHITE,
     );
+    // 同向内环、自交、描边和共边合成，均有独立面积解。
+    let square = |x: f32, inset: f32| {
+        let a = [x + inset, 312. + inset];
+        let b = [x + 1. - inset, 312. + inset];
+        let d = [x + inset, 313. - inset];
+        let e = [x + 1. - inset, 313. - inset];
+        [Line([a, b]), Line([b, e]), Line([e, d]), Line([d, a])]
+    };
+    for (x, rule) in [
+        (28., render2d::FillRule::NonZero),
+        (30., render2d::FillRule::EvenOdd),
+    ] {
+        let rings = [square(x, 0.), square(x, 0.25)].concat();
+        c.fill_path_with_rule(&rings, rule, Color::WHITE);
+    }
+    c.fill_path(
+        &[
+            Line([[32., 312.], [33., 313.]]),
+            Line([[33., 313.], [32., 313.]]),
+            Line([[32., 313.], [33., 312.]]),
+            Line([[33., 312.], [32., 312.]]),
+        ],
+        Color::WHITE,
+    );
+    c.stroke_path(&[Line([[34., 312.5], [37., 312.5]])], 0.5, Color::WHITE);
+    let a = [38., 312.];
+    let b = [39., 312.];
+    let d = [39., 313.];
+    let e = [38., 313.];
+    c.fill_partition(&[
+        (
+            &[Line([a, b]), Line([b, d]), Line([d, a])],
+            Color::linear(1., 0., 0., 1.),
+        ),
+        (
+            &[Line([a, d]), Line([d, e]), Line([e, a])],
+            Color::linear(0., 1., 0., 1.),
+        ),
+    ]);
+    // 先写超白再压暗。若中间被 UNORM 裁剪则末值仅为 0.25。
+    let hdr = Rect::new(40., 312., 1., 1.);
+    c.fill_rect(hdr, Color::linear(2., 2., 2., 1.));
+    c.fill_rect(hdr, Color::linear(0., 0., 0., 0.75));
+    for _ in 0..64 {
+        c.fill_rect(
+            Rect::new(42., 312., 1., 1.),
+            Color::WHITE.opacity(1. / 8192.),
+        );
+    }
+    // 两个宽 0.5 的子像素矩形重叠 0.25，直接累加绕数会得到错误的 1.0。
+    for (x, rule) in [
+        (44., render2d::FillRule::NonZero),
+        (46., render2d::FillRule::EvenOdd),
+    ] {
+        let strip = |left: f32| {
+            let a = [left, 312.];
+            let b = [left + 0.5, 312.];
+            let d = [left + 0.5, 313.];
+            let e = [left, 313.];
+            [Line([a, b]), Line([b, d]), Line([d, e]), Line([e, a])]
+        };
+        c.fill_path_with_rule(&[strip(x), strip(x + 0.25)].concat(), rule, Color::WHITE);
+    }
     Ok(list)
 }
 
@@ -98,7 +161,7 @@ fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<V
     let target = Image::new(
         gpu,
         extent,
-        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::R16G16B16A16_SFLOAT,
         vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::TRANSFER_SRC
@@ -106,7 +169,7 @@ fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<V
     )?;
     let readback = Buffer::new(
         gpu,
-        (width * height * 4) as u64,
+        (width * height * 8) as u64,
         vk::BufferUsageFlags::TRANSFER_DST,
         true,
     )?;
@@ -185,7 +248,24 @@ fn render(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<V
     submitted.recycle(gpu);
     overlay.detach();
     status?;
-    Ok(readback.read()?)
+    // 直接读取合成域的半精度结果，独立在 CPU 编码供原有 PNG 对照。
+    let bytes = readback.read()?;
+    Ok(bytes
+        .chunks_exact(2)
+        .enumerate()
+        .map(|(i, p)| {
+            let v = half::f16::from_le_bytes([p[0], p[1]]).to_f32();
+            assert!(v.is_finite());
+            let encoded = if i % 4 == 3 {
+                v
+            } else if v <= 0.0031308 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1. / 2.4) - 0.055
+            };
+            (encoded * 255.).round() as u8
+        })
+        .collect())
 }
 
 #[test]
@@ -267,6 +347,14 @@ fn compare(native: &[u8], dense: &[u8]) {
         }
     });
     for (x, y, expected) in [
+        (44, 312, 0.75),
+        (46, 312, 0.5),
+        (28, 312, 1.),
+        (30, 312, 0.75),
+        (32, 312, 0.5),
+        (35, 312, 0.5),
+        (38, 312, 0.5),
+        (40, 312, 0.5),
         (20, 312, 1. / 3.),
         (22, 312, 0.25),
         (24, 312, std::f64::consts::FRAC_PI_4),
@@ -282,6 +370,12 @@ fn compare(native: &[u8], dense: &[u8]) {
             "pixel ({x},{y}) expected {expected}, got {actual}"
         );
     }
+    assert!(native[4 * (312 * W as usize + 38) + 1].abs_diff(188) <= 1);
+    let faint = linear[native[4 * (312 * W as usize + 42)] as usize];
+    assert!(
+        (faint - (1. - (1. - 1. / 8192f64).powi(64))).abs() < 0.0006,
+        "faint {faint}"
+    );
     for (name, xs, ys) in [
         ("10px", 0..315, 0..29),
         ("13px", 0..315, 29..55),

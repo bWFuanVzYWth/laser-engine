@@ -42,7 +42,7 @@ standalone = ["dep:wgpu"]
 overlay = ["dep:render2d_gpu"]
 circular-bloom = ["dep:circular_bloom"]
 frame-timing = []
-display-tests = ["standalone"]
+display-tests = ["standalone", "circular_bloom?/wgpu"]
 
 [[test]]
 name = "callable"

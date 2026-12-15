@@ -9,7 +9,7 @@
 | [text](../text/src/lib.rs) | 固定字体集、文字布局、字形轮廓和文档编辑 |
 | [ui](src/lib.rs) | 对已发布快照路由、描述控件、计算布局和生成候选 |
 | [render2d](../render2d/src/scene.rs) | 连续图元和有序绘制流，使用预乘线性 sRGB |
-| [render2d_gpu](../render2d_gpu/src/lib.rs) | 64 字节实例、相邻裁剪批次、轮廓分带、[Slang 顶点和片元入口](../render2d_gpu/shaders/render2d.slang) |
+| [render2d_gpu](../render2d_gpu/src/lib.rs) | 48 字节实例、相邻裁剪批次、轮廓分带、[Slang 顶点和片元入口](../render2d_gpu/shaders/render2d.slang) |
 | [laser_vulkan](../laser_vulkan/src/overlay.rs) | 设备和队列、缓冲复用、同步、图形管线和显示附件 |
 
 ## 提交顺序
@@ -18,12 +18,28 @@
 2. 调用 `TextSystem::begin_epoch` 保留已发布的文字布局。通过 `Ui::begin` 描述控件，在 `UiBuilder::background` 绘制背景。完成构建后可在 `Candidate::canvas` 追加前景。
 3. 将 `candidate.draw()`、字体系统、物理尺寸和每逻辑像素的物理像素数传给 `Frame2d::prepare`。输入和绘制必须使用相同缩放。当前 Vulkan 路径支持矩形、圆角、边框、平行四边形、闭合路径和字形，外部图片返回 `Error::Image`。
 4. 启用 `laser_vulkan/overlay`，在自有设备的测光显示目标上调用 `RayDispatch::set_overlay`。前帧 fence 完成后复制实例与新增字形。字形曲线与分带索引存放在连续缓冲的持久前缀，同代只追加，更换字体系统或超出保留预算时换代。跳帧不会消耗尚未复制的增量。动态路径存放在前缀之后，每帧重写。
-5. 场景显示变换通过 UNORM 视图写入 sRGB 编码结果。UI 使用同一图像的 sRGB 附件视图做线性混合。显示截图包含 UI，HDR 和重建历史保持独立。
+5. 启用 overlay 的测光管线将显示变换结果写入线性 BT.709 RGBA16F。UI 在此附件上预乘混合，最后通过一次计算调度输出 sRGB 编码的 RGBA8。显示截图包含 UI，HDR 和重建历史保持独立。
 6. 收到 `FrameStatus::Submitted` 才发布匹配视图与空间的 `ScheduledVisual`。跳帧丢弃候选，目标重建还需使旧布局失效。已排定呈现并不保证屏幕已显示。
+
+## 颜色和精度
+
+[颜色类型](../color/src/display.rs)区分直通编码色 Srgb8、直通显示线性色 LinearBt709 和预乘显示线性色 PremulLinearBt709。UI 与 render2d 的 Color 都是最后一种类型，内部通道私有。采用 BT.709 原色与 D65 白点，1.0 对应 SDR 参考白，透明度始终线性。场景线性辐射值须先做显示变换。
+
+```rust
+use ui::{Color, LinearBt709, Srgb8};
+
+let base = LinearBt709::from(Srgb8([180, 140, 96]));
+let face: Color = base.scaled(1.18).with_alpha(0.8);
+let label = Color::srgb8(255, 255, 255, 192);
+```
+
+亮度和透明度分别由 scaled 与 opacity 控制。调色板保留字节精度。CPU 和着色器颜色运算为 FP32，跨绘制存储用 FP16，最终 SDR 编码时裁剪到显示范围。每像素新增 8 字节合成存储。未启用 overlay 或使用自定义显示程序时保留原输出契约。
 
 ## 解析面积覆盖
 
-[Canvas::fill_path](../render2d/src/scene.rs) 接收逻辑像素坐标下的 OutlineSegment 切片，支持直线、二次和三次 Bézier。轮廓连续并显式闭合，外环同向，孔洞反向。调用方负责消除重叠和自交。每次调用生成一条按原顺序混合的填充命令。
+[Canvas::fill_path](../render2d/src/scene.rs) 默认使用非零绕数，fill_path_with_rule 也支持奇偶规则。OutlineSegment 采用逻辑像素，支持直线、二次和三次 Bézier。填充轮廓连续且显式闭合，stroke_path 支持开放路径、圆头和圆角连接。
+
+共享边界的相邻简单色块用 fill_partition 一次提交。各面可共用曲线，内部必须互斥。片元对所有面的预乘颜色按覆盖面积求和后只混合一次。透明叠放使用独立绘制命令。
 
 [文字](../text/src/outline.rs)保留无 hint 的 Swash 轮廓和排版亚像素位置。字号和 DPI 变化时复用字形几何。无轮廓字形只保留排版进距，暂不支持彩色 Emoji。
 

@@ -6,6 +6,8 @@ authors = ["linlin"]
 license = "GPL-3.0-only"
 
 [dependencies]
+kurbo = "0.13"
+linesweeper = "0.5"
 getrandom = "0.4"
 render2d = { path = "../render2d", features = ["text"] }
 bytemuck.workspace = true

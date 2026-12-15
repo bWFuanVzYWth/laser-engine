@@ -33,6 +33,26 @@ impl Piece {
         }
     }
 
+    // 拓扑求交与描边产生的控制点以 FP64 保留至分段及归一化完成。
+    pub(super) fn from_curve(seg: kurbo::PathSeg) -> Self {
+        use kurbo::PathSeg::*;
+        let p = |v: kurbo::Point| [v.x, v.y];
+        let zero = [0.; 2];
+        match seg {
+            Line(l) => Self {
+                degree: 1,
+                points: [p(l.p0), p(l.p1), zero, zero],
+            },
+            Quad(q) => Self {
+                degree: 2,
+                points: [p(q.p0), p(q.p1), p(q.p2), zero],
+            },
+            Cubic(c) => Self {
+                degree: 3,
+                points: [p(c.p0), p(c.p1), p(c.p2), p(c.p3)],
+            },
+        }
+    }
     fn bounds(&self, axis: usize) -> (f64, f64) {
         let a = self.points[0][axis];
         let b = self.points[self.degree][axis];
@@ -106,10 +126,12 @@ impl Frame2d {
             Err(i) => i,
         };
         text.outline(key, &mut self.scratch);
-        self.pieces.clear();
-        for &segment in &self.scratch {
-            Piece::new(segment).monotone(&mut self.pieces);
-        }
+        super::topology::prepare(
+            &self.scratch,
+            render2d::PathStyle::Fill(render2d::FillRule::NonZero),
+            1.,
+            &mut self.pieces,
+        )?;
         let glyph = pack(&mut self.words, &mut self.pieces, &mut self.order)?;
         self.keys.insert(pos, (key, glyph));
         Ok(glyph)
@@ -141,6 +163,13 @@ pub(super) fn pack(
     let size = [hi[0] - lo[0], hi[1] - lo[1]];
     if size.contains(&0.) {
         return Ok(None);
+    }
+    if size
+        .iter()
+        .any(|&v| !(v as f32).is_finite() || v as f32 == 0.)
+        || lo.iter().any(|&v| !(v as f32).is_finite())
+    {
+        return Err(Error::Invalid);
     }
     let bands = curves.len().div_ceil(4).clamp(1, 16);
     // 实例以 f32 存表偏移，全部偏移限制在整数精确区间。

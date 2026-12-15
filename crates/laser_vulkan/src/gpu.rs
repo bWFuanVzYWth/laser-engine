@@ -743,16 +743,6 @@ impl Image {
         unsafe {
             let raw = gpu.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .flags(
-                        if cfg!(feature = "overlay")
-                            && format == vk::Format::R8G8B8A8_UNORM
-                            && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-                        {
-                            vk::ImageCreateFlags::MUTABLE_FORMAT
-                        } else {
-                            vk::ImageCreateFlags::empty()
-                        },
-                    )
                     .image_type(if volume {
                         vk::ImageType::TYPE_3D
                     } else {

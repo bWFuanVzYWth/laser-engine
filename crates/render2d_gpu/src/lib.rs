@@ -5,6 +5,7 @@ use render2d::{
 };
 use std::ops::Range;
 mod glyph;
+mod topology;
 /// 二维实例展开入口。
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
 /// 解析面积覆盖入口。
@@ -13,12 +14,12 @@ pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.s
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Instance {
+    // 平行四边形用 rect.zw 与 params.yz 存两条边，其余用左上角与尺寸。
     rect: [f32; 4],
-    basis: [f32; 4],
     color: [f32; 4],
     params: [f32; 4],
 }
-const _: () = assert!(size_of::<Instance>() == 64);
+const _: () = assert!(size_of::<Instance>() == 48);
 
 /// 共用物理裁剪的连续实例。
 #[derive(Clone, Debug)]
@@ -53,7 +54,8 @@ pub struct Frame2d {
     batches: Vec<Batch>,
     words: Vec<u32>,
     transient: Option<usize>,
-    paths: Vec<(usize, Range<usize>)>,
+    paths: Vec<(usize, Range<usize>, render2d::PathStyle)>,
+    partitions: Vec<(usize, Range<usize>)>,
     outline_id: u64,
     font: Option<render2d::text::TextSystemId>,
     keys: Vec<(OutlineKey, Option<glyph::Glyph>)>,
@@ -76,6 +78,7 @@ impl Frame2d {
         self.instances.clear();
         self.batches.clear();
         self.paths.clear();
+        self.partitions.clear();
         if let Some(start) = self.transient.take() {
             self.words.truncate(start);
         }
@@ -94,7 +97,8 @@ impl Frame2d {
         list.validate()?;
         for op in list.ops() {
             let clip = match op {
-                DrawOp::Path { clip, .. }
+                DrawOp::Partition { clip, .. }
+                | DrawOp::Path { clip, .. }
                 | DrawOp::Shapes { clip, .. }
                 | DrawOp::Glyphs { clip, .. } => *clip,
                 DrawOp::Images { .. } => return Err(Error::Image),
@@ -108,9 +112,19 @@ impl Frame2d {
             }
             let start = self.instances.len() as u32;
             match op {
-                DrawOp::Path { range, color, .. } => {
+                DrawOp::Partition { range, .. } => {
+                    self.partitions.push((self.instances.len(), range.clone()));
+                    self.push(Rect::new(0., 0., 0., 0.), Color::WHITE, [0.; 4]);
+                }
+                DrawOp::Path {
+                    range,
+                    style,
+                    color,
+                    ..
+                } => {
                     // 预留原始绘制顺序，等所有字形缓存写完后再追加逐帧路径。
-                    self.paths.push((self.instances.len(), range.clone()));
+                    self.paths
+                        .push((self.instances.len(), range.clone(), *style));
                     self.push(Rect::new(0., 0., 0., 0.), *color, [0.; 4]);
                 }
                 DrawOp::Shapes { range, .. } => {
@@ -118,10 +132,9 @@ impl Frame2d {
                         let s = list.shapes()[i as usize];
                         if let Some([origin, u, v]) = s.basis {
                             self.instances.push(Instance {
-                                rect: [origin.x, origin.y, 0., 0.],
-                                basis: [u.x, u.y, v.x, v.y],
-                                color: s.color.0,
-                                params: [2., 0., 0., 0.],
+                                rect: [origin.x, origin.y, u.x, u.y],
+                                color: s.color.to_array(),
+                                params: [2., v.x, v.y, 0.],
                             });
                         } else {
                             self.push(s.rect, s.color, [0., s.radius, s.border, 0.]);
@@ -178,15 +191,51 @@ impl Frame2d {
             }
         }
         self.transient = Some(self.words.len());
-        for (index, range) in &self.paths {
-            self.pieces.clear();
-            for &segment in &list.segments()[range.clone()] {
-                glyph::Piece::new(segment).monotone(&mut self.pieces);
-            }
+        for (index, range, style) in &self.paths {
+            topology::prepare(
+                &list.segments()[range.clone()],
+                *style,
+                scale,
+                &mut self.pieces,
+            )?;
             if let Some(t) = glyph::pack(&mut self.words, &mut self.pieces, &mut self.order)? {
                 let instance = &mut self.instances[*index];
                 instance.rect = [t.origin[0], t.origin[1], t.size[0], t.size[1]];
                 instance.params = [1., t.table as f32, t.bands as f32, 0.];
+            }
+        }
+        for (index, range) in &self.partitions {
+            let mut lo = [f32::INFINITY; 2];
+            let mut hi = [f32::NEG_INFINITY; 2];
+            // 每个面存储表偏移、带数、包围盒和预乘 RGBA。
+            let start = self.words.len();
+            if range.len() > ((1 << 24) - start) / 10 {
+                return Err(Error::Capacity);
+            }
+            self.words.resize(start + 10 * range.len(), 0);
+            let mut cursor = start;
+            for (edges, color) in &list.faces()[range.clone()] {
+                self.pieces.clear();
+                for &edge in &list.segments()[edges.clone()] {
+                    glyph::Piece::new(edge).monotone(&mut self.pieces);
+                }
+                if let Some(t) = glyph::pack(&mut self.words, &mut self.pieces, &mut self.order)? {
+                    for axis in 0..2 {
+                        lo[axis] = lo[axis].min(t.origin[axis]);
+                        hi[axis] = hi[axis].max(t.origin[axis] + t.size[axis]);
+                    }
+                    let record = &mut self.words[cursor..cursor + 10];
+                    record[..2].copy_from_slice(&[t.table, t.bands]);
+                    record[2..4].copy_from_slice(&t.origin.map(f32::to_bits));
+                    record[4..6].copy_from_slice(&t.size.map(f32::to_bits));
+                    record[6..].copy_from_slice(&color.to_array().map(f32::to_bits));
+                    cursor += 10;
+                }
+            }
+            if cursor != start {
+                let instance = &mut self.instances[*index];
+                instance.rect = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]];
+                instance.params = [3., start as f32, cursor as f32, 0.];
             }
         }
         self.extent = extent;
@@ -196,8 +245,7 @@ impl Frame2d {
     fn push(&mut self, rect: Rect, color: Color, params: [f32; 4]) {
         self.instances.push(Instance {
             rect: [rect.x, rect.y, rect.width, rect.height],
-            basis: [0.; 4],
-            color: color.0,
+            color: color.to_array(),
             params,
         })
     }
@@ -209,7 +257,7 @@ impl Frame2d {
     pub fn scale(&self) -> f32 {
         self.scale
     }
-    /// 连续实例字节，按 64 字节步长读取。
+    /// 连续实例字节，按 48 字节步长读取。
     pub fn instances(&self) -> &[u8] {
         bytemuck::cast_slice(&self.instances)
     }
@@ -264,7 +312,7 @@ mod tests {
         assert_eq!(f.batches()[0].range, 0..2);
         assert_eq!(f.batches()[1].clip, [6, 8, 2, 4]);
         assert_eq!(f.batches()[2].range, 3..4);
-        assert_eq!(f.instances().len(), 256);
+        assert_eq!(f.instances().len(), 4 * 48);
     }
     #[test]
     fn fractional_clips_with_same_scissor_stay_separate() {

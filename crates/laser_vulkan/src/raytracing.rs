@@ -867,6 +867,8 @@ pub struct RtPipeline {
     pub(crate) pre_trace: Option<RayPass>,
     pub layout: vk::PipelineLayout,
     pub display: vk::Pipeline,
+    pub encode: vk::Pipeline,
+    pub encode_set: vk::DescriptorSet,
     pub(crate) meter: Option<crate::metering::Program>,
     pub set: vk::DescriptorSet,
     #[cfg(feature = "circular-bloom")]
@@ -1084,11 +1086,13 @@ impl RtPipeline {
             let descriptor_layout = scopeguard::guard(descriptor_layout, |v| {
                 device.destroy_descriptor_set_layout(v, None)
             });
-            let set_count = if cfg!(feature = "circular-bloom") && use_display {
+            let display_sets = if cfg!(feature = "circular-bloom") && use_display {
                 2
             } else {
                 1
             };
+            let composite = metered && cfg!(feature = "overlay");
+            let set_count = display_sets + u32::from(composite);
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: types[0],
@@ -1270,6 +1274,12 @@ impl RtPipeline {
             let meter = metered
                 .then(|| crate::metering::Program::new(gpu, *layout, reconstruction))
                 .transpose()?;
+            let encode = if composite {
+                crate::compute::create_pipeline(&device, *layout, drt::ENCODE_SPV, c"encode_main")?
+            } else {
+                vk::Pipeline::null()
+            };
+            let encode = scopeguard::guard(encode, |v| device.destroy_pipeline(v, None));
             let display = if let Some(shader) = display_program {
                 crate::compute::create_pipeline(&device, *layout, shader.spirv, shader.entry)?
             } else {
@@ -1298,7 +1308,9 @@ impl RtPipeline {
                 layout: scopeguard::ScopeGuard::into_inner(layout),
                 set,
                 #[cfg(feature = "circular-bloom")]
-                display_set: *sets.last().expect("allocated descriptor sets"),
+                display_set: sets[display_sets as usize - 1],
+                encode: scopeguard::ScopeGuard::into_inner(encode),
+                encode_set: *sets.last().expect("allocated descriptor sets"),
                 descriptor_layout: scopeguard::ScopeGuard::into_inner(descriptor_layout),
                 descriptor_pool: scopeguard::ScopeGuard::into_inner(descriptor_pool),
                 hit_count,
@@ -1393,6 +1405,7 @@ impl Drop for RtPipeline {
                 self.device.destroy_pipeline(pipeline, None);
             }
             self.device.destroy_pipeline(self.display, None);
+            self.device.destroy_pipeline(self.encode, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);

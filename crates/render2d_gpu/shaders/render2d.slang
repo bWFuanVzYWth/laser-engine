@@ -2,7 +2,6 @@ module render2d;
 
 struct Instance {
     var rect : float4;
-    var basis : float4;
     var color : float4;
     var params : float4;
 };
@@ -22,7 +21,6 @@ struct View {
 struct VertexOutput {
     var position : float4 : SV_Position;
     [[vk::location(1)]] nointerpolation var rect : float4 : TEXCOORD1;
-    [[vk::location(2)]] nointerpolation var basis : float4 : TEXCOORD2;
     [[vk::location(3)]] nointerpolation var color : float4 : COLOR0;
     [[vk::location(4)]] nointerpolation var params : float4 : TEXCOORD3;
 };
@@ -35,16 +33,16 @@ struct VertexOutput {
     };
     let instance = view.instances[instance_id];
     let rect = instance.rect * view.scale.xyxy;
-    let basis = instance.basis * view.scale.xyxy;
+    var params = instance.params;
     var start = rect.xy;
     var size = rect.zw;
     if (instance.params.x == 2.0) {
-        start += min(basis.xy, 0.0) + min(basis.zw, 0.0);
-        size = abs(basis.xy) + abs(basis.zw);
+        params.yz *= view.scale;
+        start += min(rect.zw, 0.0) + min(params.yz, 0.0);
+        size = abs(rect.zw) + abs(params.yz);
     }
     let pos = start - 1.0 + corners[vertex_id] * (size + 2.0);
-    return {float4(pos * view.transform - 1.0, 0.0, 1.0), rect, basis, instance.color,
-            instance.params};
+    return {float4(pos * view.transform - 1.0, 0.0, 1.0), rect, instance.color, params};
 }
 
     [shader("fragment")] float4 fragment_main(VertexOutput input)
@@ -64,11 +62,26 @@ struct VertexOutput {
         if (width > 0.0)
             area -= boxArea(a + width, a + size - width, max(radius - width, 0.0), pixel);
     } else if (input.params.x == 2.0) {
-        let b = a + input.basis.xy;
-        let d = a + input.basis.zw;
-        let c = b + input.basis.zw;
+        let b = a + input.rect.zw;
+        let d = a + input.params.yz;
+        let c = b + input.params.yz;
         area = abs(lineArea(a, b, pixel) + lineArea(b, c, pixel) + lineArea(c, d, pixel) +
                    lineArea(d, a, pixel));
+    } else if (input.params.x == 3.0) {
+        // 各面占据互斥的子像素区域。先加权求和，最后只混合一次。
+        var sum = float4(0.0);
+        for (var i = uint(input.params.y); i < uint(input.params.z); i += 10u) {
+            let origin = control(i + 2, -lo, view.scale);
+            let extent = control(i + 4, float2(0.0), view.scale);
+            if (any(origin >= pixel) || any(origin + extent <= 0.0))
+                continue;
+            let coverage =
+                pathCoverage(origin, extent, pixel, view.outlines[i], view.outlines[i + 1]);
+            let color = asfloat(uint4(view.outlines[i + 6], view.outlines[i + 7],
+                                      view.outlines[i + 8], view.outlines[i + 9]));
+            sum += color * min(coverage, pixel.x * pixel.y);
+        }
+        return sum;
     } else {
         area = pathCoverage(a, size, pixel, uint(input.params.y), uint(input.params.z));
     }

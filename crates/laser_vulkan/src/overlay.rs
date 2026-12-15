@@ -56,7 +56,7 @@ pub(crate) struct Overlay {
 impl Overlay {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let attachment = [vk::AttachmentDescription::default()
-            .format(vk::Format::R8G8B8A8_SRGB)
+            .format(vk::Format::R16G16B16A16_SFLOAT)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -90,7 +90,11 @@ impl Overlay {
                 .dst_stage_mask(
                     vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
                 )
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_WRITE),
+                .dst_access_mask(
+                    vk::AccessFlags::TRANSFER_READ
+                        | vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE,
+                ),
         ];
         let info = vk::RenderPassCreateInfo::default()
             .attachments(&attachment)
@@ -163,7 +167,7 @@ impl Overlay {
         }
         let target = &mut self.target;
         if target.framebuffer == vk::Framebuffer::null() {
-            // DRT 通过 UNORM 写入编码值，图形管线只以 sRGB 附件视图做线性混合。
+            // 显示变换与合成共用线性 BT.709 半精度附件。
             target.detach();
             let mut usage = vk::ImageViewUsageCreateInfo::default()
                 .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
@@ -172,7 +176,7 @@ impl Overlay {
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_SRGB)
+                        .format(vk::Format::R16G16B16A16_SFLOAT)
                         .subresource_range(color_range())
                         .push_next(&mut usage),
                     None,

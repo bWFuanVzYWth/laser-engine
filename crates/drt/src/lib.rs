@@ -31,6 +31,24 @@ impl DisplayTransform {
             Self::Clamp => include_bytes!(concat!(env!("OUT_DIR"), "/display_clamp.spv")),
         }
     }
+    /// 自动曝光后写入显示线性 BT.709 RGBA16F，供 UI 合成。重建输入为线性 BT.2020。
+    pub const fn linear_metered_spirv(self, rr: bool) -> &'static [u8] {
+        macro_rules! variant {
+            ($name:literal) => {
+                if rr {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "_linear_rr.spv"))
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $name, "_linear.spv"))
+                }
+            };
+        }
+        match self {
+            Self::PrimeDrt => variant!("display_prime"),
+            Self::Reinhard => variant!("display_reinhard"),
+            Self::Clamp => variant!("display_clamp"),
+            Self::Aces2 => variant!("display"),
+        }
+    }
     /// 使用曝光状态及主机标定的显示入口。绑定 1/2 与固定曝光相同，另需 80 字节推送常量。
     pub const fn metered_spirv(self) -> &'static [u8] {
         match self {
@@ -61,3 +79,6 @@ impl DisplayTransform {
 
 /// 显示着色器是否包含非语义调试指令。
 pub const DISPLAY_DEBUG_INFO: bool = cfg!(shader_debug_info);
+
+/// 将不透明显示线性 BT.709 RGBA16F 编码到 sRGB 字节，绑定 1 输入、绑定 2 输出。
+pub const ENCODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/encode.spv"));
