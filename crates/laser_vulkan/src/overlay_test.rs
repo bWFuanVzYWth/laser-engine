@@ -720,5 +720,28 @@ fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> Te
         reference == accelerated,
         "grid changed repeated glyphs or long curves"
     );
+    // 第二个字形引用第一个的表。仅第二个变色时也要重新调度共享任务。
+    let layout = text.layout("8", 48., style)?;
+    let glyph = text.resolve(&layout).unwrap();
+    let scenes = [Color::WHITE, Color::linear(2., 0., 0., 0.5)].map(|color| {
+        let mut list = DrawList::new();
+        let mut canvas = list.canvas(Rect::new(0., 0., 192., 64.));
+        canvas.text(&glyph, Point::new(8., 4.), Color::WHITE);
+        canvas.text(&glyph, Point::new(104.25, 4.), color);
+        list
+    });
+    frame.set_grid_budget(u64::MAX);
+    for (i, scene) in scenes.iter().enumerate() {
+        frame.prepare(scene, text, [192, 64], 1.)?;
+        let actual = render_linear(gpu, overlay, &frame)?;
+        if i == 1 {
+            let (dirty, jobs) = overlay.work();
+            assert!(dirty > 0 && dirty < frame.tile_count() && jobs > 0);
+        }
+        let mut direct = Frame2d::default();
+        direct.set_grid_budget(0);
+        direct.prepare(scene, text, [192, 64], 1.)?;
+        assert!(actual == render_linear(gpu, &mut reference_overlay, &direct)?);
+    }
     Ok(())
 }

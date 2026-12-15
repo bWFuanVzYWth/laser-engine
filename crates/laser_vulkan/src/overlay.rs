@@ -75,7 +75,8 @@ pub(crate) struct Overlay {
     outline_id: u64,
     push: Push,
     tiles: Option<Buffer>,
-    mitchell: Option<ComputePipeline>,
+    mitchell: [Option<ComputePipeline>; 2],
+    rectangles_only: bool,
     grid_pipeline: Option<ComputePipeline>,
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
@@ -148,7 +149,8 @@ impl Overlay {
             outline_id: 0,
             push: Push::default(),
             tiles: None,
-            mitchell: None,
+            mitchell: [None, None],
+            rectangles_only: false,
             grid_pipeline: None,
             grid: None,
             filtered: None,
@@ -183,10 +185,17 @@ impl Overlay {
         // Box 无计算管线和中间缓冲开销，首次启用 Mitchell 时才创建。
         let filtered = if frame.filter() == ReconstructionFilter::Mitchell {
             const _: () = assert!(Frame2d::TILE_SIDE == 16);
-            if self.mitchell.is_none() {
-                self.mitchell = Some(ComputePipeline::new(
+            self.rectangles_only = frame.rectangles_only();
+            let pipeline = &mut self.mitchell[self.rectangles_only as usize];
+            if pipeline.is_none() {
+                let shader = if self.rectangles_only {
+                    render2d_gpu::RECT_MITCHELL
+                } else {
+                    render2d_gpu::MITCHELL
+                };
+                *pipeline = Some(ComputePipeline::new(
                     gpu,
-                    render2d_gpu::MITCHELL,
+                    shader,
                     c"mitchell_main",
                     size_of::<Push>() as u32,
                 )?);
@@ -328,7 +337,9 @@ impl Overlay {
         }
         let dirty = self.push.dirty_count;
         if dirty != 0 {
-            let filter = self.mitchell.as_ref().unwrap();
+            let filter = self.mitchell[self.rectangles_only as usize]
+                .as_ref()
+                .unwrap();
             let d = &target.device;
             unsafe {
                 let jobs = self.push.grid_count;

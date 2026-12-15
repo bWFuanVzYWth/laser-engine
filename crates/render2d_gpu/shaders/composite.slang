@@ -1,3 +1,9 @@
+// 矩形专用管线在编译期移除曲线求交和路径遮罩比较，保留同一套合成规则。
+#ifdef RECT_ONLY
+static const bool rectanglesOnly = true;
+#else
+static const bool rectanglesOnly = false;
+#endif
 // 只在像素内部使用局部坐标。覆盖率按当前子区域归一化，材质透明度与之独立。
 struct Coverage {
     float fraction;
@@ -34,7 +40,7 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
         return empty;
     let a = mad(item.rect.xy, view.scale, -origin) - lo;
     let size = item.rect.zw * view.scale;
-    let kind = item.params.x;
+    let kind = rectanglesOnly ? 0.0 : item.params.x;
     if (kind != 2.0 && (any(a >= pixel) || any(a + size <= 0.0)))
         return empty;
     var area = 0.0;
@@ -78,9 +84,10 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
         }
         return {sum, varies, false, 0u, Transmittance(1.0 - saturate(sum.a)), cut};
     } else {
-        area = pathCoverage(a, size, pixel, uint(item.params.y), uint(item.params.z),
-                            all(pixel == 0.25) && all(lo == 0.0) ? uint(item.params.w) : 0u,
-                            uint2(origin * 4.0), edge);
+        area = pathCoverage(
+            a, size, pixel, uint(item.params.y), uint(item.params.z),
+            all(pixel == 0.25) && all(lo == 0.0) ? uint(item.params.w) : 0u,
+            uint2(origin * 4.0) - asuint(int2(floor(item.rect.xy * view.scale * 4.0))), edge);
         if (any(lo != cell.xy) || any(hi != cell.zw))
             edge = 0;
     }
@@ -183,7 +190,9 @@ func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
                 // 相同遮罩的内部和外部分别保留透射率。圆角边框的外边与底色共享。
                 if (changes && item.params.x != 3.0) {
                     let prev = view.instances[instanceAt(first)];
-                    let relation = edgeRelation(prev, firstEdge, item, layer.edge, origin);
+                    let relation = rectanglesOnly
+                                       ? 0
+                                       : edgeRelation(prev, firstEdge, item, layer.edge, origin);
                     if (relation != 0 || sameMask(prev, item, clipAt(first, origin), clip, origin,
                                                   cell, firstOuter && layer.outer)) {
                         let weight = relation < 0 ? outside : inside;

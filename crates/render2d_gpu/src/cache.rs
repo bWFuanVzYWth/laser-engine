@@ -1,4 +1,4 @@
-//! CACHE-02/05/08。槽位错位保守重算，已消失的尾部不再绘制。
+//! CACHE-02/05/08。按屏幕坐标保留可用槽，只重排块头。
 //! 后端独占缓存，只有对应设备写入已提交并完成时才能保留上一份快照。
 use super::{Frame2d, Instance, ReconstructionFilter, grid::JOB_WORDS};
 
@@ -24,7 +24,12 @@ pub struct TileCache {
     stride: u32,
     tiles: Vec<u32>,
     instances: Vec<Instance>,
+    // 持久字形按代次只追加，只有临时路径需要快照。
+    outline_id: u64,
+    persistent: usize,
     words: Vec<u32>,
+    // 按屏幕顺序记录物理槽号。GPU 仍以连续槽号寻址。
+    slots: Vec<u32>,
     dirty: Vec<u32>,
     used: Vec<u8>,
 }
@@ -47,8 +52,8 @@ fn refs<'a>(
 }
 
 impl TileCache {
-    fn same(&self, f: &Frame2d, i: usize) -> bool {
-        let a = &self.tiles[4 * i..4 * i + 4];
+    fn same(&self, f: &Frame2d, slot: usize, i: usize, stable: usize) -> bool {
+        let a = &self.tiles[4 * slot..4 * slot + 4];
         let b = &f.tiles.data[4 * i..4 * i + 4];
         if a[..2] != b[..2] || a[3] - a[2] != b[3] - b[2] {
             return false;
@@ -58,10 +63,56 @@ impl TileCache {
             .all(|(x, y)| {
                 let l = x[1] as usize;
                 let r = y[1] as usize;
-                self.tiles[l..l + 4] == f.tiles.data[r..r + 4]
-                    && bytemuck::bytes_of(&self.instances[x[0] as usize])
-                        == bytemuck::bytes_of(&f.instances[y[0] as usize])
+                let item = &self.instances[x[0] as usize];
+                // 路径和分区的首地址均在 params.y。临时数据变化不影响普通形状和持久字形。
+                let kind = item.params[0];
+                (kind == 0. || kind == 2. || (item.params[1] as usize) < stable)
+                    && self.tiles[l..l + 4] == f.tiles.data[r..r + 4]
+                    && bytemuck::bytes_of(item) == bytemuck::bytes_of(&f.instances[y[0] as usize])
             })
+    }
+    // 归并两帧有序块头。先保留未变且仍在绘制范围内的槽，再用空槽接收所有脏块。
+    fn assign(&mut self, f: &Frame2d, compatible: bool, stable: usize) {
+        let n = f.tile_count() as usize;
+        self.dirty.clear();
+        self.used.clear();
+        self.used.resize(n, 0);
+        let mut prev = 0;
+        for i in 0..n {
+            let mut reuse = u32::MAX;
+            if compatible {
+                let key = (f.tiles.data[4 * i + 1], f.tiles.data[4 * i]);
+                while let Some(&slot) = self.slots.get(prev) {
+                    let j = 4 * slot as usize;
+                    let old = (self.tiles[j + 1], self.tiles[j]);
+                    if old > key {
+                        break;
+                    }
+                    prev += 1;
+                    if old == key {
+                        if (slot as usize) < n && self.same(f, slot as usize, i, stable) {
+                            reuse = slot;
+                            self.used[slot as usize] = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            self.dirty.push(reuse);
+        }
+        std::mem::swap(&mut self.slots, &mut self.dirty);
+        self.dirty.clear();
+        let mut free = 0;
+        for slot in &mut self.slots {
+            if *slot == u32::MAX {
+                while self.used[free] != 0 {
+                    free += 1;
+                }
+                *slot = free as u32;
+                self.dirty.push(*slot);
+                free += 1;
+            }
+        }
     }
     /// 生成前景更新计划。缓存关闭、滤波器不支持或预算不足时返回 None 走全量路径。
     /// 会覆盖旧快照。若设备未完成对应更新，调用方必须丢弃本对象。
@@ -71,58 +122,81 @@ impl TileCache {
             *self = Self::default();
             return None;
         }
+        // 同一求交表可被多个实例使用。标记表头，不能按任务首个实例判断依赖。
+        let marks = (f.grid.slots as usize).div_ceil(8);
+        let persistent = f.persistent_bytes() / 4;
+        let transient = &f.words[persistent..];
         let size = f.tile_data().len()
             + f.instances().len()
-            + f.outlines().len()
-            + 8 * n
-            + f.instances.len();
+            + std::mem::size_of_val(transient)
+            + 12 * n
+            + marks.max(n);
         const LIMIT: usize = 32 * 1024 * 1024;
         // 不同场景的容量峰值不能叠加为无界的保留开销。
         let retained = 4 * self.tiles.capacity().max(f.tiles.data.len() + n)
             + 48 * self.instances.capacity().max(f.instances.len())
-            + 4 * self.words.capacity().max(f.words.len())
+            + 4 * self.words.capacity().max(transient.len())
             + 4 * self.dirty.capacity().max(n)
-            + self.used.capacity().max(f.instances.len());
+            + 4 * self.slots.capacity().max(n)
+            + self.used.capacity().max(marks.max(n));
         if retained > LIMIT {
             *self = Self::default();
         }
         if size > LIMIT
             || !reserve(&mut self.tiles, f.tiles.data.len() + n)
             || !reserve(&mut self.instances, f.instances.len())
-            || !reserve(&mut self.words, f.words.len())
+            || !reserve(&mut self.words, transient.len())
             || !reserve(&mut self.dirty, n)
-            || !reserve(&mut self.used, f.instances.len())
+            || !reserve(&mut self.slots, n)
+            || !reserve(&mut self.used, marks.max(n))
         {
             *self = Self::default();
             return None;
         }
         // 格式切换时相同字数可表示不同的候选数量，禁止逐对比较。
-        let compatible = self.extent == f.extent
-            && self.scale == f.scale
-            && self.stride == f.reference_stride()
-            && self.words == f.words;
+        let compatible =
+            self.extent == f.extent && self.scale == f.scale && self.stride == f.reference_stride();
+        let stable = if self.outline_id != f.outline_id() {
+            0
+        } else if self.persistent == persistent && self.words == transient {
+            usize::MAX
+        } else {
+            self.persistent.min(persistent)
+        };
         let prefix = f.tiles.data.len() - f.grid.count as usize * JOB_WORDS;
         if compatible
+            && stable == usize::MAX
             && self.count == f.tile_count()
-            && self.tiles.get(..prefix) == Some(&f.tiles.data[..prefix])
+            && self.tiles.get(4 * n..prefix) == Some(&f.tiles.data[4 * n..prefix])
+            && self
+                .slots
+                .iter()
+                .zip(f.tiles.data.chunks_exact(4))
+                .all(|(&slot, header)| {
+                    let j = slot as usize * 4;
+                    self.tiles[j..j + 4] == *header
+                })
             && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances()
         {
             return Some(TilePlan::default());
         }
-        self.dirty.clear();
-        for i in 0..n {
-            if !compatible || i >= self.count as usize || !self.same(f, i) {
-                self.dirty.push(i as u32);
-            }
-        }
+        self.assign(f, compatible, stable);
         self.extent = f.extent;
         self.scale = f.scale;
         self.count = f.tile_count();
         self.stride = f.reference_stride();
         self.instances.clone_from(&f.instances);
-        self.words.clone_from(&f.words);
+        self.outline_id = f.outline_id();
+        self.persistent = persistent;
+        self.words.clear();
+        self.words.extend_from_slice(transient);
         self.tiles.clear();
-        self.tiles.extend_from_slice(&f.tiles.data[..prefix]);
+        self.tiles.resize(4 * n, 0);
+        for (&slot, header) in self.slots.iter().zip(f.tiles.data.chunks_exact(4)) {
+            let j = 4 * slot as usize;
+            self.tiles[j..j + 4].copy_from_slice(header);
+        }
+        self.tiles.extend_from_slice(&f.tiles.data[4 * n..prefix]);
         let dirty = self.dirty.len() as u32;
         if dirty == 0 {
             return Some(TilePlan::default());
@@ -136,21 +210,27 @@ impl TileCache {
             });
         }
         self.used.clear();
-        self.used.resize(f.instances.len(), 0);
-        for &slot in &self.dirty {
-            let start = slot as usize * 4;
-            for pair in refs(
-                &self.tiles,
-                &self.tiles[start..start + 4],
-                self.count,
-                self.stride,
-            ) {
-                self.used[pair[0] as usize] = 1;
+        self.used.resize(marks, 0);
+        if f.grid.count > 0 {
+            for &slot in &self.dirty {
+                let start = slot as usize * 4;
+                for pair in refs(
+                    &self.tiles,
+                    &self.tiles[start..start + 4],
+                    self.count,
+                    self.stride,
+                ) {
+                    let header = f.instances[pair[0] as usize].params[3] as usize;
+                    if header != 0 {
+                        self.used[header / 8] |= 1 << (header % 8);
+                    }
+                }
             }
-        }
-        for job in f.tiles.data[prefix..].chunks_exact(JOB_WORDS) {
-            if self.used[job[0] as usize] != 0 {
-                self.tiles.extend_from_slice(job);
+            for job in f.tiles.data[prefix..].chunks_exact(JOB_WORDS) {
+                let header = f.instances[job[0] as usize].params[3] as usize;
+                if self.used[header / 8] & (1 << (header % 8)) != 0 {
+                    self.tiles.extend_from_slice(job);
+                }
             }
         }
         let jobs = ((self.tiles.len() - prefix) / JOB_WORDS) as u32;
@@ -207,6 +287,50 @@ mod tests {
             .build(&f.instances, &f.batches, 1., f.extent, f.filter)
             .unwrap();
         f
+    }
+
+    #[test]
+    fn early_insertion_preserves_later_slots_and_removal_reclaims_tail() {
+        let mut cache = TileCache::default();
+        let mut f = frame(3, false);
+        f.extent = [64, 16];
+        f.batches[0].bounds[2] = 64.;
+        for (i, item) in f.instances.iter_mut().enumerate() {
+            item.rect[0] = 4. + i as f32 * 16.;
+        }
+        for (start, dirty) in [(1, 2), (0, 1), (0, 0), (1, 0), (0, 1)] {
+            f.batches[0].range.start = start;
+            f.tiles
+                .build(&f.instances, &f.batches, 1., f.extent, f.filter)
+                .unwrap();
+            assert_eq!(cache.plan(&f).unwrap().dirty_count, dirty);
+            for (i, &slot) in cache.slots.iter().enumerate() {
+                assert_eq!(cache.tiles[slot as usize * 4], (i as u32 + start) * 16);
+            }
+        }
+    }
+
+    #[test]
+    fn transient_changes_keep_persistent_glyphs_and_shapes() {
+        let mut cache = TileCache::default();
+        let mut f = frame(3, false);
+        f.extent = [64, 16];
+        f.batches[0].bounds[2] = 64.;
+        for (i, item) in f.instances.iter_mut().enumerate() {
+            item.rect[0] = 4. + i as f32 * 16.;
+        }
+        f.instances[0].params = [1., 0., 1., 0.];
+        f.instances[1].params = [3., 4., 14., 0.];
+        f.transient = Some(4);
+        f.words = vec![0; 14];
+        f.tiles
+            .build(&f.instances, &f.batches, 1., f.extent, f.filter)
+            .unwrap();
+        assert_eq!(cache.plan(&f).unwrap().dirty_count, 3);
+        f.words[13] = 1;
+        assert_eq!(cache.plan(&f).unwrap().dirty_count, 1);
+        f.outline_id += 1;
+        assert_eq!(cache.plan(&f).unwrap().dirty_count, 2);
     }
 
     #[test]

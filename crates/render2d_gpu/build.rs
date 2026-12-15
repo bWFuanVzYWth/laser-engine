@@ -23,6 +23,15 @@ fn main() -> shader_build::Result<()> {
     shader_build::compile_entry(
         &out,
         "shaders/render2d.slang",
+        "mitchell_main",
+        "compute",
+        "spirv_1_5",
+        &["-DRECT_ONLY=1"],
+        "rect.spv",
+    )?;
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
         "grid_main",
         "compute",
         "spirv_1_5",

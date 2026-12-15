@@ -10,6 +10,8 @@ mod glyph;
 mod grid;
 mod tiles;
 mod topology;
+/// 仅含矩形、圆角和边框时使用的 Mitchell 特化。
+pub const RECT_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv"));
 /// 二维实例展开入口。
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
 /// 解析面积覆盖入口。
@@ -72,6 +74,7 @@ pub enum Error {
 pub struct Frame2d {
     cache_enabled: bool,
     compiled: Option<DrawList>,
+    rectangles_only: bool,
     filter: ReconstructionFilter,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
@@ -118,6 +121,10 @@ impl Frame2d {
             self.filter = filter;
             self.extent = [0; 2];
         }
+    }
+    /// 当前帧是否允许使用矩形特化。空帧不调度。
+    pub fn rectangles_only(&self) -> bool {
+        self.rectangles_only
     }
     /// 当前帧采用的重建核。
     pub fn filter(&self) -> ReconstructionFilter {
@@ -327,6 +334,7 @@ impl Frame2d {
         {
             self.compiled = None;
         }
+        self.rectangles_only = self.instances.iter().all(|item| item.params[0] == 0.);
         self.extent = extent;
         self.scale = scale;
         Ok(())

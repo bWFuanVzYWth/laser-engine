@@ -68,6 +68,8 @@ pub(super) fn schedule(
         start: jobs.len() as u32,
         ..Default::default()
     };
+    // 直接映射只定位候选，冲突最多损失一次复用。仅记录已完整排定的实例。
+    let mut recent = [u32::MAX; 1024];
     for batch in batches {
         // 限制长曲线在小裁剪框外产生的工作。裁剪起点按整像素向外取整，
         // 表以 1/4 像素为单位，未覆盖到的数值边界仍由直接积分接管。
@@ -81,7 +83,7 @@ pub(super) fn schedule(
         let cap_x = ((r - l) * 4.).ceil() as u32;
         let cap_y = ((b - t) * 4.).ceil() as u32;
         for index in batch.range.clone() {
-            let item = &mut items[index as usize];
+            let item = items[index as usize];
             if item.params[0] != 1. || item.color[3] == 0. {
                 continue;
             }
@@ -97,6 +99,25 @@ pub(super) fn schedule(
             let mut meta = words[base - 1] as usize;
             let mut left = words[meta];
             if left == 0 {
+                continue;
+            }
+            // 物理原点相差整格时，平移后的局部坐标逐位相同。只在单位比例
+            // 和非负原点使用此条件，避免乘法舍入和负数取整改变网格相位。
+            let phase = [(x * 4.).fract(), (y * 4.).fract()];
+            let slot = (table as u32
+                ^ phase[0].to_bits().rotate_left(17)
+                ^ phase[1].to_bits().rotate_left(21))
+            .wrapping_mul(0x9e3779b9)
+                >> 22;
+            let previous = &mut recent[slot as usize];
+            let share = scale == 1. && x >= 0. && y >= 0.;
+            if share
+                && let Some(old) = items.get(*previous as usize)
+                && old.params[1] == item.params[1]
+                && old.rect[2..] == item.rect[2..]
+                && [(old.rect[0] * 4.).fract(), (old.rect[1] * 4.).fract()] == phase
+            {
+                items[index as usize].params[3] = old.params[3];
                 continue;
             }
             meta += 1;
@@ -135,7 +156,10 @@ pub(super) fn schedule(
                 left -= count;
             }
             if left == 0 {
-                item.params[3] = header as f32;
+                items[index as usize].params[3] = header as f32;
+                if share {
+                    *previous = index;
+                }
                 grid.slots = dst;
             }
         }
@@ -149,6 +173,44 @@ pub(super) fn schedule(
 mod tests {
     use super::*;
     use crate::glyph;
+
+    #[test]
+    fn translated_instances_share_only_exact_grid_phases() {
+        use render2d::OutlineSegment::Cubic;
+        let mut words = Vec::new();
+        let mut edges = [Piece::new(Cubic([
+            [0., 0.],
+            [0.1, 0.1],
+            [0.9, 0.9],
+            [1., 1.],
+        ]))];
+        let glyph = glyph::pack(&mut words, &mut edges, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let mut items = [0., 32.25, 64.125, 96.125].map(|x| Instance {
+            rect: [x, 0., 12., 8.],
+            color: [1.; 4],
+            params: [1., glyph.table as f32, glyph.bands as f32, 0.],
+        });
+        items[3].rect[2] = 13.;
+        let batch = Batch {
+            range: 0..4,
+            bounds: [0., 0., 128., 16.],
+            clip: [0, 0, 128, 16],
+        };
+        schedule(
+            &mut items,
+            &[batch],
+            &words,
+            1.,
+            [128, 16],
+            &mut Vec::new(),
+            u64::MAX,
+        )
+        .unwrap();
+        let [a, b, c, d] = items.map(|i| i.params[3]);
+        assert!(a > 0. && a == b && b != c && c != d);
+    }
 
     #[test]
     fn long_edges_are_split_and_budget_rollback_is_per_instance() {
@@ -170,6 +232,7 @@ mod tests {
         };
         let run = |budget| {
             let mut items = [item; 2];
+            items[1].rect[0] = 0.125;
             let mut jobs = vec![42];
             let grid = schedule(
                 &mut items,

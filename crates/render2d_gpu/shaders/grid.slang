@@ -58,7 +58,8 @@ func axisRoots(uint addr, uint degree, bool reverse, uint axis, float origin, fl
     if (lane % 16u == 0u && offset == 0u) {
         let base = uint(item.params.y) + 2u * uint(item.params.z);
         let header = uint(item.params.w) + (addr - base) / 4u;
-        view.grid[header] = asuint(first);
+        // 相对于实例所在的子区域，允许不同位置共享相同参数表。
+        view.grid[header] = asuint(first - int2(floor(pos * 4.0)));
         view.grid[header + 1u] = uint2(dst, packed);
     }
     for (uint i = offset + lane % 16u; i < min(offset + 64u, stride); i += 16u) {

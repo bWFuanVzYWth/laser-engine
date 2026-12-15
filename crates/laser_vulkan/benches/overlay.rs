@@ -33,6 +33,7 @@ fn main() -> Result<()> {
         overlay.set_grid_budget(s.parse()?);
     }
     println!("scene,filter,frame,prepare_us,upload_us,overlay_us,wall_us");
+    let moving = count("LASER_MOVE", 0)? != 0;
     let selection = std::env::var("LASER_SCENE").ok();
     if let Some(name) = &selection
         && !SCENES.contains(&name.as_str())
@@ -44,12 +45,27 @@ fn main() -> Result<()> {
             continue;
         }
         let list = scene(name, &mut text)?;
+        // 光标交替出现和消失，场景描述仍在计时之外。
+        let alternate = moving.then(|| {
+            let mut alternate = list.clone();
+            use render2d::{Color, Rect};
+            alternate.canvas(Rect::new(0., 0., 3840., 2160.)).fill_rect(
+                Rect::new(6.25, 3., 36., 25.),
+                Color::linear(1., 0.2, 0., 0.7),
+            );
+            alternate
+        });
         for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
             overlay.set_filter(filter);
             let mut rows = Vec::with_capacity(frames);
             for n in 0..warm + frames {
+                let list = if n % 2 == 1 {
+                    alternate.as_ref().unwrap_or(&list)
+                } else {
+                    &list
+                };
                 let start = Instant::now();
-                overlay.prepare(&list, &mut text, SIZE, 1.)?;
+                overlay.prepare(list, &mut text, SIZE, 1.)?;
                 let prepared = Instant::now();
                 gpu.set_overlay(&overlay)?;
                 let uploaded = Instant::now();

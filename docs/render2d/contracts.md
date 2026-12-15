@@ -37,12 +37,18 @@
 1. 应用通过 `ui::View::new(view_id, limits, describe)` 固定无捕获函数。输入由调用方定义并实现 `Eq`，资源版本须和内容一起变化。读界面状态用 `ui()`，路由及业务更新在描述外执行。取得 `ui_mut()` 或调用 `invalidate()` 会使下次描述重建。
 2. 每帧调用 `view.describe(input, info, text)`，将返回的 `ViewFrame::draw()` 交给 `Frame2d::prepare`。候选存续期间使用 `ViewFrame::text_layouts` 保留布局。提交并排定后才调用 `publish`。原有直接使用 `Ui::begin` 的代码仍可用。描述复用命中时沿用已发布身份，不再发送取消通知。
 3. `View` 与 `Frame2d` 分别调用 `set_cache_enabled(true)`。二者默认关闭，可独立启用。前者比较完整输入、构建参数、字体身份并检查布局有效性。后者比较有序场景、物理尺寸、比例和字体身份。改变滤波器或求交预算会使编译结果失效。场景快照预算 16 MiB，超出时跳过快照。
-4. `TileCache` 仅用于 Mitchell。同槽原点、候选数量与顺序、实例字节、精确裁剪都相同时才允许复用。轮廓数组、引用格式、比例、尺寸或前景分配变化时全量更新。候选含重建支撑域。新帧只绘制当前非空槽，旧尾部自然消失。主机侧图块快照与调度临时区共用 32 MiB 预算。设备复用原有 FP16 缓冲。
+4. `TileCache` 仅用于 Mitchell。按屏幕坐标归并两帧的有序块头。候选数量与顺序、实例字节、精确裁剪及对应轮廓都相同且槽号仍在绘制范围内时保留旧槽。新增和变化的图块取剩余槽。持久字形用同代只追加前缀判定，临时轮廓按整段比较。引用格式、比例、尺寸或前景分配变化时全量更新。候选含重建支撑域。新帧只绘制当前非空槽，旧尾部自然消失。主机侧图块快照与调度临时区共用 32 MiB 预算。设备复用原有 FP16 缓冲。
 5. `Overlay` 在准备、录制和提交之间传递状态。下一次更新前由 `RayDispatch::set_overlay` 等待完成。重复准备、取消、空帧及未提交写入不作为复用依据。静止时省去上传和两个计算阶段，仍把全部当前槽合成到本帧背景。
+
+## 快速路径的适用条件
+
+- 单位缩放、非负原点、相同轮廓和尺寸、每轴原点相差整数个四分之一像素时，实例可共享局部求交表。查找冲突只会漏掉复用机会。局部更新按表头标记任务，未覆盖的交点回退直接求根。
+- Mitchell 只有在整组支撑域无需额外裁剪、路径沿同一轴顺序分离并保留半像素间距、缩放为一且坐标受限时才用独立路径积分。其余情况保留有序合成。
+- 全部实例均为矩形类时选择同源编译的矩形管线，去掉路径分支。混合场景使用通用管线。
 
 ## 回归检查
 
 - UI-02、UI-07、FRAME-02 见 `view_reuses_only_published_descriptions`。
 - STORAGE-01、CACHE-04 见 `sparse_tiles_keep_order_and_clip_addresses` 与 `equal_word_lengths_with_different_encodings_are_dirty`。
 - CACHE-02、CACHE-05、FRAME-03 见 `clip_order_and_eviction_invalidate` 与 `failed_prepare_does_not_hit_previous_snapshot`。
-- CACHE-06、INTERSECT-03 见 Vulkan `overlay_quality` 中的 `check_grid`。在相同设备上回读 FP16，比对重复文字、长曲线、局部移动、移出视口及未录制重试。
+- CACHE-06、INTERSECT-03 见 Vulkan `overlay_quality` 中的 `check_grid`。另有 `early_insertion_preserves_later_slots_and_removal_reclaims_tail`、`transient_changes_keep_persistent_glyphs_and_shapes` 和 `translated_instances_share_only_exact_grid_phases` 覆盖缓存依赖。在相同设备上回读 FP16，比对重复文字、长曲线、局部移动、移出视口及未录制重试。
