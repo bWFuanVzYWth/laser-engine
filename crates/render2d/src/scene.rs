@@ -43,7 +43,7 @@ pub struct Image {
 
 #[cfg(feature = "text")]
 /// 待栅格化的 glyph；缓存键必须与生成它的文字系统一同解释。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphRequest {
     /// 包含字体、大小和 subpixel bin 的局部栅格键。
     pub cache_key: crate::text::CacheKey,
@@ -122,7 +122,7 @@ pub enum DrawOp {
 }
 
 /// 透明绘制保持登记顺序，仅合并相邻兼容状态。
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq)]
 pub struct DrawList {
     ops: Vec<DrawOp>,
     shapes: Vec<Shape>,
@@ -137,6 +137,36 @@ impl DrawList {
     /// 创建未预留容量的空列表。
     pub fn new() -> Self {
         Self::default()
+    }
+    /// 在预算内保存独立场景快照并复用已有容量。空间不足时清空快照，原场景不变。
+    pub fn try_snapshot(&mut self, source: &Self, budget: usize) -> bool {
+        fn copy<T: Clone>(dst: &mut Vec<T>, src: &[T], left: &mut usize) -> bool {
+            if std::mem::size_of_val(src) > *left {
+                return false;
+            }
+            dst.clear();
+            if dst.try_reserve_exact(src.len()).is_err() {
+                return false;
+            }
+            let Some(rest) = left.checked_sub(dst.capacity() * size_of::<T>()) else {
+                return false;
+            };
+            *left = rest;
+            dst.extend_from_slice(src);
+            true
+        }
+        let mut left = budget;
+        let ok = copy(&mut self.ops, &source.ops, &mut left)
+            && copy(&mut self.shapes, &source.shapes, &mut left)
+            && copy(&mut self.faces, &source.faces, &mut left)
+            && copy(&mut self.segments, &source.segments, &mut left)
+            && copy(&mut self.images, &source.images, &mut left);
+        #[cfg(feature = "text")]
+        let ok = ok && copy(&mut self.glyphs, &source.glyphs, &mut left);
+        if !ok {
+            *self = Self::default();
+        }
+        ok
     }
     /// 清空本帧内容并保留各数组容量。
     pub fn clear(&mut self) {

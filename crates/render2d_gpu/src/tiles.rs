@@ -8,6 +8,7 @@ pub(super) struct Tiles {
     pub(super) data: Vec<u32>,
     pub(super) count: u32,
     offsets: Vec<u32>,
+    pub(super) stride: u32,
 }
 
 fn visit(
@@ -86,10 +87,17 @@ impl Tiles {
             references += 1;
         });
         self.count = offsets.iter().filter(|&&n| n != 0).count() as u32;
-        // 紧凑块头 [左, 上, 开始, 结束]，其后为裁剪框和 [实例, 裁剪地址]。
+        // 紧凑块头 [左, 上, 开始, 结束] 后为裁剪框。引用低 20 位实例、高 12 位批次。
+        // 超出任一范围则整帧切换为 [实例, 裁剪地址]，着色器分支在帧内一致。
+        let stride = if instances.len() <= 1 << 20 && batches.len() <= 1 << 12 {
+            1usize
+        } else {
+            2
+        };
+        self.stride = stride as u32;
         let clips = self.count as usize * 4;
         let mut cursor = clips + 4 * batches.len();
-        let size = cursor + 2 * references;
+        let size = cursor + stride * references;
         if size > u32::MAX as usize {
             return Err(Error::Capacity);
         }
@@ -99,7 +107,7 @@ impl Tiles {
                 continue;
             }
             let start = cursor;
-            cursor += 2 * (*offset as usize);
+            cursor += stride * (*offset as usize);
             *offset = start as u32;
             self.data.extend([
                 id as u32 % columns * SIDE,
@@ -120,9 +128,13 @@ impl Tiles {
             halo,
             |tile, index, clip| {
                 let dst = offsets[tile] as usize;
-                self.data[dst] = index;
-                self.data[dst + 1] = clips as u32 + 4 * clip;
-                offsets[tile] += 2;
+                if stride == 1 {
+                    self.data[dst] = index | (clip << 20);
+                } else {
+                    self.data[dst] = index;
+                    self.data[dst + 1] = clips as u32 + 4 * clip;
+                }
+                offsets[tile] += stride as u32;
             },
         );
         Ok(())
@@ -160,8 +172,20 @@ mod tests {
         t.build(&instances, &batches, 1., [33, 4], ReconstructionFilter::Box)
             .unwrap();
         assert_eq!(t.count, 3);
-        assert_eq!(&t.data[..12], &[0, 0, 20, 22, 16, 0, 22, 24, 32, 0, 24, 28]);
-        assert_eq!(&t.data[20..], &[0, 12, 0, 12, 0, 12, 2, 16]);
+        assert_eq!(&t.data[..12], &[0, 0, 20, 21, 16, 0, 21, 22, 32, 0, 22, 24]);
+        assert_eq!(&t.data[20..], &[0, 0, 0, 2 | (1 << 20)]);
+        let mut wide = batches.to_vec();
+        wide.resize(
+            4097,
+            Batch {
+                range: 0..0,
+                ..batches[0].clone()
+            },
+        );
+        t.build(&instances, &wide, 1., [33, 4], ReconstructionFilter::Box)
+            .unwrap();
+        assert_eq!(t.stride, 2);
+        assert_eq!(&t.data[12 + 4097 * 4..], &[0, 12, 0, 12, 0, 12, 2, 16]);
         t.build(&[], &[], 1., [1, 1], ReconstructionFilter::Box)
             .unwrap();
         assert!(t.data.is_empty() && t.count == 0);

@@ -74,3 +74,7 @@ required-features = ["display-tests"]
 name = "overlay"
 harness = false
 required-features = ["display-tests", "overlay"]
+
+[[example]]
+name = "overlay"
+required-features = ["display-tests", "overlay"]

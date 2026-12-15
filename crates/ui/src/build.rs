@@ -28,9 +28,9 @@ impl VisualId {
 /// Host 仅在对应帧已提交并排定呈现后构造；不表示屏幕已经显示。
 #[derive(Clone, Copy, Debug)]
 pub struct ScheduledVisual {
-    visual: VisualId,
-    view: ViewId,
-    space: SpaceEpoch,
+    pub(crate) visual: VisualId,
+    pub(crate) view: ViewId,
+    pub(crate) space: SpaceEpoch,
 }
 
 impl ScheduledVisual {
@@ -54,7 +54,7 @@ pub enum PublishError {
     WrongVisual,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 /// 本次描述采用的逻辑视口与坐标空间。
 pub struct BuildInfo {
     /// 根节点的逻辑像素边界，同时作为初始裁剪。
@@ -229,7 +229,7 @@ struct Node {
 pub struct UiStorage {
     nodes: Vec<Node>,
     ids: Vec<WidgetId>,
-    draw: DrawList,
+    pub(crate) draw: DrawList,
     snapshot: InteractionSnapshot,
     selection: Vec<Rect>,
 }
@@ -267,7 +267,7 @@ pub struct UiBuilder<'ui, 'frame> {
 /// host 使用 [`Self::draw`] 准备绘制，提交并排定呈现后调用 [`Self::publish`]。
 /// 丢弃候选保留旧布局；候选借用阻止同时路由、重建或回收存储。
 pub struct Candidate<'ui, 'frame> {
-    ui: &'ui mut Ui,
+    pub(crate) ui: &'ui mut Ui,
     storage: &'frame mut UiStorage,
     build: u64,
 }

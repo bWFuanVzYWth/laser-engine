@@ -246,6 +246,7 @@ fn render_linear(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestR
         gpu.device.destroy_fence(fence, None);
     }
     submitted.recycle(gpu);
+    overlay.submitted();
     overlay.detach();
     status?;
     Ok(readback.read()?)
@@ -314,6 +315,37 @@ fn overlay_quality() -> TestResult<()> {
         }
     }
     frame.set_filter(ReconstructionFilter::Mitchell);
+    frame.prepare(&list, &mut text, [W, H], 1.)?;
+    check_grid(&mut gpu, &mut overlay, &mut text)?;
+    let (_, jobs, bytes) = frame.grid_dispatch();
+    assert!(jobs > 0 && bytes > 0);
+    let accelerated = render_linear(&mut gpu, &mut overlay, &frame)?;
+    for budget in [0, bytes / 2] {
+        frame.set_grid_budget(budget);
+        frame.prepare(&list, &mut text, [W, H], 1.)?;
+        let (_, n, used) = frame.grid_dispatch();
+        assert!(used <= budget && n < jobs && (n == 0) == (budget == 0));
+        let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
+        assert!(
+            accelerated == reference,
+            "grid changed FP16 output at budget {budget}, differing bytes {}",
+            accelerated
+                .iter()
+                .zip(&reference)
+                .filter(|(a, b)| a != b)
+                .count()
+        );
+    }
+    // 非整数 DPI 下预计算和直接积分必须使用相同像素局部坐标。
+    frame.set_grid_budget(0);
+    frame.prepare(&list, &mut text, [800, 400], 1.25)?;
+    let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
+    frame.set_grid_budget(u64::MAX);
+    frame.prepare(&list, &mut text, [800, 400], 1.25)?;
+    assert!(
+        reference == render_linear(&mut gpu, &mut overlay, &frame)?,
+        "grid changed fractional DPI output"
+    );
     frame.prepare(&list, &mut text, [W, H], 1.)?;
     let filtered = render(&mut gpu, &mut overlay, &frame)?;
     if let Some(dir) = std::env::var_os("LASER_UI_PROBES") {
@@ -614,5 +646,79 @@ fn check_mitchell(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -
     let expected = draw(true)?;
     let actual = draw(false)?;
     assert!(actual == expected, "axis reuse changed linear output");
+    Ok(())
+}
+
+// 同一字形的两次绘制具有不同表地址，仍需识别为相同遮罩。
+// 超过 64 个子区域的单调段需要跨工作组拼接。包含反向、近切线和小数裁剪。
+fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> TestResult<()> {
+    use render2d::OutlineSegment::{Cubic, Line, Quadratic};
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., 321., 145.));
+    let style = TextStyle {
+        font_size: 36.,
+        line_height: 44.,
+        ..Default::default()
+    };
+    let layout = text.layout("8鬱O", 150., style)?;
+    let glyphs = text.resolve(&layout).unwrap();
+    for color in [
+        Color::linear(1., 0., 0., 0.6),
+        Color::linear(0., 1., 0., 0.5),
+    ] {
+        c.text(&glyphs, Point::new(25.25, 0.125), color);
+    }
+    let a = [-2.125, 54.5];
+    let b = [315.625, 80.25];
+    let d = [-2.125, 135.75];
+    c.clipped(Rect::new(35.125, 52., 251.25, 90.)).fill_path(
+        &[
+            Cubic([a, [-2.125, 54.5], [315.625, 54.501], b]),
+            Quadratic([b, [315.5, 135.75], d]),
+            Line([d, a]),
+        ],
+        Color::WHITE,
+    );
+    let mut frame = Frame2d::default();
+    frame.prepare(&list, text, [321, 145], 1.)?;
+    let (_, jobs, _) = frame.grid_dispatch();
+    assert!(jobs > 16);
+    frame.set_cache_enabled(true);
+    let accelerated = render_linear(gpu, overlay, &frame)?;
+    assert_eq!(overlay.work(), (frame.tile_count(), jobs));
+    frame.prepare(&list, text, [321, 145], 1.)?;
+    assert!(render_linear(gpu, overlay, &frame)? == accelerated);
+    assert_eq!(overlay.work(), (0, 0));
+    let mut reference_overlay = Overlay::new(gpu)?;
+    for x in [30.5, 31.75, 68.25, 280.5, -100.] {
+        let mut changed = list.clone();
+        changed
+            .canvas(Rect::new(0., 0., 321., 145.))
+            .fill_rect(Rect::new(x, 16., 6., 9.), Color::linear(2., 0., 1., 0.45));
+        frame.prepare(&changed, text, [321, 145], 1.)?;
+        let actual = render_linear(gpu, overlay, &frame)?;
+        if x == 31.75 {
+            let (dirty, selected) = overlay.work();
+            assert!(dirty > 0 && dirty < frame.tile_count());
+            assert!(selected > 0 && selected < jobs);
+        }
+        let mut full = Frame2d::default();
+        full.prepare(&changed, text, [321, 145], 1.)?;
+        assert!(
+            actual == render_linear(gpu, &mut reference_overlay, &full)?,
+            "incremental mismatch at {x}"
+        );
+    }
+    overlay.update(gpu, &frame)?;
+    frame.prepare(&list, text, [321, 145], 1.)?;
+    assert!(render_linear(gpu, overlay, &frame)? == accelerated);
+    assert_eq!(overlay.work().0, frame.tile_count());
+    frame.set_grid_budget(0);
+    frame.prepare(&list, text, [321, 145], 1.)?;
+    let reference = render_linear(gpu, overlay, &frame)?;
+    assert!(
+        reference == accelerated,
+        "grid changed repeated glyphs or long curves"
+    );
     Ok(())
 }

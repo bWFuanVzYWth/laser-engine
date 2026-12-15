@@ -2922,6 +2922,10 @@ impl RayDispatch {
                 self.fence,
                 image_index.map(|(swapchain, index)| (self.acquired, swapchain.finished[index])),
             )?;
+            #[cfg(feature = "overlay")]
+            if let Some(overlay) = &mut self.overlay {
+                overlay.submitted();
+            }
             self.in_flight = true;
             if let Some(timer) = &mut self.stage_timer {
                 timer.submitted = true;

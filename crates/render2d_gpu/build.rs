@@ -20,5 +20,14 @@ fn main() -> shader_build::Result<()> {
         &[],
         "mitchell.spv",
     )?;
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "grid_main",
+        "compute",
+        "spirv_1_5",
+        &[],
+        "grid.spv",
+    )?;
     Ok(())
 }

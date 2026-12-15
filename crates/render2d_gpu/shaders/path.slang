@@ -39,13 +39,18 @@ func integrand(float4 x, float4 y, float t) -> float {
 }
 
 // 已按 y 递增定向。x 在区间内单调，只有右侧饱和段和中段有贡献。
-func curveArea(float4 x, float4 y, float2 pixel) -> float {
+func curveArea(float4 x, float4 y, float2 pixel, uint slot, uint2 cell) -> float {
     let low = max(y.x, 0.0);
     let high = min(y.w, pixel.y);
-    let begin = root(y, 0.0);
-    let end = root(y, pixel.y);
-    let left = clamp(root(x, 0.0), begin, end);
-    let right = clamp(root(x, pixel.x), begin, end);
+    float2 tx, ty;
+    if (!gridInterval(slot, cell, tx, ty)) {
+        tx = float2(root(x, 0.0), root(x, pixel.x));
+        ty = float2(root(y, 0.0), root(y, pixel.y));
+    }
+    let begin = ty.x;
+    let end = ty.y;
+    let left = clamp(tx.x, begin, end);
+    let right = clamp(tx.y, begin, end);
     let yr = right == begin ? low : (right == end ? high : clamp(valueAt(y, right), low, high));
     let full = pixel.x * (x.w >= x.x ? high - yr : yr - low);
     let mid = 0.5 * (left + right);
@@ -58,13 +63,13 @@ func curveArea(float4 x, float4 y, float2 pixel) -> float {
 }
 
 func control(uint addr, float2 origin, float2 size) -> float2 {
-    return origin + size * asfloat(uint2(view.outlines[addr], view.outlines[addr + 1]));
+    return mad(size, asfloat(uint2(view.outlines[addr], view.outlines[addr + 1])), origin);
 }
 
 // 若仅有一条非常量边，记录其有向控制点地址以识别相邻面。
 // 右侧整高贡献是常数。右侧部分高度的边也会使遮罩发生变化。
-func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands, out uint edge)
-    -> float {
+func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint bands, uint grid,
+                  uint2 cell, out uint edge) -> float {
     edge = 0;
     var multiple = false;
     let rows =
@@ -110,7 +115,8 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
                     b = reverse ? other : b;
                 }
                 let integral =
-                    curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel);
+                    curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel,
+                              grid == 0u ? 0u : grid + (addr - table - 2u * bands) / 4u, cell);
                 area += reverse ? -integral : integral;
             }
         }

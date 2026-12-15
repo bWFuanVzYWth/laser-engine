@@ -32,7 +32,7 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
     let empty = Layer(float4(0.0), false, false, 0u, Transmittance(1.), float2(0.0));
     if (any(pixel <= 0.0))
         return empty;
-    let a = item.rect.xy * view.scale - origin - lo;
+    let a = mad(item.rect.xy, view.scale, -origin) - lo;
     let size = item.rect.zw * view.scale;
     let kind = item.params.x;
     if (kind != 2.0 && (any(a >= pixel) || any(a + size <= 0.0)))
@@ -68,8 +68,8 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
             if (any(offset >= pixel) || any(offset + extent <= 0.0))
                 continue;
             uint unused;
-            let value =
-                pathCoverage(offset, extent, pixel, view.outlines[i], view.outlines[i + 1], unused);
+            let value = pathCoverage(offset, extent, pixel, view.outlines[i], view.outlines[i + 1],
+                                     0u, uint2(0), unused);
             let weight = saturate(min(value, pixel.x * pixel.y) * invArea);
             let color = asfloat(uint4(view.outlines[i + 6], view.outlines[i + 7],
                                       view.outlines[i + 8], view.outlines[i + 9]));
@@ -78,7 +78,9 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
         }
         return {sum, varies, false, 0u, Transmittance(1.0 - saturate(sum.a)), cut};
     } else {
-        area = pathCoverage(a, size, pixel, uint(item.params.y), uint(item.params.z), edge);
+        area = pathCoverage(a, size, pixel, uint(item.params.y), uint(item.params.z),
+                            all(pixel == 0.25) && all(lo == 0.0) ? uint(item.params.w) : 0u,
+                            uint2(origin * 4.0), edge);
         if (any(lo != cell.xy) || any(hi != cell.zw))
             edge = 0;
     }
@@ -93,8 +95,13 @@ func evaluate(Instance item, float2 origin, float4 cell, float4 clip, float invA
             cut};
 }
 
+func instanceAt(uint index) -> uint {
+    return view.tiles[index] & (view.refStride == 1u ? 0xfffffu : 0xffffffffu);
+}
 func clipAt(uint index, float2 origin) -> float4 {
-    let addr = view.tiles[index + 1];
+    var addr = view.clipBase + 4u * (view.tiles[index] >> 20u);
+    if (view.refStride != 1u)
+        addr = view.tiles[index + 1u];
     return asfloat(uint4(view.tiles[addr], view.tiles[addr + 1], view.tiles[addr + 2],
                          view.tiles[addr + 3])) -
            origin.xyxy;
@@ -112,7 +119,8 @@ func sameMask(Instance first, Instance item, float4 a, float4 b, float2 origin, 
     if (any(max(a.xy, cell.xy) != max(b.xy, cell.xy)) ||
         any(min(a.zw, cell.zw) != min(b.zw, cell.zw)))
         return false;
-    if (all(first.rect == item.rect) && all(first.params == item.params))
+    // 路径的 w 是本帧交点表地址，不参与几何身份比较。
+    if (all(first.rect == item.rect) && all(first.params.xyz == item.params.xyz))
         return true;
     if (!outer || first.params.x != 0.0 || item.params.x != 0.0)
         return false;
@@ -164,9 +172,9 @@ func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
         var split = false;
         var cut = cell.xy;
         for (var i = range.y; i > range.x;) {
-            i -= 2;
+            i -= view.refStride;
             let clip = clipAt(i, origin);
-            let item = view.instances[view.tiles[i]];
+            let item = view.instances[instanceAt(i)];
             let layer = evaluate(item, origin, cell, clip, 1.0 / area);
             if (layer.premul.a <= 0.0)
                 continue;
@@ -174,7 +182,7 @@ func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
                 cut = select((layer.cut > cell.xy) & (layer.cut < cell.zw), layer.cut, cut);
                 // 相同遮罩的内部和外部分别保留透射率。圆角边框的外边与底色共享。
                 if (changes && item.params.x != 3.0) {
-                    let prev = view.instances[view.tiles[first]];
+                    let prev = view.instances[instanceAt(first)];
                     let relation = edgeRelation(prev, firstEdge, item, layer.edge, origin);
                     if (relation != 0 || sameMask(prev, item, clipAt(first, origin), clip, origin,
                                                   cell, firstOuter && layer.outer)) {

@@ -26,12 +26,15 @@ func convolve(uint start, uint stride) -> float4 {
 
 // 整个滤波支撑域都在直边之间时，沿该轴的所有子区域相同。
 // 逐层求交，包含裁剪、圆角和边框内缘。曲线与斜边保留完整二维计算。
-func invariantAxes(uint2 range, uint2 corner) -> bool2 {
+func invariantAxes(uint2 range, uint2 corner, out float4 solid) -> bool2 {
+    solid = float4(0.0);
+    var through = 1.0;
     let lo = max(float2(corner) - 1.5, 0.0);
     let hi = min(float2(corner) + 9.5, float2(view.extent));
     var same = bool2(true);
-    for (var i = range.x; i < range.y; i += 2u) {
-        let item = view.instances[view.tiles[i]];
+    for (var i = range.y; i > range.x;) {
+        i -= view.refStride;
+        let item = view.instances[instanceAt(i)];
         if (item.params.x != 0.0)
             return bool2(false);
         let clip = clipAt(i, lo);
@@ -39,6 +42,13 @@ func invariantAxes(uint2 range, uint2 corner) -> bool2 {
         let b = a + item.rect.zw * view.scale;
         let inset = max(item.params.y, item.params.z) * view.scale.x;
         same = same & (max(a + inset, clip.xy) <= 0.0) & (min(b - inset, clip.zw) >= hi - lo);
+        // 两轴均恒定时整组位于填充内部或描边的孔洞内。
+        if (all(same) && item.params.z == 0.0) {
+            solid += through * item.color;
+            through *= 1.0 - item.color.a;
+            if (through == 0.0)
+                break;
+        }
         if (!any(same))
             break;
     }
@@ -47,17 +57,28 @@ func invariantAxes(uint2 range, uint2 corner) -> bool2 {
 
 [shader("compute")][numthreads(128, 1, 1)] func mitchell_main(uint3 group : SV_GroupID,
                                                               uint lane : SV_GroupIndex) {
-    let tile = group.x + group.z * 65535u;
-    if (tile >= view.filteredCount)
+    let work = group.x + group.z * 65535u;
+    if (work >= view.dirtyCount)
         return;
+    let tile = view.dirtyStart == 0u ? work : view.tiles[view.dirtyStart + work];
     let header = tile * 4u;
     let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
     let corner = uint2(view.tiles[header], view.tiles[header + 1]) + offset;
     let range = uint2(view.tiles[header + 2], view.tiles[header + 3]);
-    let same = invariantAxes(range, corner);
+    float4 solid;
+    let same = invariantAxes(range, corner, solid);
+    let x = lane % 8u;
+    let y = lane / 8u;
+    let dst = tile * 256u + (offset.y + y) * 16u + offset.x + x;
+    // 单位增益的卷积不改变已量化的常量，恒定组不需要共享存储和组同步。
+    if (all(same)) {
+        if (lane < 64u)
+            view.filtered[dst] = packColor(float4(solid.rgb, saturate(solid.a)));
+        return;
+    }
     let width = same.x ? 1u : 44u;
     let height = same.y ? 1u : 44u;
-    let columns = same.x ? 1u : 8u;
+
     for (var i = lane; i < width * height; i += 128u) {
         // 相邻线程处理同一像素的 4×4 子区域，减少字形边界的分支分歧。
         let block = i / 16u;
@@ -70,25 +91,25 @@ func invariantAxes(uint2 range, uint2 corner) -> bool2 {
         samples[xy.y * width + xy.x] = packColor(resolvePixel(range, origin, 0.25));
     }
     GroupMemoryBarrierWithGroupSync();
+    if (any(same)) {
+        // 仅变化轴需要重建。组内复用 44 个子区域，保留水平和垂直结果的 FP16 舍入。
+        if (lane < 64u)
+            view.filtered[dst] = packColor(convolve((same.x ? y : x) * 4u, 1u));
+        return;
+    }
     uint2 rows[3];
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
-        if (i < height * columns)
-            rows[k] =
-                packColor(convolve(same.x ? i : (i / 8u) * 44u + (i % 8u) * 4u, same.x ? 0u : 1u));
+        if (i < 44u * 8u)
+            rows[k] = packColor(convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u));
     }
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
-        if (i < height * columns)
+        if (i < 44u * 8u)
             samples[i] = rows[k];
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane < 64u) {
-        let x = lane % 8u;
-        let y = lane / 8u;
-        let value =
-            convolve((same.y ? 0u : y * 4u * columns) + (same.x ? 0u : x), same.y ? 0u : columns);
-        view.filtered[tile * 256u + (offset.y + y) * 16u + offset.x + x] = packColor(value);
-    }
+    if (lane < 64u)
+        view.filtered[dst] = packColor(convolve(y * 32u + x, 8u));
 }

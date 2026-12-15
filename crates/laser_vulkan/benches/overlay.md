@@ -10,6 +10,8 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
     Set-Content -Encoding utf8 target/overlay.csv
 ```
 
+默认关闭场景与图块复用，用于测量全量路径。设置 `$env:LASER_CACHE = 1` 后重跑相同命令可测静态复用。示例程序使用 `--cache`。首帧与切换场景仍会触发编译或更新。Box 仅复用 CPU 场景，Mitchell 还复用设备上的二维前景。日志中的 grid jobs 是全量计划，实际执行的调度请看抓帧。静态测试无法估计动画或大范围失效的尾延迟。
+
 固定 3840×2160，缩放 1，离屏串行提交。场景构建、排版、读回、哈希和日志均在计时外。CSV 单位为微秒。
 
 - `prepare_us` 记录 CPU 每帧准备实例和分块的耗时，复用已缓存轮廓。
@@ -17,7 +19,59 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
 - `overlay_us` 使用同队列 Vulkan 时间戳，含 2D 重建与合成，排除底图、显示变换和最终编码。
 - `wall_us` 从 prepare 开始到 fence 完成，包含测试底图、显示变换、最终编码和等待。没有窗口呈现或实际游戏场景负载。
 
-## 2026-12-15 实测
+## Nsight Graphics 抓帧
+
+窗口 example 共用基准的场景、底图、缩放和合成路径。它按 3840×2160 创建无边框窗口，连续提交并呈现，关闭基准计时和读回。如果交换链尺寸不符就报错退出，避免悄悄改变负载。
+
+```powershell
+cargo build -p laser_vulkan --features display-tests,overlay --example overlay
+cargo build -p laser_vulkan --features display-tests,overlay --example overlay --release
+```
+
+在 Nsight 中直接启动 `target/debug/examples/overlay.exe` 可保留 Slang 调试信息。对照发布性能时启动 `target/release/examples/overlay.exe`。字体和着色器已经嵌入，无需指定工作目录。
+
+- 启动参数示例为 `--scene text --filter mitchell`，也是默认值。可加 `--frames 120` 限制成功提交的帧数。
+- 数字键 1–8 依次选择 `hud`、`layers`、`cards`、`bars`、`text`、`large`、`tiny`、`overdraw`。空格切换 Mitchell 和 Box，Esc 退出。切换后等几帧再抓取，避开首次资源扩容和上传。
+- 有曲线预计算任务时先执行 `grid_main`，之后的 Mitchell 重建入口是 `mitchell_main`，对应 Y 方向有 4 个工作组的 dispatch。随后的 `vkCmdDraw` 按块合成，每个实例 6 个顶点。Box 直接在绘制阶段求值。
+- 窗口路径还包含交换链 blit 和 FIFO 呈现。比较 GPU 工作量时可以选取上述覆盖层命令，整帧时间包含呈现等待。
+
+## 曲线求交对照
+
+`LASER_SCENE` 只运行一个场景。新增的 `large` 在 4K 上绘制两个 1500 px 的“鬱”，`tiny` 分散绘制 2304 个 9 px 的“鬱”，`overdraw` 在屏幕中央叠加 128 层半透明圆角矩形。窗口 example 可用 `--scene large` 等参数选择。
+
+`LASER_GRID_BYTES` 设置交点表有效数据上限。窗口版对应 `--grid-bytes N`。默认上限 128 MiB，零关闭预计算，超额实例直接积分。Vulkan 缓冲按 2 的幂增长并跨帧复用，调低预算不会立即释放已有分配。此预算不包含实例、任务表或重建结果。标准错误输出每组任务数与交点表有效字节数。Box 无预计算任务。
+
+```powershell
+$env:LASER_SCENE = 'text'
+$env:LASER_GRID_BYTES = '0'
+cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+Remove-Item Env:LASER_GRID_BYTES
+cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay
+Remove-Item Env:LASER_SCENE
+```
+
+比较两次 `overlay_us` 和图像哈希。时间戳覆盖预求交、计算依赖、重建及合成。观察 P95、最大耗时及 CPU 准备增量。也可以设置小于正常用量的预算验证混合路径。测试中的 `overlay_quality` 同时比较零预算、部分预算、完整预算、非整数 DPI、重合字形、跨工作组长段和裁剪后的线性 FP16 读回。
+
+几何按双轴单调段分组，每个工作组最多处理 8 条曲线，每条最多 64 个轴向子区间。每个区间存储两个 FP32 局部根。保留两侧局部坐标的舍入方式，同一行或列复用求交结果。分区填充、部分裁剪、细分区域保留通用积分。工作组上限只约束求交预计算，透明重叠和可见性细分仍取决于输入复杂度。
+
+### RTX 4090 交点表开关对照
+
+同一 Release 二进制，按关、开、开、关的顺序运行。每组预热 18 帧、记录 64 帧，每种设置各 128 帧。下表为 Mitchell 路径的 GPU 时间，单位 ms。P95 采用最近秩。未剔除慢帧，最大值只代表本次观测。四轮八场景、两种滤波器的末帧 RGBA8 哈希全部匹配。原五个 4K 场景也与重构前的输出一致。
+
+着色器统一了局部坐标和控制点的乘加顺序。与重构前独立保存的 640×320 质量图相比，Mitchell、Box 各有 3 个像素的 RGB 相差一个 8 位码值，8 倍 Box 参考图有 313 个像素相差一个码值。当前版本交点表开关的线性 FP16 质量测试逐位一致。
+
+| 场景 | P50 关 → 开 | P95 关 → 开 | 最大值 关 → 开 |
+|---|---:|---:|---:|
+| HUD | 0.394 → 0.101 | 0.542 → 0.104 | 0.809 → 0.105 |
+| 密集文字 | 21.988 → 6.246 | 25.310 → 7.012 | 25.861 → 7.666 |
+| 超大字形 | 13.149 → 3.189 | 24.582 → 3.954 | 38.951 → 4.776 |
+| 小字形 | 3.159 → 1.035 | 4.388 → 1.690 | 4.682 → 2.055 |
+
+密集文字的 CPU 准备中位数从 0.720 增至 0.915 ms。27,648 个求交工作组使用 59,249,672 字节的表。独立的预算扫描每档预热 20 帧、记录 48 帧。交点表预算为 0、8、16、32、64 MiB 时，GPU 中位耗时依次为 23.12、19.89、17.72、13.45、6.61 ms，末帧哈希一致。
+
+四个纯矩形场景都没有求交任务。开启预计算时面板、卡片、细柱、128 层叠加的 GPU 中位耗时分别为 0.760、1.781、1.230、1.348 ms。上述开关只控制曲线预计算，两组都含恒定组和单轴组的专用重建路径。
+
+## 2026-12-15 初版实测（求交重构前）
 
 i9-14900KF，RTX 4090，驱动 616.56，Cargo bench 优化构建。A 为 0ef85be 的原始着色器，B 为本次优化。两版计时使用同一测试程序，提交前仅调整默认帧数、参数检查和哈希打印。按 ABBA、BAAB、ABBA 跑三轮，后两轮先完整预跑一遍。每种场景、滤波器和版本合计 480 帧。合并全部样本取中位数及最近秩 P95，未删除慢帧。下表单位均为毫秒。
 

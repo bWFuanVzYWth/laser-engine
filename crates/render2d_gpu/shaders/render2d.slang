@@ -16,11 +16,19 @@ struct View {
     uint filteredCount;
     uint2 *filtered;
     uint2 extent;
+    uint2 *grid;
+    uint gridStart;
+    uint gridCount;
+    uint dirtyStart;
+    uint dirtyCount;
+    uint refStride;
+    uint clipBase;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 
 #include "composite.slang"
 #include "coverage.slang"
+#include "grid.slang"
 #include "mitchell.slang"
 #include "path.slang"
 

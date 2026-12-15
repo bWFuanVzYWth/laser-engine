@@ -16,7 +16,7 @@ pub(super) struct Glyph {
 type Point = [f64; 2];
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
-    degree: usize,
+    pub(super) degree: usize,
     points: [Point; 4],
 }
 
@@ -53,7 +53,7 @@ impl Piece {
             },
         }
     }
-    fn bounds(&self, axis: usize) -> (f64, f64) {
+    pub(super) fn bounds(&self, axis: usize) -> (f64, f64) {
         let a = self.points[0][axis];
         let b = self.points[self.degree][axis];
         (a.min(b), a.max(b))
@@ -211,6 +211,8 @@ pub(super) fn pack(
         }
         words[slot + 1] = words.len() as u32;
     }
+    // 带表之后保存与字号无关的求交分组，供逐帧调度复用。
+    super::grid::pack(words, curves, order, base)?;
     Ok(Some(Glyph {
         origin: lo.map(|v| v as f32),
         size: size.map(|v| v as f32),
@@ -233,7 +235,7 @@ mod tests {
         let mut words = Vec::new();
         pack(&mut words, &mut curves, &mut Vec::new()).unwrap();
         assert_eq!(&words[..2], &[26, 28]);
-        assert_eq!(&words[26..], &[0x4000000a, 0x40000002]);
+        assert_eq!(&words[26..], &[0x4000000a, 0x40000002, 0]);
     }
     #[test]
     fn split_preserves_cubic_and_shared_extrema() {

@@ -3,7 +3,16 @@ use crate::compute::ComputePipeline;
 use crate::gpu::{Buffer, color_range};
 use crate::{Result, gpu::Gpu};
 use ash::vk;
-use render2d_gpu::{Frame2d, ReconstructionFilter};
+use render2d_gpu::{Frame2d, ReconstructionFilter, TileCache, TilePlan};
+
+#[derive(Default, PartialEq)]
+enum CacheState {
+    #[default]
+    Empty,
+    Prepared,
+    Recorded,
+    Submitted,
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -17,6 +26,13 @@ struct Push {
     filtered_count: u32,
     filtered: u64,
     extent: [u32; 2],
+    grid: u64,
+    grid_start: u32,
+    grid_count: u32,
+    dirty_start: u32,
+    dirty_count: u32,
+    stride: u32,
+    clip_base: u32,
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
@@ -51,6 +67,8 @@ impl Drop for Target {
 /// 唯一设备会话拥有队列、命令池和显示图像。先释放绘制管线，再释放目标。
 pub(crate) struct Overlay {
     target: Target,
+    cache: TileCache,
+    state: CacheState,
     buffer: Option<Buffer>,
     curves: Option<Buffer>,
     copied: usize,
@@ -58,6 +76,8 @@ pub(crate) struct Overlay {
     push: Push,
     tiles: Option<Buffer>,
     mitchell: Option<ComputePipeline>,
+    grid_pipeline: Option<ComputePipeline>,
+    grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
 }
@@ -120,6 +140,8 @@ impl Overlay {
         target.create_pipeline()?;
         Ok(Self {
             target,
+            cache: TileCache::default(),
+            state: CacheState::Empty,
             buffer: None,
             curves: None,
             copied: 0,
@@ -127,6 +149,8 @@ impl Overlay {
             push: Push::default(),
             tiles: None,
             mitchell: None,
+            grid_pipeline: None,
+            grid: None,
             filtered: None,
             count: 0,
         })
@@ -136,9 +160,23 @@ impl Overlay {
     }
     pub(crate) fn discard(&mut self) {
         self.count = 0;
+        self.state = CacheState::Empty;
+    }
+    #[cfg(test)]
+    pub(crate) fn work(&self) -> (u32, u32) {
+        (self.push.dirty_count, self.push.grid_count)
+    }
+    pub(crate) fn submitted(&mut self) {
+        if self.state == CacheState::Recorded {
+            self.state = CacheState::Submitted;
+        }
     }
     pub(crate) fn update(&mut self, gpu: &Gpu, frame: &Frame2d) -> Result<()> {
         self.count = 0;
+        // 调用前已等待上一帧栅栏。未提交、重复准备和失败均不能复用待写槽。
+        if std::mem::take(&mut self.state) != CacheState::Submitted || !frame.cache_enabled() {
+            self.cache = TileCache::default();
+        }
         if frame.tile_count() == 0 {
             return Ok(());
         }
@@ -155,6 +193,7 @@ impl Overlay {
             }
             let bytes = u64::from(frame.tile_count()) * 256 * 8;
             if self.filtered.as_ref().is_none_or(|b| b.size < bytes) {
+                self.cache = TileCache::default();
                 self.filtered = Some(Buffer::new(
                     gpu,
                     bytes.next_power_of_two(),
@@ -163,6 +202,50 @@ impl Overlay {
                 )?);
             }
             self.filtered.as_ref().unwrap().address()
+        } else {
+            0
+        };
+        let (grid_start, grid_count, bytes) = frame.grid_dispatch();
+        let plan = self.cache.plan(frame);
+        let cached = plan.is_some();
+        let TilePlan {
+            data,
+            grid_count,
+            dirty_start,
+            dirty_count,
+        } = plan.unwrap_or(TilePlan {
+            data: frame.tile_data(),
+            grid_count,
+            dirty_start: 0,
+            dirty_count: if filtered == 0 { 0 } else { frame.tile_count() },
+        });
+        if cached && dirty_count == 0 {
+            // 仅顶点读取旧块头的原点，片元按槽号读取已完成的前景。
+            self.push.filtered_count = frame.tile_count();
+            self.push.grid_count = 0;
+            self.push.dirty_count = 0;
+            self.count = frame.tile_count();
+            self.state = CacheState::Prepared;
+            return Ok(());
+        }
+        let grid = if grid_count > 0 {
+            if self.grid_pipeline.is_none() {
+                self.grid_pipeline = Some(ComputePipeline::new(
+                    gpu,
+                    render2d_gpu::GRID,
+                    c"grid_main",
+                    size_of::<Push>() as u32,
+                )?);
+            }
+            if self.grid.as_ref().is_none_or(|b| b.size < bytes) {
+                self.grid = Some(Buffer::new(
+                    gpu,
+                    bytes.next_power_of_two(),
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    false,
+                )?);
+            }
+            self.grid.as_ref().unwrap().address()
         } else {
             0
         };
@@ -185,13 +268,23 @@ impl Overlay {
             instances: base,
             outlines: glyphs,
             scale: [frame.scale(); 2],
-            tiles: upload(gpu, &mut self.tiles, frame.tile_data(), 0)?,
+            tiles: upload(gpu, &mut self.tiles, data, 0)?,
+            dirty_start,
+            dirty_count,
+            stride: frame.reference_stride(),
+            clip_base: frame.tile_count() * 4,
             side: Frame2d::TILE_SIDE as f32,
             filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
             filtered,
             extent: frame.extent(),
+            grid,
+            grid_start,
+            grid_count,
             transform: frame.extent().map(|s| 2. / s as f32),
         };
+        if cached {
+            self.state = CacheState::Prepared;
+        }
         self.count = frame.tile_count();
         Ok(())
     }
@@ -202,6 +295,9 @@ impl Overlay {
         image: vk::Image,
     ) -> Result<()> {
         if self.count == 0 {
+            if self.state == CacheState::Recorded {
+                self.state = CacheState::Empty;
+            }
             return Ok(());
         }
         let target = &mut self.target;
@@ -230,10 +326,35 @@ impl Overlay {
                 .layers(1);
             target.framebuffer = unsafe { target.device.create_framebuffer(&info, None)? };
         }
-        if self.push.filtered_count != 0 {
+        let dirty = self.push.dirty_count;
+        if dirty != 0 {
             let filter = self.mitchell.as_ref().unwrap();
             let d = &target.device;
             unsafe {
+                let jobs = self.push.grid_count;
+                if jobs > 0 {
+                    let grid = self.grid_pipeline.as_ref().unwrap();
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, grid.pipeline);
+                    d.cmd_push_constants(
+                        cmd,
+                        grid.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&self.push),
+                    );
+                    d.cmd_dispatch(cmd, jobs.min(65535), jobs.div_ceil(65535), 1);
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                        &[],
+                        &[],
+                    );
+                }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);
                 d.cmd_push_constants(
                     cmd,
@@ -242,7 +363,7 @@ impl Overlay {
                     0,
                     bytemuck::bytes_of(&self.push),
                 );
-                d.cmd_dispatch(cmd, self.count.min(65535), 4, self.count.div_ceil(65535));
+                d.cmd_dispatch(cmd, dirty.min(65535), 4, dirty.div_ceil(65535));
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -295,6 +416,9 @@ impl Overlay {
             d.cmd_end_render_pass(cmd);
         }
         self.count = 0;
+        if self.state == CacheState::Prepared {
+            self.state = CacheState::Recorded;
+        }
         Ok(())
     }
 }

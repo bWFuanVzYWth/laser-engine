@@ -4,7 +4,10 @@ use render2d::{
     text::{OutlineKey, TextSystem},
 };
 use std::ops::Range;
+mod cache;
+pub use cache::{TileCache, TilePlan};
 mod glyph;
+mod grid;
 mod tiles;
 mod topology;
 /// 二维实例展开入口。
@@ -24,12 +27,16 @@ pub enum ReconstructionFilter {
 /// Mitchell–Netravali 分块计算入口。
 pub const MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mitchell.spv"));
 
+/// Mitchell 子区域与单调曲线的交点预计算。
+pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Instance {
     // 平行四边形用 rect.zw 与 params.yz 存两条边，其余用左上角与尺寸。
     rect: [f32; 4],
     color: [f32; 4],
+    // 普通路径的 w 为本帧交点表槽位，0 表示直接求根。
     params: [f32; 4],
 }
 const _: () = assert!(size_of::<Instance>() == 48);
@@ -63,10 +70,14 @@ pub enum Error {
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
+    cache_enabled: bool,
+    compiled: Option<DrawList>,
     filter: ReconstructionFilter,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
     tiles: tiles::Tiles,
+    grid: grid::Grid,
+    grid_budget: Option<u64>,
     words: Vec<u32>,
     transient: Option<usize>,
     paths: Vec<(usize, Range<usize>, render2d::PathStyle)>,
@@ -81,6 +92,26 @@ pub struct Frame2d {
     scale: f32,
 }
 impl Frame2d {
+    /// 同时允许 CPU 场景复用和后端 Mitchell 图块复用。默认关闭。
+    pub fn set_cache_enabled(&mut self, enabled: bool) {
+        self.cache_enabled = enabled;
+        if !enabled {
+            self.compiled = None;
+        }
+    }
+    /// 后端可选择在缓存预算内保存上一帧。
+    pub fn cache_enabled(&self) -> bool {
+        self.cache_enabled
+    }
+
+    /// 限制求交表可使用的字节数，默认至多 128 MiB。零预算逐子区域直接积分。
+    /// 仅影响下次 prepare，已准备帧仍使用原表。
+    pub fn set_grid_budget(&mut self, bytes: u64) {
+        if self.grid_budget != Some(bytes) {
+            self.compiled = None;
+        }
+        self.grid_budget = Some(bytes);
+    }
     /// 设置重建核。更换时分块边界发生变化，须重新 prepare，保留轮廓缓存。
     pub fn set_filter(&mut self, filter: ReconstructionFilter) {
         if self.filter != filter {
@@ -101,7 +132,16 @@ impl Frame2d {
         extent: [u32; 2],
         scale: f32,
     ) -> Result<(), Error> {
+        if self.extent == extent
+            && !extent.contains(&0)
+            && self.scale == scale
+            && self.font == Some(text.id())
+            && self.compiled.as_ref() == Some(list)
+        {
+            return Ok(());
+        }
         self.extent = [0; 2];
+        self.grid = grid::Grid::default();
         self.tiles.count = 0;
         self.instances.clear();
         self.batches.clear();
@@ -268,6 +308,25 @@ impl Frame2d {
         }
         self.tiles
             .build(&self.instances, &self.batches, scale, extent, self.filter)?;
+        if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
+            self.grid = grid::schedule(
+                &mut self.instances,
+                &self.batches,
+                &self.words,
+                scale,
+                extent,
+                &mut self.tiles.data,
+                self.grid_budget.unwrap_or(u64::MAX),
+            )?;
+        }
+        if self.cache_enabled
+            && !self
+                .compiled
+                .get_or_insert_with(DrawList::new)
+                .try_snapshot(list, 16 * 1024 * 1024)
+        {
+            self.compiled = None;
+        }
         self.extent = extent;
         self.scale = scale;
         Ok(())
@@ -313,9 +372,24 @@ impl Frame2d {
             self.tiles.count
         }
     }
-    /// 每帧重建的块头、裁剪框和实例索引。与持久轮廓前缀分开上传。
+    /// 每条块引用的 u32 数量。单字为低 20 位实例与高 12 位批次，双字为实例与裁剪地址。
+    pub fn reference_stride(&self) -> u32 {
+        self.tiles.stride
+    }
+    /// 每帧重建的块头、裁剪框、实例索引和可选求交任务。与持久轮廓前缀分开上传。
     pub fn tile_data(&self) -> &[u8] {
         bytemuck::cast_slice(&self.tiles.data)
+    }
+    /// 返回块表内求交任务起点（u32 索引）、工作组数和设备临时缓冲字节数。
+    pub fn grid_dispatch(&self) -> (u32, u32, u64) {
+        if self.extent.contains(&0) {
+            return (0, 0, 0);
+        }
+        (
+            self.grid.start,
+            self.grid.count,
+            u64::from(self.grid.slots) * 8,
+        )
     }
     /// 原始绘制顺序与裁剪，供检查和其他后端使用。
     pub fn batches(&self) -> &[Batch] {
@@ -357,6 +431,26 @@ mod tests {
         assert_eq!(f.batches()[1].clip, [6, 8, 2, 4]);
         assert_eq!(f.batches()[2].range, 3..4);
         assert_eq!(f.instances().len(), 4 * 48);
+    }
+    #[test]
+    fn failed_prepare_does_not_hit_previous_snapshot() {
+        let mut frame = Frame2d::default();
+        frame.set_cache_enabled(true);
+        let mut text = fonts();
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 32., 32.))
+            .fill_rect(Rect::new(15., 15., 1., 1.), Color::WHITE);
+        let mut saved = DrawList::new();
+        assert!(!saved.try_snapshot(&list, 0));
+        assert_eq!(saved.retained_bytes(), 0);
+        frame.prepare(&list, &mut text, [32, 32], 1.).unwrap();
+        assert!(frame.prepare(&list, &mut text, [32, 32], f32::NAN).is_err());
+        assert_eq!(frame.tile_count(), 0);
+        frame.prepare(&list, &mut text, [32, 32], 1.).unwrap();
+        assert_eq!(frame.tile_count(), 4);
+        frame.set_filter(ReconstructionFilter::Box);
+        frame.prepare(&list, &mut text, [32, 32], 1.).unwrap();
+        assert_eq!(frame.tile_count(), 1);
     }
     #[test]
     fn default_filter_expands_tiles_and_switching_invalidates_prepared_frame() {

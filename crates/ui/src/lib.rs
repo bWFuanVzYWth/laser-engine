@@ -50,6 +50,8 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod view;
+pub use view::{View, ViewFrame};
 mod route;
 
 pub use build::*;
@@ -152,6 +154,43 @@ mod tests {
     }
     fn info() -> BuildInfo {
         BuildInfo::new(Rect::new(0.0, 0.0, 500.0, 300.0), SPACE)
+    }
+    #[test]
+    fn view_reuses_only_published_descriptions() {
+        let mut text = fonts();
+        let mut view = View::new(VIEW, Limits::default(), |input: &u128, b, _| {
+            b.button(b.root(), widget(*input), None, ControlStyle::default())?;
+            Ok(())
+        })
+        .unwrap();
+        view.set_cache_enabled(true);
+        let mut cancels = Vec::new();
+        let frame = view.describe(1, info(), &mut text).unwrap();
+        let scheduled = ScheduledVisual::new(frame.visual_id(), VIEW, SPACE);
+        frame.publish(scheduled, &mut cancels).unwrap();
+        let hit = view.describe(1, info(), &mut text).unwrap();
+        assert!(hit.reused());
+        assert!(hit.semantics().is_some());
+        hit.publish(scheduled, &mut cancels).unwrap();
+        let hidden = view
+            .describe(
+                1,
+                BuildInfo {
+                    semantics: false,
+                    ..info()
+                },
+                &mut text,
+            )
+            .unwrap();
+        assert!(!hidden.reused() && hidden.semantics().is_none());
+        let changed = view.describe(2, info(), &mut text).unwrap();
+        assert!(changed.publish(scheduled, &mut cancels).is_err());
+        let retry = view.describe(1, info(), &mut text).unwrap();
+        assert!(!retry.reused());
+        let scheduled = ScheduledVisual::new(retry.visual_id(), VIEW, SPACE);
+        retry.publish(scheduled, &mut cancels).unwrap();
+        view.ui_mut().set_activation_action(None);
+        assert!(!view.describe(1, info(), &mut text).unwrap().reused());
     }
     fn widget(id: u128) -> Widget<'static> {
         Widget::new(WidgetId::new(id), ActionId::new(id as u64), "control")
