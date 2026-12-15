@@ -168,6 +168,54 @@ impl DrawList {
         }
         ok
     }
+    #[cfg(feature = "text")]
+    /// 仅字形请求变化且各批次索引保持不变时，返回涵盖变化的最小连续区间。
+    pub fn glyph_changes(&self, next: &Self) -> Option<Range<usize>> {
+        if self.ops != next.ops
+            || self.glyphs.len() != next.glyphs.len()
+            || self.shapes != next.shapes
+            || self.faces != next.faces
+            || self.segments != next.segments
+            || self.images != next.images
+        {
+            return None;
+        }
+        let mut diff = self.glyphs.iter().zip(&next.glyphs);
+        let first = diff.position(|(a, b)| a != b)?;
+        // 大范围变动直接交给完整编译。
+        let last = diff
+            .rposition(|(a, b)| a != b)
+            .map_or(first, |i| first + i + 1);
+        Some(first..last + 1)
+    }
+
+    /// 最后一个非形状操作之后的批次起点。尾部只依赖形状数组和操作自身的裁剪。
+    pub fn shape_tail(&self) -> usize {
+        self.ops
+            .iter()
+            .rposition(|op| !matches!(op, DrawOp::Shapes { .. }))
+            .map_or(0, |i| i + 1)
+    }
+
+    /// 比较去掉末尾形状批次的场景。比较所有被引用数组，不能只比较操作中的范围。
+    pub fn same_before_shapes(&self, other: &Self) -> bool {
+        fn prefix(list: &DrawList) -> (&[DrawOp], &[Shape]) {
+            let end = list.shape_tail();
+            let count = match list.ops.get(end) {
+                Some(DrawOp::Shapes { range, .. }) => range.start as usize,
+                _ => list.shapes.len(),
+            };
+            (&list.ops[..end], &list.shapes[..count])
+        }
+        #[cfg(feature = "text")]
+        if self.glyphs != other.glyphs {
+            return false;
+        }
+        prefix(self) == prefix(other)
+            && self.faces == other.faces
+            && self.segments == other.segments
+            && self.images == other.images
+    }
     /// 清空本帧内容并保留各数组容量。
     pub fn clear(&mut self) {
         self.ops.clear();

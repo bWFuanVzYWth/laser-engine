@@ -74,6 +74,9 @@ pub enum Error {
 pub struct Frame2d {
     cache_enabled: bool,
     compiled: Option<DrawList>,
+    prefix_instances: usize,
+    glyph_slots: Vec<u32>,
+    previous_tiles: tiles::Tiles,
     rectangles_only: bool,
     filter: ReconstructionFilter,
     instances: Vec<Instance>,
@@ -94,12 +97,37 @@ pub struct Frame2d {
     extent: [u32; 2],
     scale: f32,
 }
+fn glyph_instance(g: render2d::GlyphRequest, t: glyph::Glyph) -> Result<Instance, Error> {
+    let em = f32::from_bits(g.cache_key.font_size_bits) / g.scale;
+    if !em.is_finite() || em <= 0. {
+        return Err(Error::Invalid);
+    }
+    Ok(Instance {
+        rect: [
+            g.origin.x + t.origin[0] * em,
+            g.origin.y + t.origin[1] * em,
+            t.size[0] * em,
+            t.size[1] * em,
+        ],
+        color: g.color.to_array(),
+        params: [1., t.table as f32, t.bands as f32, 0.],
+    })
+}
+fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
+    let x = (clip.x * scale).floor() as u32;
+    let y = (clip.y * scale).floor() as u32;
+    let r = ((clip.right() * scale).ceil() as u32).min(extent[0]);
+    let b = ((clip.bottom() * scale).ceil() as u32).min(extent[1]);
+    (!clip.is_empty() && r > x && b > y).then(|| [x, y, r - x, b - y])
+}
 impl Frame2d {
     /// 同时允许 CPU 场景复用和后端 Mitchell 图块复用。默认关闭。
     pub fn set_cache_enabled(&mut self, enabled: bool) {
         self.cache_enabled = enabled;
         if !enabled {
             self.compiled = None;
+            self.glyph_slots = Vec::new();
+            self.previous_tiles = tiles::Tiles::default();
         }
     }
     /// 后端可选择在缓存预算内保存上一帧。
@@ -143,11 +171,24 @@ impl Frame2d {
             && !extent.contains(&0)
             && self.scale == scale
             && self.font == Some(text.id())
-            && self.compiled.as_ref() == Some(list)
+            && let Some(old) = &self.compiled
         {
-            return Ok(());
+            if old == list {
+                return Ok(());
+            }
+            if !self.glyph_slots.is_empty()
+                && let Some(range) = old.glyph_changes(list)
+            {
+                if range.len() <= 256 && self.update_glyphs(list, range, extent, scale)? {
+                    return Ok(());
+                }
+            } else if self.tiles.data.capacity() <= 4 * 1024 * 1024 && old.same_before_shapes(list)
+            {
+                return self.update_shapes(list, text, extent, scale);
+            }
         }
         self.extent = [0; 2];
+        self.previous_tiles = tiles::Tiles::default();
         self.grid = grid::Grid::default();
         self.tiles.count = 0;
         self.instances.clear();
@@ -170,7 +211,172 @@ impl Frame2d {
             return Err(Error::Invalid);
         }
         list.validate()?;
-        for op in list.ops() {
+        self.glyph_slots.clear();
+        if self.cache_enabled
+            && list.glyphs().len() <= 1 << 20
+            && self.glyph_slots.try_reserve(list.glyphs().len()).is_ok()
+        {
+            self.glyph_slots.resize(list.glyphs().len(), u32::MAX);
+        }
+        let tail = list.shape_tail();
+        self.expand(&list.ops()[..tail], list, text, extent, scale)?;
+        self.prefix_instances = self.instances.len();
+        self.expand(&list.ops()[tail..], list, text, extent, scale)?;
+        self.compile_geometry(list, scale)?;
+        self.bin(extent, scale)?;
+        self.finish(list, extent, scale);
+        Ok(())
+    }
+
+    fn bin(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
+        self.grid = grid::Grid::default();
+        self.tiles
+            .build(&self.instances, &self.batches, scale, extent, self.filter)?;
+        if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
+            self.grid = grid::schedule(
+                &mut self.instances,
+                &self.batches,
+                &self.words,
+                scale,
+                extent,
+                &mut self.tiles.data,
+                self.grid_budget.unwrap_or(u64::MAX),
+            )?;
+        }
+        Ok(())
+    }
+
+    // 槽号来自成功展开的字形。不可见、空轮廓或未驻留的替换字形回退完整编译。
+    fn update_glyphs(
+        &mut self,
+        list: &DrawList,
+        range: Range<usize>,
+        extent: [u32; 2],
+        scale: f32,
+    ) -> Result<bool, Error> {
+        self.extent = [0; 2];
+        list.validate()?;
+        let old = self.compiled.as_ref().unwrap();
+        let mut rebin = false;
+        for i in range {
+            let g = list.glyphs()[i];
+            if g == old.glyphs()[i] {
+                continue;
+            }
+            if Some(g.font_set) != self.font {
+                return Err(Error::Invalid);
+            }
+            let Some(slot) = self.instances.get_mut(self.glyph_slots[i] as usize) else {
+                // 空格或被整批裁去的字形没有实例。只改颜色不会使其产生轮廓。
+                let prior = old.glyphs()[i];
+                if g.cache_key == prior.cache_key
+                    && g.scale == prior.scale
+                    && g.origin == prior.origin
+                {
+                    continue;
+                }
+                return Ok(false);
+            };
+            let key: OutlineKey = g.cache_key.into();
+            let Ok(j) = self.keys.binary_search_by_key(&key, |v| v.0) else {
+                return Ok(false);
+            };
+            let Some(t) = self.keys[j].1 else {
+                return Ok(false);
+            };
+            let mut next = glyph_instance(g, t)?;
+            rebin |= slot.rect != next.rect
+                || slot.params[..3] != next.params[..3]
+                || (slot.color[3] == 0.) != (next.color[3] == 0.);
+            next.params[3] = slot.params[3];
+            *slot = next;
+        }
+        if rebin {
+            for item in &mut self.instances {
+                item.params[3] = 0.;
+            }
+            self.bin(extent, scale)?;
+        }
+        self.finish(list, extent, scale);
+        Ok(true)
+    }
+    // 末尾形状不消费轮廓和求交表。先回滚实例及合并过的末批，再重放尾部。
+    fn update_shapes(
+        &mut self,
+        list: &DrawList,
+        text: &mut TextSystem,
+        extent: [u32; 2],
+        scale: f32,
+    ) -> Result<(), Error> {
+        self.extent = [0; 2];
+        list.validate()?;
+        let old = self.compiled.as_ref().unwrap();
+        let tail = list.shape_tail();
+        let mut keep = self.prefix_instances;
+        // 若首个形状批次只在末端追加、截断或修改，保留其共同部分。
+        if let (
+            Some(DrawOp::Shapes { range: a, clip: x }),
+            Some(DrawOp::Shapes { range: b, clip: y }),
+        ) = (old.ops().get(tail), list.ops().get(tail))
+            && x == y
+            && scissor(*x, scale, extent).is_some()
+            && a.start == b.start
+        {
+            let left = &old.shapes()[a.start as usize..a.end as usize];
+            let right = &list.shapes()[b.start as usize..b.end as usize];
+            keep += left.iter().zip(right).take_while(|(l, r)| l == r).count();
+        }
+        self.instances.truncate(self.prefix_instances);
+        while self
+            .batches
+            .last()
+            .is_some_and(|b| b.range.start as usize >= self.prefix_instances)
+        {
+            self.batches.pop();
+        }
+        if let Some(batch) = self.batches.last_mut() {
+            batch.range.end = self.prefix_instances as u32;
+        }
+        self.expand(&list.ops()[tail..], list, text, extent, scale)?;
+        self.tiles.exchange(&mut self.previous_tiles);
+        self.tiles.rebuild(
+            &self.instances,
+            &self.batches,
+            scale,
+            extent,
+            self.filter,
+            Some((&mut self.previous_tiles, keep as u32)),
+        )?;
+        let start = self.tiles.data.len();
+        let len = self.grid.count as usize * grid::JOB_WORDS;
+        u32::try_from(start + len).map_err(|_| Error::Capacity)?;
+        self.tiles
+            .data
+            .try_reserve(len)
+            .map_err(|_| Error::Capacity)?;
+        let old = &self.previous_tiles.data;
+        self.tiles.data.extend_from_slice(&old[old.len() - len..]);
+        self.grid.start = if self.filter == ReconstructionFilter::Mitchell
+            && self.tiles.count > 0
+            && self.grid_budget.unwrap_or(u64::MAX) >= 8
+        {
+            start as u32
+        } else {
+            0
+        };
+        self.finish(list, extent, scale);
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        ops: &[DrawOp],
+        list: &DrawList,
+        text: &mut TextSystem,
+        extent: [u32; 2],
+        scale: f32,
+    ) -> Result<(), Error> {
+        for op in ops {
             let clip = match op {
                 DrawOp::Partition { clip, .. }
                 | DrawOp::Path { clip, .. }
@@ -178,13 +384,9 @@ impl Frame2d {
                 | DrawOp::Glyphs { clip, .. } => *clip,
                 DrawOp::Images { .. } => return Err(Error::Image),
             };
-            let x = (clip.x * scale).floor() as u32;
-            let y = (clip.y * scale).floor() as u32;
-            let r = ((clip.right() * scale).ceil() as u32).min(extent[0]);
-            let b = ((clip.bottom() * scale).ceil() as u32).min(extent[1]);
-            if clip.is_empty() || r <= x || b <= y {
+            let Some(physical) = scissor(clip, scale, extent) else {
                 continue;
-            }
+            };
             let start = self.instances.len() as u32;
             match op {
                 DrawOp::Partition { range, .. } => {
@@ -222,20 +424,13 @@ impl Frame2d {
                         if g.font_set != text.id() {
                             return Err(Error::Invalid);
                         }
-                        let em = f32::from_bits(g.cache_key.font_size_bits) / g.scale;
-                        if !em.is_finite() || em <= 0. {
-                            return Err(Error::Invalid);
-                        }
                         let Some(t) = self.glyph(text, g.cache_key.into())? else {
                             continue;
                         };
-                        let rect = Rect::new(
-                            g.origin.x + t.origin[0] * em,
-                            g.origin.y + t.origin[1] * em,
-                            t.size[0] * em,
-                            t.size[1] * em,
-                        );
-                        self.push(rect, g.color, [1., t.table as f32, t.bands as f32, 0.]);
+                        if let Some(slot) = self.glyph_slots.get_mut(i as usize) {
+                            *slot = self.instances.len() as u32;
+                        }
+                        self.instances.push(glyph_instance(g, t)?);
                     }
                 }
                 DrawOp::Images { .. } => unreachable!(),
@@ -250,7 +445,7 @@ impl Frame2d {
                 clip.right() * scale,
                 clip.bottom() * scale,
             ];
-            let clip = [x, y, r - x, b - y];
+            let clip = physical;
             if let Some(last) = self
                 .batches
                 .last_mut()
@@ -265,6 +460,9 @@ impl Frame2d {
                 });
             }
         }
+        Ok(())
+    }
+    fn compile_geometry(&mut self, list: &DrawList, scale: f32) -> Result<(), Error> {
         self.transient = Some(self.words.len());
         for (index, range, style) in &self.paths {
             topology::prepare(
@@ -313,19 +511,9 @@ impl Frame2d {
                 instance.params = [3., start as f32, cursor as f32, 0.];
             }
         }
-        self.tiles
-            .build(&self.instances, &self.batches, scale, extent, self.filter)?;
-        if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
-            self.grid = grid::schedule(
-                &mut self.instances,
-                &self.batches,
-                &self.words,
-                scale,
-                extent,
-                &mut self.tiles.data,
-                self.grid_budget.unwrap_or(u64::MAX),
-            )?;
-        }
+        Ok(())
+    }
+    fn finish(&mut self, list: &DrawList, extent: [u32; 2], scale: f32) {
         if self.cache_enabled
             && !self
                 .compiled
@@ -337,7 +525,6 @@ impl Frame2d {
         self.rectangles_only = self.instances.iter().all(|item| item.params[0] == 0.);
         self.extent = extent;
         self.scale = scale;
-        Ok(())
     }
     fn push(&mut self, rect: Rect, color: Color, params: [f32; 4]) {
         self.instances.push(Instance {
@@ -490,6 +677,93 @@ mod tests {
         assert_eq!(f.batches.len(), 2);
         assert_eq!(f.batches[0].clip, f.batches[1].clip);
         assert_eq!(f.batches[1].bounds, [0.75, 0., 4.75, 4.]);
+    }
+    #[test]
+    fn middle_glyph_changes_match_full_compilation() {
+        let mut text = fonts();
+        let mut cached = Frame2d::default();
+        let mut full = Frame2d::default();
+        cached.set_cache_enabled(true);
+        for (word, x, alpha) in [
+            ("8 0", 44., 1.),
+            ("8 0", 44., 0.4),
+            ("8 8", 44., 0.4),
+            ("8 8", 45.25, 0.),
+            ("8 8", 46., 1.),
+            ("8 文", 44., 1.),
+            ("8  ", 44., 1.),
+            ("8 0", 44., 1.),
+        ] {
+            let mut list = DrawList::new();
+            let mut c = list.canvas(Rect::new(0., 0., 192., 64.));
+            let layout = text.layout(word, 90., TextStyle::default()).unwrap();
+            let line = text.resolve(&layout).unwrap();
+            c.fill_rect(Rect::new(5., 20., 10., 8.), Color::WHITE);
+            c.text(&line, Point::new(x, 0.), Color::WHITE.opacity(alpha));
+            c.fill_rect(Rect::new(151., 0., 8., 8.), Color::WHITE);
+            for f in [&mut full, &mut cached] {
+                f.prepare(&list, &mut text, [192, 64], 1.).unwrap();
+            }
+            assert_eq!(cached.instances(), full.instances());
+            assert_eq!(cached.outlines(), full.outlines());
+            assert_eq!(cached.tile_data(), full.tile_data());
+            assert_eq!(cached.grid_dispatch(), full.grid_dispatch());
+        }
+    }
+
+    #[test]
+    fn changing_shapes_match_full_compilation() {
+        let mut text = fonts();
+        let mut cached = Frame2d::default();
+        let mut full = Frame2d::default();
+        cached.set_cache_enabled(true);
+        let bounds = Rect::new(0., 0., 128., 64.);
+        for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+            cached.set_filter(filter);
+            full.set_filter(filter);
+            for with_text in [false, true] {
+                for i in 0..32 {
+                    let mut list = DrawList::new();
+                    if with_text {
+                        let layout = text
+                            .layout(
+                                if i < 16 { "8中" } else { "8文" },
+                                100.,
+                                TextStyle::default(),
+                            )
+                            .unwrap();
+                        list.canvas(bounds).text(
+                            &text.resolve(&layout).unwrap(),
+                            Point::new(1., 0.),
+                            Color::WHITE,
+                        );
+                    }
+                    // 首个逻辑批次可能被视口完整剔除，不能把它计入物理实例前缀。
+                    if i % 8 < 4 {
+                        let outside = Rect::new(300., 0., 16., 16.);
+                        list.canvas(outside).fill_rect(outside, Color::WHITE);
+                    }
+                    if i % 7 != 0 {
+                        let mut canvas = list.canvas(bounds);
+                        canvas.fill_rect(Rect::new(2., 2., 12., 4.), Color::WHITE);
+                        canvas
+                            .fill_rect(Rect::new((i * 17 % 120) as f32, 8., 7., 24.), Color::WHITE);
+                        if i % 3 != 0 {
+                            canvas
+                                .clipped(Rect::new(25.5, 0., 25., 50.))
+                                .fill_rect(bounds, Color::WHITE);
+                        }
+                    }
+                    for frame in [&mut cached, &mut full] {
+                        frame.prepare(&list, &mut text, [128, 64], 1.).unwrap();
+                    }
+                    assert_eq!(cached.instances(), full.instances());
+                    assert_eq!(cached.outlines(), full.outlines());
+                    assert_eq!(cached.tile_data(), full.tile_data());
+                    assert_eq!(cached.grid_dispatch(), full.grid_dispatch());
+                }
+            }
+        }
     }
     #[test]
     fn outlines_ignore_size_dpi_and_pixel_phase() {

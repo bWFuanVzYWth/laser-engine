@@ -4,7 +4,7 @@ mod fixture;
 
 #[path = "../test_support/overlay.rs"]
 mod overlay;
-use overlay::{Result, SCENES, SIZE, fonts, scene};
+use overlay::{Result, SCENES, SIZE, Sequence, fonts};
 use render2d_gpu::{Frame2d, ReconstructionFilter};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -34,7 +34,16 @@ fn main() -> Result<()> {
     }
     println!("scene,filter,frame,prepare_us,upload_us,overlay_us,wall_us");
     let moving = count("LASER_MOVE", 0)? != 0;
-    let selection = std::env::var("LASER_SCENE").ok();
+    let motion = std::env::var("LASER_MOTION").unwrap_or_else(|_| {
+        if moving {
+            "blink".into()
+        } else {
+            "static".into()
+        }
+    });
+    let selection = std::env::var("LASER_SCENE")
+        .ok()
+        .or_else(|| matches!(motion.as_str(), "edit" | "scroll" | "tint").then(|| "text".into()));
     if let Some(name) = &selection
         && !SCENES.contains(&name.as_str())
     {
@@ -44,26 +53,12 @@ fn main() -> Result<()> {
         if selection.as_deref().is_some_and(|s| s != name) {
             continue;
         }
-        let list = scene(name, &mut text)?;
-        // 光标交替出现和消失，场景描述仍在计时之外。
-        let alternate = moving.then(|| {
-            let mut alternate = list.clone();
-            use render2d::{Color, Rect};
-            alternate.canvas(Rect::new(0., 0., 3840., 2160.)).fill_rect(
-                Rect::new(6.25, 3., 36., 25.),
-                Color::linear(1., 0.2, 0., 0.7),
-            );
-            alternate
-        });
+        let sequence = Sequence::new(name, &motion, &mut text)?;
         for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
             overlay.set_filter(filter);
             let mut rows = Vec::with_capacity(frames);
             for n in 0..warm + frames {
-                let list = if n % 2 == 1 {
-                    alternate.as_ref().unwrap_or(&list)
-                } else {
-                    &list
-                };
+                let list = sequence.frame(n);
                 let start = Instant::now();
                 overlay.prepare(list, &mut text, SIZE, 1.)?;
                 let prepared = Instant::now();

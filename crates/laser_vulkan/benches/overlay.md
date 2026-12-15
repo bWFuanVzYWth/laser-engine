@@ -14,6 +14,21 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
 
 设置 `$env:LASER_MOVE = 1` 会逐帧交替显示和隐藏左上角的半透明光标，扰动靠前的块及部分文字。分别用 `LASER_CACHE=0` 和 `LASER_CACHE=1` 对照，保持预热帧数与采样帧数相同，让末帧处于相同状态。该模式包含重新编译及图块比较的 CPU 成本。将 `LASER_MOVE` 设为 0 恢复静态场景。
 
+### 动态场景
+
+用 `LASER_MOTION` 或窗口参数 `--motion` 指定同一组预建帧。环境变量优先于旧的 `LASER_MOVE`。测量增量路径时显式设置 `LASER_CACHE=1` 或 `--cache`。基准默认运行两种滤波器，窗口默认 Mitchell。
+
+| 模式 | 适用场景 | 变化 |
+| --- | --- | --- |
+| static | 全部 | 固定场景，默认值 |
+| blink | 全部 | 左上角光标交替显示，兼容 LASER_MOVE=1 |
+| cursor | 全部 | 半透明矩形每帧水平平移 6 px，往返周期 30 帧 |
+| edit | text | 中间一行的 120 和 128 交替出现 |
+| tint | text | 同一行只改变预乘颜色 |
+| scroll | text | 全部文字每帧垂直移动 0.75 px，往返周期 30 帧 |
+
+后三种模式在离屏测试中默认选择 text。窗口切换到其他场景时会恢复 static。预建帧不计入渲染器的缓存开销。核对末帧哈希时须保持帧数与预热一致。
+
 固定 3840×2160，缩放 1，离屏串行提交。场景构建、排版、读回、哈希和日志均在计时外。CSV 单位为微秒。
 
 - `prepare_us` 记录 CPU 每帧准备实例和分块的耗时，复用已缓存轮廓。
@@ -22,6 +37,19 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
 - `wall_us` 从 prepare 开始到 fence 完成，包含测试底图、显示变换、最终编码和等待。没有窗口呈现或实际游戏场景负载。
 
 ## Nsight Graphics 抓帧
+
+建议先用以下参数分开抓取全量和动态帧。每次等待管线建立并稳定后再抓。没有 `--cache` 时始终重新渲染。静态场景叠加 `--cache` 后，预热完成的帧通常只剩合成绘制。
+
+| 参数 | 主要观察项 |
+| --- | --- |
+| `--scene text` | 全屏常规文字的求交、积分和重建 |
+| `--scene large` | 大字形长曲线与局部积分 |
+| `--scene tiny` | 小字形稀疏工作组 |
+| `--scene overdraw` | 高重叠矩形的合成代价 |
+| `--scene text --motion edit --cache` | 单个数字变化时的局部求交与重建 |
+| `--scene text --motion scroll --cache` | 全画面运动时的全量回退 |
+
+
 
 窗口 example 共用基准的场景、底图、缩放和合成路径。它按 3840×2160 创建无边框窗口，连续提交并呈现，关闭基准计时和读回。如果交换链尺寸不符就报错退出，避免悄悄改变负载。
 

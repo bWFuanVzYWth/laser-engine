@@ -22,6 +22,7 @@ pub struct TileCache {
     scale: f32,
     count: u32,
     stride: u32,
+    clips: usize,
     tiles: Vec<u32>,
     instances: Vec<Instance>,
     // 持久字形按代次只追加，只有临时路径需要快照。
@@ -52,11 +53,36 @@ fn refs<'a>(
 }
 
 impl TileCache {
-    fn same(&self, f: &Frame2d, slot: usize, i: usize, stable: usize) -> bool {
+    // 单字引用按实例编号递增。裁剪数组和轮廓相同时，公共实例前缀只需比较一次。
+    fn common(&self, f: &Frame2d, stable: usize) -> u32 {
+        if stable != usize::MAX || self.stride != 1 || self.clips != f.batches.len() {
+            return 0;
+        }
+        let old = self.count as usize * 4;
+        let new = f.tile_count() as usize * 4;
+        if self.tiles[old..old + 4 * self.clips] != f.tiles.data[new..new + 4 * self.clips] {
+            return 0;
+        }
+        let n = self.instances.len().min(f.instances.len());
+        let a = &self.instances[..n];
+        let b = &f.instances[..n];
+        if bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b) {
+            return n as u32;
+        }
+        a.iter()
+            .zip(b)
+            .take_while(|(x, y)| bytemuck::bytes_of(*x) == bytemuck::bytes_of(*y))
+            .count() as u32
+    }
+    fn same(&self, f: &Frame2d, slot: usize, i: usize, stable: usize, common: u32) -> bool {
         let a = &self.tiles[4 * slot..4 * slot + 4];
         let b = &f.tiles.data[4 * i..4 * i + 4];
         if a[..2] != b[..2] || a[3] - a[2] != b[3] - b[2] {
             return false;
+        }
+        if common > 0 && (f.tiles.data[b[3] as usize - 1] & 0xfffff) < common {
+            return self.tiles[a[2] as usize..a[3] as usize]
+                == f.tiles.data[b[2] as usize..b[3] as usize];
         }
         refs(&self.tiles, a, self.count, self.stride)
             .zip(refs(&f.tiles.data, b, f.tile_count(), f.reference_stride()))
@@ -72,30 +98,29 @@ impl TileCache {
             })
     }
     // 归并两帧有序块头。先保留未变且仍在绘制范围内的槽，再用空槽接收所有脏块。
-    fn assign(&mut self, f: &Frame2d, compatible: bool, stable: usize) {
+    fn assign(&mut self, f: &Frame2d, stable: usize) {
         let n = f.tile_count() as usize;
         self.dirty.clear();
         self.used.clear();
         self.used.resize(n, 0);
+        let common = self.common(f, stable);
         let mut prev = 0;
         for i in 0..n {
             let mut reuse = u32::MAX;
-            if compatible {
-                let key = (f.tiles.data[4 * i + 1], f.tiles.data[4 * i]);
-                while let Some(&slot) = self.slots.get(prev) {
-                    let j = 4 * slot as usize;
-                    let old = (self.tiles[j + 1], self.tiles[j]);
-                    if old > key {
-                        break;
+            let key = (f.tiles.data[4 * i + 1], f.tiles.data[4 * i]);
+            while let Some(&slot) = self.slots.get(prev) {
+                let j = 4 * slot as usize;
+                let old = (self.tiles[j + 1], self.tiles[j]);
+                if old > key {
+                    break;
+                }
+                prev += 1;
+                if old == key {
+                    if (slot as usize) < n && self.same(f, slot as usize, i, stable, common) {
+                        reuse = slot;
+                        self.used[slot as usize] = 1;
                     }
-                    prev += 1;
-                    if old == key {
-                        if (slot as usize) < n && self.same(f, slot as usize, i, stable) {
-                            reuse = slot;
-                            self.used[slot as usize] = 1;
-                        }
-                        break;
-                    }
+                    break;
                 }
             }
             self.dirty.push(reuse);
@@ -124,13 +149,14 @@ impl TileCache {
         }
         // 同一求交表可被多个实例使用。标记表头，不能按任务首个实例判断依赖。
         let marks = (f.grid.slots as usize).div_ceil(8);
+        let scratch = marks.max(n).max(f.instances.len());
         let persistent = f.persistent_bytes() / 4;
         let transient = &f.words[persistent..];
         let size = f.tile_data().len()
             + f.instances().len()
             + std::mem::size_of_val(transient)
             + 12 * n
-            + marks.max(n);
+            + scratch;
         const LIMIT: usize = 32 * 1024 * 1024;
         // 不同场景的容量峰值不能叠加为无界的保留开销。
         let retained = 4 * self.tiles.capacity().max(f.tiles.data.len() + n)
@@ -138,7 +164,7 @@ impl TileCache {
             + 4 * self.words.capacity().max(transient.len())
             + 4 * self.dirty.capacity().max(n)
             + 4 * self.slots.capacity().max(n)
-            + self.used.capacity().max(marks.max(n));
+            + self.used.capacity().max(scratch);
         if retained > LIMIT {
             *self = Self::default();
         }
@@ -148,7 +174,7 @@ impl TileCache {
             || !reserve(&mut self.words, transient.len())
             || !reserve(&mut self.dirty, n)
             || !reserve(&mut self.slots, n)
-            || !reserve(&mut self.used, marks.max(n))
+            || !reserve(&mut self.used, scratch)
         {
             *self = Self::default();
             return None;
@@ -164,46 +190,92 @@ impl TileCache {
             self.persistent.min(persistent)
         };
         let prefix = f.tiles.data.len() - f.grid.count as usize * JOB_WORDS;
-        if compatible
-            && stable == usize::MAX
-            && self.count == f.tile_count()
-            && self.tiles.get(4 * n..prefix) == Some(&f.tiles.data[4 * n..prefix])
-            && self
-                .slots
-                .iter()
-                .zip(f.tiles.data.chunks_exact(4))
-                .all(|(&slot, header)| {
-                    let j = slot as usize * 4;
-                    self.tiles[j..j + 4] == *header
-                })
-            && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances()
-        {
-            return Some(TilePlan::default());
+        // 所有实例都移动时省去逐块归并。判断只用于放弃复用，不用于认定相等。
+        let rebuild = !compatible
+            || (self.instances.len() == f.instances.len()
+                && self
+                    .instances
+                    .iter()
+                    .zip(&f.instances)
+                    .all(|(a, b)| a.rect[..2] != b.rect[..2]));
+        // 块头、裁剪和引用相同时，只检查实例内容。重排过的块头按物理槽号验证。
+        let same_layout =
+            !rebuild
+                && stable == usize::MAX
+                && self.count == f.tile_count()
+                && self.clips == f.batches.len()
+                && self.instances.len() == f.instances.len()
+                && (self.tiles.get(..prefix) == Some(&f.tiles.data[..prefix])
+                    || (self.tiles.get(4 * n..prefix) == Some(&f.tiles.data[4 * n..prefix])
+                        && self.slots.iter().zip(f.tiles.data.chunks_exact(4)).all(
+                            |(&slot, h)| {
+                                let start = 4 * slot as usize;
+                                self.tiles[start..start + 4] == *h
+                            },
+                        )));
+        if same_layout {
+            if bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances() {
+                return Some(TilePlan::default());
+            }
+            self.tiles.truncate(prefix);
+            self.used.clear();
+            for (old, new) in self.instances.iter_mut().zip(&f.instances) {
+                let changed = bytemuck::bytes_of(old) != bytemuck::bytes_of(new);
+                if changed {
+                    *old = *new;
+                }
+                self.used.push(changed as u8);
+            }
+            self.dirty.clear();
+            for (i, h) in self.tiles[..4 * n].chunks_exact(4).enumerate() {
+                if refs(&self.tiles, h, self.count, self.stride)
+                    .any(|pair| self.used[pair[0] as usize] != 0)
+                {
+                    self.dirty.push(i as u32);
+                }
+            }
+        } else {
+            if !rebuild {
+                self.assign(f, stable);
+            }
+            self.extent = f.extent;
+            self.scale = f.scale;
+            self.count = f.tile_count();
+            self.stride = f.reference_stride();
+            self.clips = f.batches.len();
+            self.instances.clone_from(&f.instances);
+            self.outline_id = f.outline_id();
+            self.persistent = persistent;
+            self.words.clear();
+            self.words.extend_from_slice(transient);
+            self.tiles.clear();
+            if rebuild {
+                self.slots.clear();
+                self.slots.extend(0..self.count);
+                self.tiles.extend_from_slice(&f.tiles.data[..prefix]);
+                return Some(TilePlan {
+                    data: f.tile_data(),
+                    grid_count: f.grid.count,
+                    dirty_start: 0,
+                    dirty_count: self.count,
+                });
+            }
+            self.tiles.resize(4 * n, 0);
+            for (&slot, header) in self.slots.iter().zip(f.tiles.data.chunks_exact(4)) {
+                let j = 4 * slot as usize;
+                self.tiles[j..j + 4].copy_from_slice(header);
+            }
+            self.tiles.extend_from_slice(&f.tiles.data[4 * n..prefix]);
         }
-        self.assign(f, compatible, stable);
-        self.extent = f.extent;
-        self.scale = f.scale;
-        self.count = f.tile_count();
-        self.stride = f.reference_stride();
-        self.instances.clone_from(&f.instances);
-        self.outline_id = f.outline_id();
-        self.persistent = persistent;
-        self.words.clear();
-        self.words.extend_from_slice(transient);
-        self.tiles.clear();
-        self.tiles.resize(4 * n, 0);
-        for (&slot, header) in self.slots.iter().zip(f.tiles.data.chunks_exact(4)) {
-            let j = 4 * slot as usize;
-            self.tiles[j..j + 4].copy_from_slice(header);
-        }
-        self.tiles.extend_from_slice(&f.tiles.data[4 * n..prefix]);
         let dirty = self.dirty.len() as u32;
         if dirty == 0 {
             return Some(TilePlan::default());
         }
         if dirty == self.count {
+            // 全部变脏时也要保持当前物理槽顺序。
+            self.tiles.extend_from_slice(&f.tiles.data[prefix..]);
             return Some(TilePlan {
-                data: f.tile_data(),
+                data: bytemuck::cast_slice(&self.tiles),
                 grid_count: f.grid.count,
                 dirty_start: 0,
                 dirty_count: dirty,
@@ -307,6 +379,34 @@ mod tests {
             for (i, &slot) in cache.slots.iter().enumerate() {
                 assert_eq!(cache.tiles[slot as usize * 4], (i as u32 + start) * 16);
             }
+        }
+        // 物理槽顺序为 [16,32,0]。即使全部变色也必须沿用这个映射。
+        for item in &mut f.instances {
+            item.color[0] = 0.;
+        }
+        let plan = cache.plan(&f).unwrap();
+        assert_eq!(plan.dirty_count, 3);
+        let data = bytemuck::cast_slice::<u8, u32>(plan.data);
+        assert_eq!([data[0], data[4], data[8]], [16, 32, 0]);
+        f.instances[0].color[0] = 1.;
+        let plan = cache.plan(&f).unwrap();
+        assert_eq!(plan.dirty_count, 1);
+        assert_eq!(
+            bytemuck::cast_slice::<u8, u32>(plan.data)[plan.dirty_start as usize],
+            2
+        );
+    }
+
+    #[test]
+    fn moving_every_instance_refreshes_the_snapshot() {
+        let mut cache = TileCache::default();
+        let mut f = frame(4, false);
+        for _ in 0..3 {
+            for item in &mut f.instances {
+                item.rect[1] += 0.25;
+            }
+            assert_eq!(cache.plan(&f).unwrap().dirty_count, 1);
+            assert_eq!(cache.plan(&f).unwrap().dirty_count, 0);
         }
     }
 

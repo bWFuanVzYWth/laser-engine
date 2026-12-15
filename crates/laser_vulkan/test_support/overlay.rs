@@ -18,7 +18,51 @@ pub(crate) fn fonts() -> Result<TextSystem> {
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(crate) const SIZE: [u32; 2] = [3840, 2160];
 
-pub(crate) fn scene(name: &str, text: &mut TextSystem) -> Result<DrawList> {
+/// 描述与排版在计时外，抓帧和离屏测试按相同顺序读取预建帧。
+pub(crate) struct Sequence(Vec<DrawList>);
+impl Sequence {
+    pub(crate) fn new(name: &str, motion: &str, text: &mut TextSystem) -> Result<Self> {
+        let count = match motion {
+            "static" => 1,
+            "blink" => 2,
+            "cursor" => 16,
+            "edit" | "tint" if name == "text" => 2,
+            "scroll" if name == "text" => 16,
+            _ => {
+                return Err(
+                    "expected static, blink, cursor or (text only) edit, tint, scroll".into(),
+                );
+            }
+        };
+        let mut frames = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut list = scene(name, text, motion, i)?;
+            if (motion == "blink" && i == 1) || motion == "cursor" {
+                let x = if motion == "blink" {
+                    6.25
+                } else {
+                    1872.25 + 6. * i as f32
+                };
+                let y = if motion == "blink" { 3. } else { 1083. };
+                list.canvas(Rect::new(0., 0., 3840., 2160.))
+                    .fill_rect(Rect::new(x, y, 36., 25.), Color::linear(1., 0.2, 0., 0.7));
+            }
+            frames.push(list);
+        }
+        Ok(Self(frames))
+    }
+    pub(crate) fn frame(&self, index: usize) -> &DrawList {
+        let n = self.0.len();
+        let i = if n <= 2 {
+            index % n
+        } else {
+            (n - 1).abs_diff(index % (2 * n - 2))
+        };
+        &self.0[i]
+    }
+}
+
+fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result<DrawList> {
     let mut list = DrawList::new();
     let mut c = list.canvas(Rect::new(0., 0., 3840., 2160.));
     let blue = Color::linear(0.03, 0.2, 0.75, 0.63);
@@ -34,16 +78,47 @@ pub(crate) fn scene(name: &str, text: &mut TextSystem) -> Result<DrawList> {
                     ..Default::default()
                 },
             )?;
+            let edited = if motion == "edit" && step == 1 {
+                Some(text.layout(
+                    "Aa8 永光渲染 128 fps",
+                    360.,
+                    TextStyle {
+                        font_size: 20.,
+                        line_height: 26.,
+                        wrap: false,
+                        ..Default::default()
+                    },
+                )?)
+            } else {
+                None
+            };
+            let alt = edited.as_ref().and_then(|l| text.resolve(l));
             let line = text.resolve(&layout).unwrap();
             let (nx, ny) = if name == "hud" { (1, 8) } else { (16, 72) };
             for row in 0..ny {
                 for col in 0..nx {
                     let x = 12.25 + 240. * col as f32;
-                    let y = 2.375 + 30. * row as f32;
+                    let y = 2.375 + 30. * row as f32
+                        - if motion == "scroll" {
+                            step as f32 * 0.75
+                        } else {
+                            0.
+                        };
                     if name == "hud" {
                         c.rounded_rect(Rect::new(x - 6., y, 220., 27.), 6., blue);
                     }
-                    c.text(&line, Point::new(x, y), Color::WHITE);
+                    let middle = row == ny / 2 && col == nx / 2;
+                    let color = if middle && motion == "tint" && step == 1 {
+                        blue
+                    } else {
+                        Color::WHITE
+                    };
+                    let run = if middle {
+                        alt.as_ref().unwrap_or(&line)
+                    } else {
+                        &line
+                    };
+                    c.text(run, Point::new(x, y), color);
                 }
             }
         }

@@ -5,8 +5,8 @@ pub mod fixture;
 mod overlay;
 
 use laser_vulkan::{FrameStatus, RayDispatch};
-use overlay::{Result, SCENES, SIZE, fonts, scene};
-use render2d::{DrawList, text::TextSystem};
+use overlay::{Result, SCENES, SIZE, Sequence, fonts};
+use render2d::text::TextSystem;
 use render2d_gpu::{Frame2d, ReconstructionFilter};
 use winit::{
     application::ApplicationHandler,
@@ -18,13 +18,15 @@ use winit::{
 };
 
 const HELP: &str =
-    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache]
+    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll]
 Defaults: text, mitchell, continuous. Keys: 1-8 scene, Space filter, Esc exit.";
 
 struct App {
     gpu: Option<RayDispatch>,
     text: TextSystem,
-    list: DrawList,
+    sequence: Sequence,
+    motion: String,
+    tick: usize,
     frame: Frame2d,
     index: usize,
     remaining: Option<usize>,
@@ -34,9 +36,11 @@ struct App {
 impl App {
     fn describe(&self) {
         let title = format!(
-            "Laser 4K | {} | {:?}",
+            "Laser 4K | {} | {:?} | {} | cache={}",
             SCENES[self.index],
-            self.frame.filter()
+            self.frame.filter(),
+            self.motion,
+            self.frame.cache_enabled()
         );
         println!("{title}");
         if let Some(window) = self.gpu.as_ref().and_then(RayDispatch::window) {
@@ -96,7 +100,14 @@ impl App {
                             return Ok(());
                         };
                         self.index = n - 1;
-                        self.list = scene(SCENES[self.index], &mut self.text)?;
+                        if self.index != 4
+                            && matches!(self.motion.as_str(), "edit" | "tint" | "scroll")
+                        {
+                            self.motion = "static".into();
+                        }
+                        self.sequence =
+                            Sequence::new(SCENES[self.index], &self.motion, &mut self.text)?;
+                        self.tick = 0;
                     }
                     _ => return Ok(()),
                 }
@@ -106,14 +117,18 @@ impl App {
                 if gpu.extent() != (SIZE[0] as usize, SIZE[1] as usize) {
                     return Err(format!("Expected 3840x2160, got {:?}", gpu.extent()).into());
                 }
-                self.frame.prepare(&self.list, &mut self.text, SIZE, 1.)?;
+                self.frame
+                    .prepare(self.sequence.frame(self.tick), &mut self.text, SIZE, 1.)?;
                 gpu.set_overlay(&self.frame)?;
                 let input = fixture::frame(3, 1.);
                 if matches!(
                     gpu.submit(bytemuck::cast_slice(&input))?,
                     FrameStatus::Submitted
-                ) && let Some(left) = self.remaining.as_mut()
-                {
+                ) {
+                    self.tick = self.tick.wrapping_add(1);
+                    let Some(left) = self.remaining.as_mut() else {
+                        return Ok(());
+                    };
                     *left -= 1;
                     if *left == 0 {
                         events.exit();
@@ -159,6 +174,7 @@ fn main() -> Result<()> {
     let mut filter = ReconstructionFilter::Mitchell;
     let mut remaining = None;
     let mut cache = false;
+    let mut motion = String::from("static");
     let mut budget = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -177,6 +193,7 @@ fn main() -> Result<()> {
                     _ => return Err(HELP.into()),
                 }
             }
+            "--motion" => motion = args.next().ok_or(HELP)?,
             "--cache" => cache = true,
             "--grid-bytes" => budget = Some(args.next().ok_or(HELP)?.parse::<u64>()?),
             "--frames" => {
@@ -191,7 +208,7 @@ fn main() -> Result<()> {
         }
     }
     let mut text = fonts()?;
-    let list = scene(SCENES[index], &mut text)?;
+    let sequence = Sequence::new(SCENES[index], &motion, &mut text)?;
     let mut frame = Frame2d::default();
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
@@ -201,7 +218,9 @@ fn main() -> Result<()> {
     let mut app = App {
         gpu: None,
         text,
-        list,
+        sequence,
+        motion,
+        tick: 0,
         frame,
         index,
         remaining,
