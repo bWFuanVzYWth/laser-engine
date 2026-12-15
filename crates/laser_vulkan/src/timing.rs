@@ -3,7 +3,7 @@ use crate::{Error, Result, gpu::Gpu};
 use ash::vk;
 use std::time::Duration;
 
-pub(crate) const QUERY_COUNT: u32 = 11;
+pub(crate) const QUERY_COUNT: u32 = 12;
 /// 同一帧、同一队列的 GPU 阶段耗时；索引包含逐帧构建的加速结构。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuStageTimes {
@@ -16,6 +16,8 @@ pub struct GpuStageTimes {
     pub reconstruction: Duration,
     /// 提交内的测光显示链，含可选泛光，不含覆盖层、拷贝与呈现。未执行时只计时间戳间隔。
     pub metered_display: Duration,
+    /// 二维重建与合成，不含最终显示编码。
+    pub overlay: Duration,
 }
 /// pool 由唯一 RayDispatch 持有，等待其 fence 后读取/重置，设备 idle 后销毁。
 pub(crate) struct Timer {
@@ -87,6 +89,7 @@ impl Timer {
             following_ray_passes: span(9, 5),
             reconstruction: span(6, 7),
             metered_display: span(7, 10),
+            overlay: span(10, 11),
         })
     }
 }

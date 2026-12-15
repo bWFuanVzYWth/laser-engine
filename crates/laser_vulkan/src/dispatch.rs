@@ -2678,6 +2678,9 @@ impl RayDispatch {
                     self.film.composite.as_ref().expect("linear UI").raw,
                 )?;
             }
+            if let Some(timer) = &self.stage_timer {
+                timer.stamp(gpu, cmd, 11);
+            }
             if let Some(linear) = &self.film.composite {
                 use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
                 for (image, access) in [
