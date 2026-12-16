@@ -97,10 +97,13 @@ fn main() -> Result<()> {
     }
     for name in SCENES {
         // 极端遮挡单独运行，默认八个场景保持与历史数据可比。
-        if selection
-            .as_deref()
-            .map_or(name == "crossing", |s| s != name)
-        {
+        if selection.as_deref().map_or(
+            matches!(
+                name,
+                "crossing" | "dense" | "deep" | "curves" | "shuffled" | "diagonal" | "comb"
+            ),
+            |s| s != name,
+        ) {
             continue;
         }
         let sequence = Sequence::new(name, &motion, &mut text)?;
@@ -137,6 +140,31 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            // 只读最后一帧的块表。引用槽位不代表实际执行次数。
+            let raw: &[u32] = bytemuck::cast_slice(overlay.tile_data());
+            let mut lens: Vec<_> = raw
+                .chunks_exact(4)
+                .take(overlay.tile_count() as usize)
+                .map(|h| (h[3] - h[2]) / overlay.reference_stride())
+                .collect();
+            lens.sort_unstable();
+            let percentile = |q: usize| {
+                lens.get((lens.len() * q).div_ceil(100).saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let refs = lens.iter().copied().map(u64::from).sum::<u64>();
+            eprintln!(
+                "{name} {filter:?} instances={} tiles={} refs={} p50={} p95={} p99={} max={} table_bytes={}",
+                overlay.instances().len() / 48,
+                lens.len(),
+                refs,
+                percentile(50),
+                percentile(95),
+                percentile(99),
+                percentile(100),
+                raw.len() * 4
+            );
             let (_, jobs, bytes) = overlay.grid_dispatch();
             eprintln!(
                 "{name} {filter:?} grid jobs={jobs} bytes={bytes} rasters={}",

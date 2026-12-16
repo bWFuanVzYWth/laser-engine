@@ -20,8 +20,18 @@ fn main() -> shader_build::Result<()> {
         &[],
         "filtered.spv",
     )?;
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "sweep_box_main",
+        "fragment",
+        "spirv_1_5",
+        &["-DBOX_SWEEP=1"],
+        "sweep_box.spv",
+    )?;
     for (entry, file, defines) in [
         ("mitchell_main", "mitchell.spv", &[] as &[&str]),
+        ("sweep_main", "sweep.spv", &["-DLINE_SWEEP=1"]),
         ("mitchell_main", "deferred.spv", &["-DSPLIT_CELLS=1"]),
         ("mitchell_main", "rect.spv", &["-DRECT_ONLY=1"]),
         ("path_main", "path.spv", &["-DPATH_ONLY=1"]),

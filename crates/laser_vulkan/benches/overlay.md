@@ -366,3 +366,9 @@ cargo test -p laser_vulkan --features overlay --lib overlay_quality -- --ignored
 ## 单轴求交实验
 
 [运行参数、Nsight 环境变量与 4K 消融](../../../docs/render2d/axis.md)。
+
+## 直边透明合成
+
+第 9 个场景默认启用[直边分带积分](../../../docs/render2d/sweep.md)。用 `LASER_NESTED=0;LASER_SWEEP=0;LASER_DEFER=0` 恢复旧细分。显式打开 LASER_DEFER 时关闭分带，便于重现旧版重排对照。
+
+另有六个显式压力场景，bench 设 LASER_SCENE，example 用 --scene。dense、deep、shuffled、curves、comb 和 diagonal 分别覆盖密集约束、深层引用、乱序、圆弧、不同宽度平行带和长斜边。详见[计算量放大审查和运行参数](../../../docs/render2d/amplification.md)。块统计在计时区外输出。

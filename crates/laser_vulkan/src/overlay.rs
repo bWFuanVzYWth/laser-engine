@@ -37,6 +37,8 @@ struct Push {
     area_lookup: u32,
     stamp_lookup: u32,
     stamp_base: u32,
+    nested: u32,
+    bounded_cells: u32,
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
@@ -44,6 +46,7 @@ struct Target {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     filtered: vk::Pipeline,
+    sweep_box: vk::Pipeline,
     device: ash::Device,
     pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -64,6 +67,7 @@ impl Drop for Target {
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.filtered, None);
+            self.device.destroy_pipeline(self.sweep_box, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_render_pass(self.pass, None);
         }
@@ -73,6 +77,7 @@ impl Drop for Target {
 /// 唯一设备会话拥有队列、命令池和显示图像。先释放绘制管线，再释放目标。
 pub(crate) struct Overlay {
     target: Target,
+    sweep_box: bool,
     planner: Planner,
     options: Options,
     work: Work,
@@ -141,14 +146,26 @@ impl Overlay {
             layout: Default::default(),
             pipeline: Default::default(),
             filtered: Default::default(),
+            sweep_box: Default::default(),
             device: gpu.device.clone(),
             pass,
             framebuffer: vk::Framebuffer::null(),
         };
-        target.create_pipeline()?;
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(STAGES)
+            .size(size_of::<Push>() as u32)];
+        target.layout = unsafe {
+            target.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),
+                None,
+            )?
+        };
+        target.pipeline = target.create_pipeline(render2d_gpu::FRAGMENT, c"fragment_main")?;
+        target.filtered = target.create_pipeline(render2d_gpu::FILTERED, c"filtered_main")?;
         let stamp_enabled = std::env::var("LASER_STAMP").as_deref() == Ok("1");
         Ok(Self {
             target,
+            sweep_box: false,
             planner: Planner::default(),
             work: Work::default(),
             state: CacheState::Empty,
@@ -160,6 +177,9 @@ impl Overlay {
             tiles: None,
             pipelines: Default::default(),
             options: Options {
+                disable_nested: std::env::var("LASER_NESTED").as_deref() == Ok("0"),
+                bounded_cells: std::env::var("LASER_BOUNDED_CELLS").as_deref() == Ok("1"),
+                disable_sweep: std::env::var("LASER_SWEEP").as_deref() == Ok("0"),
                 defer_complex: std::env::var("LASER_DEFER").as_deref() == Ok("1"),
                 glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
                 stamp_enabled,
@@ -213,6 +233,12 @@ impl Overlay {
         } else {
             0
         };
+        self.sweep_box = filtered == 0 && self.options.sweep(frame);
+        if self.sweep_box && self.target.sweep_box == vk::Pipeline::null() {
+            self.target.sweep_box = self
+                .target
+                .create_pipeline(render2d_gpu::SWEEP_BOX, c"sweep_box_main")?;
+        }
         let plan = self.planner.plan(frame, self.options)?;
         self.work = plan.work;
         let render2d_gpu::TilePlan {
@@ -263,6 +289,7 @@ impl Overlay {
                 Edge => (render2d_gpu::EDGE_MITCHELL, c"edge_main"),
                 Path => (render2d_gpu::PATH_MITCHELL, c"path_main"),
                 Rect => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
+                Sweep => (render2d_gpu::SWEEP, c"sweep_main"),
                 Deferred => (render2d_gpu::DEFERRED, c"mitchell_main"),
                 General => (render2d_gpu::MITCHELL, c"mitchell_main"),
             };
@@ -324,6 +351,8 @@ impl Overlay {
             area_lookup: self.work.area.lookup,
             area_base: self.work.area.base,
             stamp_base: self.work.stamp.base,
+            nested: u32::from(!self.options.disable_nested),
+            bounded_cells: u32::from(self.options.bounded_cells),
             stamp_lookup: self.work.stamp.lookup,
             filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
             filtered,
@@ -465,6 +494,8 @@ impl Overlay {
                 vk::PipelineBindPoint::GRAPHICS,
                 if self.push.filtered_count != 0 {
                     target.filtered
+                } else if self.sweep_box {
+                    target.sweep_box
                 } else {
                     target.pipeline
                 },
@@ -503,16 +534,9 @@ impl Overlay {
     }
 }
 impl Target {
-    fn create_pipeline(&mut self) -> Result<()> {
+    fn create_pipeline(&self, bytes: &[u8], entry: &std::ffi::CStr) -> Result<vk::Pipeline> {
         let d = &self.device;
         unsafe {
-            let ranges = [vk::PushConstantRange::default()
-                .stage_flags(STAGES)
-                .size(size_of::<Push>() as u32)];
-            self.layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),
-                None,
-            )?;
             let module = |bytes: &[u8]| -> Result<_> {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
                 let m = d.create_shader_module(
@@ -522,58 +546,52 @@ impl Target {
                 Ok(scopeguard::guard(m, |m| d.destroy_shader_module(m, None)))
             };
             let vert = module(render2d_gpu::VERTEX)?;
-            for (slot, bytes, entry) in [
-                (&mut self.pipeline, render2d_gpu::FRAGMENT, c"fragment_main"),
-                (&mut self.filtered, render2d_gpu::FILTERED, c"filtered_main"),
-            ] {
-                let frag = module(bytes)?;
-                let stages = [
-                    vk::PipelineShaderStageCreateInfo::default()
-                        .module(*vert)
-                        .stage(vk::ShaderStageFlags::VERTEX)
-                        .name(c"vertex_main"),
-                    vk::PipelineShaderStageCreateInfo::default()
-                        .module(*frag)
-                        .stage(vk::ShaderStageFlags::FRAGMENT)
-                        .name(entry),
-                ];
-                let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-                let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                    .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-                let viewport = vk::PipelineViewportStateCreateInfo::default()
-                    .viewport_count(1)
-                    .scissor_count(1);
-                let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
-                let samples = vk::PipelineMultisampleStateCreateInfo::default()
-                    .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-                let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(true)
-                    .src_color_blend_factor(vk::BlendFactor::ONE)
-                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                    .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)];
-                let blend =
-                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-                let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-                let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-                let info = vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
-                    .vertex_input_state(&vertex)
-                    .input_assembly_state(&assembly)
-                    .viewport_state(&viewport)
-                    .rasterization_state(&raster)
-                    .multisample_state(&samples)
-                    .color_blend_state(&blend)
-                    .dynamic_state(&dynamic)
-                    .layout(self.layout)
-                    .render_pass(self.pass);
-                *slot = d
-                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                    .map_err(|(_, e)| e)?[0];
-            }
+            let frag = module(bytes)?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .module(*vert)
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .name(c"vertex_main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .module(*frag)
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .name(entry),
+            ];
+            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
+            let samples = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+            let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex)
+                .input_assembly_state(&assembly)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&samples)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(self.layout)
+                .render_pass(self.pass);
+            Ok(
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(_, e)| e)?[0],
+            )
         }
-        Ok(())
     }
 }
 

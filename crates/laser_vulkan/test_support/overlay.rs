@@ -4,8 +4,9 @@ use render2d::{
     text::{TextStyle, TextSystem},
 };
 
-pub(crate) const SCENES: [&str; 9] = [
-    "hud", "layers", "cards", "bars", "text", "large", "tiny", "overdraw", "crossing",
+pub(crate) const SCENES: [&str; 15] = [
+    "hud", "layers", "cards", "bars", "text", "large", "tiny", "overdraw", "crossing", "dense",
+    "deep", "curves", "shuffled", "diagonal", "comb",
 ];
 
 pub(crate) fn fonts() -> Result<TextSystem> {
@@ -134,6 +135,50 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
                 c.fill_rect(
                     Rect::new(13., 9., 2., 2.),
                     blue.opacity(if step == 0 { 0.5 } else { 1. }),
+                );
+            }
+        }
+        "comb" => {
+            // 只污染一个像素中的一个子格。非同形、成对贴近的多条斜边。
+            let mut sub = c.clipped(Rect::new(1924., 1080., 0.25, 0.25));
+            for i in 0..20 {
+                for j in 0..2 {
+                    sub.parallelogram(
+                        Point::new(1924., 1080. + i as f32 / 128. + j as f32 / 4096.),
+                        Point::new(0.25, 0.09375),
+                        Point::new(0., (8. + j as f32) / 2048.),
+                        blue.opacity(0.8),
+                    );
+                }
+            }
+        }
+        "diagonal" => {
+            c.parallelogram(
+                Point::new(16., 8.),
+                Point::new(3800., 2140.),
+                Point::new(-3., 4.),
+                blue,
+            );
+        }
+        "dense" | "deep" | "shuffled" => {
+            // 密集边与深层引用分别越过 16 条约束和 32 个引用的边界。
+            let n = if name == "dense" { 17 } else { 40 };
+            for i in 0..n {
+                let rank = if name == "shuffled" { i * 17 % n } else { i };
+                c.parallelogram(
+                    Point::new(1904.375, 1064.25 + rank as f32 / 2048.),
+                    Point::new(32., 30.),
+                    Point::new(-4., 4.),
+                    Color::linear(0.05 + 0.01 * i as f32, 0.4, 0.8, 0.07),
+                );
+            }
+        }
+        "curves" => {
+            for i in 0..6 {
+                c.rounded_rect(
+                    Rect::new(1904.375, 1064.25 + i as f32 / 1024., 32., 32.),
+                    16.,
+                    blue.opacity(0.28),
                 );
             }
         }

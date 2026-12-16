@@ -9,6 +9,12 @@ use crate::{
 pub struct Options {
     /// 对非矩形通用块启用复杂子格重排。额外探测开销仅适合高遮挡场景。
     pub defer_complex: bool,
+    /// 禁用直边分带合成，用于与原自适应细分对照。
+    pub disable_sweep: bool,
+    /// 关闭局部包含与平移层归并，供原细分路径对照。
+    pub disable_nested: bool,
+    /// 允许超过节点预算的子格以较浅深度完整重算，可能增加遮挡误差。默认保留深度 16。
+    pub bounded_cells: bool,
     /// 逐行积分独立路径。
     pub edge_rows: bool,
     /// 同相位面积复用。
@@ -17,6 +23,16 @@ pub struct Options {
     pub stamp_enabled: bool,
     /// 对低复用的小路径按实例重建。
     pub glyph_enabled: bool,
+}
+
+impl Options {
+    /// 显式选择重排时保留旧的遮挡求值。分带管线对不支持的子格自行回退。
+    pub fn sweep(self, frame: &Frame2d) -> bool {
+        !self.disable_sweep
+            && !self.defer_complex
+            && !frame.rectangles_only()
+            && frame.instances.iter().any(|i| i.params[0] == 2.)
+    }
 }
 
 /// 一次派发所需的计算管线。枚举顺序只用于本地管线缓存。
@@ -38,6 +54,7 @@ pub enum Kernel {
     Stamp,
     Glyph,
     Deferred,
+    Sweep,
     Rect,
     Path,
     Spatial,
@@ -237,6 +254,8 @@ impl Planner {
             Area
         } else if frame.rectangles_only() {
             Rect
+        } else if dirty > isolated && options.sweep(frame) {
+            Sweep
         } else if options.defer_complex {
             Deferred
         } else {

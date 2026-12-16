@@ -1360,10 +1360,414 @@ fn overlay_deferred_cells() -> TestResult<()> {
         );
     }
     frame.prepare(&list, &mut text, [32, 32], 1.)?;
+    overlay.options.disable_sweep = true;
     let expected = render_linear(&mut gpu, &mut overlay, &frame)?;
     overlay.options.defer_complex = true;
     let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
     assert_eq!(overlay.work.batches[2].kernel, Kernel::Deferred);
     assert!(actual == expected);
+    Ok(())
+}
+
+// 独立参考：用凸多边形裁剪和面积上的 source-over 递推，不构造扫描线事件。
+type Vertex64 = [f64; 2];
+fn polygon_integral(poly: &[Vertex64], layers: &[([Vertex64; 4], [f64; 4])]) -> [f64; 3] {
+    let Some(((quad, color), rest)) = layers.split_last() else {
+        return [0.; 3];
+    };
+    let behind = polygon_integral(poly, rest);
+    let mut cut = poly.to_vec();
+    let side = |a: Vertex64, b: Vertex64, p: Vertex64| {
+        (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+    };
+    let sign = side(quad[0], quad[1], quad[3]).signum();
+    for i in 0..4 {
+        let dist = |p| sign * side(quad[i], quad[(i + 1) % 4], p);
+        let mut prev = *cut.last().unwrap();
+        let mut next = Vec::new();
+        for &q in &cut {
+            let a = dist(prev);
+            let b = dist(q);
+            if (a < 0.) != (b < 0.) {
+                next.push(std::array::from_fn(|k| {
+                    prev[k] + (q[k] - prev[k]) * a / (a - b)
+                }));
+            }
+            if b >= 0. {
+                next.push(q);
+            }
+            prev = q;
+        }
+        if next.len() < 3 {
+            return behind;
+        }
+        cut = next;
+    }
+    let area = cut[1..]
+        .windows(2)
+        .map(|ab| side(cut[0], ab[0], ab[1]))
+        .sum::<f64>()
+        .abs()
+        * 0.5;
+    let covered = polygon_integral(&cut, rest);
+    std::array::from_fn(|k| behind[k] + area * color[k] - color[3] * covered[k])
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_sweep() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+    let extent = [32, 32];
+    for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        frame.set_filter(filter);
+        for (step, long) in [
+            (0., false),
+            (1. / 1024., false),
+            (1. / 16., false),
+            (1. / 1024., true),
+        ] {
+            let mut list = DrawList::new();
+            let clip = Rect::new(3.125, 2.375, 25.25, 26.);
+            let mut c = list.canvas(clip);
+            if long {
+                // 取 4K crossing 的中心长边，整像素平移到测试窗口。
+                for i in 0..6 {
+                    c.parallelogram(
+                        Point::new(-79.625, -79.75 + step * i as f32),
+                        Point::new(192., 190.),
+                        Point::new(-8., 8.),
+                        Color::linear(0.03, 0.2, 0.75, 0.63).opacity(0.28),
+                    );
+                }
+            } else {
+                c.fill_rect(
+                    Rect::new(2., 3.5, 25.75, 25.),
+                    Color::linear(0.3, 0.5, 0.1, 0.43),
+                );
+                for i in 0..6 {
+                    let color = Color::linear(
+                        0.2 * i as f32,
+                        0.6,
+                        1.5 - i as f32 * 0.2,
+                        0.2 + 0.12 * i as f32,
+                    );
+                    let y = 4.25 + step * i as f32;
+                    if i == 5 {
+                        c.parallelogram(
+                            Point::new(3., 26.),
+                            Point::new(25., -22.),
+                            Point::new(-3., -3.),
+                            color,
+                        );
+                    } else if i == 3 {
+                        c.parallelogram(
+                            Point::new(5.375, y),
+                            Point::new(-3., 3.),
+                            Point::new(23., 21.),
+                            color,
+                        );
+                    } else {
+                        c.parallelogram(
+                            Point::new(5.375, y),
+                            Point::new(23., 21.),
+                            Point::new(-3., 3.),
+                            color,
+                        );
+                    }
+                }
+            }
+            frame.prepare(&list, &mut text, extent, 1.)?;
+            let pixels = render_linear(&mut gpu, &mut overlay, &frame)?;
+            if filter == ReconstructionFilter::Box {
+                assert!(overlay.sweep_box);
+            } else {
+                assert_eq!(overlay.work.batches[2].kernel, render2d_gpu::Kernel::Sweep);
+            }
+            let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
+            let layers: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    let [x, y, w, h, r, g, b, a, kind, vx, vy, _] = item.map(f64::from);
+                    let (u, v) = if kind == 0. {
+                        ([w, 0.], [0., h])
+                    } else {
+                        ([w, h], [vx, vy])
+                    };
+                    (
+                        [
+                            [x, y],
+                            [x + u[0], y + u[1]],
+                            [x + u[0] + v[0], y + u[1] + v[1]],
+                            [x + v[0], y + v[1]],
+                        ],
+                        [r, g, b, a],
+                    )
+                })
+                .collect();
+            let weights = [3925., 3067., 1813., 667., 41., -153., -119., -25.];
+            let weight = |i: usize| {
+                if filter == ReconstructionFilter::Box {
+                    if (6..10).contains(&i) { 0.25 } else { 0. }
+                } else {
+                    weights[7usize.saturating_sub(i).max(i.saturating_sub(8))] / 18432.
+                }
+            };
+            let mut peak = 0f64;
+            let mut sum = 0.;
+            let mut n = 0;
+            let mut cells = vec![[0.; 3]; 128 * 128];
+            for y in 0..128 {
+                for x in 0..128 {
+                    let l = x as f64 * 0.25;
+                    let t = y as f64 * 0.25;
+                    let r = (l + 0.25).min(28.375);
+                    let b = (t + 0.25).min(28.375);
+                    let l = l.max(3.125);
+                    let t = t.max(2.375);
+                    if l < r && t < b {
+                        cells[y * 128 + x] =
+                            polygon_integral(&[[l, t], [r, t], [r, b], [l, b]], &layers);
+                    }
+                }
+            }
+            for (i, pixel) in pixels.chunks_exact(8).enumerate() {
+                let mut reference = [0.; 3];
+                for y in 0..16 {
+                    for x in 0..16 {
+                        let pos = |a: usize, k: usize| (a * 4 + k).saturating_sub(6).min(127);
+                        let value = cells[pos(i / 32, y) * 128 + pos(i % 32, x)];
+                        for k in 0..3 {
+                            reference[k] += 16. * weight(x) * weight(y) * value[k];
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    let actual =
+                        half::f16::from_le_bytes([pixel[2 * k], pixel[2 * k + 1]]).to_f64();
+                    let err = (actual - reference[k]).abs();
+                    assert!(err.is_finite());
+                    peak = peak.max(err);
+                    sum += err * err;
+                    n += 1;
+                }
+            }
+            let rms = (sum / n as f64).sqrt();
+            eprintln!("sweep {filter:?} long={long} step={step} peak={peak} rms={rms}");
+            assert!(peak < 0.002 && rms < 0.0003);
+        }
+        // 同一斜边触发约束溢出或引用溢出，回退不能留下部分积分。
+        for count in [17, 33] {
+            let mut list = DrawList::new();
+            let mut c = list.canvas(Rect::new(0., 0., 32., 32.));
+            for _ in 0..count {
+                c.parallelogram(
+                    Point::new(2.25, 1.5),
+                    Point::new(24., 22.),
+                    Point::new(-2., 2.),
+                    Color::linear(0.2, 0.5, 1., 0.25),
+                );
+            }
+            frame.prepare(&list, &mut text, extent, 1.)?;
+            overlay.options.disable_sweep = true;
+            let legacy = render_linear(&mut gpu, &mut overlay, &frame)?;
+            overlay.options.disable_sweep = false;
+            let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
+            for (a, b) in legacy.chunks_exact(2).zip(actual.chunks_exact(2)) {
+                let value = |p: &[u8]| half::f16::from_le_bytes([p[0], p[1]]).to_f32();
+                assert!((value(a) - value(b)).abs() < 0.002);
+            }
+        }
+    }
+    Ok(())
+}
+
+// 在 x 上密集分层，y 上按真实端点逐段合成，与 GPU 的包含链及成对交集公式独立。
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_deep_masks() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+    for (count, permuted, round) in [
+        (17, false, false),
+        (40, false, false),
+        (40, true, false),
+        (40, true, true),
+    ] {
+        let mut list = DrawList::new();
+        let mut c = list.canvas(Rect::new(0., 0., 8., 8.));
+        let mut layers = Vec::new();
+        for i in 0..count {
+            let rank = if permuted { i * 17 % count } else { i };
+            let shift = (rank / 2) as f32 / 512.;
+            let color = Color::linear(
+                (i % 5) as f32 * 0.3,
+                0.4,
+                (i % 3) as f32 * 0.5,
+                0.03 + (i % 7) as f32 * 0.04,
+            );
+            if round {
+                c.rounded_rect(Rect::new(2.375, -4.75 + shift, 18., 18.), 9., color);
+            } else {
+                c.parallelogram(
+                    Point::new(6.375, 0.25 + shift),
+                    Point::new(32., 30.),
+                    Point::new(-4., 4.),
+                    color,
+                );
+            }
+            layers.push((shift as f64, color.to_array().map(f64::from)));
+        }
+        let mut cells = vec![[0f64; 3]; 32 * 32];
+        let mut events = Vec::new();
+        const STEPS: usize = 128;
+        for col in 0..32 {
+            for sample in 0..STEPS {
+                let x = (col as f64 + (sample as f64 + 0.5) / STEPS as f64) * 0.25;
+                if x < 2.375 {
+                    continue;
+                }
+                let (low, high) = if round {
+                    let dy = (81. - (x - 11.375).powi(2)).sqrt();
+                    (4.25 - dy, 4.25 + dy)
+                } else {
+                    let dx = x - 6.375;
+                    (
+                        0.25 + (-dx).max(dx * 30. / 32.),
+                        4.25 + (x - 2.375) * 30. / 32.,
+                    )
+                };
+                events.clear();
+                for (i, (dy, _)) in layers.iter().enumerate() {
+                    events.push((low + dy, i));
+                    events.push((high + dy, i));
+                }
+                events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut mask = 0u64;
+                for pair in events.windows(2) {
+                    mask ^= 1 << pair[0].1;
+                    let a = pair[0].0.max(0.);
+                    let b = pair[1].0.min(8.);
+                    if a >= b || mask == 0 {
+                        continue;
+                    }
+                    let mut rgb = [0.; 3];
+                    let mut bits = mask;
+                    while bits != 0 {
+                        let (_, color) = layers[bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                        for k in 0..3 {
+                            rgb[k] = color[k] + (1. - color[3]) * rgb[k];
+                        }
+                    }
+                    for row in (a * 4.) as usize..(b * 4.).ceil() as usize {
+                        let length = (b * 4.).min(row as f64 + 1.) - (a * 4.).max(row as f64);
+                        for k in 0..3 {
+                            cells[row * 32 + col][k] += length * rgb[k] / STEPS as f64;
+                        }
+                    }
+                }
+            }
+        }
+        for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+            frame.set_filter(filter);
+            frame.prepare(&list, &mut text, [8, 8], 1.)?;
+            let data = render_linear(&mut gpu, &mut overlay, &frame)?;
+            let weights = [3925., 3067., 1813., 667., 41., -153., -119., -25.];
+            let weight = |i: usize| {
+                if filter == ReconstructionFilter::Box {
+                    if (6..10).contains(&i) { 0.25 } else { 0. }
+                } else {
+                    weights[7usize.saturating_sub(i).max(i.saturating_sub(8))] / 18432.
+                }
+            };
+            let mut peak = 0f64;
+            for (i, pixel) in data.chunks_exact(8).enumerate() {
+                let mut expected = [0.; 3];
+                for y in 0..16 {
+                    for x in 0..16 {
+                        let pos = |a: usize, k: usize| (a * 4 + k).saturating_sub(6).min(31);
+                        let value = cells[pos(i / 8, y) * 32 + pos(i % 8, x)];
+                        for k in 0..3 {
+                            expected[k] += weight(x) * weight(y) * value[k];
+                        }
+                    }
+                }
+                for k in 0..3 {
+                    let actual =
+                        half::f16::from_le_bytes([pixel[2 * k], pixel[2 * k + 1]]).to_f64();
+                    let err = (actual - expected[k]).abs();
+                    assert!(err.is_finite());
+                    peak = peak.max(err);
+                }
+            }
+            eprintln!("layers={count} permuted={permuted} round={round} {filter:?} peak={peak}");
+            assert!(peak < 0.002);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_parallel_bands() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(4., 4., 0.25, 0.25));
+    let color = Color::linear(0.03, 0.2, 0.75, 0.63).opacity(0.8);
+    for i in 0..20 {
+        for j in 0..2 {
+            c.parallelogram(
+                Point::new(4., 4. + i as f32 / 128. + j as f32 / 4096.),
+                Point::new(0.25, 0.09375),
+                Point::new(0., (8. + j as f32) / 2048.),
+                color,
+            );
+        }
+    }
+    // 每对重叠 15/4096，组间互不相交。全部落在像素左上角同一子格内。
+    let [_, _, blue, alpha] = color.to_array().map(f64::from);
+    let energy = blue * 0.25 * 20. * (17. / 2048. - alpha * 15. / 4096.);
+    for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        frame.set_filter(filter);
+        frame.prepare(&list, &mut text, [8, 8], 1.)?;
+        let expected = if filter == ReconstructionFilter::Box {
+            energy
+        } else {
+            energy * 16. * (3067f64 / 18432.).powi(2)
+        };
+        for (disable, bounded) in [(false, false), (true, true), (true, false)] {
+            overlay.options.disable_nested = disable;
+            overlay.options.bounded_cells = bounded;
+            let data = render_linear(&mut gpu, &mut overlay, &frame)?;
+            let i = (4 * 8 + 4) * 8 + 4;
+            let actual = half::f16::from_le_bytes([data[i], data[i + 1]]).to_f64();
+            let err = (actual - expected).abs();
+            eprintln!(
+                "bands {filter:?} disable={disable} bounded={bounded} expected={expected} err={err}"
+            );
+            assert!(err.is_finite() && (disable || err < 0.0002));
+        }
+    }
     Ok(())
 }

@@ -18,7 +18,7 @@ use winit::{
 };
 
 const HELP: &str =
-    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw|crossing] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase|mixed|recolor]
+    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw|crossing|dense|deep|curves|shuffled|diagonal|comb] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase|mixed|recolor]
 Defaults: text, mitchell, continuous. Keys: 1-9 scene, Space filter, Esc exit.";
 
 struct App {

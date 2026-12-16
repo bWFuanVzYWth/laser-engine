@@ -399,6 +399,10 @@ func groupState(Instance item, uint2 corner) -> uint {
 }
 #endif
 
+#ifdef LINE_SWEEP
+#include "sweep.slang"
+#define mitchell_main sweep_main
+#endif
 #ifdef SPLIT_CELLS
 // 每个线程独占一个掩码，标记最多 16 个超出探测预算的子格。
 groupshared uint deferred[128];
@@ -537,10 +541,14 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
         let local = float2(xy) * 0.25 - 1.5;
         // 视口边缘延拓最外侧子区域，内部裁剪框仍参与几何积分。
         let origin = clamp(float2(corner) + local, 0.0, float2(view.extent) - 0.25);
+#ifdef LINE_SWEEP
+        samples[xy.y * width + xy.x] = packColor(sweepCell(range, origin));
+#else
         if (!rectanglesOnly && isolated)
             samples[xy.y * width + xy.x] = packColor(isolatedPath(range, origin));
         else
             samples[xy.y * width + xy.x] = packColor(resolvePixel(range, origin, 0.25));
+#endif
     }
 #endif
     GroupMemoryBarrierWithGroupSync();

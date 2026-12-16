@@ -5,6 +5,8 @@ use render2d::{
 };
 use std::ops::Range;
 mod axis;
+/// 直边遮罩按交点分带合成。
+pub const SWEEP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sweep.spv"));
 pub use axis::{AxisMode, AxisStats};
 /// 单轴实验管线 axis_grid。
 pub const AXIS_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_grid.spv"));
@@ -39,6 +41,9 @@ pub const RECT_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect.
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
 /// 解析面积覆盖入口。
 pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.spv"));
+
+/// 方框滤波的直边遮罩分带合成入口。
+pub const SWEEP_BOX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sweep_box.spv"));
 
 /// 只读取已重建的有符号 FP16 前景，不引入解析求值的寄存器需求。
 pub const FILTERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filtered.spv"));

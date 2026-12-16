@@ -27,6 +27,8 @@ struct View {
     uint areaLookup;
     uint stampLookup;
     uint stampBase;
+    uint nested;
+    uint boundedCells;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 
@@ -65,6 +67,12 @@ struct VertexOutput {
     return unpackColor(view.filtered[input.range.x * 256u + local.y * 16u + local.x]);
 }
 
+#ifdef BOX_SWEEP
+#include "sweep.slang"
+[shader("fragment")] float4 sweep_box_main(VertexOutput input) : SV_Target0 {
+    return sweepCell(input.range, input.position.xy - 0.5);
+}
+#endif
 [shader("fragment")] float4 fragment_main(VertexOutput input) : SV_Target0 {
     return resolvePixel(input.range, input.position.xy - 0.5, 1.0);
 }

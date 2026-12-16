@@ -156,6 +156,8 @@ func edgeRelation(Instance a, uint u, Instance b, uint v, float2 origin) -> int 
     return (flipU != flipV) == signFlip ? 1 : -1;
 }
 
+#include "nested.slang"
+
 // 前向遍历。只有两层在区域内部同时变化时，面积平均值才不足以描述遮挡。
 func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
     var cell = float4(0., 0., side, side);
@@ -166,10 +168,20 @@ func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
     uint levels = 0;
     uint depth = 0;
     var visited = 0u;
+    var depthLimit = maxDepth;
     for (;;) {
-        // 仅探测阶段允许放弃尚未完成的结果。正常返回的 alpha 总在 [0,1]。
-        if (probe && ++visited > 32u)
+        ++visited;
+        if (probe && visited > 32u)
             return float4(0., 0., 0., -1.);
+        // 支出超过 4095 个节点时整格重算，避免先访问的半边耗尽另一半的精度。
+        // 第二遍最多 2^12-1 个节点，叶上仍逐层计算解析面积。
+        if (view.boundedCells != 0 && visited == 4096u) {
+            depthLimit = 11u;
+            depth = 0u;
+            levels = 0u;
+            cell = float4(0., 0., side, side);
+            total = float4(0.);
+        }
         let size = cell.zw - cell.xy;
         let area = size.x * size.y;
         var sum = float4(0.);
@@ -180,6 +192,7 @@ func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
         var inside = 1.0;
         var outside = 1.0;
         var firstEdge = 0u;
+        var order = 0;
         var split = false;
         var cut = cell.xy;
         for (var i = range.y; i > range.x;) {
@@ -197,23 +210,51 @@ func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
                     let relation = rectanglesOnly
                                        ? 0
                                        : edgeRelation(prev, firstEdge, item, layer.edge, origin);
-                    if (relation != 0 || sameMask(prev, item, clipAt(first, origin), clip, origin,
-                                                  cell, firstOuter && layer.outer)) {
-                        let weight = relation < 0 ? outside : inside;
-                        sum += weight * layer.premul;
-                        through.remaining = max(0.0, through.remaining - weight * layer.premul.a);
-                        if (relation < 0)
-                            outside *= 1.0 - item.color.a;
-                        else
-                            inside *= 1.0 - item.color.a;
-                        continue;
+                    let prevClip = clipAt(first, origin);
+                    let equal = relation > 0 || sameMask(prev, item, prevClip, clip, origin, cell,
+                                                         firstOuter && layer.outer);
+                    if (order == 0 || order == 2) {
+                        if (equal || relation < 0) {
+                            let weight = relation < 0 ? outside : inside;
+                            sum += weight * layer.premul;
+                            through.remaining =
+                                max(0.0, through.remaining - weight * layer.premul.a);
+                            if (relation < 0) {
+                                outside *= 1.0 - item.color.a;
+                                order = 2;
+                            } else
+                                inside *= 1.0 - item.color.a;
+                            continue;
+                        }
+                    }
+                    if (view.nested != 0 && order != 2 && relation >= 0 && all(prevClip == clip)) {
+                        let dir =
+                            equal ? order
+                                  : nestedOrder(prev, item, origin, cell, firstEdge, layer.edge);
+                        if (dir != 0 && (order == 0 || order == dir)) {
+                            // 收缩链的交集内透射率为 inside；扩张链的并集外为 outside。
+                            let coverage = saturate(layer.premul.a / item.color.a);
+                            let visible = dir < 0
+                                              ? inside * coverage
+                                              : clamp(through.remaining - outside * (1. - coverage),
+                                                      0., through.remaining);
+                            sum += visible * item.color;
+                            through.remaining = max(0., through.remaining - visible * item.color.a);
+                            inside *= 1. - item.color.a;
+                            first = i;
+                            firstEdge = layer.edge;
+                            firstOuter = layer.outer;
+                            order = dir;
+                            continue;
+                        }
                     }
                 }
-                if (changes && depth < maxDepth && max(size.x, size.y) > 1e-6) {
+                if (changes && depth < depthLimit && max(size.x, size.y) > 1e-6) {
                     split = true;
                     break;
                 }
                 first = i;
+                order = 0;
                 firstEdge = layer.edge;
                 outside = through.remaining;
                 firstOuter = layer.outer;
@@ -230,6 +271,21 @@ func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
                 break;
         }
         if (split) {
+            if (view.nested != 0 && depth == 0 &&
+                (order == 1 || order == -1 ||
+                 (range.y - range.x > 16u * view.refStride && !rectanglesOnly)) &&
+                range.y - range.x <= 64u * view.refStride) {
+                float4 ranked;
+                if (rankedMasks(range, origin, side, ranked))
+                    return ranked;
+            }
+#if defined(BOX_SWEEP) || defined(LINE_SWEEP)
+            if (view.nested != 0 && depth == 0 && range.y - range.x <= 128u * view.refStride) {
+                float4 projected;
+                if (parallelMasks(range, origin, side, projected))
+                    return projected;
+            }
+#endif
             let x = cut.x > cell.x;
             let y = cut.y > cell.y;
             let axis =

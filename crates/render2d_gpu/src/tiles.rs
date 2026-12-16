@@ -11,6 +11,51 @@ pub(super) struct Tiles {
     pub(super) stride: u32,
 }
 
+// 平行四边形上 x - slope*y 沿一条基向量保持常数，另一条基向量给出区间。
+// 取纵向跨度较大的基向量，按块行与滤波支撑的并集保守收紧列范围。
+struct Slab {
+    slope: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl Slab {
+    fn new(item: Instance, scale: f32, halo: f32) -> Option<Self> {
+        let [x, y, mut dx, mut dy] = item.rect.map(|v| f64::from(v * scale));
+        let [mut ux, mut uy] = [item.params[1], item.params[2]].map(|v| f64::from(v * scale));
+        if dy.abs() < uy.abs() {
+            std::mem::swap(&mut dx, &mut ux);
+            std::mem::swap(&mut dy, &mut uy);
+        }
+        if dy.abs() < 1. {
+            return None;
+        }
+        let slope = dx / dy;
+        let a = x - slope * y;
+        let b = a + ux - slope * uy;
+        // 覆盖 FP32 实例缩放、平移及格壁的舍入，无法表示时保留原包围盒。
+        let magnitude = x.abs() + y.abs() + dx.abs() + dy.abs() + ux.abs() + uy.abs() + 1.;
+        let pad =
+            (f64::from(halo) + 16. * f64::from(f32::EPSILON) * magnitude) * (1. + slope.abs());
+        if !pad.is_finite() {
+            return None;
+        }
+        Some(Self {
+            slope,
+            lo: a.min(b) - pad,
+            hi: a.max(b) + pad,
+        })
+    }
+    fn columns(&self, row: u32) -> std::ops::Range<u32> {
+        let y = f64::from(row) * f64::from(SIDE);
+        let a = self.slope * y;
+        let b = self.slope * (y + f64::from(SIDE));
+        let left = ((self.lo + a.min(b)) as u32) / SIDE;
+        let right = ((self.hi + a.max(b)).ceil() as u32).div_ceil(SIDE);
+        left..right
+    }
+}
+
 fn visit(
     instances: &[Instance],
     batches: &[Batch],
@@ -46,6 +91,19 @@ fn visit(
             let top = ((y.max(t) - halo) as u32) / SIDE;
             let right = ((((x + w).min(r) + halo).ceil() as u32).min(extent[0])).div_ceil(SIDE);
             let bottom = ((((y + h).min(b) + halo).ceil() as u32).min(extent[1])).div_ceil(SIDE);
+            if item.params[0] == 2.
+                && right > left + 2
+                && bottom > top + 2
+                && let Some(slab) = Slab::new(item, scale, halo)
+            {
+                for row in top..bottom {
+                    let span = slab.columns(row);
+                    for col in left.max(span.start)..right.min(span.end) {
+                        add((row * columns + col) as usize, index, clip as u32);
+                    }
+                }
+                continue;
+            }
             for row in top..bottom {
                 for col in left..right {
                     add((row * columns + col) as usize, index, clip as u32);
@@ -211,6 +269,56 @@ impl Tiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagonal_slab_keeps_all_support_and_both_orientations() {
+        let extent = [1024, 1024];
+        let batch = Batch {
+            clip: [0, 0, 1024, 1024],
+            bounds: [0., 0., 1024., 1024.],
+            range: 0..1,
+        };
+        for (x, y, dx, dy, ux, uy) in [
+            (8., 3., 1000., 990., -6., 4.),
+            (1008., 993., -1000., -990., -6., 4.),
+            (1010., 8., 3., 5., -1000., 980.),
+        ] {
+            let item = Instance {
+                rect: [x, y, dx, dy],
+                params: [2., ux, uy, 0.],
+                color: [1.; 4],
+            };
+            for halo in [0., 1.5] {
+                let mut hit = [false; 4096];
+                visit(
+                    &[item],
+                    std::slice::from_ref(&batch),
+                    1.,
+                    extent,
+                    halo,
+                    0,
+                    |i, _, _| hit[i] = true,
+                );
+                assert!(hit.iter().filter(|&&v| v).count() < 256);
+                for k in 0..=2048 {
+                    let t = k as f32 / 2048.;
+                    // 只检查有正面积的交集，外接框右、下边界是半开的。
+                    for a in [0.001, 0.5, 0.999] {
+                        for i in [-halo, halo] {
+                            for j in [-halo, halo] {
+                                let px = x + dx * t + ux * a + i;
+                                let py = y + dy * t + uy * a + j;
+                                assert!(
+                                    hit[(py as usize / 16) * 64 + px as usize / 16],
+                                    "{px} {py} {halo} {t} {a}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn sparse_tiles_keep_order_and_clip_addresses() {
         let item = |rect| Instance {
