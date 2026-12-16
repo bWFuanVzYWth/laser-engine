@@ -4,6 +4,26 @@ use render2d::{
     text::{OutlineKey, TextSystem},
 };
 use std::ops::Range;
+mod axis;
+pub use axis::{AxisMode, AxisStats};
+/// 单轴实验管线 axis_grid。
+pub const AXIS_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_grid.spv"));
+/// 单轴实验管线 axis_project。
+pub const AXIS_PROJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_project.spv"));
+/// 单轴实验管线 axis_rows。
+pub const AXIS_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_rows.spv"));
+/// 单轴行任务 pack。
+pub const AXIS_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_pack.spv"));
+/// 单轴行任务 narrow。
+pub const AXIS_NARROW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_narrow.spv"));
+/// 四行交织的垂直重建。
+pub const AXIS_STRIPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_stripe.spv"));
+/// 单轴实验管线 axis_vertical。
+pub const AXIS_VERTICAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_vertical.spv"));
+/// 单轴实验管线 axis_cell。
+pub const AXIS_CELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_cell.spv"));
+mod plan;
+pub use plan::{Dispatch, FramePlan, Kernel, Options, Planner, Work};
 mod cache;
 pub use cache::{TileCache, TilePlan};
 mod glyph;
@@ -35,6 +55,9 @@ pub enum ReconstructionFilter {
 /// Mitchell–Netravali 分块计算入口。
 pub const MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mitchell.spv"));
 
+/// 对复杂混合区域先限量探测，再将未完成子格重新分配给连续线程。
+pub const DEFERRED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deferred.spv"));
+
 /// 已验证互不遮挡且无局部裁剪的路径块。
 pub const PATH_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/path.spv"));
 
@@ -65,6 +88,8 @@ pub const STAMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stamp.spv"));
 /// 将已重建的字形按实例着色并写回独立块。
 pub const GATHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
 
+/// 独立字形与混合块共用同一紧凑交点缓冲。
+pub const GLYPH_MIXED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_mixed.spv"));
 /// 单字形工作组专用，按网格线保存一个 FP32 参数。
 pub const GLYPH_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_grid.spv"));
 /// Mitchell 子区域与单调曲线的交点预计算。
@@ -110,6 +135,10 @@ pub enum Error {
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
+    axis_mode: AxisMode,
+    axes: axis::Axes,
+    axis_tail: Vec<u32>,
+    axis_plan: Option<(Work, u64)>,
     cache_enabled: bool,
     compiled: Option<DrawList>,
     prefix_instances: usize,
@@ -122,6 +151,7 @@ pub struct Frame2d {
     tiles: tiles::Tiles,
     grid: grid::Grid,
     rasters: raster::Rasters,
+    next_grid_budget: Option<u64>,
     grid_budget: Option<u64>,
     words: Vec<u32>,
     transient: Option<usize>,
@@ -161,6 +191,10 @@ fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
     (!clip.is_empty() && r > x && b > y).then(|| [x, y, r - x, b - y])
 }
 impl Frame2d {
+    /// 下次完整准备时尝试单轴求交。启用跨帧缓存或不满足独立性时使用常规计划。
+    pub fn set_axis_mode(&mut self, mode: AxisMode) {
+        self.axis_mode = mode;
+    }
     /// 实验性两级字形分类。仅在单位缩放的独立路径调度中使用。
     pub fn with_spatial_index() -> Self {
         Self {
@@ -189,10 +223,10 @@ impl Frame2d {
     /// 限制求交表可使用的字节数，默认至多 128 MiB。零预算逐子区域直接积分。
     /// 仅影响下次 prepare，已准备帧仍使用原表。
     pub fn set_grid_budget(&mut self, bytes: u64) {
-        if self.grid_budget != Some(bytes) {
+        if self.next_grid_budget != Some(bytes) {
             self.compiled = None;
         }
-        self.grid_budget = Some(bytes);
+        self.next_grid_budget = Some(bytes);
     }
     /// 设置重建核。更换时分块边界发生变化，须重新 prepare，保留轮廓缓存。
     pub fn set_filter(&mut self, filter: ReconstructionFilter) {
@@ -218,6 +252,8 @@ impl Frame2d {
         extent: [u32; 2],
         scale: f32,
     ) -> Result<(), Error> {
+        self.axis_plan = None;
+        self.grid_budget = self.next_grid_budget;
         if self.extent == extent
             && !extent.contains(&0)
             && self.scale == scale
@@ -289,6 +325,21 @@ impl Frame2d {
         self.tiles
             .build(&self.instances, &self.batches, scale, extent, self.filter)?;
         if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
+            if self.axis_mode != AxisMode::Off && !self.cache_enabled && scale == 1. {
+                self.extent = extent;
+                self.scale = scale;
+                self.rectangles_only = false;
+                let mut axes = std::mem::take(&mut self.axes);
+                let mut tail = std::mem::take(&mut self.axis_tail);
+                tail.clear();
+                self.axis_plan = axes.build(self, self.axis_mode, &mut tail);
+                self.axes = axes;
+                self.axis_tail = tail;
+                self.extent = [0; 2];
+                if self.axis_plan.is_some() {
+                    return Ok(());
+                }
+            }
             self.grid = grid::schedule(
                 &mut self.rasters,
                 &mut self.instances,
@@ -659,6 +710,101 @@ mod tests {
             Default::default(),
         )
         .unwrap()
+    }
+    #[test]
+    fn axis_plan_shares_independent_phases_and_respects_budget() {
+        let mut text = fonts();
+        let mut f = Frame2d::default();
+        let mut list = DrawList::new();
+        let layout = text
+            .layout(
+                "O",
+                80.,
+                TextStyle {
+                    font_size: 18.,
+                    line_height: 22.,
+                    wrap: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let line = text.resolve(&layout).unwrap();
+        let mut c = list.canvas(Rect::new(0., 0., 1024., 512.));
+        // 保持同一浮点指数，避免不同位置的排版舍入产生额外相位。
+        for i in 0..128 {
+            c.text(
+                &line,
+                Point::new(
+                    516. + (i % 16) as f32 * 32. + (i % 4) as f32 / 32.,
+                    260. + (i / 16) as f32 * 32. + ((i / 4) % 4) as f32 / 32.,
+                ),
+                Color::WHITE,
+            );
+        }
+        let mut planner = Planner::default();
+        f.set_axis_mode(AxisMode::Packed);
+        let extent = [1024, 512];
+        f.prepare(&list, &mut text, extent, 1.).unwrap();
+        let plan = planner.plan(&f, Options::default()).unwrap();
+        let bytes = plan.bytes;
+        let stats = plan.work.axis;
+        assert_eq!(stats.tasks, [4, 4]);
+        assert_eq!(stats.images, 16);
+        let prefix = plan.tiles.data.len() / 4;
+        let images = plan.work.stamp.start as usize - prefix;
+        let mut written = [[false; 96]; 16];
+        for stage in &plan.work.stages[1..3] {
+            let begin = stage.start as usize - prefix;
+            for &key in &plan.tail[begin..begin + stage.count as usize] {
+                let first = (key & 65535) as usize;
+                let group = 1 << (key >> 24);
+                assert_eq!(group, 4);
+                for lane in 0..32 {
+                    let image = first + lane / (32 / group);
+                    let y = ((key >> 16) & 255) as usize + lane % (32 / group);
+                    let offset = images + 4 * image;
+                    assert_eq!(plan.tail[offset + 2], plan.tail[images + 4 * first + 2]);
+                    let rect = f.instances[plan.tail[offset] as usize].rect;
+                    if stage.kernel == Kernel::AxisNarrow {
+                        assert!(rect[2] * 4. <= 47.);
+                    }
+                    if y <= (rect[3] * 4.).ceil() as usize {
+                        assert!(!std::mem::replace(&mut written[image][y], true));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            written.iter().flatten().filter(|&&v| v).count(),
+            stats.rows as usize
+        );
+        assert_eq!(
+            bytes,
+            stats.grid_bytes + stats.horizontal_bytes + plan.work.stamp.bytes
+        );
+        assert!(
+            plan.tail[..128]
+                .iter()
+                .all(|&x| u64::from(x) * 4 < plan.work.stamp.bytes)
+        );
+        for budget in [bytes - 1, bytes] {
+            f.set_grid_budget(budget);
+            f.prepare(&list, &mut text, extent, 1.).unwrap();
+            let p = planner.plan(&f, Options::default()).unwrap();
+            assert_eq!(p.work.axis.images > 0, budget == bytes);
+            assert!(p.bytes <= budget);
+        }
+        f.set_cache_enabled(true);
+        f.prepare(&list, &mut text, extent, 1.).unwrap();
+        assert_eq!(
+            planner
+                .plan(&f, Options::default())
+                .unwrap()
+                .work
+                .axis
+                .images,
+            0
+        );
     }
     #[test]
     fn ordered_batches_round_clip_outwards_and_merge_neighbors() {

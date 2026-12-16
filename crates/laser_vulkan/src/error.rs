@@ -2,6 +2,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[cfg(feature = "overlay")]
+    #[error(transparent)]
+    Overlay(#[from] render2d_gpu::Error),
     #[cfg(all(windows, feature = "streamline"))]
     #[error(transparent)]
     Streamline(#[from] streamline::Error),

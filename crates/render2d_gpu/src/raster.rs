@@ -106,7 +106,7 @@ impl Rasters {
 }
 
 /// 同帧覆盖率调度，所有地址均为字偏移。每条任务处理 128 个 FP32 面积。
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct AreaPlan {
     include_rare: bool,
     /// 面积数据在交点缓冲内的起始字偏移。
@@ -227,7 +227,7 @@ impl super::Frame2d {
 pub struct StampScratch(Vec<[u32; 16]>);
 
 /// 同帧单通道重建。仅消费已经判定为分离且裁剪完整的路径块。
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct StampPlan {
     /// 为真时每个实例只派发一组，lookup 每项一个字，直接存储局部像素起点。
     pub glyphs: bool,
@@ -249,7 +249,7 @@ pub struct StampPlan {
 
 // 当最外侧子格与图元完全分离时，视口延拓与外部补零等价。
 // 采用 0.5 px 余量，覆盖一个子格和坐标舍入。
-fn empty_border(item: &Instance, extent: [u32; 2]) -> bool {
+pub(super) fn empty_border(item: &Instance, extent: [u32; 2]) -> bool {
     let [x, y, w, h] = item.rect;
     x >= 0.5 && y >= 0.5 && x + w + 0.5 <= extent[0] as f32 && y + h + 0.5 <= extent[1] as f32
 }
@@ -265,17 +265,37 @@ impl super::Frame2d {
         (128..=65535).contains(&n) && self.raster_count() >= n.div_ceil(2)
     }
 
-    /// 仅用于 split_paths 确认全帧独立且不需要重排的完整 Mitchell 计划。
+    /// 完整 Mitchell 计划。混合批次须先由 split_paths 写入槽序。
     /// 每项存储相对字偏移，任一实例超出共享存储上限或预算不足则撤回整批。
     pub fn plan_glyphs(&self, isolated: u32, order: &mut Vec<u32>) -> StampPlan {
+        if isolated < 128
+            || isolated < self.tile_count().div_ceil(2)
+            || (isolated < self.tile_count() && order.len() != self.tile_count() as usize)
+        {
+            return StampPlan::default();
+        }
+        let prefix = self.tiles.data.len();
+        self.glyph_layout(
+            isolated,
+            order,
+            prefix,
+            if order.is_empty() { 0 } else { prefix as u32 },
+        )
+    }
+
+    pub(super) fn glyph_layout(
+        &self,
+        isolated: u32,
+        order: &mut Vec<u32>,
+        prefix: usize,
+        slots: u32,
+    ) -> StampPlan {
         let n = self.instances.len();
-        if isolated != self.tile_count()
-            || isolated < 128
-            || !order.is_empty()
-            || !self.glyph_candidates()
+        let start = order.len();
+        if !self.glyph_candidates()
             || self.filter != super::ReconstructionFilter::Mitchell
             || self.scale != 1.
-            || self.tiles.data.len() + n > u32::MAX as usize
+            || prefix + start + n > u32::MAX as usize
             || order.try_reserve(n).is_err()
         {
             return StampPlan::default();
@@ -292,13 +312,16 @@ impl super::Frame2d {
         // 含滤波支撑后最多 28×28 个输出。不可见的实例没有有效光栅身份。
         for (id, item) in self.instances.iter().enumerate() {
             let [_, _, w, h] = item.rect;
+            if item.params[0] != 1. {
+                order.push(0);
+                continue;
+            }
             if self.rasters.index(id as u32).is_none()
-                || item.params[0] != 1.
                 || w > 23.
                 || h > 23.
                 || !empty_border(item, self.extent)
             {
-                order.clear();
+                order.truncate(start);
                 return StampPlan::default();
             }
             order.push(words);
@@ -306,13 +329,14 @@ impl super::Frame2d {
         }
         let bytes = u64::from(words) * 4;
         if bytes > budget {
-            order.clear();
+            order.truncate(start);
             return StampPlan::default();
         }
         StampPlan {
             glyphs: true,
             base,
-            lookup: self.tiles.data.len() as u32,
+            lookup: (prefix + start) as u32,
+            slots,
             count: n as u32,
             hits: isolated,
             bytes,

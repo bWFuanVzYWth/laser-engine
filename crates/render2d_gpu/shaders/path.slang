@@ -49,13 +49,16 @@ func integrand(float4 x, float4 y, float t) -> float {
 
 // 已按 y 递增定向。x 在区间内单调，只有右侧饱和段和中段有贡献。
 func curveArea(float4 x, float4 y, float2 pixel, uint slot, uint2 cell) -> float {
-    let low = max(y.x, 0.0);
-    let high = min(y.w, pixel.y);
     float2 tx, ty;
     if (!gridInterval(slot, cell, tx, ty)) {
         tx = float2(root(x, 0.0), root(x, pixel.x));
         ty = float2(root(y, 0.0), root(y, pixel.y));
     }
+    return intervalArea(x, y, pixel, tx, ty);
+}
+func intervalArea(float4 x, float4 y, float2 pixel, float2 tx, float2 ty) -> float {
+    let low = max(y.x, 0.);
+    let high = min(y.w, pixel.y);
     let begin = ty.x;
     let end = ty.y;
     let left = clamp(tx.x, begin, end);

@@ -3,7 +3,7 @@ use crate::compute::ComputePipeline;
 use crate::gpu::{Buffer, color_range};
 use crate::{Result, gpu::Gpu};
 use ash::vk;
-use render2d_gpu::{Frame2d, ReconstructionFilter, TileCache, TilePlan};
+use render2d_gpu::{Frame2d, Kernel, Options, Planner, ReconstructionFilter, Work};
 
 #[derive(Default, PartialEq)]
 enum CacheState {
@@ -73,7 +73,9 @@ impl Drop for Target {
 /// 唯一设备会话拥有队列、命令池和显示图像。先释放绘制管线，再释放目标。
 pub(crate) struct Overlay {
     target: Target,
-    cache: TileCache,
+    planner: Planner,
+    options: Options,
+    work: Work,
     state: CacheState,
     buffer: Option<Upload>,
     curves: Option<Upload>,
@@ -81,53 +83,12 @@ pub(crate) struct Overlay {
     outline_id: u64,
     push: Push,
     tiles: Option<Upload>,
-    mitchell: [Option<ComputePipeline>; 9],
-    spatial: bool,
-    glyph_enabled: bool,
-    glyph_pipeline: Option<ComputePipeline>,
-    stamp_enabled: bool,
-    stamp_plan: render2d_gpu::StampPlan,
-    stamp_scratch: render2d_gpu::StampScratch,
-    stamp_pipeline: Option<ComputePipeline>,
-    area_enabled: bool,
-    area_plan: render2d_gpu::AreaPlan,
-    area_pipeline: Option<ComputePipeline>,
-    edge_rows: bool,
-    isolated: u32,
-    order: Vec<u32>,
-    rectangles_only: bool,
-    grid_pipeline: Option<ComputePipeline>,
-    glyph_grid_pipeline: Option<ComputePipeline>,
+    pipelines: [Option<ComputePipeline>; Kernel::COUNT],
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
 }
 impl Overlay {
-    // 管线索引、工作组列数、脏槽表内偏移。
-    fn dispatches(
-        reuse: bool,
-        spatial: bool,
-        isolated: u32,
-        hits: u32,
-        glyphs: bool,
-        rectangles_only: bool,
-        dirty: u32,
-    ) -> [(usize, u32, u32); 3] {
-        [
-            (if glyphs { 8 } else { 7 }, hits, 0),
-            (
-                if reuse { 5 } else { 2 } + spatial as usize,
-                isolated - hits,
-                hits,
-            ),
-            (
-                if reuse { 4 } else { rectangles_only as usize },
-                dirty - isolated,
-                isolated,
-            ),
-        ]
-    }
-
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let attachment = [vk::AttachmentDescription::default()
             .format(vk::Format::R16G16B16A16_SFLOAT)
@@ -188,7 +149,8 @@ impl Overlay {
         let stamp_enabled = std::env::var("LASER_STAMP").as_deref() == Ok("1");
         Ok(Self {
             target,
-            cache: TileCache::default(),
+            planner: Planner::default(),
+            work: Work::default(),
             state: CacheState::Empty,
             buffer: None,
             curves: None,
@@ -196,24 +158,14 @@ impl Overlay {
             outline_id: 0,
             push: Push::default(),
             tiles: None,
-            mitchell: Default::default(),
-            spatial: false,
-            glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
-            glyph_pipeline: None,
-            stamp_enabled,
-            stamp_plan: Default::default(),
-            stamp_scratch: Default::default(),
-            stamp_pipeline: None,
-            area_enabled: stamp_enabled || std::env::var("LASER_AREA").as_deref() == Ok("1"),
-            area_plan: Default::default(),
-            area_pipeline: None,
-            edge_rows: std::env::var_os("LASER_EDGE_ROWS").as_deref()
-                == Some(std::ffi::OsStr::new("1")),
-            isolated: 0,
-            order: Vec::new(),
-            rectangles_only: false,
-            grid_pipeline: None,
-            glyph_grid_pipeline: None,
+            pipelines: Default::default(),
+            options: Options {
+                defer_complex: std::env::var("LASER_DEFER").as_deref() == Ok("1"),
+                glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
+                stamp_enabled,
+                area_enabled: std::env::var("LASER_AREA").as_deref() == Ok("1"),
+                edge_rows: std::env::var("LASER_EDGE_ROWS").as_deref() == Ok("1"),
+            },
             grid: None,
             filtered: None,
             count: 0,
@@ -239,7 +191,7 @@ impl Overlay {
         self.count = 0;
         // 调用前已等待上一帧栅栏。未提交、重复准备和失败均不能复用待写槽。
         if std::mem::take(&mut self.state) != CacheState::Submitted || !frame.cache_enabled() {
-            self.cache = TileCache::default();
+            self.planner.invalidate();
         }
         if frame.tile_count() == 0 {
             return Ok(());
@@ -247,10 +199,9 @@ impl Overlay {
         // Box 无计算管线和中间缓冲开销，首次启用 Mitchell 时才创建。
         let filtered = if frame.filter() == ReconstructionFilter::Mitchell {
             const _: () = assert!(Frame2d::TILE_SIDE == 16);
-            self.rectangles_only = frame.rectangles_only();
             let bytes = u64::from(frame.tile_count()) * 256 * 8;
             if self.filtered.as_ref().is_none_or(|b| b.size < bytes) {
-                self.cache = TileCache::default();
+                self.planner.invalidate();
                 self.filtered = Some(Buffer::new(
                     gpu,
                     bytes.next_power_of_two(),
@@ -262,128 +213,16 @@ impl Overlay {
         } else {
             0
         };
-        let (grid_start, grid_count, bytes) = frame.grid_dispatch();
-        let plan = self.cache.plan_with_stamps(
-            frame,
-            self.stamp_enabled && !self.edge_rows,
-            self.glyph_enabled && !self.edge_rows,
-        );
-        let cached = plan.is_some();
-        let plan = plan.unwrap_or(TilePlan {
-            data: frame.tile_data(),
-            grid_count,
-            dirty_start: 0,
-            dirty_count: if filtered == 0 { 0 } else { frame.tile_count() },
-        });
-        self.isolated = frame.split_paths(&plan, &mut self.order);
-        self.spatial = frame.spatial_stats().0 > 0;
-        let TilePlan {
+        let plan = self.planner.plan(frame, self.options)?;
+        self.work = plan.work;
+        let render2d_gpu::TilePlan {
             data,
             grid_count,
             dirty_start,
             dirty_count,
-        } = plan;
-        let dirty_start = if self.order.is_empty() {
-            dirty_start
-        } else {
-            (data.len() / 4) as u32
-        };
-        self.area_plan = if self.area_enabled
-            && !self.edge_rows
-            && self.isolated >= 128
-            && dirty_count == frame.tile_count()
-        {
-            frame.plan_areas(&mut self.order, self.stamp_enabled)
-        } else {
-            Default::default()
-        };
-        self.stamp_plan = if self.stamp_enabled && self.area_plan.count > 0 {
-            frame.plan_stamps(
-                &plan,
-                self.isolated,
-                &self.area_plan,
-                &mut self.order,
-                &mut self.stamp_scratch,
-            )
-        } else if self.glyph_enabled && !self.edge_rows && self.area_plan.count == 0 {
-            frame.plan_glyphs(self.isolated, &mut self.order)
-        } else {
-            Default::default()
-        };
-        let dirty_start = if self.stamp_plan.hits != 0 {
-            self.stamp_plan.slots
-        } else {
-            dirty_start
-        };
-        // 单字形批次独占所有物理槽。交点表到重建图的分界由计划给出。
-        let bytes = if self.stamp_plan.glyphs {
-            u64::from(self.stamp_plan.base) * 4
-        } else {
-            bytes
-        };
-        let bytes = bytes + self.area_plan.bytes + self.stamp_plan.bytes;
-        if self.stamp_plan.glyphs {
-            if self.glyph_pipeline.is_none() {
-                self.glyph_pipeline = Some(ComputePipeline::new(
-                    gpu,
-                    render2d_gpu::GLYPH,
-                    c"glyph_main",
-                    size_of::<Push>() as u32,
-                )?);
-            }
-        } else if self.stamp_plan.count > 0 && self.stamp_pipeline.is_none() {
-            self.stamp_pipeline = Some(ComputePipeline::new(
-                gpu,
-                render2d_gpu::STAMP,
-                c"stamp_main",
-                size_of::<Push>() as u32,
-            )?);
-        }
-        if self.area_plan.count > 0 && self.area_pipeline.is_none() {
-            self.area_pipeline = Some(ComputePipeline::new(
-                gpu,
-                render2d_gpu::AREA,
-                c"area_main",
-                size_of::<Push>() as u32,
-            )?);
-        }
-        for (index, count, _) in Self::dispatches(
-            self.area_plan.count != 0,
-            self.spatial,
-            self.isolated,
-            self.stamp_plan.hits,
-            self.stamp_plan.glyphs,
-            self.rectangles_only,
-            dirty_count,
-        ) {
-            if count == 0 || self.mitchell[index].is_some() {
-                continue;
-            }
-            let (shader, entry) = match index {
-                8 => (render2d_gpu::GLYPH_GATHER, c"glyph_gather_main"),
-                7 => (render2d_gpu::GATHER, c"gather_main"),
-                4..=6 => (
-                    render2d_gpu::REUSE_MITCHELL[index - 4],
-                    if index == 4 {
-                        c"mitchell_main"
-                    } else {
-                        c"path_main"
-                    },
-                ),
-                3 if self.edge_rows => (render2d_gpu::SPATIAL_EDGE_MITCHELL, c"edge_main"),
-                3 => (render2d_gpu::SPATIAL_MITCHELL, c"path_main"),
-                2 if self.edge_rows => (render2d_gpu::EDGE_MITCHELL, c"edge_main"),
-                2 => (render2d_gpu::PATH_MITCHELL, c"path_main"),
-                1 => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
-                _ => (render2d_gpu::MITCHELL, c"mitchell_main"),
-            };
-            self.mitchell[index] = Some(ComputePipeline::new(
-                gpu,
-                shader,
-                entry,
-                size_of::<Push>() as u32,
-            )?);
-        }
+        } = plan.tiles;
+        let cached = plan.cached;
+        let bytes = plan.bytes;
         if cached && dirty_count == 0 {
             // 仅顶点读取旧块头的原点，片元按槽号读取已完成的前景。
             self.push.filtered_count = frame.tile_count();
@@ -393,24 +232,48 @@ impl Overlay {
             self.state = CacheState::Prepared;
             return Ok(());
         }
-        let grid = if grid_count > 0 || self.area_plan.count > 0 || self.stamp_plan.glyphs {
-            if grid_count > 0 && self.stamp_plan.glyphs {
-                if self.glyph_grid_pipeline.is_none() {
-                    self.glyph_grid_pipeline = Some(ComputePipeline::new(
-                        gpu,
-                        render2d_gpu::GLYPH_GRID,
-                        c"glyph_grid_main",
-                        size_of::<Push>() as u32,
-                    )?);
-                }
-            } else if grid_count > 0 && self.grid_pipeline.is_none() {
-                self.grid_pipeline = Some(ComputePipeline::new(
-                    gpu,
-                    render2d_gpu::GRID,
-                    c"grid_main",
-                    size_of::<Push>() as u32,
-                )?);
+        for task in self.work.stages.iter().chain(&self.work.batches) {
+            let index = task.kernel as usize;
+            if task.count == 0 || self.pipelines[index].is_some() {
+                continue;
             }
+            use Kernel::*;
+            let (shader, entry) = match task.kernel {
+                AxisGrid => (render2d_gpu::AXIS_GRID, c"axis_grid_main"),
+                AxisProject => (render2d_gpu::AXIS_PROJECT, c"axis_project_main"),
+                AxisRows => (render2d_gpu::AXIS_ROWS, c"axis_rows_main"),
+                AxisPack => (render2d_gpu::AXIS_PACK, c"axis_pack_main"),
+                AxisNarrow => (render2d_gpu::AXIS_NARROW, c"axis_narrow_main"),
+                AxisStripe => (render2d_gpu::AXIS_STRIPE, c"axis_stripe_main"),
+                AxisVertical => (render2d_gpu::AXIS_VERTICAL, c"axis_vertical_main"),
+                AxisCell => (render2d_gpu::AXIS_CELL, c"axis_cell_main"),
+                Grid => (render2d_gpu::GRID, c"grid_main"),
+                GlyphGrid => (render2d_gpu::GLYPH_GRID, c"glyph_grid_main"),
+                Integrate => (render2d_gpu::AREA, c"area_main"),
+                Stamp => (render2d_gpu::STAMP, c"stamp_main"),
+                Glyph => (render2d_gpu::GLYPH, c"glyph_main"),
+                GlyphGather => (render2d_gpu::GLYPH_GATHER, c"glyph_gather_main"),
+                GlyphMixed => (render2d_gpu::GLYPH_MIXED, c"mitchell_main"),
+                Gather => (render2d_gpu::GATHER, c"gather_main"),
+                Area => (render2d_gpu::REUSE_MITCHELL[0], c"mitchell_main"),
+                AreaPath => (render2d_gpu::REUSE_MITCHELL[1], c"path_main"),
+                AreaSpatial => (render2d_gpu::REUSE_MITCHELL[2], c"path_main"),
+                SpatialEdge => (render2d_gpu::SPATIAL_EDGE_MITCHELL, c"edge_main"),
+                Spatial => (render2d_gpu::SPATIAL_MITCHELL, c"path_main"),
+                Edge => (render2d_gpu::EDGE_MITCHELL, c"edge_main"),
+                Path => (render2d_gpu::PATH_MITCHELL, c"path_main"),
+                Rect => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
+                Deferred => (render2d_gpu::DEFERRED, c"mitchell_main"),
+                General => (render2d_gpu::MITCHELL, c"mitchell_main"),
+            };
+            self.pipelines[index] = Some(ComputePipeline::new(
+                gpu,
+                shader,
+                entry,
+                size_of::<Push>() as u32,
+            )?);
+        }
+        let grid = if grid_count > 0 || self.work.area.count > 0 || self.work.stamp.glyphs {
             if self.grid.as_ref().is_none_or(|b| b.size < bytes) {
                 // 大型交点表追加单通道结果后可能刚越过 64 MiB，限制空闲尾部。
                 let capacity = bytes
@@ -451,22 +314,22 @@ impl Overlay {
                 &mut self.tiles,
                 data,
                 0,
-                bytemuck::cast_slice(&self.order),
+                bytemuck::cast_slice(plan.tail),
             )?,
             dirty_start,
             dirty_count,
             stride: frame.reference_stride(),
             clip_base: frame.tile_count() * 4,
             spatial_end: (frame.persistent_bytes() / 4) as u32,
-            area_lookup: self.area_plan.lookup,
-            area_base: self.area_plan.base,
-            stamp_base: self.stamp_plan.base,
-            stamp_lookup: self.stamp_plan.lookup,
+            area_lookup: self.work.area.lookup,
+            area_base: self.work.area.base,
+            stamp_base: self.work.stamp.base,
+            stamp_lookup: self.work.stamp.lookup,
             filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
             filtered,
             extent: frame.extent(),
             grid,
-            grid_start,
+            grid_start: self.work.stages[0].start,
             grid_count,
             transform: frame.extent().map(|s| 2. / s as f32),
         };
@@ -518,37 +381,14 @@ impl Overlay {
         if dirty != 0 {
             let d = &target.device;
             unsafe {
-                for (pipeline, start, jobs) in [
-                    (
-                        if self.stamp_plan.glyphs {
-                            &self.glyph_grid_pipeline
-                        } else {
-                            &self.grid_pipeline
-                        },
-                        self.push.grid_start,
-                        self.push.grid_count,
-                    ),
-                    (
-                        &self.area_pipeline,
-                        self.area_plan.start,
-                        self.area_plan.count,
-                    ),
-                    (
-                        if self.stamp_plan.glyphs {
-                            &self.glyph_pipeline
-                        } else {
-                            &self.stamp_pipeline
-                        },
-                        self.stamp_plan.start,
-                        self.stamp_plan.count,
-                    ),
-                ] {
+                for stage in self.work.stages {
+                    let jobs = stage.count;
                     if jobs == 0 {
                         continue;
                     }
-                    let grid = pipeline.as_ref().unwrap();
+                    let grid = self.pipelines[stage.kernel as usize].as_ref().unwrap();
                     let push = Push {
-                        grid_start: start,
+                        grid_start: stage.start,
                         grid_count: jobs,
                         ..self.push
                     };
@@ -574,22 +414,16 @@ impl Overlay {
                     );
                 }
                 // 各批写入互斥的物理槽，共用后续片元读取屏障。
-                for (index, count, offset) in Self::dispatches(
-                    self.area_plan.count != 0,
-                    self.spatial,
-                    self.isolated,
-                    self.stamp_plan.hits,
-                    self.stamp_plan.glyphs,
-                    self.rectangles_only,
-                    dirty,
-                ) {
+                for batch in self.work.batches {
+                    let count = batch.count;
+                    let index = batch.kernel as usize;
                     if count == 0 {
                         continue;
                     }
-                    let filter = self.mitchell[index].as_ref().unwrap();
+                    let filter = self.pipelines[index].as_ref().unwrap();
                     let push = Push {
                         dirty_count: count,
-                        dirty_start: self.push.dirty_start + offset,
+                        dirty_start: self.push.dirty_start + batch.start,
                         ..self.push
                     };
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);

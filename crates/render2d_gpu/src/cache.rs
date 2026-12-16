@@ -2,6 +2,16 @@
 //! 后端独占缓存，只有对应设备写入已提交并完成时才能保留上一份快照。
 use super::{Frame2d, Instance, ReconstructionFilter, grid::JOB_WORDS};
 
+// 只有实际使用了整帧复用的管线才依赖整帧求值。普通块可局部重算，
+// 单字形块在几何快照命中时还可跳过交点与覆盖重建。
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Previous {
+    #[default]
+    Whole,
+    Plain,
+    Glyph,
+}
+
 /// 一次前景更新。脏块数为零时仅合成，不上传或运行计算管线。
 #[derive(Default)]
 pub struct TilePlan<'a> {
@@ -249,6 +259,18 @@ impl TileCache {
         stamps: bool,
         glyphs: bool,
     ) -> Option<TilePlan<'a>> {
+        self.plan_inner(f, stamps, glyphs, &mut Previous::Whole)
+    }
+
+    // 调用者仅在上一份单字形缓冲仍有效时允许跳过重建。
+    pub(super) fn plan_inner<'a>(
+        &'a mut self,
+        f: &'a Frame2d,
+        stamps: bool,
+        glyphs: bool,
+        resident: &mut Previous,
+    ) -> Option<TilePlan<'a>> {
+        let last = std::mem::take(resident);
         let n = f.tile_count() as usize;
         if !f.cache_enabled || f.filter != ReconstructionFilter::Mitchell || n == 0 {
             *self = Self::default();
@@ -326,14 +348,24 @@ impl TileCache {
         let previous_budget = std::mem::replace(&mut self.grid_budget, f.grid_budget);
         let modes = [stamps, glyphs];
         let previous_modes = std::mem::replace(&mut self.reconstruction_modes, modes);
-        if same_layout
+        let same_inputs = same_layout
             && previous == whole
-            && (!whole || (previous_budget == f.grid_budget && previous_modes == modes))
-            && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances()
-        {
+            && (!whole || (previous_budget == f.grid_budget && previous_modes == modes));
+        if same_inputs && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances() {
+            *resident = last;
             return Some(TilePlan::default());
         }
-        let rebuild = rebuild || previous || whole;
+        // 只有颜色可变。块引用、裁剪、曲线代次、参数地址和透明剔除必须不变。
+        let recolor = last != Previous::Whole
+            && same_inputs
+            && whole
+            && self.instances.iter().zip(&f.instances).all(|(a, b)| {
+                a.rect == b.rect && a.params == b.params && (a.color[3] == 0.) == (b.color[3] == 0.)
+            });
+        if recolor {
+            *resident = last;
+        }
+        let rebuild = rebuild || ((previous || whole) && !recolor);
         if same_layout && !rebuild {
             self.tiles.truncate(prefix);
             self.used.clear();
@@ -401,7 +433,7 @@ impl TileCache {
         }
         self.used.clear();
         self.used.resize(marks, 0);
-        if f.grid.count > 0 {
+        if *resident != Previous::Glyph && f.grid.count > 0 {
             for &slot in &self.dirty {
                 let start = slot as usize * 4;
                 for pair in refs(

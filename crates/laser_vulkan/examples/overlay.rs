@@ -18,8 +18,8 @@ use winit::{
 };
 
 const HELP: &str =
-    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase]
-Defaults: text, mitchell, continuous. Keys: 1-8 scene, Space filter, Esc exit.";
+    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw|crossing] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase|mixed|recolor]
+Defaults: text, mitchell, continuous. Keys: 1-9 scene, Space filter, Esc exit.";
 
 struct App {
     gpu: Option<RayDispatch>,
@@ -96,12 +96,15 @@ impl App {
                         })
                     }
                     Key::Character(key) => {
-                        let Ok(n @ 1..=8) = key.parse::<usize>() else {
+                        let Ok(n @ 1..=9) = key.parse::<usize>() else {
                             return Ok(());
                         };
                         self.index = n - 1;
                         if self.index != 4
-                            && matches!(self.motion.as_str(), "edit" | "tint" | "scroll" | "phase")
+                            && matches!(
+                                self.motion.as_str(),
+                                "edit" | "tint" | "scroll" | "phase" | "mixed" | "recolor"
+                            )
                         {
                             self.motion = "static".into();
                         }
@@ -214,6 +217,7 @@ fn main() -> Result<()> {
     } else {
         Frame2d::default()
     };
+    frame.set_axis_mode(overlay::axis_mode());
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
     if let Some(bytes) = budget {

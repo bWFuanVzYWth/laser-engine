@@ -16,6 +16,43 @@ fn count(key: &str, default: usize) -> Result<usize> {
     }
 }
 
+// 只在计时之外读取调度表。行带访问量是工作量代理，不等于 GPU 的有效曲线片段数。
+fn describe_axis(frame: &Frame2d, plan: &render2d_gpu::FramePlan<'_>) {
+    let a = plan.work.axis;
+    if a.images == 0 {
+        eprintln!("axis fallback");
+        return;
+    }
+    let words: &[u32] = bytemuck::cast_slice(frame.outlines());
+    let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
+    let begin = plan.work.stamp.start as usize - plan.tiles.data.len() / 4;
+    let mut lengths = Vec::with_capacity(a.rows as usize);
+    let mut cells = 0u64;
+    let mut candidates = 0u64;
+    for job in plan.tail[begin..].chunks_exact(4).take(a.images as usize) {
+        let item = items[job[0] as usize];
+        let bands = item[10] as usize;
+        let table = item[9] as usize;
+        let width = (item[2] * 4.).ceil() as u32 + 1;
+        for y in 0..=(item[3] * 4.).ceil() as u32 {
+            let origin = ((item[1] * 4.).fract() - y as f32) * 0.25;
+            let band = |h: f32| (((h - origin) / item[3]).clamp(0., 1.) * bands as f32) as usize;
+            let start = table + 2 * band(0.).min(bands - 1);
+            let end = table + 2 * band(0.25).min(bands - 1);
+            let len = words[end + 1] - words[start];
+            lengths.push(len);
+            candidates += u64::from(len);
+            cells += u64::from(width);
+        }
+    }
+    lengths.sort_unstable();
+    let percentiles = [50, 95, 99, 100].map(|p| lengths[(lengths.len() * p).div_ceil(100) - 1]);
+    let input = frame.instances().len() + a.tile_upload_bytes as usize;
+    eprintln!(
+        "axis {a:?} cells={cells} band_refs={candidates} refs_p50_p95_p99_max={percentiles:?} instance_tile_bytes={input} workspace={} stages={:?}",
+        plan.bytes, plan.work.stages
+    );
+}
 fn main() -> Result<()> {
     let warm = count("LASER_WARMUP", 24)?;
     let frames = count("LASER_FRAMES", 80)?;
@@ -32,6 +69,7 @@ fn main() -> Result<()> {
     } else {
         Frame2d::default()
     };
+    overlay.set_axis_mode(overlay::axis_mode());
     overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
     if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
         overlay.set_grid_budget(s.parse()?);
@@ -46,7 +84,11 @@ fn main() -> Result<()> {
         }
     });
     let selection = std::env::var("LASER_SCENE").ok().or_else(|| {
-        matches!(motion.as_str(), "edit" | "scroll" | "tint" | "phase").then(|| "text".into())
+        matches!(
+            motion.as_str(),
+            "edit" | "scroll" | "tint" | "phase" | "mixed" | "recolor"
+        )
+        .then(|| "text".into())
     });
     if let Some(name) = &selection
         && !SCENES.contains(&name.as_str())
@@ -54,7 +96,11 @@ fn main() -> Result<()> {
         return Err("unknown LASER_SCENE".into());
     }
     for name in SCENES {
-        if selection.as_deref().is_some_and(|s| s != name) {
+        // 极端遮挡单独运行，默认八个场景保持与历史数据可比。
+        if selection
+            .as_deref()
+            .map_or(name == "crossing", |s| s != name)
+        {
             continue;
         }
         let sequence = Sequence::new(name, &motion, &mut text)?;
@@ -109,7 +155,7 @@ fn main() -> Result<()> {
                 };
                 let isolated = overlay.split_paths(&full, &mut order);
                 if std::env::var("LASER_GLYPH").as_deref() == Ok("1") {
-                    let single = overlay.plan_glyphs(isolated, &mut Vec::new());
+                    let single = overlay.plan_glyphs(isolated, &mut order.clone());
                     eprintln!(
                         "{name} full glyph candidate jobs={} bytes={} hits={} grid_bytes={}",
                         single.count,
@@ -140,6 +186,12 @@ fn main() -> Result<()> {
                     "{name} full area candidate jobs={} bytes={}",
                     plan.count, plan.bytes
                 );
+            }
+            if filter == ReconstructionFilter::Mitchell && std::env::var_os("LASER_AXIS").is_some()
+            {
+                let mut planner = render2d_gpu::Planner::default();
+                let plan = planner.plan(&overlay, render2d_gpu::Options::default())?;
+                describe_axis(&overlay, &plan);
             }
             let hash = Sha256::digest(gpu.read_display()?)
                 .iter()

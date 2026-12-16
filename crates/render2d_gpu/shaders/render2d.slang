@@ -35,6 +35,9 @@ struct View {
 #include "grid.slang"
 #include "mitchell.slang"
 #include "path.slang"
+#ifdef AXIS
+#include "axis.slang"
+#endif
 
 struct VertexOutput {
     var position : float4 : SV_Position;

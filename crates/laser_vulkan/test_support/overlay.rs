@@ -4,8 +4,8 @@ use render2d::{
     text::{TextStyle, TextSystem},
 };
 
-pub(crate) const SCENES: [&str; 8] = [
-    "hud", "layers", "cards", "bars", "text", "large", "tiny", "overdraw",
+pub(crate) const SCENES: [&str; 9] = [
+    "hud", "layers", "cards", "bars", "text", "large", "tiny", "overdraw", "crossing",
 ];
 
 pub(crate) fn fonts() -> Result<TextSystem> {
@@ -26,12 +26,12 @@ impl Sequence {
             "static" => 1,
             "blink" => 2,
             "cursor" => 16,
-            "edit" | "tint" if name == "text" => 2,
+            "edit" | "tint" | "mixed" | "recolor" if name == "text" => 2,
             "phase" if name == "text" => 1,
             "scroll" if name == "text" => 16,
             _ => {
                 return Err(
-                    "expected static, blink, cursor or (text only) edit, tint, scroll, phase"
+                    "expected static, blink, cursor or (text only) edit, tint, scroll, mixed, recolor, phase"
                         .into(),
                 );
             }
@@ -100,7 +100,11 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
             for row in 0..ny {
                 for col in 0..nx {
                     // 同一排版，1152 个不同的子格相位，检查复用未命中开销。
-                    let phase = if motion == "phase" { row * nx + col } else { 0 };
+                    let phase = if matches!(motion, "phase" | "mixed" | "recolor") {
+                        row * nx + col
+                    } else {
+                        0
+                    };
                     let x = 12.25 + 240. * col as f32 + (phase % 32) as f32 / 128.;
                     let y = 2.375 + 30. * row as f32 + (phase / 32) as f32 / 256.
                         - if motion == "scroll" {
@@ -112,11 +116,12 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
                         c.rounded_rect(Rect::new(x - 6., y, 220., 27.), 6., blue);
                     }
                     let middle = row == ny / 2 && col == nx / 2;
-                    let color = if middle && motion == "tint" && step == 1 {
-                        blue
-                    } else {
-                        Color::WHITE
-                    };
+                    let color =
+                        if (motion == "recolor" || (middle && motion == "tint")) && step == 1 {
+                            blue
+                        } else {
+                            Color::WHITE
+                        };
                     let run = if middle {
                         alt.as_ref().unwrap_or(&line)
                     } else {
@@ -124,6 +129,23 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
                     };
                     c.text(run, Point::new(x, y), color);
                 }
+            }
+            if motion == "mixed" {
+                c.fill_rect(
+                    Rect::new(13., 9., 2., 2.),
+                    blue.opacity(if step == 0 { 0.5 } else { 1. }),
+                );
+            }
+        }
+        "crossing" => {
+            // 近乎重合的斜边跨过很长的子格对角线，迫使多个透明遮罩反复细分。
+            for i in 0..6 {
+                c.parallelogram(
+                    Point::new(1824.375, 984.25 + i as f32 / 1024.),
+                    Point::new(192., 190.),
+                    Point::new(-8., 8.),
+                    blue.opacity(0.28),
+                );
             }
         }
         "layers" => {
@@ -195,4 +217,15 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
         _ => unreachable!(),
     }
     Ok(list)
+}
+
+/// 仅供压力场景选择独立小路径实验。
+pub(crate) fn axis_mode() -> render2d_gpu::AxisMode {
+    use render2d_gpu::AxisMode::*;
+    match std::env::var("LASER_AXIS").as_deref() {
+        Ok("cell") => Cell,
+        Ok("rows") => Rows,
+        Ok("packed") => Packed,
+        _ => Off,
+    }
 }

@@ -26,8 +26,11 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
 | edit | text | 中间一行的 120 和 128 交替出现 |
 | tint | text | 同一行只改变预乘颜色 |
 | scroll | text | 全部文字每帧垂直移动 0.75 px，往返周期 30 帧 |
+| phase | text | 固定 1152 个不同子格相位，测全量开销时关闭缓存 |
+| mixed | text | 保留 phase 排版，交替修改左上角 2×2 px 矩形的不透明度 |
+| recolor | text | 保留 phase 排版，每帧切换全部字形的颜色与不透明度 |
 
-后三种模式在离屏测试中默认选择 text。窗口切换到其他场景时会恢复 static。预建帧不计入渲染器的缓存开销。核对末帧哈希时须保持帧数与预热一致。
+后六种模式在离屏测试中默认选择 text。窗口切换到其他场景时会恢复 static。预建帧不计入渲染器的缓存开销。核对末帧哈希时须保持帧数与预热一致。
 
 固定 3840×2160，缩放 1，离屏串行提交。场景构建、排版、读回、哈希和日志均在计时外。CSV 单位为微秒。
 
@@ -46,6 +49,8 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
 | `--scene large` | 大字形长曲线与局部积分 |
 | `--scene tiny` | 小字形稀疏工作组 |
 | `--scene overdraw` | 高重叠矩形的合成代价 |
+| `--scene crossing` | 六层近重合透明斜边的深度细分，离屏需显式指定 LASER_SCENE=crossing |
+| `--scene text --motion mixed --cache` | 混合块局部更新与跨帧重建复用 |
 | `--scene text --motion edit --cache` | 单个数字变化时的局部求交与重建 |
 | `--scene text --motion scroll --cache` | 全画面运动时的全量回退 |
 
@@ -67,15 +72,36 @@ LASER_GLYPH=1;LASER_STAMP=1;LASER_LOCAL=0;LASER_EDGE_ROWS=0
 ```
 
 - 启动参数示例为 `--scene text --filter mitchell`，也是默认值。可加 `--frames 120` 限制成功提交的帧数。
-- 数字键 1–8 依次选择 `hud`、`layers`、`cards`、`bars`、`text`、`large`、`tiny`、`overdraw`。空格切换 Mitchell 和 Box，Esc 退出。切换后等几帧再抓取，避开首次资源扩容和上传。
+- 数字键 1–9 依次选择 `hud`、`layers`、`cards`、`bars`、`text`、`large`、`tiny`、`overdraw`、`crossing`。空格切换 Mitchell 和 Box，Esc 退出。切换后等几帧再抓取，避开首次资源扩容和上传。
 - 有曲线预计算任务时先执行 `grid_main`，Mitchell 按物理槽分组。单位缩放下沿同一轴有序分离或小集合两两分离、裁剪覆盖整个滤波支撑域的路径块走 `path_main`，其余块走 `mitchell_main`。每次调度的 Y 方向有 4 个工作组。随后的 `vkCmdDraw` 按块合成，每个实例 6 个顶点。Box 直接在绘制阶段求值。
 - 窗口路径还包含交换链 blit 和 FIFO 呈现。比较 GPU 工作量时可以选取上述覆盖层命令，整帧时间包含呈现等待。
+
+## 执行计划与复杂遮挡
+
+[4K 消融记录](../../../docs/render2d/ablation.md)列出了各变体的独立收益、适用场景和输出差异。
+
+同一帧中的独立路径块可以汇合单通道重建值，剩余块使用紧凑交点表进行完整有序合成。首帧至少有 128 个独立块且占非空块的一半，仍要求所有普通路径处于小字形支持范围。改色时只有布局、几何、引用、预算和透明剔除均不变才复用交点和重建图。用 `--scene text --motion mixed --cache` 和前述字形开关抓帧，稳定后应跳过求交与字形重建。
+
+`LASER_DEFER=1` 给通用 Mitchell 管线增加一次 32 节点探测，然后重新分配困难子格。独立块、矩形专用管线、面积复用和紧凑交点表的混合块保留原调度。该模式默认关闭。用 `--scene crossing` 对照，环境变量单行填写。
+
+```text
+LASER_DEFER=1;LASER_GLYPH=0;LASER_STAMP=0;LASER_AREA=0;LASER_EDGE_ROWS=0
+```
+
+RTX 4090，3840×2160，Release，Mitchell。开关按关、开、开、关交错，每轮预热 12 帧、记录 48 帧，每档合并 96 帧。GPU 计时单位为 ms。
+
+| 场景 | 唯一变化 | P50 关 / 开 | P95 关 / 开 | P99 关 / 开 |
+|---|---|---:|---:|---:|
+| mixed，启用 glyph 和 stamp | 缓存 | 1.208 / 0.150 | 1.488 / 0.159 | 1.979 / 0.161 |
+| crossing，关闭缓存 | 困难子格重排 | 61.127 / 15.710 | 63.033 / 16.696 | 65.660 / 16.994 |
+
+两组各自末帧 RGBA8 一致。mixed 的差值含 CPU 场景和最终图块复用，不能全部归因于单通道重建图。crossing 仍以原细分深度为限，探测预算不限制重算开销。另试过将每棵细分树的前四层分给 16 个线程，短测超过 150 ms，未采用。
 
 ## 曲线求交对照
 
 `LASER_SCENE` 只运行一个场景。新增的 `large` 在 4K 上绘制两个 1500 px 的“鬱”，`tiny` 分散绘制 2304 个 9 px 的“鬱”，`overdraw` 在屏幕中央叠加 128 层半透明圆角矩形。窗口 example 可用 `--scene large` 等参数选择。
 
-`LASER_GRID_BYTES` 设置交点表有效数据上限。窗口版对应 `--grid-bytes N`。默认上限 128 MiB，零关闭预计算，超额实例直接积分。Vulkan 缓冲按 2 的幂增长并跨帧复用，调低预算不会立即释放已有分配。此预算不包含实例、任务表或重建结果。标准错误输出每组任务数与交点表有效字节数。Box 无预计算任务。
+`LASER_GRID_BYTES` 设置交点表有效数据上限。窗口版对应 `--grid-bytes N`。默认上限 128 MiB，零关闭预计算，超额实例直接积分。Vulkan 缓冲按 2 的幂增长并跨帧复用，调低预算不会立即释放已有分配。此预算不包含实例和任务表。面积及单通道重建占用求交后的剩余预算。标准错误输出每组任务数与交点表有效字节数。Box 无预计算任务。
 
 ```powershell
 $env:LASER_SCENE = 'text'
@@ -237,7 +263,7 @@ $env:LASER_EDGE_ROWS = '0'
 .\target\release\examples\overlay.exe --scene text --motion phase
 ```
 
-仅在单位缩放、完整更新、至少 128 个独立槽且没有混合槽、128 至 65535 个实例、光栅条目数至少为实例数一半时考虑。所有实例须为可见小路径，外框不超过 23×23 px，距视口各边至少 0.5 px。初版每组 256 线程，按 4×8 子格安排相邻 32 个线程，无子组指令依赖。组共享存储 14976 字节。每个实例只在局部外框计算覆盖率，重建值保留 FP32 的有符号负瓣。按行安排线程的早期版本在同一场景约 2.25 ms。
+初版仅在单位缩放、完整更新、至少 128 个独立槽且没有混合槽、128 至 65535 个实例、光栅条目数至少为实例数一半时考虑。所有实例须为可见小路径，外框不超过 23×23 px，距视口各边至少 0.5 px。初版每组 256 线程，按 4×8 子格安排相邻 32 个线程，无子组指令依赖。组共享存储 14976 字节。每个实例只在局部外框计算覆盖率，重建值保留 FP32 的有符号负瓣。按行安排线程的早期版本在同一场景约 2.25 ms。
 
 RTX 4090，4K release，Mitchell，phase，关闭跨帧缓存，按 ABC CBA 交替对照，每轮预热 24 帧、采集 80 帧，每档合计 160 帧，单位 ms。
 
@@ -312,7 +338,7 @@ RTX 4090，release，3840×2160，关闭场景缓存。按表中顺序跑一遍�
 
 ## 逐边积分实验
 
-在创建 Vulkan 覆盖层之前设置 `LASER_EDGE_ROWS=1`，独立路径块将使用 `edge_main`。每个线程处理一行 44 个子格，记录每条边的整宽贡献终点和边界格积分，从右向左扫描后复用原 Mitchell 重建。整行扫描改变浮点累加顺序。默认仍使用逐格算法。其余管线和缓存策略保持不变。
+在创建 Vulkan 覆盖层之前设置 `LASER_EDGE_ROWS=1`，独立路径块将使用 `edge_main`。每行分成两个独立的 22 格区间，按行投影缩短边界积分范围。段内从右向左扫描后复用原 Mitchell 重建。分段扫描改变浮点累加顺序。同时设置 `LASER_SPATIAL=1` 可让单实例组共享局部边表。参见[分段与投影消融](../../../docs/render2d/edge-events.md)。默认仍使用逐格算法。其余管线和缓存策略保持不变。
 
 同一个 release 二进制可用于交替对照。保留 `text`、`tiny` 和 `large` 三种尺度，比较全量重建的 GPU 时间。Vulkan 测试读取线性 FP16 附件，在所有差异像素和部分相同像素上用 CPU 双精度重新求交、积分及滤波。参考输入为打包后的 FP32 几何，误差衡量范围为光栅化和重建。测试使用分离路径、单位比例和黑色背景。
 
@@ -336,3 +362,7 @@ cargo test -p laser_vulkan --features overlay --lib overlay_edge_rows -- --ignor
 ```powershell
 cargo test -p laser_vulkan --features overlay --lib overlay_quality -- --ignored
 ```
+
+## 单轴求交实验
+
+[运行参数、Nsight 环境变量与 4K 消融](../../../docs/render2d/axis.md)。

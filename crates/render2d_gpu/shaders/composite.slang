@@ -157,7 +157,7 @@ func edgeRelation(Instance a, uint u, Instance b, uint v, float2 origin) -> int 
 }
 
 // 前向遍历。只有两层在区域内部同时变化时，面积平均值才不足以描述遮挡。
-func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
+func resolveCell(uint2 range, float2 origin, float side, bool probe) -> float4 {
     var cell = float4(0., 0., side, side);
     var total = float4(0.);
     // 深度优先，每层只保存待处理的另一半。先按直边切分，其余沿长轴二分。
@@ -165,7 +165,11 @@ func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
     float4 pending[maxDepth];
     uint levels = 0;
     uint depth = 0;
+    var visited = 0u;
     for (;;) {
+        // 仅探测阶段允许放弃尚未完成的结果。正常返回的 alpha 总在 [0,1]。
+        if (probe && ++visited > 32u)
+            return float4(0., 0., 0., -1.);
         let size = cell.zw - cell.xy;
         let area = size.x * size.y;
         var sum = float4(0.);
@@ -253,4 +257,8 @@ func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
     }
     total /= side * side;
     return float4(total.rgb, saturate(total.a));
+}
+
+func resolvePixel(uint2 range, float2 origin, float side) -> float4 {
+    return resolveCell(range, origin, side, false);
 }

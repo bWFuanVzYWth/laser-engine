@@ -753,55 +753,61 @@ fn overlay_edge_rows() -> TestResult<()> {
     use render2d::OutlineSegment::{Cubic, Line, Quadratic};
     let mut gpu = Gpu::new(None, true, false, Default::default())?;
     let mut normal = Overlay::new(&gpu)?;
-    normal.edge_rows = false;
+    normal.options.edge_rows = false;
     let mut edges = Overlay::new(&gpu)?;
-    edges.edge_rows = true;
+    edges.options.edge_rows = true;
     let mut text = TextSystem::new(
         [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
         Default::default(),
     )?;
-    let mut frame = Frame2d::default();
-    for budget in [0, u64::MAX] {
-        frame.set_grid_budget(budget);
-        for phase in [0., 0.125, 0.37, 0.9375] {
-            let mut list = DrawList::new();
-            let mut c = list.canvas(Rect::new(0., 0., 513., 281.));
-            for (y, size) in [(0., 9.), (19., 20.), (50., 133.)] {
-                let layout = text.layout(
-                    "鬱O8",
-                    510.,
-                    TextStyle {
-                        font_size: size,
-                        line_height: size * 1.2,
-                        wrap: false,
-                        ..Default::default()
-                    },
-                )?;
-                c.text(
-                    &text.resolve(&layout).unwrap(),
-                    Point::new(phase - 1., y + phase),
-                    Color::linear(2., 0.15, 0.3, 0.71),
-                );
+    // 两条逐边管线都要覆盖视口延拓、跨带回退、两段交界和没有交点表的情况。
+    for (mut frame, kernel) in [
+        (Frame2d::default(), Kernel::Edge),
+        (Frame2d::with_spatial_index(), Kernel::SpatialEdge),
+    ] {
+        for budget in [0, u64::MAX] {
+            frame.set_grid_budget(budget);
+            for phase in [0., 0.125, 0.37, 0.9375] {
+                let mut list = DrawList::new();
+                let mut c = list.canvas(Rect::new(0., 0., 513., 281.));
+                for (y, size) in [(0., 9.), (19., 20.), (50., 133.)] {
+                    let layout = text.layout(
+                        "鬱O8",
+                        510.,
+                        TextStyle {
+                            font_size: size,
+                            line_height: size * 1.2,
+                            wrap: false,
+                            ..Default::default()
+                        },
+                    )?;
+                    c.text(
+                        &text.resolve(&layout).unwrap(),
+                        Point::new(phase - 1., y + phase),
+                        Color::linear(2., 0.15, 0.3, 0.71),
+                    );
+                }
+                for x in [phase - 2., phase + 86., phase + 493.] {
+                    let a = [x, 212.5];
+                    let b = [x + 48.73, 251.0625];
+                    let d = [x + 0.025, 285.];
+                    c.fill_path(
+                        &[
+                            Cubic([a, [x, 212.5], [x + 48.73, 212.501], b]),
+                            Quadratic([b, [x + 48.6, 285.], d]),
+                            Line([d, a]),
+                        ],
+                        Color::WHITE,
+                    );
+                }
+                frame.prepare(&list, &mut text, [513, 281], 1.)?;
+                let expected = render_linear(&mut gpu, &mut normal, &frame)?;
+                let actual = render_linear(&mut gpu, &mut edges, &frame)?;
+                assert!(edges.work.batches[1].count > 0);
+                assert_eq!(edges.work.batches[1].kernel, kernel);
+                eprintln!("kernel={kernel:?} phase={phase} budget={budget}");
+                compare_reference(&frame, &expected, &actual, 61);
             }
-            for x in [phase - 2., phase + 86., phase + 493.] {
-                let a = [x, 212.5];
-                let b = [x + 48.73, 251.0625];
-                let d = [x + 0.025, 285.];
-                c.fill_path(
-                    &[
-                        Cubic([a, [x, 212.5], [x + 48.73, 212.501], b]),
-                        Quadratic([b, [x + 48.6, 285.], d]),
-                        Line([d, a]),
-                    ],
-                    Color::WHITE,
-                );
-            }
-            frame.prepare(&list, &mut text, [513, 281], 1.)?;
-            let expected = render_linear(&mut gpu, &mut normal, &frame)?;
-            let actual = render_linear(&mut gpu, &mut edges, &frame)?;
-            assert!(edges.isolated > 0);
-            eprintln!("phase={phase} budget={budget}");
-            compare_reference(&frame, &expected, &actual, 61);
         }
     }
     Ok(())
@@ -976,7 +982,7 @@ fn overlay_spatial() -> TestResult<()> {
     let mut plain = Frame2d::default();
     let mut indexed = Frame2d::with_spatial_index();
     let mut reference = Overlay::new(&gpu)?;
-    reference.edge_rows = false;
+    reference.options.edge_rows = false;
     for (size, label) in [(1500., "鬱"), (980., "O"), (650., "8")] {
         let layout = text.layout(
             label,
@@ -1001,9 +1007,14 @@ fn overlay_spatial() -> TestResult<()> {
         let expected = render_linear(&mut gpu, &mut reference, &plain)?;
         for edge in [false, true] {
             let mut overlay = Overlay::new(&gpu)?;
-            overlay.edge_rows = edge;
+            overlay.options.edge_rows = edge;
             let actual = render_linear(&mut gpu, &mut overlay, &indexed)?;
-            assert!(overlay.spatial && overlay.isolated > 0);
+            assert!(
+                matches!(
+                    overlay.work.batches[1].kernel,
+                    Kernel::Spatial | Kernel::SpatialEdge
+                ) && overlay.work.batches[1].count > 0
+            );
             eprintln!(
                 "size={size} edge={edge} index={:?}",
                 indexed.spatial_stats()
@@ -1055,9 +1066,9 @@ fn overlay_area_reuse() -> TestResult<()> {
             .canvas(Rect::new(0., 0., 768., 384.))
             .fill_rect(Rect::new(12., 7., 5., 12.), Color::WHITE);
         let mut reference = Overlay::new(&gpu)?;
-        reference.edge_rows = false;
-        reference.area_enabled = false;
-        reference.stamp_enabled = false;
+        reference.options.edge_rows = false;
+        reference.options.area_enabled = false;
+        reference.options.stamp_enabled = false;
         for (stamp, mut frame) in [
             (false, Frame2d::default()),
             (false, Frame2d::with_spatial_index()),
@@ -1065,9 +1076,9 @@ fn overlay_area_reuse() -> TestResult<()> {
             (true, Frame2d::with_spatial_index()),
         ] {
             let mut overlay = Overlay::new(&gpu)?;
-            overlay.edge_rows = false;
-            overlay.area_enabled = true;
-            overlay.stamp_enabled = stamp;
+            overlay.options.edge_rows = false;
+            overlay.options.area_enabled = true;
+            overlay.options.stamp_enabled = stamp;
             let mut first = Vec::new();
             frame.set_cache_enabled(true);
             for (step, scene) in [&list, &list, &edited, &list].into_iter().enumerate() {
@@ -1077,15 +1088,15 @@ fn overlay_area_reuse() -> TestResult<()> {
                 let a = render_linear(&mut gpu, &mut reference, &full)?;
                 let b = render_linear(&mut gpu, &mut overlay, &frame)?;
                 if step == 0 {
-                    assert!(overlay.area_plan.count > 0);
-                    assert_eq!(overlay.stamp_plan.hits > 0, stamp);
+                    assert!(overlay.work.area.count > 0);
+                    assert_eq!(overlay.work.stamp.hits > 0, stamp);
                     if stamp {
                         first = b.clone();
                     }
                     if label == "I" {
                         let (_, jobs, bytes) = frame.grid_dispatch();
-                        assert_eq!((jobs, bytes, overlay.area_plan.base), (0, 0, 0));
-                        assert!(overlay.grid_pipeline.is_none());
+                        assert_eq!((jobs, bytes, overlay.work.area.base), (0, 0, 0));
+                        assert!(overlay.pipelines[Kernel::Grid as usize].is_none());
                     }
                     compare_reference(&frame, &a, &b, 521);
                 } else if stamp {
@@ -1098,12 +1109,12 @@ fn overlay_area_reuse() -> TestResult<()> {
                         assert!(first == b);
                     }
                     let mut uncached = Overlay::new(&gpu)?;
-                    uncached.edge_rows = false;
-                    uncached.area_enabled = true;
-                    uncached.stamp_enabled = true;
+                    uncached.options.edge_rows = false;
+                    uncached.options.area_enabled = true;
+                    uncached.options.stamp_enabled = true;
                     assert!(render_linear(&mut gpu, &mut uncached, &full)? == b);
                 } else {
-                    assert_eq!(overlay.area_plan.count, 0);
+                    assert_eq!(overlay.work.area.count, 0);
                     assert!(overlay.work().0 < frame.tile_count());
                     assert!(a == b);
                 }
@@ -1122,15 +1133,15 @@ fn overlay_glyph_phases() -> TestResult<()> {
         Default::default(),
     )?;
     let mut reference = Overlay::new(&gpu)?;
-    reference.edge_rows = false;
-    reference.stamp_enabled = false;
-    reference.area_enabled = false;
-    reference.glyph_enabled = false;
+    reference.options.edge_rows = false;
+    reference.options.stamp_enabled = false;
+    reference.options.area_enabled = false;
+    reference.options.glyph_enabled = false;
     let mut candidate = Overlay::new(&gpu)?;
-    candidate.glyph_enabled = true;
-    candidate.edge_rows = false;
-    candidate.area_enabled = false;
-    candidate.stamp_enabled = false;
+    candidate.options.glyph_enabled = true;
+    candidate.options.edge_rows = false;
+    candidate.options.area_enabled = false;
+    candidate.options.stamp_enabled = false;
     let mut f = Frame2d::default();
     f.set_cache_enabled(true);
     for label in ["O8", "I", "永", "鬱"] {
@@ -1161,13 +1172,34 @@ fn overlay_glyph_phases() -> TestResult<()> {
         let expected = render_linear(&mut gpu, &mut reference, &f)?;
         let actual = render_linear(&mut gpu, &mut candidate, &f)?;
         assert!(
-            candidate.stamp_plan.glyphs,
+            candidate.work.stamp.glyphs,
             "{label}: {} isolated of {}, {} rasters",
-            candidate.isolated,
+            candidate.work.batches[0].count,
             f.tile_count(),
             f.raster_count()
         );
         compare_reference(&f, &expected, &actual, 521);
+        let mut independent = Frame2d::default();
+
+        let mut experiment = Overlay::new(&gpu)?;
+        for mode in [
+            render2d_gpu::AxisMode::Cell,
+            render2d_gpu::AxisMode::Rows,
+            render2d_gpu::AxisMode::Packed,
+        ] {
+            independent.set_axis_mode(mode);
+            independent.prepare(&list, &mut text, extent, 1.)?;
+            experiment.options = Options::default();
+            let image = render_linear(&mut gpu, &mut experiment, &independent)?;
+            eprintln!("{label} {mode:?} {:?}", experiment.work.axis);
+            assert!(experiment.work.axis.images > 0);
+            compare_reference(&independent, &expected, &image, 521);
+        }
+        independent.set_grid_budget(0);
+        independent.prepare(&list, &mut text, extent, 1.)?;
+        let fallback = render_linear(&mut gpu, &mut experiment, &independent)?;
+        assert_eq!(experiment.work.axis.images, 0);
+        assert!(fallback == render_linear(&mut gpu, &mut reference, &independent)?);
         assert!(actual == render_linear(&mut gpu, &mut candidate, &f)?);
         assert_eq!(candidate.work().0, 0);
         if label == "鬱" {
@@ -1196,15 +1228,142 @@ fn overlay_glyph_phases() -> TestResult<()> {
             f.set_grid_budget(budget);
             f.prepare(&list, &mut text, extent, 1.)?;
             assert!(render_linear(&mut gpu, &mut candidate, &f)? == actual);
-            let plan = &candidate.stamp_plan;
+            let plan = &candidate.work.stamp;
             assert!(plan.glyphs && u64::from(plan.base) * 4 + plan.bytes <= budget);
             assert_eq!(u64::from(plan.base) * 8, budget);
         }
         f.set_grid_budget(0);
         f.prepare(&list, &mut text, extent, 1.)?;
         let fallback = render_linear(&mut gpu, &mut candidate, &f)?;
-        assert!(!candidate.stamp_plan.glyphs);
+        assert!(!candidate.work.stamp.glyphs);
         assert!(fallback == expected);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_hdr_and_mixed_reuse() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut over = Overlay::new(&gpu)?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut f = Frame2d::default();
+    for v in [1., 60000., 65504.] {
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 32., 32.))
+            .fill_rect(Rect::new(8.5, 4., 16., 24.), Color::linear(v, 0., 0., 1.));
+        f.prepare(&list, &mut text, [32, 32], 1.)?;
+        let px = render_linear(&mut gpu, &mut over, &f)?;
+        let red: Vec<_> = px
+            .chunks_exact(8)
+            .map(|p| half::f16::from_le_bytes([p[0], p[1]]).to_f32())
+            .collect();
+        assert!(red.iter().all(|v| v.is_finite()));
+        assert!(red[16 * 32 + 7] < 0.);
+        assert!(red[16 * 32 + 9] >= v);
+    }
+    over.options = Options {
+        glyph_enabled: true,
+        ..Default::default()
+    };
+    let mut full = Overlay::new(&gpu)?;
+    full.options = over.options;
+    f.set_cache_enabled(true);
+    let layout = text.layout(
+        "O",
+        64.,
+        TextStyle {
+            font_size: 20.,
+            line_height: 26.,
+            ..Default::default()
+        },
+    )?;
+    for (step, rect) in [None, Some(0.5), Some(0.7), Some(0.7)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut list = DrawList::new();
+        let mut canvas = list.canvas(Rect::new(0., 0., 640., 448.));
+        for i in 0..128 {
+            canvas.text(
+                &text.resolve(&layout).unwrap(),
+                Point::new(
+                    6. + (i % 16) as f32 * 39. + (i % 16) as f32 / 64.,
+                    5. + (i / 16) as f32 * 48. + (i / 16) as f32 / 64.,
+                ),
+                if step == 3 && i == 41 {
+                    Color::linear(0.2, 0.4, 0.5, 0.7)
+                } else {
+                    Color::WHITE
+                },
+            );
+        }
+        if let Some(a) = rect {
+            canvas.fill_rect(Rect::new(7., 7., 2., 2.), Color::linear(1., 0., 0., a));
+        }
+        f.prepare(&list, &mut text, [640, 448], 1.)?;
+        if step == 0 {
+            f.set_grid_budget(0);
+        }
+        let px = render_linear(&mut gpu, &mut over, &f)?;
+        full.discard();
+        assert!(px == render_linear(&mut gpu, &mut full, &f)?);
+        assert!(full.work.stamp.glyphs);
+        if step == 0 {
+            f.set_grid_budget(u64::MAX);
+        }
+        if step == 1 {
+            assert_eq!(over.work.batches[0].count, 511);
+            assert_eq!(
+                over.work.batches[2],
+                render2d_gpu::Dispatch {
+                    kernel: Kernel::GlyphMixed,
+                    count: 1,
+                    start: 511
+                }
+            );
+        }
+        if step >= 2 {
+            assert_eq!(over.work.stamp.count, 0);
+            assert_eq!(over.work.stamp.lookup == 0, step == 2);
+            assert_eq!(over.work().1, 0);
+            assert_eq!(over.work().0, if step == 2 { 1 } else { 4 });
+        }
+        assert!(px == render_linear(&mut gpu, &mut over, &f)?);
+        assert_eq!(over.work().0, 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_deferred_cells() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., 32., 32.));
+    for i in 0..6 {
+        c.parallelogram(
+            Point::new(4.375, 1.25 + i as f32 / 1024.),
+            Point::new(24., 23.),
+            Point::new(-4., 4.),
+            Color::linear(0.2, 0.6, 1., 0.17),
+        );
+    }
+    frame.prepare(&list, &mut text, [32, 32], 1.)?;
+    let expected = render_linear(&mut gpu, &mut overlay, &frame)?;
+    overlay.options.defer_complex = true;
+    let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
+    assert_eq!(overlay.work.batches[2].kernel, Kernel::Deferred);
+    assert!(actual == expected);
     Ok(())
 }

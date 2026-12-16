@@ -22,6 +22,7 @@ fn main() -> shader_build::Result<()> {
     )?;
     for (entry, file, defines) in [
         ("mitchell_main", "mitchell.spv", &[] as &[&str]),
+        ("mitchell_main", "deferred.spv", &["-DSPLIT_CELLS=1"]),
         ("mitchell_main", "rect.spv", &["-DRECT_ONLY=1"]),
         ("path_main", "path.spv", &["-DPATH_ONLY=1"]),
         ("edge_main", "edge.spv", &["-DPATH_ONLY=1", "-DEDGE_ROWS=1"]),
@@ -47,6 +48,7 @@ fn main() -> shader_build::Result<()> {
             &["-DPATH_ONLY=1", "-DSPATIAL=1", "-DREUSE_AREA=1"],
         ),
         ("glyph_main", "glyph.spv", &["-DGLYPH_GRID=1"]),
+        ("mitchell_main", "glyph_mixed.spv", &["-DGLYPH_GRID=1"]),
         ("glyph_grid_main", "glyph_grid.spv", &["-DGLYPH_GRID=1"]),
         (
             "glyph_gather_main",
@@ -57,6 +59,46 @@ fn main() -> shader_build::Result<()> {
         ("gather_main", "gather.spv", &[]),
         ("area_main", "area.spv", &[]),
         ("grid_main", "grid.spv", &[]),
+        (
+            "axis_grid_main",
+            "axis_grid.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1"],
+        ),
+        (
+            "axis_project_main",
+            "axis_project.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1", "-DPROJECT=1"],
+        ),
+        (
+            "axis_rows_main",
+            "axis_rows.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1"],
+        ),
+        (
+            "axis_pack_main",
+            "axis_pack.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1", "-DPACK_ROWS=1"],
+        ),
+        (
+            "axis_narrow_main",
+            "axis_narrow.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1", "-DNARROW_ROWS=1"],
+        ),
+        (
+            "axis_stripe_main",
+            "axis_stripe.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1", "-DSTRIPE=1"],
+        ),
+        (
+            "axis_vertical_main",
+            "axis_vertical.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1"],
+        ),
+        (
+            "axis_cell_main",
+            "axis_cell.spv",
+            &["-DGLYPH_GRID=1", "-DAXIS=1"],
+        ),
     ] {
         shader_build::compile_entry(
             &out,

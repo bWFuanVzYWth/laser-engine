@@ -4,6 +4,8 @@
 static const float weights[8] = {3925., 3067., 1813., 667., 41., -153., -119., -25.};
 
 func packColor(float4 c) -> uint2 {
+    // 只限制存储格式可表示的范围，保留有符号负瓣和超白值。
+    c = clamp(c, -65504., 65504.);
     return uint2(packHalf2x16(c.xy), packHalf2x16(c.zw));
 }
 func unpackColor(uint2 v) -> float4 {
@@ -154,15 +156,20 @@ func glyphRowMask(Instance item, float y) -> uint2 {
 }
 
 // 只有同一行内的子格共享纵向裁剪，横向裁剪和积分仍逐格进行。
-func maskedArea(Instance item, float2 origin, uint2 cell) -> float {
+func maskedArea(Instance item, float2 origin, uint2 cell, uint2 heads) -> float {
     let table = uint(item.params.y);
     let bands = uint(item.params.z);
     let size = item.rect.zw;
     var mask = rowMasks[cell.y];
     if (mask.x == 0xffffffffu) {
         uint unused;
-        return pathCoverage(origin, size, float2(0.25), table, bands, uint(item.params.w), cell,
-                            unused);
+        return pathCoverage(origin, size, float2(0.25), table, bands,
+#ifdef AXIS
+                            0u,
+#else
+                            uint(item.params.w),
+#endif
+                            cell, unused);
     }
     var area = 0.;
     while (mask.y != 0u) {
@@ -177,15 +184,32 @@ func maskedArea(Instance item, float2 origin, uint2 cell) -> float {
         if (min(a.x, d.x) >= 0.25)
             area += (clamp(d.y, 0., 0.25) - clamp(a.y, 0., 0.25)) * 0.25;
         else
+#ifdef AXIS
+            area += axisPartial(addr, degree, a, d, origin, size,
+                                heads + (addr - table - 2 * bands) / 4, cell);
+#else
             area += partialArea(a, d, origin, size, float2(0.25), addr, degree, table, bands,
                                 uint(item.params.w), cell);
+#endif
     }
     return abs(area);
 }
+#ifdef AXIS
+#define glyph_main axis_cell_main
+#endif
 [shader("compute")][numthreads(256, 1, 1)] func glyph_main(uint3 group : SV_GroupID,
                                                            uint lane : SV_GroupIndex) {
+#ifdef AXIS
+    let job = view.gridStart + group.x * 4;
+    let id = view.tiles[job];
+    let heads = uint2(view.tiles[job + 1], view.tiles[job + 2]);
+#else
     let id = group.x;
+    let heads = uint2(0);
+#endif
     let item = view.instances[id];
+    if (item.params.x != 1.)
+        return;
     let pitch = uint2(ceil(item.rect.zw * 4.0)) + 1u;
     let size = uint2(ceil(item.rect.zw)) + 5u;
     let pad = 14u + uint2(frac(item.rect.xy) * 4.0);
@@ -205,7 +229,7 @@ func maskedArea(Instance item, float2 origin, uint2 cell) -> float {
             var coverage = 0.0;
             if (all(cell < pitch)) {
                 let a = (phase - float2(cell)) * 0.25;
-                coverage = saturate(16.0 * maskedArea(item, a, cell));
+                coverage = saturate(16.0 * maskedArea(item, a, cell, heads));
             }
             strip[y * 132u + x + pad.x] = coverage;
         }
@@ -375,6 +399,49 @@ func groupState(Instance item, uint2 corner) -> uint {
 }
 #endif
 
+#ifdef SPLIT_CELLS
+// 每个线程独占一个掩码，标记最多 16 个超出探测预算的子格。
+groupshared uint deferred[128];
+
+func sampleOrigin(uint2 corner, uint i) -> float2 {
+    let xy = uint2(i % 44u, i / 44u);
+    return clamp(float2(corner) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
+}
+
+func resolveGroup(uint2 range, uint2 corner, uint lane) {
+    var mask = 0u;
+    for (var i = lane; i < 1936u; i += 128u) {
+        let color = resolveCell(range, sampleOrigin(corner, i), 0.25, true);
+        if (color.a < 0.)
+            mask |= 1u << (i / 128u);
+        else
+            samples[i] = packColor(color);
+    }
+    deferred[lane] = mask;
+    GroupMemoryBarrierWithGroupSync();
+    // 依次处理序号 lane + 128*k 的置位项。先定位再执行，避免在各个掩码内串行等待。
+    // 从根重算以保持积分顺序，探测阶段不写这些子格。
+    var j = 0u;
+    var rank = lane;
+    for (;;) {
+        while (j < 128u) {
+            let count = countbits(deferred[j]);
+            if (rank < count)
+                break;
+            rank -= count;
+            j++;
+        }
+        if (j >= 128u)
+            break;
+        var bits = deferred[j];
+        for (var k = 0u; k < rank; ++k)
+            bits &= bits - 1u;
+        let i = j + 128u * firstbitlow(bits);
+        samples[i] = packColor(resolvePixel(range, sampleOrigin(corner, i), 0.25));
+        rank += 128u;
+    }
+}
+#endif
 #ifdef EDGE_ROWS
 #include "edge.slang"
 #define mitchell_main edge_main
@@ -422,7 +489,12 @@ func groupState(Instance item, uint2 corner) -> uint {
 #else
     float4 solid;
     bool isolated;
+#ifdef SPLIT_CELLS
+    let same = bool2(false);
+    solid = float4(0.);
+#else
     let same = invariantAxes(range, corner, solid, isolated);
+#endif
 #endif
     let x = lane % 8u;
     let y = lane / 8u;
@@ -437,8 +509,24 @@ func groupState(Instance item, uint2 corner) -> uint {
     let width = same.x ? 1u : 44u;
     let height = same.y ? 1u : 44u;
 
-#ifdef EDGE_ROWS
-    edgeRows(range, corner, lane);
+#ifdef SPLIT_CELLS
+    resolveGroup(range, corner, lane);
+#elif defined(EDGE_ROWS)
+    var indexed = false;
+#ifdef SPATIAL
+    if (range.y - range.x == view.refStride) {
+        let single = view.instances[instanceAt(range.x)];
+        if (classifyEdges(single, corner, lane)) {
+            if ((activeBits[0] | activeBits[1] | activeBits[2] | activeBits[3]) == 0) {
+                if (lane < 64)
+                    view.filtered[dst] = groupWinding() == 0 ? uint2(0) : packColor(single.color);
+                return;
+            }
+            indexed = true;
+        }
+    }
+#endif
+    edgeRows(range, corner, lane, indexed);
 #else
     for (var i = lane; i < width * height; i += 128u) {
         // 相邻线程处理同一像素的 4×4 子区域，减少字形边界的分支分歧。
@@ -462,19 +550,32 @@ func groupState(Instance item, uint2 corner) -> uint {
             view.filtered[dst] = packColor(convolve((same.x ? y : x) * 4u, 1u));
         return;
     }
-    uint2 rows[3];
+    // 水平过冲可能超过半精度上限。原地复用 samples 的前 704 个槽，
+    // 避免 FP16 无穷在垂直负瓣与正瓣相加时变为 NaN。
+    float4 rows[3];
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
         if (i < 44u * 8u)
-            rows[k] = packColor(convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u));
+            rows[k] = convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u);
     }
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint k = 0; k < 3; ++k) {
         let i = lane + 128u * k;
-        if (i < 44u * 8u)
-            samples[i] = rows[k];
+        if (i < 44u * 8u) {
+            samples[2u * i] = asuint(rows[k].xy);
+            samples[2u * i + 1u] = asuint(rows[k].zw);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane < 64u)
-        view.filtered[dst] = packColor(convolve(y * 32u + x, 8u));
+    if (lane < 64u) {
+        var sum = float4(0.);
+        [unroll] for (uint k = 0; k < 8; ++k) {
+            let a = 2u * ((y * 4u + 7u - k) * 8u + x);
+            let b = 2u * ((y * 4u + 8u + k) * 8u + x);
+            let left = asfloat(uint4(samples[a], samples[a + 1u]));
+            let right = asfloat(uint4(samples[b], samples[b + 1u]));
+            sum += (left + right) * (weights[k] / 18432.);
+        }
+        view.filtered[dst] = packColor(sum);
+    }
 }
