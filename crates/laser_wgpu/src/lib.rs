@@ -57,7 +57,7 @@ impl SurfaceContext {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
+                compatible_surface: Some(surface),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             })
@@ -87,7 +87,7 @@ impl SurfaceContext {
             config.format = format;
         }
         if size.width != 0 && size.height != 0 {
-            configure_surface(&surface, &device, &config).await?;
+            configure_surface(surface, &device, &config).await?;
         }
 
         Ok(Self {
@@ -221,3 +221,6 @@ pub async fn upload_buffer(
         None => Ok(buffer),
     }
 }
+
+#[cfg(feature = "overlay")]
+pub mod overlay;

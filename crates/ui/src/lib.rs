@@ -50,6 +50,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+pub mod desk;
 mod view;
 pub use view::{View, ViewFrame};
 mod route;

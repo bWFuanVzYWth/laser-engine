@@ -5,7 +5,7 @@ edition = "2024"
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "tools/nsight_trace"]
+members = ["crates/*", "examples/*", "scenes/*", "tools/render_analysis", "tools/nsight_trace", "tools/drt"]
 
 [profile.dev]
 opt-level = 3

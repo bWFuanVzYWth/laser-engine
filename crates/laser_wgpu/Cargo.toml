@@ -8,3 +8,8 @@ self_cell = "1"
 wgpu = { workspace = true, features = ["wgsl", "webgpu"] }
 winit.workspace = true
 thiserror.workspace = true
+render2d_gpu = { path = "../render2d_gpu", optional = true}
+bytemuck = { workspace = true, optional = true}
+
+[features]
+overlay = ["dep:render2d_gpu", "dep:bytemuck"]

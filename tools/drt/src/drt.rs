@@ -1,0 +1,222 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrtKind {
+    None,
+    AgxS2O3,
+    Aces13,
+    Aces20,
+    BlenderAgx,
+    Filmic,
+    FidelityFxLpm,
+    Hable,
+    PbrNeutral,
+    Lottes,
+    OpenDrt,
+    Uchimura,
+    Gt7,
+    AcesFitted,
+    OklabAces,
+    RgbReinhard,
+}
+
+impl DrtKind {
+    pub const REFERENCES: [Self; 13] = [
+        Self::AgxS2O3,
+        Self::Aces13,
+        Self::Aces20,
+        Self::BlenderAgx,
+        Self::Filmic,
+        Self::FidelityFxLpm,
+        Self::Hable,
+        Self::PbrNeutral,
+        Self::Lottes,
+        Self::OpenDrt,
+        Self::Uchimura,
+        Self::Gt7,
+        Self::AcesFitted,
+    ];
+    pub const RESEARCH: [Self; 2] = [Self::OklabAces, Self::RgbReinhard];
+    pub const ALL: [Self; 16] = [
+        Self::None,
+        Self::AgxS2O3,
+        Self::Aces13,
+        Self::Aces20,
+        Self::BlenderAgx,
+        Self::Filmic,
+        Self::FidelityFxLpm,
+        Self::Hable,
+        Self::PbrNeutral,
+        Self::Lottes,
+        Self::OpenDrt,
+        Self::Uchimura,
+        Self::Gt7,
+        Self::AcesFitted,
+        Self::OklabAces,
+        Self::RgbReinhard,
+    ];
+
+    /// 返回界面显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::AgxS2O3 => "AgX-S2O3",
+            Self::Aces13 => "ACES 1.3 RRT + ODT",
+            Self::Aces20 => "ACES 2.0",
+            Self::BlenderAgx => "Blender AgX",
+            Self::Filmic => "Filmic Base Contrast",
+            Self::FidelityFxLpm => "AMD FidelityFX LPM",
+            Self::Hable => "Hable / Uncharted 2",
+            Self::PbrNeutral => "Khronos PBR Neutral",
+            Self::Lottes => "Lottes 2016",
+            Self::OpenDrt => "OpenDRT",
+            Self::Uchimura => "Uchimura / GT",
+            Self::Gt7 => "GT7 Tone Mapping",
+            Self::AcesFitted => "ACES Filmic Fitted",
+            Self::OklabAces => "Oklab ACES-inspired",
+            Self::RgbReinhard => "RGB Reinhard",
+        }
+    }
+
+    /// 返回变换用途和预设说明。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::None => "Display conversion and clipping without tone compression",
+            Self::AgxS2O3 => "linlin's analytic AgX-S2O3 reference port; SDR output",
+            Self::Aces13 => {
+                "Academy ACES 1.3 RRT and sRGB 100-nit dim-surround ODT; SDR reference preset"
+            }
+            Self::Aces20 => {
+                "Academy ACES 2 JMh tonescale, chroma compression and gamut mapping; Rec.709 SDR/HDR"
+            }
+            Self::BlenderAgx => {
+                "Blender's official E-Gamut AgX base LUT with tetrahedral interpolation; SDR Rec.1886 reference"
+            }
+            Self::Filmic => {
+                "Troy Sobotka's Filmic gamut compression and Base Contrast look; SDR reference"
+            }
+            Self::FidelityFxLpm => {
+                "AMD luminance-preserving tone and gamut mapping; Rec.2020 working gamut, Rec.709 SDR/HDR output"
+            }
+            Self::Hable => {
+                "John Hable's Uncharted 2 filmic curve and original white-point normalization; SDR"
+            }
+            Self::PbrNeutral => {
+                "Khronos PBR Neutral: preserve base colors and desaturate highlights; SDR"
+            }
+            Self::Lottes => {
+                "Timothy Lottes's AMD max-RGB tone mapper and crosstalk; original SDR parameters"
+            }
+            Self::OpenDrt => {
+                "Jed Smith's OpenDRT Standard look, tone and purity compression; Rec.709 SDR/HDR"
+            }
+            Self::Uchimura => {
+                "Hajime Uchimura's Gran Turismo toe, linear midsection and shoulder; variable display peak"
+            }
+            Self::Gt7 => {
+                "Polyphony Digital's GT7 sigmoid and ICtCp color-volume mapping; SDR/HDR reference"
+            }
+            Self::AcesFitted => {
+                "Krzysztof Narkowicz's five-coefficient ACES Filmic fit; SDR approximation"
+            }
+            Self::OklabAces => {
+                "Experimental ACES-inspired shoulder with fixed Oklab hue and continuous chroma mapping; linear tone shadows and SDR/HDR"
+            }
+            Self::RgbReinhard => {
+                "Research RGB linear segment and Reinhard shoulder with HSV hue repair"
+            }
+        }
+    }
+
+    /// 返回相对着色器目录的源文件路径。
+    pub fn shader_file(self) -> &'static str {
+        match self {
+            Self::None => "none_drt.wgsl",
+            Self::AgxS2O3 => "reference/agx_s2o3.wgsl",
+            Self::Aces13 => "reference/aces_13.wgsl",
+            Self::Aces20 => "reference/aces_20.wgsl",
+            Self::BlenderAgx => "reference/blender_agx.wgsl",
+            Self::Filmic => "reference/filmic.wgsl",
+            Self::FidelityFxLpm => "reference/fidelityfx_lpm.wgsl",
+            Self::Hable => "reference/hable.wgsl",
+            Self::PbrNeutral => "reference/pbr_neutral.wgsl",
+            Self::Lottes => "reference/lottes.wgsl",
+            Self::OpenDrt => "reference/opendrt.wgsl",
+            Self::Uchimura => "reference/uchimura.wgsl",
+            Self::Gt7 => "reference/gt7.wgsl",
+            Self::AcesFitted => "reference/aces_fitted.wgsl",
+            Self::OklabAces => "research/oklab_aces.wgsl",
+            Self::RgbReinhard => "research/rgb_reinhard.wgsl",
+        }
+    }
+
+    /// 返回与固定注册表对应的稠密索引。
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .expect("registered DRT")
+    }
+
+    /// 判断是否属于第三方参考变换。
+    pub fn is_reference(self) -> bool {
+        Self::REFERENCES.contains(&self)
+    }
+    /// 判断是否使用统一的参考着色器封装。
+    pub fn uses_reference_wrapper(self) -> bool {
+        self.is_reference() && self != Self::AgxS2O3
+    }
+    /// 判断算法是否接受高于参考白的目标峰值。
+    pub fn supports_hdr(self) -> bool {
+        matches!(
+            self,
+            Self::None
+                | Self::RgbReinhard
+                | Self::OklabAces
+                | Self::Aces20
+                | Self::FidelityFxLpm
+                | Self::OpenDrt
+                | Self::Uchimura
+                | Self::Gt7
+        )
+    }
+
+    /// 返回固定的参考来源链接。
+    pub fn source_url(self) -> Option<&'static str> {
+        Some(match self {
+            Self::AgxS2O3 => {
+                "https://github.com/bWFuanVzYWth/AgX/tree/0796e1b4aa9df94152eff353bae131eae1a4c087"
+            }
+            Self::Aces13 => {
+                "https://github.com/aces-aswf/aces-core/tree/1256fee50ee35548c6eab8eca854ff3349008489"
+            }
+            Self::Aces20 => {
+                "https://github.com/aces-aswf/aces-core/tree/069b0bc3e1f6c62820f19fdae2fecec3f4fc0f80"
+            }
+            Self::BlenderAgx => {
+                "https://github.com/blender/blender/tree/8b5bd560cf16070d10f361d0a9f00b39436dc379/release/datafiles/colormanagement"
+            }
+            Self::Filmic => {
+                "https://github.com/sobotka/filmic-blender/tree/84bf836a4d9e130045c962c47ac4206395d4393b"
+            }
+            Self::FidelityFxLpm => {
+                "https://github.com/GPUOpen-Effects/FidelityFX-LPM/blob/ed6ecd5b8963d2ec24603809b90ecfa00a1c3614/ffx-lpm/ffx_lpm.h"
+            }
+            Self::Hable | Self::Lottes => {
+                "https://github.com/GPUOpen-LibrariesAndSDKs/Cauldron/blob/b92d559bd083f44df9f8f42a6ad149c1584ae94c/src/VK/shaders/tonemappers.glsl"
+            }
+            Self::PbrNeutral => {
+                "https://github.com/KhronosGroup/ToneMapping/blob/180b1a7bddec33f73fe41712a2963cc3ad8e5547/PBR_Neutral/pbrNeutral.glsl"
+            }
+            Self::OpenDrt => {
+                "https://github.com/jedypod/open-display-transform/blob/af683323e2a8a63501f02c0a724ec538e3228ad0/display-transforms/opendrt/OpenDRT.dctl"
+            }
+            Self::Uchimura => "https://www.polyphony.co.jp/publications/sa2018/",
+            Self::Gt7 => {
+                "https://blog.selfshadow.com/publications/s2025-shading-course/pdi/supplemental/gt7_tone_mapping.cpp"
+            }
+            Self::AcesFitted => {
+                "https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/"
+            }
+            _ => return None,
+        })
+    }
+}
