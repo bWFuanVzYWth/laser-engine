@@ -372,3 +372,7 @@ cargo test -p laser_vulkan --features overlay --lib overlay_quality -- --ignored
 第 9 个场景默认启用[直边分带积分](../../../docs/render2d/sweep.md)。用 `LASER_NESTED=0;LASER_SWEEP=0;LASER_DEFER=0` 恢复旧细分。显式打开 LASER_DEFER 时关闭分带，便于重现旧版重排对照。
 
 另有六个显式压力场景，bench 设 LASER_SCENE，example 用 --scene。dense、deep、shuffled、curves、comb 和 diagonal 分别覆盖密集约束、深层引用、乱序、圆弧、不同宽度平行带和长斜边。详见[计算量放大审查和运行参数](../../../docs/render2d/amplification.md)。块统计在计时区外输出。
+
+## 有序边事件实验
+
+使用 `LASER_JUMP=1` 强制走 CPU 相邻边扫描和 GPU 颜色差积分，默认关闭。输出 JumpStats 记录交换、前缀更新和实际非零片段。见[复杂度推导、适用范围及 4K 对照](../../../docs/render2d/jump.md)。该模式可能因无法判定的曲线次序或容量不足显式失败，会绕过字形专用路径。

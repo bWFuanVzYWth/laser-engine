@@ -446,7 +446,9 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
     }
 }
 #endif
-#ifdef EDGE_ROWS
+#ifdef JUMP
+#define mitchell_main jump_main
+#elif defined(EDGE_ROWS)
 #include "edge.slang"
 #define mitchell_main edge_main
 #elif defined(PATH_ONLY)
@@ -493,7 +495,7 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
 #else
     float4 solid;
     bool isolated;
-#ifdef SPLIT_CELLS
+#if defined(SPLIT_CELLS) || defined(JUMP)
     let same = bool2(false);
     solid = float4(0.);
 #else
@@ -541,7 +543,9 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
         let local = float2(xy) * 0.25 - 1.5;
         // 视口边缘延拓最外侧子区域，内部裁剪框仍参与几何积分。
         let origin = clamp(float2(corner) + local, 0.0, float2(view.extent) - 0.25);
-#ifdef LINE_SWEEP
+#ifdef JUMP
+        samples[xy.y * width + xy.x] = packColor(jumpPixel(range.x, origin, 0.25));
+#elif defined(LINE_SWEEP)
         samples[xy.y * width + xy.x] = packColor(sweepCell(range, origin));
 #else
         if (!rectanglesOnly && isolated)

@@ -47,6 +47,7 @@ struct Target {
     pipeline: vk::Pipeline,
     filtered: vk::Pipeline,
     sweep_box: vk::Pipeline,
+    jump_box: vk::Pipeline,
     device: ash::Device,
     pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -68,6 +69,7 @@ impl Drop for Target {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.filtered, None);
             self.device.destroy_pipeline(self.sweep_box, None);
+            self.device.destroy_pipeline(self.jump_box, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_render_pass(self.pass, None);
         }
@@ -78,6 +80,7 @@ impl Drop for Target {
 pub(crate) struct Overlay {
     target: Target,
     sweep_box: bool,
+    jump_box: bool,
     planner: Planner,
     options: Options,
     work: Work,
@@ -147,6 +150,7 @@ impl Overlay {
             pipeline: Default::default(),
             filtered: Default::default(),
             sweep_box: Default::default(),
+            jump_box: Default::default(),
             device: gpu.device.clone(),
             pass,
             framebuffer: vk::Framebuffer::null(),
@@ -166,6 +170,7 @@ impl Overlay {
         Ok(Self {
             target,
             sweep_box: false,
+            jump_box: false,
             planner: Planner::default(),
             work: Work::default(),
             state: CacheState::Empty,
@@ -233,6 +238,12 @@ impl Overlay {
         } else {
             0
         };
+        self.jump_box = filtered == 0 && frame.jump_stats().is_some();
+        if self.jump_box && self.target.jump_box == vk::Pipeline::null() {
+            self.target.jump_box = self
+                .target
+                .create_pipeline(render2d_gpu::JUMP_BOX, c"jump_box_main")?;
+        }
         self.sweep_box = filtered == 0 && self.options.sweep(frame);
         if self.sweep_box && self.target.sweep_box == vk::Pipeline::null() {
             self.target.sweep_box = self
@@ -290,6 +301,7 @@ impl Overlay {
                 Path => (render2d_gpu::PATH_MITCHELL, c"path_main"),
                 Rect => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
                 Sweep => (render2d_gpu::SWEEP, c"sweep_main"),
+                Jump => (render2d_gpu::JUMP, c"jump_main"),
                 Deferred => (render2d_gpu::DEFERRED, c"mitchell_main"),
                 General => (render2d_gpu::MITCHELL, c"mitchell_main"),
             };
@@ -494,6 +506,8 @@ impl Overlay {
                 vk::PipelineBindPoint::GRAPHICS,
                 if self.push.filtered_count != 0 {
                     target.filtered
+                } else if self.jump_box {
+                    target.jump_box
                 } else if self.sweep_box {
                     target.sweep_box
                 } else {

@@ -5,6 +5,16 @@ use render2d::{
 };
 use std::ops::Range;
 mod axis;
+/// 解析颜色跳变片段的 Mitchell 重建。
+pub const JUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jump.spv"));
+/// 解析颜色跳变片段的 Box 积分。
+pub const JUMP_BOX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jump_box.spv"));
+mod jump;
+mod jump_bins;
+mod jump_curve;
+mod jump_order;
+mod jump_sweep;
+pub use jump_sweep::JumpStats;
 /// 直边遮罩按交点分带合成。
 pub const SWEEP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sweep.spv"));
 pub use axis::{AxisMode, AxisStats};
@@ -136,10 +146,14 @@ pub enum Error {
     Capacity,
     #[error("external images are not registered")]
     Image,
+    #[error("edge order could not be certified within the event budget")]
+    JumpPredicate,
 }
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
+    jump_enabled: bool,
+    jump_stats: JumpStats,
     axis_mode: AxisMode,
     axes: axis::Axes,
     axis_tail: Vec<u32>,
@@ -222,7 +236,7 @@ impl Frame2d {
     }
     /// 后端可选择在缓存预算内保存上一帧。
     pub fn cache_enabled(&self) -> bool {
-        self.cache_enabled
+        self.cache_enabled && !self.jump_enabled
     }
 
     /// 限制求交表可使用的字节数，默认至多 128 MiB。零预算逐子区域直接积分。
@@ -268,13 +282,16 @@ impl Frame2d {
             if old == list {
                 return Ok(());
             }
-            if !self.glyph_slots.is_empty()
+            if !self.jump_enabled
+                && !self.glyph_slots.is_empty()
                 && let Some(range) = old.glyph_changes(list)
             {
                 if range.len() <= 256 && self.update_glyphs(list, range, extent, scale)? {
                     return Ok(());
                 }
-            } else if self.tiles.data.capacity() <= 4 * 1024 * 1024 && old.same_before_shapes(list)
+            } else if !self.jump_enabled
+                && self.tiles.data.capacity() <= 4 * 1024 * 1024
+                && old.same_before_shapes(list)
             {
                 return self.update_shapes(list, text, extent, scale);
             }
@@ -308,7 +325,7 @@ impl Frame2d {
         }
         list.validate()?;
         self.glyph_slots.clear();
-        if self.cache_enabled
+        if self.cache_enabled()
             && list.glyphs().len() <= 1 << 20
             && self.glyph_slots.try_reserve(list.glyphs().len()).is_ok()
         {
@@ -319,7 +336,11 @@ impl Frame2d {
         self.prefix_instances = self.instances.len();
         self.expand(&list.ops()[tail..], list, text, extent, scale)?;
         self.compile_geometry(list, scale)?;
-        self.bin(extent, scale)?;
+        if self.jump_enabled {
+            self.jumps(extent, scale)?;
+        } else {
+            self.bin(extent, scale)?;
+        }
         self.finish(list, extent, scale);
         Ok(())
     }
@@ -699,7 +720,7 @@ impl Frame2d {
             u64::from(self.grid.slots) * 8,
         )
     }
-    /// 原始绘制顺序与裁剪，供检查和其他后端使用。
+    /// 普通模式保留原始绘制顺序与裁剪。事件模式返回预合成后的块批次。
     pub fn batches(&self) -> &[Batch] {
         &self.batches
     }
@@ -715,6 +736,36 @@ mod tests {
             Default::default(),
         )
         .unwrap()
+    }
+    #[test]
+    fn jump_cache_switch_and_failure_do_not_reuse_partial_tables() {
+        let mut text = fonts();
+        let mut f = Frame2d::default();
+        f.set_cache_enabled(true);
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 32., 32.)).rounded_rect(
+            Rect::new(1., 1., 30., 30.),
+            4.,
+            Color::WHITE,
+        );
+        let mut planner = Planner::default();
+        for enabled in [true, false, true] {
+            f.set_jump_enabled(enabled);
+            for _ in 0..2 {
+                f.prepare(&list, &mut text, [32; 2], 1.).unwrap();
+                assert_eq!(f.jump_stats().is_some(), enabled);
+                let plan = planner.plan(&f, Options::default()).unwrap();
+                assert_eq!(plan.work.batches[2].kernel == Kernel::Jump, enabled);
+            }
+        }
+        assert!(matches!(
+            f.prepare(&list, &mut text, [65536; 2], 1.),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(f.tile_count(), 0);
+        assert!(f.jump_stats().is_none());
+        f.prepare(&list, &mut text, [32; 2], 1.).unwrap();
+        assert!(f.jump_stats().is_some());
     }
     #[test]
     fn axis_plan_shares_independent_phases_and_respects_budget() {

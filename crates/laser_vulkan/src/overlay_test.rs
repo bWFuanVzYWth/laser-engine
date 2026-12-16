@@ -1490,6 +1490,11 @@ fn overlay_sweep() -> TestResult<()> {
             } else {
                 assert_eq!(overlay.work.batches[2].kernel, render2d_gpu::Kernel::Sweep);
             }
+            let mut events = Frame2d::default();
+            events.set_jump_enabled(true);
+            events.set_filter(filter);
+            events.prepare(&list, &mut text, extent, 1.)?;
+            let jump_pixels = render_linear(&mut gpu, &mut overlay, &events)?;
             let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
             let layers: Vec<_> = items
                 .iter()
@@ -1551,6 +1556,15 @@ fn overlay_sweep() -> TestResult<()> {
                 for k in 0..3 {
                     let actual =
                         half::f16::from_le_bytes([pixel[2 * k], pixel[2 * k + 1]]).to_f64();
+                    let offset = i * 8 + 2 * k;
+                    let jump =
+                        half::f16::from_le_bytes([jump_pixels[offset], jump_pixels[offset + 1]])
+                            .to_f64();
+                    assert!(
+                        (jump - reference[k]).abs() < 0.002,
+                        "jump i={i} k={k} actual={jump} reference={:?}",
+                        reference[k]
+                    );
                     let err = (actual - reference[k]).abs();
                     assert!(err.is_finite());
                     peak = peak.max(err);
@@ -1681,7 +1695,10 @@ fn overlay_deep_masks() -> TestResult<()> {
                 }
             }
         }
-        for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        for (jump, filter) in [false, true].into_iter().flat_map(|jump| {
+            [ReconstructionFilter::Box, ReconstructionFilter::Mitchell].map(|f| (jump, f))
+        }) {
+            frame.set_jump_enabled(jump);
             frame.set_filter(filter);
             frame.prepare(&list, &mut text, [8, 8], 1.)?;
             let data = render_linear(&mut gpu, &mut overlay, &frame)?;
@@ -1713,7 +1730,9 @@ fn overlay_deep_masks() -> TestResult<()> {
                     peak = peak.max(err);
                 }
             }
-            eprintln!("layers={count} permuted={permuted} round={round} {filter:?} peak={peak}");
+            eprintln!(
+                "jump={jump} layers={count} permuted={permuted} round={round} {filter:?} peak={peak}"
+            );
             assert!(peak < 0.002);
         }
     }
@@ -1768,6 +1787,115 @@ fn overlay_parallel_bands() -> TestResult<()> {
             );
             assert!(err.is_finite() && (disable || err < 0.0002));
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_jump_curves() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+
+    use render2d::OutlineSegment::*;
+    frame.set_jump_enabled(true);
+    let mut list = DrawList::new();
+    let mut canvas = list.canvas(Rect::new(1.125, 1.375, 29.25, 22.5));
+    let red = Color::linear(1., 0., 0., 0.75);
+    let green = Color::linear(0., 1., 0., 0.375);
+    let blue = Color::linear(0., 0., 1., 0.625);
+    canvas.fill_path(
+        &[
+            Quadratic([[3., 0.], [3., 12.], [30., 24.]]),
+            Line([[30., 24.], [0., 24.]]),
+            Line([[0., 24.], [0., 0.]]),
+            Line([[0., 0.], [3., 0.]]),
+        ],
+        red,
+    );
+    canvas.fill_path(
+        &[
+            Cubic([[29., 0.], [29., 8.], [29., 16.], [2., 24.]]),
+            Line([[2., 24.], [0., 24.]]),
+            Line([[0., 24.], [0., 0.]]),
+            Line([[0., 0.], [29., 0.]]),
+        ],
+        green,
+    );
+    canvas.rounded_rect(Rect::new(6.25, 2.25, 20., 20.), 10., blue);
+    // 独立参考。逐条水平线直接从原方程求区间，用容斥展开三层预乘颜色。
+    let mut cells = vec![[0f64; 3]; 128 * 128];
+    const STRATA: usize = 512;
+    for row in 0..128 {
+        for j in 0..STRATA {
+            let y = (row as f64 + (j as f64 + 0.5) / STRATA as f64) * 0.25;
+            if !(1.375..23.875).contains(&y) {
+                continue;
+            }
+            let t = y / 24.;
+            let r = 3. + 27. * t * t;
+            let g = 29. - 27. * t * t * t;
+            let d = (100. - (y - 12.25).powi(2)).max(0.).sqrt();
+            for col in 0..128 {
+                let l = (col as f64 * 0.25).max(1.125);
+                let h = (col as f64 * 0.25 + 0.25).min(30.375);
+                let len = |x: f64| (x.min(h) - l).max(0.);
+                let blue_len = |x: f64| (h.min(x).min(16.25 + d) - l.max(16.25 - d)).max(0.);
+                let visible = |x: f64| len(x) - 0.625 * blue_len(x);
+                let rgb = [
+                    0.75 * (visible(r) - 0.375 * visible(r.min(g))),
+                    0.375 * visible(g),
+                    0.625 * blue_len(h),
+                ];
+                for (dst, v) in cells[row * 128 + col].iter_mut().zip(rgb) {
+                    *dst += v * 4. / STRATA as f64;
+                }
+            }
+        }
+    }
+    for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        frame.set_filter(filter);
+        frame.prepare(&list, &mut text, [32, 32], 1.)?;
+        let stats = frame.jump_stats().unwrap();
+        assert!(stats.swaps >= 3, "{stats:?}");
+        let data = render_linear(&mut gpu, &mut overlay, &frame)?;
+        let weights = [3925., 3067., 1813., 667., 41., -153., -119., -25.];
+        let weight = |i: usize| {
+            if filter == ReconstructionFilter::Box {
+                if (6..10).contains(&i) { 0.25 } else { 0. }
+            } else {
+                weights[7usize.saturating_sub(i).max(i.saturating_sub(8))] / 18432.
+            }
+        };
+        let mut peak = 0f64;
+        for (i, pixel) in data.chunks_exact(8).enumerate() {
+            let mut expected = [0.; 3];
+            for y in 0..16 {
+                for x in 0..16 {
+                    let pos = |a: usize, k: usize| (a * 4 + k).saturating_sub(6).min(127);
+                    let value = cells[pos(i / 32, y) * 128 + pos(i % 32, x)];
+                    for k in 0..3 {
+                        expected[k] += weight(x) * weight(y) * value[k];
+                    }
+                }
+            }
+            for k in 0..3 {
+                let actual = half::f16::from_le_bytes([pixel[2 * k], pixel[2 * k + 1]]).to_f64();
+                let err = (actual - expected[k]).abs();
+                assert!(
+                    err < 0.001,
+                    "i={i} k={k} {actual} vs {expected:?} {stats:?}"
+                );
+                peak = peak.max(err);
+            }
+        }
+        eprintln!("mixed {filter:?} {peak} {stats:?}");
     }
     Ok(())
 }

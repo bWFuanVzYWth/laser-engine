@@ -218,6 +218,7 @@ fn main() -> Result<()> {
         Frame2d::default()
     };
     frame.set_axis_mode(overlay::axis_mode());
+    frame.set_jump_enabled(std::env::var("LASER_JUMP").as_deref() == Ok("1"));
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
     if let Some(bytes) = budget {

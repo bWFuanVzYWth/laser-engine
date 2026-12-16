@@ -67,6 +67,9 @@ struct VertexOutput {
     return unpackColor(view.filtered[input.range.x * 256u + local.y * 16u + local.x]);
 }
 
+#ifdef JUMP
+#include "jump.slang"
+#endif
 #ifdef BOX_SWEEP
 #include "sweep.slang"
 [shader("fragment")] float4 sweep_box_main(VertexOutput input) : SV_Target0 {

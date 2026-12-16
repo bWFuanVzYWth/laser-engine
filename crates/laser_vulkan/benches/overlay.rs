@@ -70,6 +70,7 @@ fn main() -> Result<()> {
         Frame2d::default()
     };
     overlay.set_axis_mode(overlay::axis_mode());
+    overlay.set_jump_enabled(std::env::var("LASER_JUMP").as_deref() == Ok("1"));
     overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
     if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
         overlay.set_grid_budget(s.parse()?);
@@ -141,6 +142,9 @@ fn main() -> Result<()> {
                 }
             }
             // 只读最后一帧的块表。引用槽位不代表实际执行次数。
+            if let Some(s) = overlay.jump_stats() {
+                eprintln!("jump {s:?}");
+            }
             let raw: &[u32] = bytemuck::cast_slice(overlay.tile_data());
             let mut lens: Vec<_> = raw
                 .chunks_exact(4)

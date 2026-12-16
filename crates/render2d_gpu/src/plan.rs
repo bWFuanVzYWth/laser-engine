@@ -55,6 +55,7 @@ pub enum Kernel {
     Glyph,
     Deferred,
     Sweep,
+    Jump,
     Rect,
     Path,
     Spatial,
@@ -248,7 +249,9 @@ impl Planner {
             (_, _, true) => Spatial,
             _ => Path,
         };
-        let other = if stamp.glyphs {
+        let other = if frame.jump_enabled {
+            Jump
+        } else if stamp.glyphs {
             GlyphMixed
         } else if area.count > 0 {
             Area

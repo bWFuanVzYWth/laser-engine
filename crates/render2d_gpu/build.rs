@@ -29,7 +29,17 @@ fn main() -> shader_build::Result<()> {
         &["-DBOX_SWEEP=1"],
         "sweep_box.spv",
     )?;
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "jump_box_main",
+        "fragment",
+        "spirv_1_5",
+        &["-DJUMP=1"],
+        "jump_box.spv",
+    )?;
     for (entry, file, defines) in [
+        ("jump_main", "jump.spv", &["-DJUMP=1"] as &[&str]),
         ("mitchell_main", "mitchell.spv", &[] as &[&str]),
         ("sweep_main", "sweep.spv", &["-DLINE_SWEEP=1"]),
         ("mitchell_main", "deferred.spv", &["-DSPLIT_CELLS=1"]),

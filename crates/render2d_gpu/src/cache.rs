@@ -123,7 +123,8 @@ impl Frame2d {
     pub fn split_paths(&self, plan: &TilePlan<'_>, order: &mut Vec<u32>) -> u32 {
         order.clear();
         let n = plan.dirty_count as usize;
-        if n == 0
+        if self.jump_enabled
+            || n == 0
             || self.scale != 1.
             || self.rectangles_only
             || plan.data.len() / 4 + n > u32::MAX as usize
@@ -272,7 +273,7 @@ impl TileCache {
     ) -> Option<TilePlan<'a>> {
         let last = std::mem::take(resident);
         let n = f.tile_count() as usize;
-        if !f.cache_enabled || f.filter != ReconstructionFilter::Mitchell || n == 0 {
+        if !f.cache_enabled() || f.filter != ReconstructionFilter::Mitchell || n == 0 {
             *self = Self::default();
             return None;
         }
