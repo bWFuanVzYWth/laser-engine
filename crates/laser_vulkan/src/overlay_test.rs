@@ -1022,56 +1022,159 @@ fn overlay_area_reuse() -> TestResult<()> {
         [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
         Default::default(),
     )?;
-    let layout = text.layout(
-        "O8",
-        80.,
-        TextStyle {
-            font_size: 20.,
-            line_height: 26.,
-            wrap: false,
-            ..Default::default()
-        },
+    for label in ["O8", "I"] {
+        let layout = text.layout(
+            label,
+            80.,
+            TextStyle {
+                font_size: 20.,
+                line_height: 26.,
+                wrap: false,
+                ..Default::default()
+            },
+        )?;
+        let mut list = DrawList::new();
+        let mut c = list.canvas(Rect::new(0., 0., 768., 384.));
+        for row in 0..10 {
+            for col in 0..12 {
+                // 最后一个实例单独占一个低频相位。
+                let x = 4.125
+                    + col as f32 * 60.
+                    + (row % 3) as f32 * 0.25
+                    + if row == 9 && col == 11 { 0.0625 } else { 0. };
+                let y = 3.375 + row as f32 * 36.;
+                c.text(
+                    &text.resolve(&layout).unwrap(),
+                    Point::new(x, y),
+                    Color::linear(1.5, 0.2, 0.4, 0.3 + col as f32 * 0.04),
+                );
+            }
+        }
+        let mut edited = list.clone();
+        edited
+            .canvas(Rect::new(0., 0., 768., 384.))
+            .fill_rect(Rect::new(12., 7., 5., 12.), Color::WHITE);
+        let mut reference = Overlay::new(&gpu)?;
+        reference.edge_rows = false;
+        reference.area_enabled = false;
+        reference.stamp_enabled = false;
+        for (stamp, mut frame) in [
+            (false, Frame2d::default()),
+            (false, Frame2d::with_spatial_index()),
+            (true, Frame2d::default()),
+            (true, Frame2d::with_spatial_index()),
+        ] {
+            let mut overlay = Overlay::new(&gpu)?;
+            overlay.edge_rows = false;
+            overlay.area_enabled = true;
+            overlay.stamp_enabled = stamp;
+            let mut first = Vec::new();
+            frame.set_cache_enabled(true);
+            for (step, scene) in [&list, &list, &edited, &list].into_iter().enumerate() {
+                frame.prepare(scene, &mut text, [768, 384], 1.)?;
+                let mut full = Frame2d::default();
+                full.prepare(scene, &mut text, [768, 384], 1.)?;
+                let a = render_linear(&mut gpu, &mut reference, &full)?;
+                let b = render_linear(&mut gpu, &mut overlay, &frame)?;
+                if step == 0 {
+                    assert!(overlay.area_plan.count > 0);
+                    assert_eq!(overlay.stamp_plan.hits > 0, stamp);
+                    if stamp {
+                        first = b.clone();
+                    }
+                    if label == "I" {
+                        let (_, jobs, bytes) = frame.grid_dispatch();
+                        assert_eq!((jobs, bytes, overlay.area_plan.base), (0, 0, 0));
+                        assert!(overlay.grid_pipeline.is_none());
+                    }
+                    compare_reference(&frame, &a, &b, 521);
+                } else if stamp {
+                    if step == 1 {
+                        assert_eq!(overlay.work().0, 0);
+                    } else {
+                        assert_eq!(overlay.work().0, frame.tile_count());
+                    }
+                    if step != 2 {
+                        assert!(first == b);
+                    }
+                    let mut uncached = Overlay::new(&gpu)?;
+                    uncached.edge_rows = false;
+                    uncached.area_enabled = true;
+                    uncached.stamp_enabled = true;
+                    assert!(render_linear(&mut gpu, &mut uncached, &full)? == b);
+                } else {
+                    assert_eq!(overlay.area_plan.count, 0);
+                    assert!(overlay.work().0 < frame.tile_count());
+                    assert!(a == b);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_glyph_phases() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
     )?;
-    let mut list = DrawList::new();
-    let mut c = list.canvas(Rect::new(0., 0., 768., 384.));
-    for row in 0..10 {
-        for col in 0..12 {
-            let x = 4.125 + col as f32 * 60. + (row % 3) as f32 * 0.25;
-            let y = 3.375 + row as f32 * 36.;
+    let mut reference = Overlay::new(&gpu)?;
+    reference.edge_rows = false;
+    reference.stamp_enabled = false;
+    reference.area_enabled = false;
+    reference.glyph_enabled = false;
+    let mut candidate = Overlay::new(&gpu)?;
+    candidate.glyph_enabled = true;
+    candidate.edge_rows = false;
+    candidate.area_enabled = false;
+    candidate.stamp_enabled = false;
+    let mut f = Frame2d::default();
+    f.set_cache_enabled(true);
+    for label in ["O8", "I", "永"] {
+        let layout = text.layout(
+            label,
+            80.,
+            TextStyle {
+                font_size: 20.,
+                line_height: 26.,
+                wrap: false,
+                ..Default::default()
+            },
+        )?;
+        let mut list = DrawList::new();
+        let mut c = list.canvas(Rect::new(0., 0., 640., 448.));
+        for i in 0..128 {
+            let x = 6. + (i % 16) as f32 * 39. + (i % 16) as f32 / 32.;
+            let y = 5. + (i / 16) as f32 * 48. + (i / 16) as f32 / 32.;
             c.text(
                 &text.resolve(&layout).unwrap(),
                 Point::new(x, y),
-                Color::linear(1.5, 0.2, 0.4, 0.3 + col as f32 * 0.04),
+                Color::linear(1.5, 0.2, 0.4, 0.37 + (i % 16) as f32 * 0.03),
             );
         }
-    }
-    let mut edited = list.clone();
-    edited
-        .canvas(Rect::new(0., 0., 768., 384.))
-        .fill_rect(Rect::new(12., 7., 5., 12.), Color::WHITE);
-    let mut reference = Overlay::new(&gpu)?;
-    reference.edge_rows = false;
-    reference.area_enabled = false;
-    for mut frame in [Frame2d::default(), Frame2d::with_spatial_index()] {
-        let mut overlay = Overlay::new(&gpu)?;
-        overlay.edge_rows = false;
-        overlay.area_enabled = true;
-        frame.set_cache_enabled(true);
-        for (step, scene) in [&list, &list, &edited, &list].into_iter().enumerate() {
-            frame.prepare(scene, &mut text, [768, 384], 1.)?;
-            let mut full = Frame2d::default();
-            full.prepare(scene, &mut text, [768, 384], 1.)?;
-            let a = render_linear(&mut gpu, &mut reference, &full)?;
-            let b = render_linear(&mut gpu, &mut overlay, &frame)?;
-            if step == 0 {
-                assert!(overlay.area_plan.count > 0);
-                compare_reference(&frame, &a, &b, 521);
-            } else {
-                assert_eq!(overlay.area_plan.count, 0);
-                assert!(overlay.work().0 < frame.tile_count());
-                assert!(a == b);
-            }
-        }
+        let extent = [640, 448];
+        f.set_grid_budget(u64::MAX);
+        f.prepare(&list, &mut text, extent, 1.)?;
+        let expected = render_linear(&mut gpu, &mut reference, &f)?;
+        let actual = render_linear(&mut gpu, &mut candidate, &f)?;
+        assert!(
+            candidate.stamp_plan.glyphs,
+            "{label}: {} isolated of {}, {} rasters",
+            candidate.isolated,
+            f.tile_count(),
+            f.raster_count()
+        );
+        compare_reference(&f, &expected, &actual, 521);
+        assert!(actual == render_linear(&mut gpu, &mut candidate, &f)?);
+        assert_eq!(candidate.work().0, 0);
+        f.set_grid_budget(f.grid_dispatch().2);
+        f.prepare(&list, &mut text, extent, 1.)?;
+        let fallback = render_linear(&mut gpu, &mut candidate, &f)?;
+        assert!(!candidate.stamp_plan.glyphs);
+        assert!(fallback == expected);
     }
     Ok(())
 }

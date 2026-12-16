@@ -11,6 +11,15 @@ fn main() -> shader_build::Result<()> {
             &format!("{stage}.spv"),
         )?;
     }
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "filtered_main",
+        "fragment",
+        "spirv_1_5",
+        &[],
+        "filtered.spv",
+    )?;
     for (entry, file, defines) in [
         ("mitchell_main", "mitchell.spv", &[] as &[&str]),
         ("mitchell_main", "rect.spv", &["-DRECT_ONLY=1"]),
@@ -37,6 +46,14 @@ fn main() -> shader_build::Result<()> {
             "reuse_spatial.spv",
             &["-DPATH_ONLY=1", "-DSPATIAL=1", "-DREUSE_AREA=1"],
         ),
+        ("glyph_main", "glyph.spv", &[]),
+        (
+            "glyph_gather_main",
+            "glyph_gather.spv",
+            &["-DGLYPH_GATHER=1"],
+        ),
+        ("stamp_main", "stamp.spv", &[]),
+        ("gather_main", "gather.spv", &[]),
         ("area_main", "area.spv", &[]),
         ("grid_main", "grid.spv", &[]),
     ] {

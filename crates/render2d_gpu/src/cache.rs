@@ -18,6 +18,9 @@ pub struct TilePlan<'a> {
 /// 单个前景缓冲对应的精确输入快照。仅保存上一份，不保留帧历史。
 #[derive(Default)]
 pub struct TileCache {
+    whole_only: bool,
+    grid_budget: Option<u64>,
+    reconstruction_modes: [bool; 2],
     extent: [u32; 2],
     scale: f32,
     count: u32,
@@ -35,7 +38,7 @@ pub struct TileCache {
     used: Vec<u8>,
 }
 
-fn refs<'a>(
+pub(super) fn refs<'a>(
     data: &'a [u32],
     header: &[u32],
     count: u32,
@@ -53,7 +56,27 @@ fn refs<'a>(
 }
 
 impl Frame2d {
-    // 覆盖四组的滤波支撑域。与 separatedPaths 一样，所有相邻对必须沿同一轴分离。
+    // 跨行时允许不同对沿不同轴分离。仅对最多八个引用做两两检查，最多 28 对。
+    // 每轴保留一个完整子格和坐标舍入余量，避免不同图元落入同一个子格。
+    fn separated_pairs(&self, data: &[u32], h: &[u32]) -> bool {
+        let stride = self.reference_stride();
+        if h[3] - h[2] > 8 * stride {
+            return false;
+        }
+        let paths = || refs(data, h, self.tile_count(), stride);
+        for (i, [id, _]) in paths().enumerate() {
+            let a = self.instances[id as usize].rect;
+            for [prev, _] in paths().take(i) {
+                let b = self.instances[prev as usize].rect;
+                if !(0..2).any(|k| a[k] + a[k + 2] + 0.5 <= b[k] || b[k] + b[k + 2] + 0.5 <= a[k]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // 覆盖四组的滤波支撑域，优先用一次线性扫描验证有序路径。
     fn isolated_tile(&self, data: &[u32], slot: u32, unclipped: bool) -> bool {
         let h = &data[slot as usize * 4..][..4];
         let mut end = [f32::NEG_INFINITY; 2];
@@ -78,11 +101,11 @@ impl Frame2d {
                 axes[k] &= end[k] <= item.rect[k];
                 end[k] = item.rect[k] + item.rect[k + 2] + 0.5;
             }
-            if !axes[0] && !axes[1] {
+            if !axes[0] && !axes[1] && h[3] - h[2] > 8 * self.reference_stride() {
                 return false;
             }
         }
-        true
+        axes[0] || axes[1] || self.separated_pairs(data, h)
     }
 
     /// 对本帧计划中的物理槽分组，返回独立路径块数。混合时将新顺序追加到上传数据末尾。
@@ -215,13 +238,24 @@ impl TileCache {
     /// 生成前景更新计划。缓存关闭、滤波器不支持或预算不足时返回 None 走全量路径。
     /// 会覆盖旧快照。若设备未完成对应更新，调用方必须丢弃本对象。
     pub fn plan<'a>(&'a mut self, f: &'a Frame2d) -> Option<TilePlan<'a>> {
+        self.plan_with_stamps(f, false, false)
+    }
+
+    /// 重建算法的选择依赖整帧复用次数，换算法会改变舍入。上一帧或当前帧可能
+    /// 使用单通道重建时只允许复用完整快照。提交失败仍须丢弃快照。
+    pub fn plan_with_stamps<'a>(
+        &'a mut self,
+        f: &'a Frame2d,
+        stamps: bool,
+        glyphs: bool,
+    ) -> Option<TilePlan<'a>> {
         let n = f.tile_count() as usize;
         if !f.cache_enabled || f.filter != ReconstructionFilter::Mitchell || n == 0 {
             *self = Self::default();
             return None;
         }
-        // 同一求交表可被多个实例使用。标记表头，不能按任务首个实例判断依赖。
-        let marks = (f.grid.slots as usize).div_ceil(8);
+        // 按光栅实例标记共享任务，临时位图与求交缓冲大小无关。
+        let marks = f.raster_count().div_ceil(8);
         let scratch = marks.max(n).max(f.instances.len());
         let persistent = f.persistent_bytes() / 4;
         let transient = &f.words[persistent..];
@@ -286,10 +320,21 @@ impl TileCache {
                                 self.tiles[start..start + 4] == *h
                             },
                         )));
-        if same_layout {
-            if bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances() {
-                return Some(TilePlan::default());
-            }
+        let whole =
+            n >= 128 && ((stamps && f.has_area_candidates()) || (glyphs && f.glyph_candidates()));
+        let previous = std::mem::replace(&mut self.whole_only, whole);
+        let previous_budget = std::mem::replace(&mut self.grid_budget, f.grid_budget);
+        let modes = [stamps, glyphs];
+        let previous_modes = std::mem::replace(&mut self.reconstruction_modes, modes);
+        if same_layout
+            && previous == whole
+            && (!whole || (previous_budget == f.grid_budget && previous_modes == modes))
+            && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances()
+        {
+            return Some(TilePlan::default());
+        }
+        let rebuild = rebuild || previous || whole;
+        if same_layout && !rebuild {
             self.tiles.truncate(prefix);
             self.used.clear();
             for (old, new) in self.instances.iter_mut().zip(&f.instances) {
@@ -365,15 +410,14 @@ impl TileCache {
                     self.count,
                     self.stride,
                 ) {
-                    let header = f.instances[pair[0] as usize].params[3] as usize;
-                    if header != 0 {
-                        self.used[header / 8] |= 1 << (header % 8);
+                    if let Some(id) = f.rasters.index(pair[0]) {
+                        self.used[id / 8] |= 1 << (id % 8);
                     }
                 }
             }
             for job in f.tiles.data[prefix..].chunks_exact(JOB_WORDS) {
-                let header = f.instances[job[0] as usize].params[3] as usize;
-                if self.used[header / 8] & (1 << (header % 8)) != 0 {
+                let id = f.rasters.index(job[0]).expect("grid job without raster");
+                if self.used[id / 8] & (1 << (id % 8)) != 0 {
                     self.tiles.extend_from_slice(job);
                 }
             }
@@ -432,6 +476,27 @@ mod tests {
             .build(&f.instances, &f.batches, 1., f.extent, f.filter)
             .unwrap();
         f
+    }
+
+    #[test]
+    fn unordered_paths_require_pairwise_separation() {
+        for wide in [false, true] {
+            let mut f = frame(4, wide);
+            for (item, [x, y]) in
+                f.instances
+                    .iter_mut()
+                    .zip([[1., 1.], [7., 1.], [1., 7.], [7., 7.]])
+            {
+                item.rect = [x, y, 4., 4.];
+                item.params[0] = 1.;
+            }
+            assert!(f.isolated_tile(&f.tiles.data, 0, true));
+            f.instances[3].rect[0] = 3.;
+            assert!(!f.isolated_tile(&f.tiles.data, 0, true));
+            f.instances[3].rect = [7., 7., 4., 4.];
+            f.instances[3].params[0] = 0.;
+            assert!(!f.isolated_tile(&f.tiles.data, 0, true));
+        }
     }
 
     #[test]

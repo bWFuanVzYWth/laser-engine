@@ -22,7 +22,7 @@ struct Push {
     scale: [f32; 2],
     transform: [f32; 2],
     tiles: u64,
-    side: f32,
+    area_base: u32,
     filtered_count: u32,
     filtered: u64,
     extent: [u32; 2],
@@ -35,12 +35,15 @@ struct Push {
     clip_base: u32,
     spatial_end: u32,
     area_lookup: u32,
+    stamp_lookup: u32,
+    stamp_base: u32,
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
     view: vk::ImageView,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    filtered: vk::Pipeline,
     device: ash::Device,
     pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -60,6 +63,7 @@ impl Drop for Target {
         self.detach();
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline(self.filtered, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_render_pass(self.pass, None);
         }
@@ -71,17 +75,22 @@ pub(crate) struct Overlay {
     target: Target,
     cache: TileCache,
     state: CacheState,
-    buffer: Option<Buffer>,
-    curves: Option<Buffer>,
+    buffer: Option<Upload>,
+    curves: Option<Upload>,
     copied: usize,
     outline_id: u64,
     push: Push,
-    tiles: Option<Buffer>,
-    mitchell: [Option<ComputePipeline>; 7],
+    tiles: Option<Upload>,
+    mitchell: [Option<ComputePipeline>; 9],
     spatial: bool,
+    glyph_enabled: bool,
+    glyph_pipeline: Option<ComputePipeline>,
+    stamp_enabled: bool,
+    stamp_plan: render2d_gpu::StampPlan,
+    stamp_scratch: render2d_gpu::StampScratch,
+    stamp_pipeline: Option<ComputePipeline>,
     area_enabled: bool,
     area_plan: render2d_gpu::AreaPlan,
-    area_scratch: Vec<u32>,
     area_pipeline: Option<ComputePipeline>,
     edge_rows: bool,
     isolated: u32,
@@ -98,11 +107,18 @@ impl Overlay {
         reuse: bool,
         spatial: bool,
         isolated: u32,
+        hits: u32,
+        glyphs: bool,
         rectangles_only: bool,
         dirty: u32,
-    ) -> [(usize, u32, u32); 2] {
+    ) -> [(usize, u32, u32); 3] {
         [
-            (if reuse { 5 } else { 2 } + spatial as usize, isolated, 0),
+            (if glyphs { 8 } else { 7 }, hits, 0),
+            (
+                if reuse { 5 } else { 2 } + spatial as usize,
+                isolated - hits,
+                hits,
+            ),
             (
                 if reuse { 4 } else { rectangles_only as usize },
                 dirty - isolated,
@@ -162,11 +178,13 @@ impl Overlay {
             view: Default::default(),
             layout: Default::default(),
             pipeline: Default::default(),
+            filtered: Default::default(),
             device: gpu.device.clone(),
             pass,
             framebuffer: vk::Framebuffer::null(),
         };
         target.create_pipeline()?;
+        let stamp_enabled = std::env::var("LASER_STAMP").as_deref() == Ok("1");
         Ok(Self {
             target,
             cache: TileCache::default(),
@@ -179,9 +197,14 @@ impl Overlay {
             tiles: None,
             mitchell: Default::default(),
             spatial: false,
-            area_enabled: std::env::var("LASER_AREA").as_deref() == Ok("1"),
+            glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
+            glyph_pipeline: None,
+            stamp_enabled,
+            stamp_plan: Default::default(),
+            stamp_scratch: Default::default(),
+            stamp_pipeline: None,
+            area_enabled: stamp_enabled || std::env::var("LASER_AREA").as_deref() == Ok("1"),
             area_plan: Default::default(),
-            area_scratch: Vec::new(),
             area_pipeline: None,
             edge_rows: std::env::var_os("LASER_EDGE_ROWS").as_deref()
                 == Some(std::ffi::OsStr::new("1")),
@@ -238,7 +261,11 @@ impl Overlay {
             0
         };
         let (grid_start, grid_count, bytes) = frame.grid_dispatch();
-        let plan = self.cache.plan(frame);
+        let plan = self.cache.plan_with_stamps(
+            frame,
+            self.stamp_enabled && !self.edge_rows,
+            self.glyph_enabled && !self.edge_rows,
+        );
         let cached = plan.is_some();
         let plan = plan.unwrap_or(TilePlan {
             data: frame.tile_data(),
@@ -263,13 +290,47 @@ impl Overlay {
             && !self.edge_rows
             && self.isolated >= 128
             && dirty_count == frame.tile_count()
-            && grid_count > 0
         {
-            frame.plan_areas(&mut self.order, &mut self.area_scratch)
+            frame.plan_areas(&mut self.order, self.stamp_enabled)
         } else {
             Default::default()
         };
-        let bytes = bytes + self.area_plan.bytes;
+        self.stamp_plan = if self.stamp_enabled && self.area_plan.count > 0 {
+            frame.plan_stamps(
+                &plan,
+                self.isolated,
+                &self.area_plan,
+                &mut self.order,
+                &mut self.stamp_scratch,
+            )
+        } else if self.glyph_enabled && !self.edge_rows && self.area_plan.count == 0 {
+            frame.plan_glyphs(self.isolated, &mut self.order)
+        } else {
+            Default::default()
+        };
+        let dirty_start = if self.stamp_plan.hits != 0 {
+            self.stamp_plan.slots
+        } else {
+            dirty_start
+        };
+        let bytes = bytes + self.area_plan.bytes + self.stamp_plan.bytes;
+        if self.stamp_plan.glyphs {
+            if self.glyph_pipeline.is_none() {
+                self.glyph_pipeline = Some(ComputePipeline::new(
+                    gpu,
+                    render2d_gpu::GLYPH,
+                    c"glyph_main",
+                    size_of::<Push>() as u32,
+                )?);
+            }
+        } else if self.stamp_plan.count > 0 && self.stamp_pipeline.is_none() {
+            self.stamp_pipeline = Some(ComputePipeline::new(
+                gpu,
+                render2d_gpu::STAMP,
+                c"stamp_main",
+                size_of::<Push>() as u32,
+            )?);
+        }
         if self.area_plan.count > 0 && self.area_pipeline.is_none() {
             self.area_pipeline = Some(ComputePipeline::new(
                 gpu,
@@ -282,6 +343,8 @@ impl Overlay {
             self.area_plan.count != 0,
             self.spatial,
             self.isolated,
+            self.stamp_plan.hits,
+            self.stamp_plan.glyphs,
             self.rectangles_only,
             dirty_count,
         ) {
@@ -289,6 +352,8 @@ impl Overlay {
                 continue;
             }
             let (shader, entry) = match index {
+                8 => (render2d_gpu::GLYPH_GATHER, c"glyph_gather_main"),
+                7 => (render2d_gpu::GATHER, c"gather_main"),
                 4..=6 => (
                     render2d_gpu::REUSE_MITCHELL[index - 4],
                     if index == 4 {
@@ -320,8 +385,8 @@ impl Overlay {
             self.state = CacheState::Prepared;
             return Ok(());
         }
-        let grid = if grid_count > 0 {
-            if self.grid_pipeline.is_none() {
+        let grid = if grid_count > 0 || self.area_plan.count > 0 || self.stamp_plan.glyphs {
+            if grid_count > 0 && self.grid_pipeline.is_none() {
                 self.grid_pipeline = Some(ComputePipeline::new(
                     gpu,
                     render2d_gpu::GRID,
@@ -330,9 +395,13 @@ impl Overlay {
                 )?);
             }
             if self.grid.as_ref().is_none_or(|b| b.size < bytes) {
+                // 大型交点表追加单通道结果后可能刚越过 64 MiB，限制空闲尾部。
+                let capacity = bytes
+                    .next_power_of_two()
+                    .min(bytes.next_multiple_of(8 << 20));
                 self.grid = Some(Buffer::new(
                     gpu,
-                    bytes.next_power_of_two(),
+                    capacity,
                     vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                     false,
                 )?);
@@ -373,7 +442,9 @@ impl Overlay {
             clip_base: frame.tile_count() * 4,
             spatial_end: (frame.persistent_bytes() / 4) as u32,
             area_lookup: self.area_plan.lookup,
-            side: Frame2d::TILE_SIDE as f32,
+            area_base: self.area_plan.base,
+            stamp_base: self.stamp_plan.base,
+            stamp_lookup: self.stamp_plan.lookup,
             filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
             filtered,
             extent: frame.extent(),
@@ -441,6 +512,15 @@ impl Overlay {
                         self.area_plan.start,
                         self.area_plan.count,
                     ),
+                    (
+                        if self.stamp_plan.glyphs {
+                            &self.glyph_pipeline
+                        } else {
+                            &self.stamp_pipeline
+                        },
+                        self.stamp_plan.start,
+                        self.stamp_plan.count,
+                    ),
                 ] {
                     if jobs == 0 {
                         continue;
@@ -472,11 +552,13 @@ impl Overlay {
                         &[],
                     );
                 }
-                // 两批写入互斥的物理槽，共用后续片元读取屏障。
+                // 各批写入互斥的物理槽，共用后续片元读取屏障。
                 for (index, count, offset) in Self::dispatches(
                     self.area_plan.count != 0,
                     self.spatial,
                     self.isolated,
+                    self.stamp_plan.hits,
+                    self.stamp_plan.glyphs,
                     self.rectangles_only,
                     dirty,
                 ) {
@@ -523,7 +605,15 @@ impl Overlay {
         }
         let d = &target.device;
         unsafe {
-            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, target.pipeline);
+            d.cmd_bind_pipeline(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                if self.push.filtered_count != 0 {
+                    target.filtered
+                } else {
+                    target.pipeline
+                },
+            );
             d.cmd_set_viewport(
                 cmd,
                 0,
@@ -577,71 +667,93 @@ impl Target {
                 Ok(scopeguard::guard(m, |m| d.destroy_shader_module(m, None)))
             };
             let vert = module(render2d_gpu::VERTEX)?;
-            let frag = module(render2d_gpu::FRAGMENT)?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .module(*vert)
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .name(c"vertex_main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .module(*frag)
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .name(c"fragment_main"),
-            ];
-            let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
-            let samples = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-            let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&samples)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic)
-                .layout(self.layout)
-                .render_pass(self.pass);
-            self.pipeline = d
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(_, e)| e)?[0];
+            for (slot, bytes, entry) in [
+                (&mut self.pipeline, render2d_gpu::FRAGMENT, c"fragment_main"),
+                (&mut self.filtered, render2d_gpu::FILTERED, c"filtered_main"),
+            ] {
+                let frag = module(bytes)?;
+                let stages = [
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .module(*vert)
+                        .stage(vk::ShaderStageFlags::VERTEX)
+                        .name(c"vertex_main"),
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .module(*frag)
+                        .stage(vk::ShaderStageFlags::FRAGMENT)
+                        .name(entry),
+                ];
+                let vertex = vk::PipelineVertexInputStateCreateInfo::default();
+                let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                    .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+                let viewport = vk::PipelineViewportStateCreateInfo::default()
+                    .viewport_count(1)
+                    .scissor_count(1);
+                let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
+                let samples = vk::PipelineMultisampleStateCreateInfo::default()
+                    .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                let attachments = [vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(true)
+                    .src_color_blend_factor(vk::BlendFactor::ONE)
+                    .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                    .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)];
+                let blend =
+                    vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+                let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+                let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&raster)
+                    .multisample_state(&samples)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(self.layout)
+                    .render_pass(self.pass);
+                *slot = d
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(_, e)| e)?[0];
+            }
         }
         Ok(())
+    }
+}
+
+// 映射随分配一起释放。前帧完成后才允许 CPU 独占改写，着色器只读。
+struct Upload {
+    buffer: Buffer,
+    mapped: std::ptr::NonNull<u8>,
+}
+impl Upload {
+    fn new(buffer: Buffer) -> Result<Self> {
+        let mapped = buffer.map_upload()?;
+        Ok(Self { buffer, mapped })
     }
 }
 
 // 前帧 fence 已完成。扩容时复制整个前缀，映射失败时保留原缓冲和原代次。
 fn upload(
     gpu: &Gpu,
-    slot: &mut Option<Buffer>,
+    slot: &mut Option<Upload>,
     bytes: &[u8],
     prefix: usize,
     tail: &[u8],
 ) -> Result<u64> {
     let size = bytes.len() as u64 + tail.len() as u64;
-    let replacement = if slot.as_ref().is_none_or(|old| old.size < size) {
-        Some(Buffer::new(
-            gpu,
-            size.next_power_of_two(),
-            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            true,
-        )?)
+    let replacement = if slot.as_ref().is_none_or(|old| old.buffer.size < size) {
+        let size = size.next_power_of_two();
+        let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let fallback = || Buffer::new(gpu, size, usage, true).and_then(Upload::new);
+        Some(if std::env::var("LASER_LOCAL").as_deref() != Ok("1") {
+            fallback()?
+        } else {
+            Buffer::mapped_local(gpu, size, usage)
+                .and_then(Upload::new)
+                .or_else(|_| fallback())?
+        })
     } else {
         None
     };
@@ -652,16 +764,15 @@ fn upload(
     };
     let buffer = replacement.as_ref().or(slot.as_ref()).unwrap();
     if start < bytes.len() || !tail.is_empty() {
-        let ptr = buffer.map_upload()?.as_ptr();
+        let ptr = buffer.mapped.as_ptr();
         unsafe {
             ptr.add(start)
                 .copy_from_nonoverlapping(bytes[start..].as_ptr(), bytes.len() - start);
             ptr.add(bytes.len())
                 .copy_from_nonoverlapping(tail.as_ptr(), tail.len());
-            gpu.device.unmap_memory(buffer.memory);
         }
     }
-    let address = buffer.address();
+    let address = buffer.buffer.address();
     if replacement.is_some() {
         *slot = replacement;
     }

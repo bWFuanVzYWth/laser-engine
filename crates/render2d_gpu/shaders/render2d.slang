@@ -12,7 +12,7 @@ struct View {
     float2 scale;
     float2 transform;
     uint *tiles;
-    float side;
+    uint areaBase;
     uint filteredCount;
     uint2 *filtered;
     uint2 extent;
@@ -25,6 +25,8 @@ struct View {
     uint clipBase;
     uint spatialEnd;
     uint areaLookup;
+    uint stampLookup;
+    uint stampBase;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 
@@ -47,18 +49,19 @@ struct VertexOutput {
     };
     let base = 4 * instance_id;
     let origin = float2(view.tiles[base], view.tiles[base + 1]);
-    let pos = origin + corners[vertex_id] * view.side;
+    let pos = origin + corners[vertex_id] * 16.0;
     if (view.filteredCount != 0u)
         return {float4(pos * view.transform - 1.0, 0.0, 1.0), uint2(instance_id, 0)};
     return {float4(pos * view.transform - 1.0, 0.0, 1.0),
             uint2(view.tiles[base + 2], view.tiles[base + 3])};
 }
 
-    [shader("fragment")] float4 fragment_main(VertexOutput input)
+    [shader("fragment")] float4 filtered_main(VertexOutput input)
     : SV_Target0 {
-    if (view.filteredCount != 0u) {
-        let local = uint2(input.position.xy) % 16u;
-        return unpackColor(view.filtered[input.range.x * 256u + local.y * 16u + local.x]);
-    }
+    let local = uint2(input.position.xy) % 16u;
+    return unpackColor(view.filtered[input.range.x * 256u + local.y * 16u + local.x]);
+}
+
+[shader("fragment")] float4 fragment_main(VertexOutput input) : SV_Target0 {
     return resolvePixel(input.range, input.position.xy - 0.5, 1.0);
 }

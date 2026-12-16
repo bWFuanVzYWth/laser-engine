@@ -51,6 +51,15 @@ func separatedPaths(uint2 range, uint2 corner) -> bool {
     return true;
 }
 
+// 每个绘制实例使用一个 16 位块号。块号从 1 开始，面积数据的字偏移可以为零。
+func areaBlock(uint id) -> uint {
+    let pair = view.tiles[view.areaLookup + id / 2u];
+    return (pair >> ((id & 1u) * 16u)) & 65535u;
+}
+func areaAddress(uint block) -> uint {
+    return view.areaBase + (block - 1u) * 128u;
+}
+
 // 代表实例只提供局部相位和几何。两个实例相差整数个子格时共享未着色的面积。
 [shader("compute")][numthreads(128, 1, 1)] func area_main(uint3 group : SV_GroupID,
                                                           uint lane : SV_GroupIndex) {
@@ -66,7 +75,136 @@ func separatedPaths(uint2 range, uint2 corner) -> bool {
     uint unused;
     let area = pathCoverage(a, item.rect.zw, float2(0.25), uint(item.params.y), uint(item.params.z),
                             uint(item.params.w), cell, unused);
-    ((float *)view.grid)[view.tiles[view.areaLookup + id] + i] = area;
+    ((float *)view.grid)[areaAddress(areaBlock(id)) + i] = area;
+}
+
+// 仅在整个滤波支撑域内无相互遮挡时，线性滤波才可交换到着色之前。
+// 字形左上角位于 floor(rect.xy)-2。两个负瓣方向均不裁剪。
+groupshared float stampRows[44 * 8];
+[shader("compute")][numthreads(128, 1, 1)] func stamp_main(uint3 group : SV_GroupID,
+                                                           uint lane : SV_GroupIndex) {
+    let job = view.tiles[view.gridStart + group.x];
+    let id = job & 0xfffffu;
+    let item = view.instances[id];
+    let pitch = uint2(ceil(item.rect.zw * 4.0)) + 1u;
+    let block = uint2((job >> 20u) & 15u, job >> 24u);
+    let origin = int2(block * 32u) - 14 - int2(frac(item.rect.xy) * 4.0);
+    let base = areaAddress(areaBlock(id));
+    for (var i = lane; i < 352u; i += 128u) {
+        let p = origin + int2((i % 8u) * 4u, i / 8u);
+        var sum = 0.0;
+        if (uint(p.y) < pitch.y) {
+            [unroll] for (uint j = 0; j < 16; ++j) {
+                let x = uint(p.x) + j;
+                if (x < pitch.x) {
+                    let a = ((float *)view.grid)[base + uint(p.y) * pitch.x + x];
+                    sum += saturate(a * 16.0) * (weights[max(j, 15u - j) - 8u] / 18432.);
+                }
+            }
+        }
+        stampRows[i] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 64u) {
+        let start = (lane / 8u) * 32u + lane % 8u;
+        var sum = 0.0;
+        [unroll] for (uint k = 0; k < 8; ++k) sum +=
+            (stampRows[start + (7u - k) * 8u] + stampRows[start + (8u + k) * 8u]) *
+            (weights[k] / 18432.);
+        ((float *)view.grid)[view.stampBase + group.x * 64u + lane] = sum;
+    }
+}
+
+// 每组只计算一个小字形的实际覆盖区域。每次处理 8 行，水平方向补零，
+// 保留 FP32 水平结果供垂直滤波。组共享存储 14976 字节。
+groupshared float strip[8 * 132];
+groupshared float horizontal[96 * 28];
+[shader("compute")][numthreads(256, 1, 1)] func glyph_main(uint3 group : SV_GroupID,
+                                                           uint lane : SV_GroupIndex) {
+    let id = group.x;
+    let item = view.instances[id];
+    let pitch = uint2(ceil(item.rect.zw * 4.0)) + 1u;
+    let size = uint2(ceil(item.rect.zw)) + 5u;
+    let pad = 14u + uint2(frac(item.rect.xy) * 4.0);
+    let phase = frac(item.rect.xy * 4.0);
+    let col = lane % 32u;
+    // 每行中间 96 格逐条带覆盖，其余 32 格只需清零一次。
+    strip[(lane / 32u) * 132u + ((col + pad.x + 96u) & 127u)] = 0.0;
+    for (var row = 0u; row < pitch.y; row += 8u) {
+        for (var i = lane; i < 768u; i += 256u) {
+            // 相邻 32 个线程覆盖 4×8 个子格，行距额外填充四个字。
+            let x = (i / 32u) * 4u + (i % 4u);
+            let y = (i / 4u) % 8u;
+            let cell = uint2(x, row + y);
+            var coverage = 0.0;
+            if (all(cell < pitch)) {
+                uint unused;
+                let a = (phase - float2(cell)) * 0.25;
+                coverage = saturate(16.0 * pathCoverage(a, item.rect.zw, float2(0.25),
+                                                        uint(item.params.y), uint(item.params.z),
+                                                        uint(item.params.w), cell, unused));
+            }
+            strip[y * 132u + x + pad.x] = coverage;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        let x = lane % 32u;
+        let y = lane / 32u;
+        if (x < size.x) {
+            let start = y * 132u + x * 4u;
+            var sum = 0.0;
+            [unroll] for (uint k = 0; k < 8; ++k) sum +=
+                (strip[start + 7u - k] + strip[start + 8u + k]) * (weights[k] / 18432.);
+            horizontal[(row + y) * 28u + x] = sum;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    let dst = view.stampBase + view.tiles[view.stampLookup + id];
+    for (var i = lane; i < size.x * size.y; i += 256u) {
+        let x = i % size.x;
+        let y = (i / size.x) * 4u - pad.y;
+        var sum = 0.0;
+        [unroll] for (uint k = 0; k < 16; ++k) {
+            let row = y + k;
+            if (row < pitch.y)
+                sum += horizontal[row * 28u + x] * (weights[max(k, 15u - k) - 8u] / 18432.);
+        }
+        ((float *)view.grid)[dst + i] = sum;
+    }
+}
+#ifdef GLYPH_GATHER
+#define gather_main glyph_gather_main
+#endif
+    // 每组写入唯一的 8×8 区域。仅在全部实例查表成功时派发。
+    [shader("compute")][numthreads(64, 1, 1)] func
+    gather_main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    let work = group.x + group.z * 65535u;
+    if (work >= view.dirtyCount)
+        return;
+    let tile = view.dirtyStart == 0u ? work : view.tiles[view.dirtyStart + work];
+    let h = tile * 4u;
+    let local = uint2(group.y % 2u, group.y / 2u) * 8u + uint2(lane % 8u, lane / 8u);
+    let pixel = uint2(view.tiles[h], view.tiles[h + 1]) + local;
+    var color = float4(0.0);
+    for (var i = view.tiles[h + 2]; i < view.tiles[h + 3]; i += view.refStride) {
+        let id = instanceAt(i);
+        let item = view.instances[id];
+        let p = pixel + 2u - uint2(item.rect.xy);
+        let size = uint2(ceil(item.rect.zw)) + 5u;
+        if (all(p < size)) {
+#ifdef GLYPH_GATHER
+            let first = view.tiles[view.stampLookup + id];
+            let value = ((float *)view.grid)[view.stampBase + first + p.y * size.x + p.x];
+#else
+            let pair = view.tiles[view.stampLookup + id / 2u];
+            let first = ((pair >> ((id & 1u) * 16u)) & 65535u) - 1u;
+            let block = first + (p.y / 8u) * ((size.x + 7u) / 8u) + p.x / 8u;
+            let value =
+                ((float *)view.grid)[view.stampBase + block * 64u + (p.y % 8u) * 8u + p.x % 8u];
+#endif
+            color += item.color * value;
+        }
+    }
+    view.filtered[tile * 256u + local.y * 16u + local.x] = packColor(color);
 }
 
 func isolatedPath(uint2 range, float2 origin) -> float4 {
@@ -81,10 +219,10 @@ func isolatedPath(uint2 range, float2 origin) -> float4 {
         let cell = uint2(origin * 4.0) - asuint(int2(floor(item.rect.xy * 4.0)));
         float area;
 #ifdef REUSE_AREA
-        let addr = view.tiles[view.areaLookup + instanceAt(i)];
+        let block = areaBlock(instanceAt(i));
         let pitch = uint2(ceil(size * 4.0)) + 1u;
-        if (addr != 0u && all(cell < pitch))
-            area = ((float *)view.grid)[addr + cell.y * pitch.x + cell.x];
+        if (block != 0u && all(cell < pitch))
+            area = ((float *)view.grid)[areaAddress(block) + cell.y * pitch.x + cell.x];
         else
 #endif
             area = pathCoverage(a, size, float2(0.25), uint(item.params.y), uint(item.params.z),

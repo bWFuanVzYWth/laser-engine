@@ -8,7 +8,8 @@ mod cache;
 pub use cache::{TileCache, TilePlan};
 mod glyph;
 mod grid;
-pub use grid::AreaPlan;
+mod raster;
+pub use raster::{AreaPlan, StampPlan, StampScratch};
 mod spatial;
 mod tiles;
 mod topology;
@@ -18,6 +19,9 @@ pub const RECT_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect.
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
 /// 解析面积覆盖入口。
 pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.spv"));
+
+/// 只读取已重建的有符号 FP16 前景，不引入解析求值的寄存器需求。
+pub const FILTERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filtered.spv"));
 
 /// 线性预乘颜色重建。Mitchell 在所有二维遮挡完成后、与背景合成之前执行。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +55,15 @@ pub const REUSE_MITCHELL: [&[u8]; 3] = [
 ];
 /// 将重复路径的子格面积预计算到交点缓冲末尾。
 pub const AREA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/area.spv"));
+
+/// 每工作组独立计算一个小路径的解析覆盖与重建。
+pub const GLYPH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph.spv"));
+/// 读取按路径紧凑存储的单通道重建值。
+pub const GLYPH_GATHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_gather.spv"));
+/// 从面积表重建带负瓣的单通道字形。
+pub const STAMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stamp.spv"));
+/// 将已重建的字形按实例着色并写回独立块。
+pub const GATHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
 
 /// Mitchell 子区域与单调曲线的交点预计算。
 pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
@@ -106,6 +119,7 @@ pub struct Frame2d {
     batches: Vec<Batch>,
     tiles: tiles::Tiles,
     grid: grid::Grid,
+    rasters: raster::Rasters,
     grid_budget: Option<u64>,
     words: Vec<u32>,
     transient: Option<usize>,
@@ -225,6 +239,7 @@ impl Frame2d {
         self.extent = [0; 2];
         self.previous_tiles = tiles::Tiles::default();
         self.grid = grid::Grid::default();
+        self.rasters.clear();
         self.tiles.count = 0;
         self.instances.clear();
         self.batches.clear();
@@ -268,10 +283,12 @@ impl Frame2d {
 
     fn bin(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
         self.grid = grid::Grid::default();
+        self.rasters.clear();
         self.tiles
             .build(&self.instances, &self.batches, scale, extent, self.filter)?;
         if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
             self.grid = grid::schedule(
+                &mut self.rasters,
                 &mut self.instances,
                 &self.batches,
                 &self.words,

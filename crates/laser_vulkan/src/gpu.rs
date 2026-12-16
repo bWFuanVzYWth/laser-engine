@@ -609,6 +609,26 @@ impl Buffer {
         } else {
             vk::MemoryPropertyFlags::DEVICE_LOCAL
         };
+        Self::with_memory(gpu, size, usage, required)
+    }
+
+    /// 供覆盖层直接写入显存。设备缺少兼容内存时由调用方选择回退。
+    #[cfg(feature = "overlay")]
+    pub(crate) fn mapped_local(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
+        Self::with_memory(
+            gpu,
+            size,
+            usage,
+            Self::mapped_flags() | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+    }
+
+    fn with_memory(
+        gpu: &Gpu,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        required: vk::MemoryPropertyFlags,
+    ) -> Result<Self> {
         unsafe {
             let raw = gpu.device.create_buffer(
                 &vk::BufferCreateInfo::default()

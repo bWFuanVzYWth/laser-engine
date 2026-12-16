@@ -92,11 +92,47 @@ fn main() -> Result<()> {
                 }
             }
             let (_, jobs, bytes) = overlay.grid_dispatch();
-            eprintln!("{name} {filter:?} grid jobs={jobs} bytes={bytes}");
+            eprintln!(
+                "{name} {filter:?} grid jobs={jobs} bytes={bytes} rasters={}",
+                overlay.raster_count()
+            );
             if filter == ReconstructionFilter::Mitchell
-                && std::env::var("LASER_AREA").as_deref() == Ok("1")
+                && (std::env::var("LASER_AREA").as_deref() == Ok("1")
+                    || std::env::var("LASER_STAMP").as_deref() == Ok("1")
+                    || std::env::var("LASER_GLYPH").as_deref() == Ok("1"))
             {
-                let plan = overlay.plan_areas(&mut Vec::new(), &mut Vec::new());
+                let mut order = Vec::new();
+                let full = render2d_gpu::TilePlan {
+                    data: overlay.tile_data(),
+                    dirty_count: overlay.tile_count(),
+                    ..Default::default()
+                };
+                let isolated = overlay.split_paths(&full, &mut order);
+                if std::env::var("LASER_GLYPH").as_deref() == Ok("1") {
+                    let single = overlay.plan_glyphs(isolated, &mut Vec::new());
+                    eprintln!(
+                        "{name} full glyph candidate jobs={} bytes={} hits={}",
+                        single.count, single.bytes, single.hits
+                    );
+                }
+                let plan = overlay.plan_areas(
+                    &mut order,
+                    std::env::var("LASER_STAMP").as_deref() == Ok("1"),
+                );
+                let stamps = overlay.plan_stamps(
+                    &full,
+                    isolated,
+                    &plan,
+                    &mut order,
+                    &mut Default::default(),
+                );
+                eprintln!(
+                    "{name} full stamp candidate jobs={} bytes={} hits={}/{isolated}/{}",
+                    stamps.count,
+                    stamps.bytes,
+                    stamps.hits,
+                    overlay.tile_count()
+                );
                 eprintln!(
                     "{name} full area candidate jobs={} bytes={}",
                     plan.count, plan.bytes
