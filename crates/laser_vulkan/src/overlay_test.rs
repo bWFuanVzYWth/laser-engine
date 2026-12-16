@@ -1775,6 +1775,15 @@ fn overlay_parallel_bands() -> TestResult<()> {
         } else {
             energy * 16. * (3067f64 / 18432.).powi(2)
         };
+        frame.set_jump_enabled(true);
+        frame.prepare(&list, &mut text, [8, 8], 1.)?;
+        assert_eq!(frame.jump_stats().unwrap().reduced, 2);
+        let data = render_linear(&mut gpu, &mut overlay, &frame)?;
+        let i = (4 * 8 + 4) * 8 + 4;
+        let blue = half::f16::from_le_bytes([data[i], data[i + 1]]).to_f64();
+        assert!((blue - expected).abs() < 0.00001);
+        frame.set_jump_enabled(false);
+        frame.prepare(&list, &mut text, [8, 8], 1.)?;
         for (disable, bounded) in [(false, false), (true, true), (true, false)] {
             overlay.options.disable_nested = disable;
             overlay.options.bounded_cells = bounded;
@@ -1896,6 +1905,79 @@ fn overlay_jump_curves() -> TestResult<()> {
             }
         }
         eprintln!("mixed {filter:?} {peak} {stats:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_jump_direct() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+
+    frame.set_jump_enabled(true);
+    for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        frame.set_filter(filter);
+        let mut reference = Vec::new();
+        for direct in [false, true] {
+            let mut list = DrawList::new();
+            let mut c = list.canvas(Rect::new(0.125, 0.25, 95., 62.5));
+            let outer = Rect::new(0., 0., 48.5, 57.25);
+            c.rounded_rect(outer, 6., Color::linear(1., 0.2, 0., 1.));
+            // 前景落在不透明填充上，跳变 alpha 为零且红色分量为负。
+            c.border(outer, 6., 1.375, Color::linear(0., 0.5, 0.8, 0.75));
+            c.fill_rect(
+                Rect::new(53., 2., 30., 37.),
+                Color::linear(0.3, 0.5, 0.1, 0.6),
+            );
+            c.fill_rect(
+                Rect::new(54., 3., 24., 32.),
+                Color::linear(0.9, 0., 0.2, 0.2),
+            );
+            c.fill_rect(
+                Rect::new(56., 5., 15., 26.),
+                Color::linear(0., 0.9, 0.1, 0.7),
+            );
+            // 将无关矩形写成等价四边形，强制全帧走通用扫描。
+            if direct {
+                c.fill_rect(Rect::new(88., 16., 4., 10.), Color::WHITE);
+            } else {
+                c.parallelogram(
+                    Point::new(88., 16.),
+                    Point::new(4., 0.),
+                    Point::new(0., 10.),
+                    Color::WHITE,
+                );
+            }
+            frame.prepare(&list, &mut text, [96, 64], 1.)?;
+            assert_eq!(frame.jump_stats().unwrap().direct_refs > 0, direct);
+            let data = render_linear(&mut gpu, &mut overlay, &frame)?;
+            if !direct {
+                reference = data;
+                continue;
+            }
+            let mut peak = 0f32;
+            for (x, y) in data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(reference.as_chunks::<2>().0)
+            {
+                let err = (half::f16::from_le_bytes(*x).to_f32()
+                    - half::f16::from_le_bytes(*y).to_f32())
+                .abs();
+                assert!(err.is_finite());
+                peak = peak.max(err);
+            }
+            eprintln!("direct {filter:?} peak={peak}");
+            assert!(peak < 0.0015);
+        }
     }
     Ok(())
 }

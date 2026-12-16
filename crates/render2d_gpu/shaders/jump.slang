@@ -3,8 +3,38 @@ func jumpColor(uint at) -> float4 {
     return asfloat(uint4(view.outlines[at], view.outlines[at + 1], view.outlines[at + 2],
                          view.outlines[at + 3]));
 }
-func jumpPixel(uint start, float2 origin, float side) -> float4 {
-    let item = view.instances[instanceAt(start)];
+// 已证明不相交或形成包含链。将颜色差直接乘各自的覆盖面积，保留有符号系数。
+func directPixel(uint2 range, float2 origin, float side) -> float4 {
+    var sum = float4(0.);
+    for (uint i = range.x; i < range.y; i += view.refStride) {
+        let it = view.instances[instanceAt(i)];
+        let clip = clipAt(i, origin);
+        let lo = max(clip.xy, 0.);
+        let pixel = min(clip.zw, side) - lo;
+        let a = it.rect.xy - origin - lo;
+        let size = it.rect.zw;
+        if (any(pixel <= 0.) || any(a >= pixel) || any(a + size <= 0.))
+            continue;
+        var area = 0.;
+        if (it.params.x == 0.) {
+            let r = min(it.params.y, min(size.x, size.y) * 0.5);
+            let d = it.params.z;
+            area = boxArea(a, a + size, r, pixel);
+            if (d > 0.)
+                area -= boxArea(a + d, a + size - d, max(r - d, 0.), pixel);
+        } else {
+            uint unused;
+            area = pathCoverage(a, size, pixel, uint(it.params.y), uint(it.params.z), 0u, uint2(0),
+                                unused);
+        }
+        sum += it.color * (clamp(area, 0., pixel.x * pixel.y) / (side * side));
+    }
+    return float4(sum.rgb, saturate(sum.a));
+}
+func jumpPixel(uint2 range, float2 origin, float side) -> float4 {
+    let item = view.instances[instanceAt(range.x)];
+    if (item.params.x != 4.)
+        return directPixel(range, origin, side);
     let p = origin - item.rect.xy;
     let table = uint(item.params.y);
     let tag = view.outlines[table];
@@ -58,5 +88,5 @@ func jumpPixel(uint start, float2 origin, float side) -> float4 {
     return float4(color.rgb, saturate(color.a));
 }
 [shader("fragment")] float4 jump_box_main(VertexOutput input) : SV_Target0 {
-    return jumpPixel(input.range.x, input.position.xy - 0.5, 1.);
+    return jumpPixel(input.range, input.position.xy - 0.5, 1.);
 }

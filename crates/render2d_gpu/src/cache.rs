@@ -87,7 +87,7 @@ impl Frame2d {
     }
 
     // 覆盖四组的滤波支撑域，优先用一次线性扫描验证有序路径。
-    fn isolated_tile(&self, data: &[u32], slot: u32, unclipped: bool) -> bool {
+    pub(super) fn isolated_tile(&self, data: &[u32], slot: u32, unclipped: bool) -> bool {
         let h = &data[slot as usize * 4..][..4];
         let mut end = [f32::NEG_INFINITY; 2];
         let mut axes = [true; 2];
@@ -123,7 +123,7 @@ impl Frame2d {
     pub fn split_paths(&self, plan: &TilePlan<'_>, order: &mut Vec<u32>) -> u32 {
         order.clear();
         let n = plan.dirty_count as usize;
-        if self.jump_enabled
+        if (self.jump_enabled && !self.jump_stats.paths)
             || n == 0
             || self.scale != 1.
             || self.rectangles_only

@@ -337,7 +337,10 @@ impl Frame2d {
         self.expand(&list.ops()[tail..], list, text, extent, scale)?;
         self.compile_geometry(list, scale)?;
         if self.jump_enabled {
-            self.jumps(extent, scale)?;
+            self.jump_stats = Default::default();
+            if !self.direct_jumps(extent, scale)? {
+                self.jumps(extent, scale)?;
+            }
         } else {
             self.bin(extent, scale)?;
         }
@@ -350,8 +353,12 @@ impl Frame2d {
         self.rasters.clear();
         self.tiles
             .build(&self.instances, &self.batches, scale, extent, self.filter)?;
+        self.schedule_geometry(extent, scale)
+    }
+
+    fn schedule_geometry(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
         if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
-            if self.axis_mode != AxisMode::Off && !self.cache_enabled && scale == 1. {
+            if self.axis_mode != AxisMode::Off && !self.cache_enabled() && scale == 1. {
                 self.extent = extent;
                 self.scale = scale;
                 self.rectangles_only = false;

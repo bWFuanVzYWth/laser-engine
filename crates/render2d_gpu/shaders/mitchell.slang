@@ -334,6 +334,13 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
     for (var i = range.y; i > range.x;) {
         i -= view.refStride;
         let item = view.instances[instanceAt(i)];
+#ifdef JUMP
+        // 已扫描的块仅有一个实例。空边表沿 x 恒定，贯穿整行的竖边沿 y 恒定。
+        if (item.params.x == 4.) {
+            solid = item.color;
+            return item.params.zw != 0.;
+        }
+#endif
         if (!rectanglesOnly && item.params.x != 0.0) {
             if (i + view.refStride == range.y && item.params.x == 1.0)
                 isolated = separatedPaths(range, corner);
@@ -349,10 +356,14 @@ func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolate
         same = same & (max(a + inset, clip.xy) <= 0.0) & (min(b - inset, clip.zw) >= hi - lo);
         // 两轴均恒定时整组位于填充内部或描边的孔洞内。
         if (all(same) && item.params.z == 0.0) {
+#ifdef JUMP
+            solid += item.color;
+#else
             solid += through * item.color;
             through *= 1.0 - item.color.a;
             if (through == 0.0)
                 break;
+#endif
         }
         if (!any(same))
             break;
@@ -495,7 +506,7 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
 #else
     float4 solid;
     bool isolated;
-#if defined(SPLIT_CELLS) || defined(JUMP)
+#ifdef SPLIT_CELLS
     let same = bool2(false);
     solid = float4(0.);
 #else
@@ -544,7 +555,7 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
         // 视口边缘延拓最外侧子区域，内部裁剪框仍参与几何积分。
         let origin = clamp(float2(corner) + local, 0.0, float2(view.extent) - 0.25);
 #ifdef JUMP
-        samples[xy.y * width + xy.x] = packColor(jumpPixel(range.x, origin, 0.25));
+        samples[xy.y * width + xy.x] = packColor(jumpPixel(range, origin, 0.25));
 #elif defined(LINE_SWEEP)
         samples[xy.y * width + xy.x] = packColor(sweepCell(range, origin));
 #else

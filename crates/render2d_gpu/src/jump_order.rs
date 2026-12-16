@@ -108,6 +108,23 @@ impl Order {
         }
         None
     }
+    // 相邻边交换只更改载荷，保持秩和树高，不触发分配或旋转。
+    pub(super) fn replace(&mut self, mut i: usize, id: usize) {
+        let mut t = &mut self.0;
+        loop {
+            let n = t.as_mut().unwrap();
+            let left = size(&n.child[0]);
+            if i == left {
+                n.id = id;
+                return;
+            }
+            let side = usize::from(i > left);
+            if side != 0 {
+                i -= left + 1;
+            }
+            t = &mut n.child[side];
+        }
+    }
     pub(super) fn insert(&mut self, i: usize, id: usize) {
         insert(&mut self.0, i, id)
     }

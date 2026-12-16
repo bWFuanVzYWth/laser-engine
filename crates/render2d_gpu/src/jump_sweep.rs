@@ -62,6 +62,10 @@ pub(super) struct Span {
 /// 每次完整准备的实际工作量。只统计单调边之后的事件路径。
 #[derive(Default, Clone, Copy, Debug)]
 pub struct JumpStats {
+    /// 已证明可独立积分的块引用总量。非零时没有构造扫描线。
+    pub direct_refs: usize,
+    /// 直接路径中所有实例都是独立的小路径，可以在 Mitchell 下复用轴和字形。
+    pub paths: bool,
     /// 裁剪后的单调边数。
     pub edges: usize,
     /// 相邻边次序证书的求解次数。
@@ -72,6 +76,8 @@ pub struct JumpStats {
     pub updates: usize,
     /// 非零颜色差的片段数。
     pub spans: usize,
+    /// 在同格内合并直线矩之后的片段数。
+    pub reduced: usize,
     /// 发送到 GPU 的块内片段引用数。
     pub references: usize,
     /// 持久归约树节点总数。
@@ -102,8 +108,20 @@ pub(super) fn sweep(
         events.insert((e.start, i, START));
         events.insert((e.end, i, END));
     }
-    let before = |a: usize, b: usize, t| edges[a].before(edges[b], t, a < b);
-    let mut close = |i: usize, p: Prefix, t: i64| -> Result<(), Error> {
+    // 一个高度内多次查秩和排序时复用曲线横坐标。每条边只保留最后一次求值。
+    let mut cache = vec![(-1i64, 0.); edges.len()];
+    let mut x_at = |i: usize, t: i64| {
+        if cache[i].0 != t {
+            cache[i] = (t, edges[i].curve.x(crate::jump_curve::y_at(t)))
+        }
+        cache[i].1
+    };
+    let mut before = |a: usize, b: usize, t| {
+        let x = x_at(a, t);
+        let y = x_at(b, t);
+        x < y || (x == y && a < b)
+    };
+    let close = |i: usize, p: Prefix, t: i64, spans: &mut Vec<Span>| -> Result<(), Error> {
         if p.from < t && p.jump != [0.; 4] {
             if spans.len() >= 1 << 20 {
                 return Err(Error::Capacity);
@@ -117,10 +135,65 @@ pub(super) fn sweep(
         }
         Ok(())
     };
+    let renew_at = |active: &Order,
+                    r: usize,
+                    t: i64,
+                    next: &mut [Option<(i64, usize, usize)>],
+                    events: &mut BTreeSet<(i64, usize, usize)>,
+                    stats: &mut JumpStats|
+     -> Result<(), Error> {
+        let Some(i) = active.get(r) else {
+            return Ok(());
+        };
+        if let Some(event) = next[i].take() {
+            events.remove(&event);
+        }
+        if let Some(j) = active.get(r + 1) {
+            stats.certificates += 1;
+            if let Some(y) = edges[i].next(edges[j], t, i < j)? {
+                let event = (y, i, j);
+                next[i] = Some(event);
+                events.insert(event);
+            }
+        }
+        Ok(())
+    };
+    let save = |spans: &mut Vec<Span>,
+                p: &mut Prefix,
+                i: usize,
+                t: i64,
+                root: u32,
+                new: u32,
+                states: &States<'_>,
+                stats: &mut JumpStats|
+     -> Result<(), Error> {
+        let jump = std::array::from_fn(|k| {
+            states.arena[root as usize].color[k] - states.arena[new as usize].color[k]
+        });
+
+        if jump != p.jump {
+            close(i, *p, t, spans)?;
+            p.from = t;
+            p.jump = jump;
+        }
+        p.root = new;
+        stats.updates += 1;
+        if stats.updates > update_limit {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    };
+    let mut start = Vec::new();
+    let mut end = Vec::new();
+    let mut cross = Vec::new();
+    let mut removed = Vec::new();
+    let mut ranks = Vec::new();
     while let Some(&(t, _, _)) = events.first() {
-        let mut start = Vec::new();
-        let mut end = Vec::new();
-        let mut cross = Vec::new();
+        start.clear();
+        end.clear();
+        cross.clear();
+        removed.clear();
+        ranks.clear();
         while events.first().is_some_and(|e| e.0 == t) {
             let (_, id, j) = events.pop_first().unwrap();
             match j {
@@ -132,9 +205,55 @@ pub(super) fn sweep(
                 }
             }
         }
+        // 孤立交换只改变中间一个前缀。交换后第二条边的根与交换前完全相同，
+        // 先验证两侧邻接，复合交点仍由下方的通用逻辑处理。
+        if start.is_empty() && end.is_empty() && cross.len() == 1 {
+            let i = cross[0];
+            let r = active.rank(|j| before(j, i, t - 1));
+            let prev = r.checked_sub(1).and_then(|k| active.get(k));
+            if active.get(r) == Some(i)
+                && let Some(j) = active.get(r + 1)
+                && before(j, i, t)
+                && prev.is_none_or(|a| before(a, j, t))
+                && active.get(r + 2).is_none_or(|b| before(i, b, t))
+            {
+                stats.swaps += 1;
+                if stats.swaps > swap_limit {
+                    return Err(Error::Capacity);
+                }
+                let root = prev.map_or(0, |a| prefix[a].root);
+                let last = prefix[j].root;
+                let middle = states.update(root, 0, colors.len(), edges[j])?;
+                save(
+                    &mut spans,
+                    &mut prefix[j],
+                    j,
+                    t,
+                    root,
+                    middle,
+                    &states,
+                    stats,
+                )?;
+                save(
+                    &mut spans,
+                    &mut prefix[i],
+                    i,
+                    t,
+                    middle,
+                    last,
+                    &states,
+                    stats,
+                )?;
+                active.replace(r, j);
+                active.replace(r + 1, i);
+                for rank in r.saturating_sub(1)..=r + 1 {
+                    renew_at(&active, rank, t, &mut next, &mut events, stats)?;
+                }
+                continue;
+            }
+        }
         // 删除时仍按上一高度的顺序查找。移除的绕数差记在其右侧的间隙。
-        let mut removed = Vec::new();
-        for i in end {
+        for &i in &end {
             let r = active.rank(|j| before(j, i, t - 1));
             if active.get(r) != Some(i) {
                 return Err(Error::JumpPredicate);
@@ -144,11 +263,11 @@ pub(super) fn sweep(
         removed.sort_unstable();
         let mut changes = BTreeMap::<usize, Vec<(usize, i32)>>::new();
         let mut check = BTreeSet::new();
-        for (k, (r, i)) in removed.into_iter().enumerate() {
+        for (k, (r, i)) in removed.iter().copied().enumerate() {
             if let Some(event) = next[i].take() {
                 events.remove(&event);
             }
-            close(i, prefix[i], t)?;
+            close(i, prefix[i], t, &mut spans)?;
             active.remove(r - k);
             changes
                 .entry(r - k)
@@ -158,7 +277,7 @@ pub(super) fn sweep(
                 check.insert(r - k - 1);
             }
         }
-        for i in cross {
+        for &i in &cross {
             let r = active.rank(|j| before(j, i, t - 1));
             if active.get(r) != Some(i) {
                 return Err(Error::JumpPredicate);
@@ -178,8 +297,8 @@ pub(super) fn sweep(
             if stats.swaps > swap_limit {
                 return Err(Error::Capacity);
             }
-            active.remove(r);
-            active.insert(r + 1, i);
+            active.replace(r, j);
+            active.replace(r + 1, i);
             changes.entry(r).or_default();
             changes.entry(r + 1).or_default();
             if r > 0 {
@@ -197,16 +316,13 @@ pub(super) fn sweep(
                 std::cmp::Ordering::Greater
             }
         });
-        let ranks: Vec<_> = start
-            .iter()
-            .map(|&id| active.rank(|j| before(j, id, t)))
-            .collect();
+        ranks.extend(start.iter().map(|&id| active.rank(|j| before(j, id, t))));
         let mut dirty = BTreeMap::<usize, Vec<(usize, i32)>>::new();
         for (r, delta) in changes {
             let pos = r + ranks.partition_point(|&x| x <= r);
             dirty.entry(pos).or_default().extend(delta);
         }
-        for (k, i) in start.into_iter().enumerate() {
+        for (k, i) in start.iter().copied().enumerate() {
             let r = ranks[k] + k;
             active.insert(r, i);
             dirty
@@ -223,18 +339,7 @@ pub(super) fn sweep(
             }
         }
         for r in renew {
-            let Some(i) = active.get(r) else { continue };
-            if let Some(event) = next[i].take() {
-                events.remove(&event);
-            }
-            if let Some(j) = active.get(r + 1) {
-                stats.certificates += 1;
-                if let Some(y) = edges[i].next(edges[j], t, i < j)? {
-                    let event = (y, i, j);
-                    next[i] = Some(event);
-                    events.insert(event);
-                }
-            }
+            renew_at(&active, r, t, &mut next, &mut events, stats)?;
         }
         // 前缀净变化归零即可跳到下一处编辑，水平边只访问真正跨越的活动边。
         let mut delta = BTreeMap::<usize, i32>::new();
@@ -259,20 +364,7 @@ pub(super) fn sweep(
                     prefix[active.get(r - 1).unwrap()].root
                 };
                 let new = states.update(root, 0, colors.len(), edges[i])?;
-                let jump = std::array::from_fn(|k| {
-                    states.arena[root as usize].color[k] - states.arena[new as usize].color[k]
-                });
-                let p = &mut prefix[i];
-                if jump != p.jump {
-                    close(i, *p, t)?;
-                    p.from = t;
-                    p.jump = jump;
-                }
-                p.root = new;
-                stats.updates += 1;
-                if stats.updates > update_limit {
-                    return Err(Error::Capacity);
-                }
+                save(&mut spans, &mut prefix[i], i, t, root, new, &states, stats)?;
             } else if !delta.is_empty() {
                 return Err(Error::JumpPredicate);
             }

@@ -167,7 +167,7 @@ impl Input {
     }
 }
 impl Frame2d {
-    /// 下次准备改用有界事件扫描。失败返回错误，不回退到逐格递归。只复用完全相同的主机快照，与局部更新和轴复用互斥。
+    /// 下次准备改用有界事件扫描。失败返回错误，不回退到逐格递归。只复用完全相同的主机快照，不使用局部更新。已证明分离的小路径可复用轴。
     pub fn set_jump_enabled(&mut self, on: bool) {
         if on != self.jump_enabled {
             self.extent = [0; 2];
@@ -178,6 +178,136 @@ impl Frame2d {
     /// 最近成功准备的事件统计，普通路径返回空。
     pub fn jump_stats(&self) -> Option<crate::JumpStats> {
         (self.jump_enabled && !self.extent.contains(&0)).then_some(self.jump_stats)
+    }
+    // 单一公共裁剪下，所有相交图元都必须是先画的填充包含后画的图元。
+    // 先限制总引用再分块，防止仅为验证就展开 N 张全屏覆盖表。
+    fn direct_jumps_eligible(&self, extent: [u32; 2], scale: f32) -> bool {
+        let blocks = u64::from(extent[0].div_ceil(16)) * u64::from(extent[1].div_ceil(16));
+        if blocks > 1 << 20
+            || self.batches.len() != 1
+            || scale != 1.
+            || self.instances.len() > 1 << 20
+        {
+            return false;
+        }
+        let mut budget = 32 * (blocks + self.instances.len() as u64);
+        for a in &self.instances {
+            let [x, y, w, h] = a.rect;
+            if !matches!(a.params[0], 0. | 1.)
+                || x.abs() > 65536.
+                || y.abs() > 65536.
+                || !(0.0..=65536.).contains(&w)
+                || !(0.0..=65536.).contains(&h)
+                || (a.params[0] == 1. && w.max(h) > 32.)
+            {
+                return false;
+            }
+            // 每轴至多 ceil((尺寸+3)/16)+1，另留一格容纳舍入。
+            let n = (((w + 3.) / 16.).ceil() as u64 + 2) * (((h + 3.) / 16.).ceil() as u64 + 2);
+            if n > budget {
+                return false;
+            }
+            budget -= n;
+        }
+        true
+    }
+
+    pub(super) fn direct_jumps(&mut self, extent: [u32; 2], scale: f32) -> Result<bool, Error> {
+        if !self.direct_jumps_eligible(extent, scale) {
+            return Ok(false);
+        }
+        self.tiles
+            .build(&self.instances, &self.batches, scale, extent, self.filter)?;
+        let count = self.tiles.count as usize;
+        let data = &self.tiles.data;
+        let paths = self.instances.iter().all(|a| a.params[0] == 1.);
+        let reuse = paths && self.filter == crate::ReconstructionFilter::Mitchell;
+        let unclipped = self.batches[0].bounds == [0., 0., extent[0] as f32, extent[1] as f32];
+        // 单轴依次分离只需比较相邻投影。小图层组共享一次全局包含性证明。
+        let ordered = !reuse
+            && (0..2).any(|k| {
+                self.instances.windows(2).all(|pair| {
+                    let a = pair[0].rect;
+                    let b = pair[1].rect;
+                    f64::from(a[k]) + f64::from(a[k + 2]) <= f64::from(b[k])
+                })
+            });
+        let global = !reuse && !ordered && self.instances.len() <= 16;
+        let all: [u32; 16] = std::array::from_fn(|i| i as u32);
+        let mut parent = Vec::new();
+        let mut refs = 0;
+        for (slot, h) in data[..4 * count].as_chunks::<4>().0.iter().enumerate() {
+            let ids = &data[h[2] as usize..h[3] as usize];
+            if ids.len() > 16 {
+                return Ok(false);
+            }
+            refs += ids.len();
+            if reuse {
+                if !self.isolated_tile(data, slot as u32, unclipped) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if ordered || (global && slot != 0) {
+                continue;
+            }
+            let ids = if global {
+                &all[..self.instances.len()]
+            } else {
+                ids
+            };
+            for (j, &id) in ids.iter().enumerate() {
+                let a = self.instances[id as usize];
+                let [x, y, w, h] = a.rect.map(f64::from);
+                for &prev in &ids[..j] {
+                    let b = self.instances[prev as usize];
+                    let [l, t, u, v] = b.rect.map(f64::from);
+                    if x + w <= l || l + u <= x || y + h <= t || t + v <= y {
+                        continue;
+                    }
+                    if b.params[0] != 0. || b.params[2] != 0. {
+                        return Ok(false);
+                    }
+                    let r = f64::from(b.params[1]).min(0.5 * u.min(v));
+                    let same = a.params[0] == 0. && a.rect == b.rect && a.params[1] == b.params[1];
+                    let inside = x >= l
+                        && y >= t
+                        && x + w <= l + u
+                        && y + h <= t + v
+                        && ((x >= l + r && x + w <= l + u - r)
+                            || (y >= t + r && y + h <= t + v - r));
+                    if !same && !inside {
+                        return Ok(false);
+                    }
+                    if parent.is_empty() {
+                        parent.resize(self.instances.len(), u32::MAX)
+                    }
+                    parent[id as usize] = prev;
+                }
+            }
+        }
+        // 同一位置上覆盖的祖先构成一条包含链。每层存相对父层的预乘颜色差。
+        // 系数允许负 RGB 和零 alpha，不能拿来按透明度剔除。
+        if !parent.is_empty() {
+            let mut colors = Vec::<[f64; 4]>::with_capacity(parent.len());
+            for (item, id) in self.instances.iter_mut().zip(parent) {
+                let bg = if id == u32::MAX {
+                    [0.; 4]
+                } else {
+                    colors[id as usize]
+                };
+                let c = item.color.map(f64::from);
+                let jump: [f64; 4] = std::array::from_fn(|k| c[k] - bg[k] * c[3]);
+                colors.push(std::array::from_fn(|k| bg[k] + jump[k]));
+                item.color = jump.map(|v| v as f32);
+            }
+        }
+        self.jump_stats.direct_refs = refs;
+        self.jump_stats.paths = reuse;
+        if reuse {
+            self.schedule_geometry(extent, scale)?;
+        }
+        Ok(true)
     }
     pub(super) fn jumps(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
         let mut input = Input::default();
@@ -200,20 +330,43 @@ impl Frame2d {
             }
         }
         self.jump_stats = Default::default();
-        let spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
+        let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
         self.words.truncate(self.transient.unwrap());
         self.instances.clear();
         self.batches.clear();
         self.tiles.data.clear();
         self.tiles.count = 0;
         self.tiles.stride = 1;
-        crate::jump_bins::build(self, extent, &spans)
+        crate::jump_bins::build(self, extent, &mut spans)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_rejects_unbounded_footprints_and_non_nested_pairs() {
+        let mut frame = Frame2d::default();
+        frame.batches.push(crate::Batch {
+            clip: [0, 0, 3840, 2160],
+            bounds: [0., 0., 3840., 2160.],
+            range: 0..128,
+        });
+        let item = Instance {
+            rect: [0., 0., 3840., 2160.],
+            color: [1.; 4],
+            params: [0.; 4],
+        };
+        frame.instances = vec![item; 128];
+        assert!(!frame.direct_jumps_eligible([3840, 2160], 1.));
+        frame.instances.truncate(2);
+        frame.batches[0].range = 0..2;
+        frame.instances[0].rect = [0., 0., 12., 12.];
+        frame.instances[1].rect = [4., 4., 12., 12.];
+        assert!(!frame.direct_jumps([16, 16], 1.).unwrap());
+        frame.instances[1].rect = [5., 5., 4., 4.];
+        assert!(frame.direct_jumps([16, 16], 1.).unwrap());
+    }
     #[test]
     fn same_affine_line_stays_one_order() {
         let mut input = Input {

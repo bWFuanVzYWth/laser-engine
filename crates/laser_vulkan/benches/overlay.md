@@ -375,4 +375,4 @@ cargo test -p laser_vulkan --features overlay --lib overlay_quality -- --ignored
 
 ## 有序边事件实验
 
-使用 `LASER_JUMP=1` 强制走 CPU 相邻边扫描和 GPU 颜色差积分，默认关闭。输出 JumpStats 记录交换、前缀更新和实际非零片段。见[复杂度推导、适用范围及 4K 对照](../../../docs/render2d/jump.md)。该模式可能因无法判定的曲线次序或容量不足显式失败，会绕过字形专用路径。
+使用 `LASER_JUMP=1` 强制走 CPU 相邻边扫描和 GPU 颜色差积分，默认关闭。输出 JumpStats 记录交换、前缀更新和实际非零片段。见[复杂度推导、适用范围及 4K 对照](../../../docs/render2d/jump.md)。该模式可能因无法判定的曲线次序或容量不足显式失败。direct_refs 表示经验证的直接积分引用，paths 表示可复用独立小路径，spans 与 reduced 分别为格壁合并前后的片段数。

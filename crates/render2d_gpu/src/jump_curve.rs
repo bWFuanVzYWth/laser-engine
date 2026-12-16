@@ -14,6 +14,10 @@ pub(super) enum Curve {
     Arc([f64; 2], f64, f64),
 }
 fn at(p: Piece, t: f64, axis: usize) -> f64 {
+    if p.degree == 1 {
+        let x = p.points[0][axis];
+        return x + (p.points[1][axis] - x) * t;
+    }
     let mut a = p.points.map(|q| q[axis]);
     for k in (1..=p.degree).rev() {
         for i in 0..k {
@@ -139,6 +143,23 @@ impl Edge {
                 if self.before(b, last, tie) {
                     return Ok(None);
                 }
+                // 线性差值预测交换高度。验证相邻两个量化位置，近退化时仍走原二分。
+                let start = y_at(t);
+                let end = y_at(last);
+                let a = right.x(start) - left.x(start);
+                let gap = left.x(end) - right.x(end);
+                if a + gap > 0. {
+                    let guess = tick(start + (end - start) * (a / (a + gap)));
+                    for j in [guess, guess.saturating_add(1)] {
+                        if t < j
+                            && j <= last
+                            && self.before(b, j - 1, tie)
+                            && !self.before(b, j, tie)
+                        {
+                            return Ok(Some(j));
+                        }
+                    }
+                }
                 let (mut lo, mut hi) = (t, last);
                 while hi - lo > 1 {
                     let mid = (lo + hi) / 2;
@@ -170,6 +191,12 @@ impl Edge {
                 return Ok(None);
             }
             _ => {}
+        }
+        // 两条双轴单调边的横向区间已分离时，不需要反复反解 y 参数。
+        if let (Curve::Bezier(p), Curve::Bezier(q)) = (left, right)
+            && p.bounds(0).1 < q.bounds(0).0
+        {
+            return Ok(None);
         }
         let mut stack = [(0i64, 0i64); 64];
         stack[0] = (t + 1, last);
