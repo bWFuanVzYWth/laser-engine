@@ -1133,7 +1133,7 @@ fn overlay_glyph_phases() -> TestResult<()> {
     candidate.stamp_enabled = false;
     let mut f = Frame2d::default();
     f.set_cache_enabled(true);
-    for label in ["O8", "I", "永"] {
+    for label in ["O8", "I", "永", "鬱"] {
         let layout = text.layout(
             label,
             80.,
@@ -1170,6 +1170,26 @@ fn overlay_glyph_phases() -> TestResult<()> {
         compare_reference(&f, &expected, &actual, 521);
         assert!(actual == render_linear(&mut gpu, &mut candidate, &f)?);
         assert_eq!(candidate.work().0, 0);
+        if label == "鬱" {
+            // 跨带行按连续引用总数检查，去重前超过 32 项时必须整行回退。
+            let items: &[[f32; 12]] = bytemuck::cast_slice(f.instances());
+            let data: &[u32] = bytemuck::cast_slice(f.outlines());
+            let table = items[0][9] as usize;
+            let bands = items[0][10] as usize;
+            let height = items[0][3];
+            let phase = (items[0][1] * 4.).fract();
+            let band =
+                |y: f32| (((y - phase) * 0.25 / height * bands as f32) as usize).min(bands - 1);
+            assert!(
+                (0..=(height * 4.).ceil() as usize).any(|i| {
+                    data[table + 2 * band(i as f32 + 1.) + 1] - data[table + 2 * band(i as f32)]
+                        > 32
+                }),
+                "{:?} {:?}",
+                items[0],
+                &data[table..table + 2 * bands]
+            );
+        }
         // O8 的紧凑交点表和重建值现在可共同放入旧交点表的预算。
         if label == "O8" {
             let budget = f.grid_dispatch().2;

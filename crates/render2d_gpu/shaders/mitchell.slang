@@ -116,9 +116,72 @@ groupshared float stampRows[44 * 8];
 }
 
 // 每组只计算一个小字形的实际覆盖区域。每次处理 8 行，水平方向补零，
-// 保留 FP32 水平结果供垂直滤波。组共享存储 14976 字节。
+// 保留 FP32 水平结果供垂直滤波。组共享存储 15744 字节。
 groupshared float strip[8 * 132];
 groupshared float horizontal[96 * 28];
+groupshared uint2 rowMasks[96];
+
+// 行带中的引用连续存放。记录首地址和跨带去重后的有效边位集，按原顺序访问。
+// 先检查整个范围，过长时不做预扫描，整行退回原遍历。
+func glyphRowMask(Instance item, float y) -> uint2 {
+    let table = uint(item.params.y);
+    let bands = uint(item.params.z);
+
+    let rows =
+        min(uint2(saturate((float2(0., 0.25) - y) / item.rect.w) * float(bands)), bands - 1u);
+    let start = view.outlines[table + rows.x * 2u];
+    var mask = uint2(start, 0u);
+    if (view.outlines[table + rows.y * 2u + 1u] - start > 32u)
+        return uint2(0xffffffffu, 0u);
+    for (var row = rows.x; row <= rows.y; ++row) {
+        let slot = table + 2 * row;
+        let end = view.outlines[slot + 1u];
+        for (var i = view.outlines[slot]; i < end; ++i) {
+            let tag = view.outlines[i];
+            if (row > rows.x && ((tag >> 24) & 15u) < row)
+                continue;
+            let addr = tag & 0xffffffu;
+            let degree = tag >> 30;
+            let a = mad(item.rect.w, asfloat(view.outlines[addr + 1u]), y);
+            let d = mad(item.rect.w, asfloat(view.outlines[addr + 2u * degree + 1u]), y);
+            if (min(a, d) >= 0.25 || max(a, d) <= 0. || a == d)
+                continue;
+
+            mask.y |= 1u << (i - start);
+        }
+    }
+    return mask;
+}
+
+// 只有同一行内的子格共享纵向裁剪，横向裁剪和积分仍逐格进行。
+func maskedArea(Instance item, float2 origin, uint2 cell) -> float {
+    let table = uint(item.params.y);
+    let bands = uint(item.params.z);
+    let size = item.rect.zw;
+    var mask = rowMasks[cell.y];
+    if (mask.x == 0xffffffffu) {
+        uint unused;
+        return pathCoverage(origin, size, float2(0.25), table, bands, uint(item.params.w), cell,
+                            unused);
+    }
+    var area = 0.;
+    while (mask.y != 0u) {
+        let tag = view.outlines[mask.x + firstbitlow(mask.y)];
+        mask.y &= mask.y - 1u;
+        let addr = tag & 0xffffffu;
+        let degree = tag >> 30u;
+        let a = control(addr, origin, size);
+        let d = control(addr + 2u * degree, origin, size);
+        if (max(a.x, d.x) <= 0.)
+            continue;
+        if (min(a.x, d.x) >= 0.25)
+            area += (clamp(d.y, 0., 0.25) - clamp(a.y, 0., 0.25)) * 0.25;
+        else
+            area += partialArea(a, d, origin, size, float2(0.25), addr, degree, table, bands,
+                                uint(item.params.w), cell);
+    }
+    return abs(area);
+}
 [shader("compute")][numthreads(256, 1, 1)] func glyph_main(uint3 group : SV_GroupID,
                                                            uint lane : SV_GroupIndex) {
     let id = group.x;
@@ -127,22 +190,22 @@ groupshared float horizontal[96 * 28];
     let size = uint2(ceil(item.rect.zw)) + 5u;
     let pad = 14u + uint2(frac(item.rect.xy) * 4.0);
     let phase = frac(item.rect.xy * 4.0);
+    if (lane < pitch.y)
+        rowMasks[lane] = glyphRowMask(item, (phase.y - float(lane)) * 0.25);
+    GroupMemoryBarrierWithGroupSync();
     let col = lane % 32u;
     // 每行中间 96 格逐条带覆盖，其余 32 格只需清零一次。
     strip[(lane / 32u) * 132u + ((col + pad.x + 96u) & 127u)] = 0.0;
     for (var row = 0u; row < pitch.y; row += 8u) {
         for (var i = lane; i < 768u; i += 256u) {
-            // 相邻 32 个线程覆盖 4×8 个子格，行距额外填充四个字。
-            let x = (i / 32u) * 4u + (i % 4u);
-            let y = (i / 4u) % 8u;
+            // 相邻 32 个线程覆盖 8×4 个子格，行距额外填充四个字。
+            let x = (i / 64u) * 8u + (i % 8u);
+            let y = (i / 8u) % 8u;
             let cell = uint2(x, row + y);
             var coverage = 0.0;
             if (all(cell < pitch)) {
-                uint unused;
                 let a = (phase - float2(cell)) * 0.25;
-                coverage = saturate(16.0 * pathCoverage(a, item.rect.zw, float2(0.25),
-                                                        uint(item.params.y), uint(item.params.z),
-                                                        uint(item.params.w), cell, unused));
+                coverage = saturate(16.0 * maskedArea(item, a, cell));
             }
             strip[y * 132u + x + pad.x] = coverage;
         }

@@ -8,11 +8,20 @@ func root(float4 p, float target) -> float {
     var lo = 0.0;
     var hi = 1.0;
     var t = -p.x / (p.w - p.x);
-    for (int i = 0; i < 48; ++i) {
+#ifdef GLYPH_GRID
+    // 小字形先尝试六次区间内 Newton 步，再保留完整的 24 次二分机会。
+    // 残差单位是目标轴上的像素距离，不是曲线参数。
+    let warmup = 6;
+    let tolerance = 1.e-7;
+#else
+    let warmup = 0;
+    let tolerance = 0.0;
+#endif
+    for (int i = 0; i < warmup + 48; ++i) {
         let q = lerp(p.xyz, p.yzw, t);
         let s = lerp(q.xy, q.yz, t);
         let value = lerp(s.x, s.y, t);
-        if (value == 0.0)
+        if (abs(value) <= tolerance)
             return t;
         if (value < 0.0)
             lo = t;
@@ -23,7 +32,7 @@ func root(float4 p, float target) -> float {
             return mid;
         let slope = 3.0 * (s.y - s.x);
         let next = slope > 0.0 ? t - value / slope : mid;
-        t = (i & 1) == 0 && next > lo && next < hi ? next : mid;
+        t = (i < warmup || (i & 1) == 0) && next > lo && next < hi ? next : mid;
     }
     return t;
 }
