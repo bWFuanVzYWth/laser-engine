@@ -1170,7 +1170,17 @@ fn overlay_glyph_phases() -> TestResult<()> {
         compare_reference(&f, &expected, &actual, 521);
         assert!(actual == render_linear(&mut gpu, &mut candidate, &f)?);
         assert_eq!(candidate.work().0, 0);
-        f.set_grid_budget(f.grid_dispatch().2);
+        // O8 的紧凑交点表和重建值现在可共同放入旧交点表的预算。
+        if label == "O8" {
+            let budget = f.grid_dispatch().2;
+            f.set_grid_budget(budget);
+            f.prepare(&list, &mut text, extent, 1.)?;
+            assert!(render_linear(&mut gpu, &mut candidate, &f)? == actual);
+            let plan = &candidate.stamp_plan;
+            assert!(plan.glyphs && u64::from(plan.base) * 4 + plan.bytes <= budget);
+            assert_eq!(u64::from(plan.base) * 8, budget);
+        }
+        f.set_grid_budget(0);
         f.prepare(&list, &mut text, extent, 1.)?;
         let fallback = render_linear(&mut gpu, &mut candidate, &f)?;
         assert!(!candidate.stamp_plan.glyphs);

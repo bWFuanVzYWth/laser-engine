@@ -280,7 +280,8 @@ impl super::Frame2d {
         {
             return StampPlan::default();
         }
-        let base = self.grid.slots * 2;
+        // glyph_grid_main 每槽写一个字，通用交点管线每槽写两个字。
+        let base = self.grid.slots;
         let budget = self
             .grid_budget
             .unwrap_or(u64::MAX)
@@ -511,13 +512,13 @@ mod tests {
         }
         let mut order = Vec::new();
         let bytes = 128 * 28 * 28 * 4;
-        f.grid_budget = Some(120 + bytes - 1);
+        f.grid_budget = Some(60 + bytes - 1);
         assert!(!f.plan_glyphs(128, &mut order).glyphs);
         assert!(order.is_empty());
-        f.grid_budget = Some(120 + bytes);
+        f.grid_budget = Some(60 + bytes);
         assert!(!f.plan_glyphs(127, &mut order).glyphs);
         let plan = f.plan_glyphs(128, &mut order);
-        assert_eq!((plan.base, plan.count, plan.bytes), (30, 128, bytes));
+        assert_eq!((plan.base, plan.count, plan.bytes), (15, 128, bytes));
         assert_eq!(order[127], 127 * 28 * 28);
         order.clear();
         for rect in [[0., 1., 8., 8.], [1., 1., 23.01, 8.], [1., 1., 8., 24.]] {

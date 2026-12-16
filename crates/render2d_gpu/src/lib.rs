@@ -65,6 +65,8 @@ pub const STAMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stamp.spv"));
 /// 将已重建的字形按实例着色并写回独立块。
 pub const GATHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
 
+/// 单字形工作组专用，按网格线保存一个 FP32 参数。
+pub const GLYPH_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_grid.spv"));
 /// Mitchell 子区域与单调曲线的交点预计算。
 pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
 

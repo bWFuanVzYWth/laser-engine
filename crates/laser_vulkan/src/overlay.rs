@@ -97,6 +97,7 @@ pub(crate) struct Overlay {
     order: Vec<u32>,
     rectangles_only: bool,
     grid_pipeline: Option<ComputePipeline>,
+    glyph_grid_pipeline: Option<ComputePipeline>,
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
@@ -212,6 +213,7 @@ impl Overlay {
             order: Vec::new(),
             rectangles_only: false,
             grid_pipeline: None,
+            glyph_grid_pipeline: None,
             grid: None,
             filtered: None,
             count: 0,
@@ -313,6 +315,12 @@ impl Overlay {
         } else {
             dirty_start
         };
+        // 单字形批次独占所有物理槽。交点表到重建图的分界由计划给出。
+        let bytes = if self.stamp_plan.glyphs {
+            u64::from(self.stamp_plan.base) * 4
+        } else {
+            bytes
+        };
         let bytes = bytes + self.area_plan.bytes + self.stamp_plan.bytes;
         if self.stamp_plan.glyphs {
             if self.glyph_pipeline.is_none() {
@@ -386,7 +394,16 @@ impl Overlay {
             return Ok(());
         }
         let grid = if grid_count > 0 || self.area_plan.count > 0 || self.stamp_plan.glyphs {
-            if grid_count > 0 && self.grid_pipeline.is_none() {
+            if grid_count > 0 && self.stamp_plan.glyphs {
+                if self.glyph_grid_pipeline.is_none() {
+                    self.glyph_grid_pipeline = Some(ComputePipeline::new(
+                        gpu,
+                        render2d_gpu::GLYPH_GRID,
+                        c"glyph_grid_main",
+                        size_of::<Push>() as u32,
+                    )?);
+                }
+            } else if grid_count > 0 && self.grid_pipeline.is_none() {
                 self.grid_pipeline = Some(ComputePipeline::new(
                     gpu,
                     render2d_gpu::GRID,
@@ -503,7 +520,11 @@ impl Overlay {
             unsafe {
                 for (pipeline, start, jobs) in [
                     (
-                        &self.grid_pipeline,
+                        if self.stamp_plan.glyphs {
+                            &self.glyph_grid_pipeline
+                        } else {
+                            &self.grid_pipeline
+                        },
                         self.push.grid_start,
                         self.push.grid_count,
                     ),

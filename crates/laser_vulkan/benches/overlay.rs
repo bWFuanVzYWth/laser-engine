@@ -111,8 +111,11 @@ fn main() -> Result<()> {
                 if std::env::var("LASER_GLYPH").as_deref() == Ok("1") {
                     let single = overlay.plan_glyphs(isolated, &mut Vec::new());
                     eprintln!(
-                        "{name} full glyph candidate jobs={} bytes={} hits={}",
-                        single.count, single.bytes, single.hits
+                        "{name} full glyph candidate jobs={} bytes={} hits={} grid_bytes={}",
+                        single.count,
+                        single.bytes,
+                        single.hits,
+                        u64::from(single.base) * 4
                     );
                 }
                 let plan = overlay.plan_areas(

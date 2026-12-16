@@ -46,7 +46,8 @@ fn main() -> shader_build::Result<()> {
             "reuse_spatial.spv",
             &["-DPATH_ONLY=1", "-DSPATIAL=1", "-DREUSE_AREA=1"],
         ),
-        ("glyph_main", "glyph.spv", &[]),
+        ("glyph_main", "glyph.spv", &["-DGLYPH_GRID=1"]),
+        ("glyph_grid_main", "glyph_grid.spv", &["-DGLYPH_GRID=1"]),
         (
             "glyph_gather_main",
             "glyph_gather.spv",
