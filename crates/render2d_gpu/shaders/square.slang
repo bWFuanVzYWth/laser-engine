@@ -178,11 +178,38 @@ func integrate(float2 a, float2 b, uint owner, uint2 partials, uint2 active, flo
     }
     return total;
 }
-func squareCell(float2 p, uint n) -> float4 {
+// 4×4 子格共享一次包围方形测试。完整图层先序合成一次，边界组只传递有序候选掩码。
+groupshared uint2 patches[121];
+groupshared uint uniformPatch[121];
+func classifyPatch(float2 p, uint n, uint patchId) {
+    var mask = uint2(0);
+    var color = params().background;
+    var solid = true;
+    for (uint i = 0; i < n; ++i) {
+        let g = geom[i];
+        let u = g.zw;
+        let r = (p - g.xy) + 0.5;
+        let a = float2(dot(r, u), dot(r, float2(u.y, -u.x)));
+        let h = (abs(u.x) + abs(u.y)) * 0.5;
+        let w = dot(u, u);
+        if (any(a <= -h) || any(a >= w + h))
+            continue;
+        mask[i / 32u] |= 1u << (i % 32u);
+        if (any(a < h) || any(a > w - h))
+            solid = false;
+        color = colors[i] + color * (1. - colors[i].a);
+    }
+    uniformPatch[patchId] = solid ? 1u : 0u;
+    patches[patchId] = solid ? packColor(color) : mask;
+}
+func squareCell(float2 p, uint n, uint2 candidates, bool masked) -> float4 {
     var active = uint2(0);
     var partials = uint2(0);
     var color = params().background;
-    for (uint i = 0; i < n; ++i) {
+    for (uint j = 0; masked ? any(candidates != 0u) : j < n; ++j) {
+        var i = j;
+        if (masked)
+            i = popId(candidates);
         let g = geom[i];
         let u = g.zw;
         let r = (p - g.xy) + 0.125;
@@ -260,10 +287,22 @@ func loadCandidates(uint *list, uint n, uint lane) {
         return;
     }
     loadCandidates(list, n, lane);
-    for (uint i = lane; i < 44 * 44; i += 128) {
-        let p = clamp(float2(origin) + float2(i % 44, i / 44) * 0.25 - 1.5, 0.,
-                      float2(view.extent) - 0.25);
-        samples[i] = packColor(squareCell(p, n));
+    let base = float2(origin) - 1.5;
+    if (lane < 121u) {
+        // 边缘钳位后 16 个子格仍在此单位方形内。
+        let lo = clamp(base + float2(lane % 11u, lane / 11u), 0., float2(view.extent) - 1.);
+        classifyPatch(lo, n, lane);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = lane; i < 44 * 44; i += 128u) {
+        let patchId = i / 16u;
+        let xy = uint2(patchId % 11u, patchId / 11u) * 4u + uint2(i % 4u, (i / 4u) % 4u);
+        var value = patches[patchId];
+        if (uniformPatch[patchId] == 0) {
+            let p = clamp(base + float2(xy) * 0.25, 0., float2(view.extent) - 0.25);
+            value = packColor(squareCell(p, n, value, true));
+        }
+        samples[xy.y * 44u + xy.x] = value;
     }
     GroupMemoryBarrierWithGroupSync();
     finishMitchell(lane, x, y, dst);
@@ -292,7 +331,7 @@ func loadCandidates(uint *list, uint n, uint lane) {
             if (all(xy < 44u)) {
                 let p =
                     clamp(float2(origin) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
-                samples[xy.y * 44u + xy.x] = packColor(squareCell(p, n));
+                samples[xy.y * 44u + xy.x] = packColor(squareCell(p, n, uint2(0), false));
             }
         }
         GroupMemoryBarrierWithGroupSync();

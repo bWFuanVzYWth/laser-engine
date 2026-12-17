@@ -66,7 +66,7 @@ impl Scene {
             return Err("unsupported LASER_FRACTAL_SCALE".into());
         }
         eprintln!(
-            "{name} scale={scale} level={level} extent={size:?} motion={motion} clean={} renderer=jump mark={:?} width={}",
+            "{name} scale={scale} level={level} extent={size:?} motion={motion} clean={} mark={:?} width={}",
             state.clean,
             state.mark,
             state.params().width
