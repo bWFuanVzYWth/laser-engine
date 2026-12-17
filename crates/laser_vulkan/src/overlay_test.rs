@@ -2285,3 +2285,69 @@ fn overlay_rect_bins() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_scan_bands() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    let mut frame = Frame2d::default();
+    let extent = [401, 1027];
+    let mut list = DrawList::new();
+    let mut c = list.canvas(Rect::new(0., 0., 401., 1027.));
+    // 穿过多条带的长边、局部相交短边、圆弧和独立的密集矩形前缀。
+    c.parallelogram(
+        Point::new(-5., -2.),
+        Point::new(26., 1.),
+        Point::new(270., 1031.),
+        Color::linear(0.8, 0.1, 0.5, 0.5),
+    );
+    for i in 0..3200 {
+        c.parallelogram(
+            Point::new((i * 137 % 331) as f32, (i * 419 % 1027) as f32 + 0.25),
+            Point::new(9.25, 3.5),
+            Point::new(-2.5, 6.25),
+            Color::linear(0.1, (i % 7) as f32 / 7., 0.7, 0.65),
+        );
+    }
+    for i in 0..64 {
+        c.rounded_rect(
+            Rect::new(330., i as f32 * 16. - 5., 17., 11.),
+            4.,
+            Color::linear(0.1, 0.2, 0.3, 0.4),
+        );
+    }
+    for _ in 0..512 {
+        c.fill_rect(
+            Rect::new(389., 508., 2., 8.),
+            Color::linear(0.1, 0.4, 0.3, 0.01),
+        );
+    }
+    frame.set_device_bins(false);
+    frame.prepare(&list, &mut text, extent, 1.)?;
+    let reference = render_clear(&mut gpu, &mut overlay, &frame, 0.)?;
+    frame.set_device_bins(true);
+    frame.set_rect_bins(true);
+    frame.prepare(&list, &mut text, extent, 1.)?;
+    let stats = frame.jump_stats().unwrap();
+    assert!(stats.scan_bands > 1 && stats.split_tiles > 0, "{stats:?}");
+    let actual = render_clear(&mut gpu, &mut overlay, &frame, 0.)?;
+    assert_eq!(actual.len(), reference.len());
+    let mut max = 0f32;
+    let mut square = 0f64;
+    for (a, b) in reference.chunks_exact(2).zip(actual.chunks_exact(2)) {
+        let decode = |x: &[u8]| half::f16::from_le_bytes([x[0], x[1]]).to_f32();
+        let delta = (decode(a) - decode(b)).abs();
+        assert!(delta.is_finite());
+        max = max.max(delta);
+        square += f64::from(delta).powi(2);
+    }
+    let rms = (square / (reference.len() / 2) as f64).sqrt();
+    eprintln!("bands {stats:?} max={max} rms={rms}");
+    assert!(max <= 0.001 && rms < 0.00005);
+    Ok(())
+}

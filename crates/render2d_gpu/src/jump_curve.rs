@@ -44,10 +44,19 @@ impl Curve {
             _ => None,
         }
     }
+    #[inline]
     pub(super) fn x(self, y: f64) -> f64 {
         match self {
             Self::Arc([cx, cy], r, _) => cx + r.signum() * leg(r.abs(), y - cy),
             Self::Bezier(p) if p.degree == 1 && p.points[0][0] == p.points[1][0] => p.points[0][0],
+            // 与 invert 和 at 保持相同运算次序，直线查秩无需走多项式反解。
+            Self::Bezier(p) if p.degree == 1 => {
+                let [[x0, y0], [x1, y1], ..] = p.points;
+                if y0 == y1 {
+                    return x0;
+                }
+                x0 + (x1 - x0) * ((y - y0) / (y1 - y0)).clamp(0., 1.)
+            }
             Self::Bezier(p) => at(p, root(p, 1, y), 0),
         }
     }

@@ -38,6 +38,23 @@ impl Input {
         if a >= b {
             return;
         }
+        // 直线的横向范围由两端决定，整段位于裁剪壁内时只需要裁剪高度。
+        if let Curve::Bezier(p) = c
+            && p.degree == 1
+            && p.points[..2].iter().all(|q| l <= q[0] && q[0] <= r)
+        {
+            let (start, end) = (tick(a), tick(b));
+            if start < end {
+                self.edges.push(Edge {
+                    curve: c,
+                    layer: self.colors.len() - 1,
+                    winding,
+                    start,
+                    end,
+                });
+            }
+            return;
+        }
         let x = c.x(a);
         let z = c.x(b);
         let mut cuts = [a, b, a, a];
@@ -493,6 +510,9 @@ impl Frame2d {
             Default::default()
         };
 
+        if crate::jump_bins::bands(self, extent, &input.edges, &input.colors, &rects)? {
+            return Ok(());
+        }
         let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
         crate::jump_bins::build(self, extent, &mut spans, false, &rects)
     }

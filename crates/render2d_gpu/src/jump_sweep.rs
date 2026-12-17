@@ -145,6 +145,8 @@ pub struct JumpStats {
     pub rect_layers: usize,
     /// 裁剪后仍需主机扫描的单调边数。
     pub edges: usize,
+    /// 非零时表示独立扫描的水平带数。其余扫描计数包含滤波支撑重叠区。
+    pub scan_bands: usize,
     /// 相邻边次序证书的求解次数。
     pub certificates: usize,
     /// 相邻逆序交换次数，含同一高度的复合事件。
@@ -166,42 +168,55 @@ pub(super) fn sweep<'a>(
     stats: &mut JumpStats,
 ) -> Result<Vec<Span<'a>>, Error> {
     stats.edges = edges.len();
+    scan(edges.len(), |i| &edges[i], colors, stats, 0, i64::MAX)
+}
+
+// 完整扫描直接借用原数组，水平带只借用按原序筛出的边。
+pub(super) fn scan<'a>(
+    count: usize,
+    edge: impl Fn(usize) -> &'a Edge,
+    colors: &[[f32; 4]],
+    stats: &mut JumpStats,
+    lo: i64,
+    hi: i64,
+) -> Result<Vec<Span<'a>>, Error> {
     // 即使浮点误判制造了伪事件，交换数和前缀更新都不能突破二次界。
-    let square = edges.len().saturating_mul(edges.len());
+    let square = count.saturating_mul(count);
     let swap_limit = square.saturating_mul(20);
     let update_limit = square.saturating_mul(4);
     let mut states = States::new(colors)?;
-    let mut prefix = vec![Prefix::default(); edges.len()];
+    let mut prefix = vec![Prefix::default(); count];
     let mut active = Order::default();
-    let mut spans = Vec::with_capacity(edges.len());
+    let mut spans = Vec::with_capacity(count);
     // 端点固定且只消费一次。动态树只保存相邻边的可撤销交换事件。
     // 一条左边最多持有一个预约。交换严格早于两端的结束刻度，因此 MAX 可作空值。
     const NONE: i64 = i64::MAX;
     let mut events = BTreeSet::<(i64, usize)>::new();
-    let mut next = vec![NONE; edges.len()];
+    let mut next = vec![NONE; count];
     let cancel = |i: usize, next: &mut [i64], events: &mut BTreeSet<(i64, usize)>| {
         if next[i] != NONE {
             events.remove(&(next[i], i));
             next[i] = NONE;
         }
     };
-    let mut ends = Vec::with_capacity(2 * edges.len());
-    for (i, e) in edges.iter().enumerate() {
-        ends.push((e.start, i * 2));
-        ends.push((e.end, i * 2 + 1));
+    let mut ends = Vec::with_capacity(2 * count);
+    for i in 0..count {
+        let e = edge(i);
+        ends.push((lo.max(e.start), i * 2));
+        ends.push((hi.min(e.end), i * 2 + 1));
     }
     ends.sort_unstable();
     let mut ends = ends.into_iter().peekable();
     // 一个高度内多次查秩和排序时复用曲线横坐标。每条边只保留最后一次求值。
     // 物理裁剪后事件非负，竖边可在全部高度复用一次求值。
     const FIXED: i64 = i64::MIN;
-    let mut cache: Vec<_> = edges
-        .iter()
+    let mut cache: Vec<_> = (0..count)
+        .map(&edge)
         .map(|e| e.curve.wall().map_or((NONE, 0.), |x| (FIXED, x)))
         .collect();
     let mut x_at = |i: usize, t: i64| {
         if cache[i].0 != t && cache[i].0 != FIXED {
-            cache[i] = (t, edges[i].curve.x(crate::jump_curve::y_at(t)))
+            cache[i] = (t, edge(i).curve.x(crate::jump_curve::y_at(t)))
         }
         cache[i].1
     };
@@ -213,10 +228,10 @@ pub(super) fn sweep<'a>(
     let close = |i: usize, p: Prefix, t: i64, spans: &mut Vec<Span<'a>>| -> Result<(), Error> {
         if p.from < t && p.jump != [0.; 4] {
             spans.push(Span {
-                geometry: edges[i]
+                geometry: edge(i)
                     .curve
                     .wall()
-                    .map_or(Geometry::Original(&edges[i].curve), Geometry::Wall),
+                    .map_or(Geometry::Original(&edge(i).curve), Geometry::Wall),
                 lo: p.from,
                 hi: t,
                 jump: p.jump,
@@ -237,7 +252,9 @@ pub(super) fn sweep<'a>(
         cancel(i, next, events);
         if let Some(j) = active.get(r + 1) {
             stats.certificates += 1;
-            if let Some(y) = edges[i].next(edges[j], t, i < j)? {
+            if let Some(y) = edge(i).next(*edge(j), t, i < j)?
+                && y < hi
+            {
                 next[i] = y;
                 events.insert((y, i));
             }
@@ -275,7 +292,7 @@ pub(super) fn sweep<'a>(
     let mut removed = Vec::new();
     let mut ranks = Vec::new();
     let mut dirty = Vec::new();
-    let mut touched = vec![false; edges.len()];
+    let mut touched = vec![false; count];
     let mut delta = vec![0i32; colors.len()];
     loop {
         let t = match (ends.peek(), events.first()) {
@@ -320,7 +337,7 @@ pub(super) fn sweep<'a>(
                 }
                 let root = prev.map_or(0, |a| prefix[a].root);
                 let last = prefix[j].root;
-                let middle = states.update(root, edges[j].layer, edges[j].winding)?;
+                let middle = states.update(root, edge(j).layer, edge(j).winding)?;
                 save(
                     &mut spans,
                     &mut prefix[j],
@@ -364,7 +381,7 @@ pub(super) fn sweep<'a>(
             cancel(i, &mut next, &mut events);
             close(i, prefix[i], t, &mut spans)?;
             active.remove(r - k);
-            dirty.push((r - k, edges[i].layer, -edges[i].winding));
+            dirty.push((r - k, edge(i).layer, -edge(i).winding));
             if r > k {
                 check.insert(r - k - 1);
             }
@@ -425,7 +442,7 @@ pub(super) fn sweep<'a>(
         for (k, i) in start.iter().copied().enumerate() {
             let r = ranks[k] + k;
             active.insert(r, i);
-            dirty.push((r, edges[i].layer, edges[i].winding));
+            dirty.push((r, edge(i).layer, edge(i).winding));
         }
         dirty.sort_unstable_by_key(|e| e.0);
         // 有序编辑的相邻对也是有序的，只需跳过前一处已处理的邻居。
@@ -460,7 +477,7 @@ pub(super) fn sweep<'a>(
                 } else {
                     prefix[active.get(r - 1).unwrap()].root
                 };
-                let new = states.update(root, edges[i].layer, edges[i].winding)?;
+                let new = states.update(root, edge(i).layer, edge(i).winding)?;
                 save(&mut spans, &mut prefix[i], i, t, root, new, &states, stats)?;
             } else if changed != 0 {
                 return Err(Error::JumpPredicate);

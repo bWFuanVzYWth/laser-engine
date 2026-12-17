@@ -176,5 +176,6 @@ Vulkan 完整扫描的 Mitchell 帧可启用[设备分桶](device-bins.md)。主
 - JUMP-08 单轴重建只汇合独立槽，扫描槽由 Jump 写入。两个批次共享同一份槽序表，区间不交且并集为全部活动槽。每个扫描槽只有一个预合成实例或透明占位引用。缓存命中须保留这一对应关系。见 overlay_jump_local。
 - JUMP-09 [设备矩形排列](rect-bins.md)只消费完整滤波支撑内每层都能表示为同高区间、反向等幅的两条竖壁的块。首层铺满视口时可直接提供底色。每个子区按画序保留全部相交层。仅在每子区至多 32 层或满足 JUMP-10 时接管。任何扫描块需要的层都必须恢复两条边并按原层号归并，等位排序不变。设备块独占输出，扫描穿过该块仍需传播饱和项。见 saturated_region_keeps_shared_edges_for_the_scan、exact_mask_and_budget_fallback 与 overlay_rect_bins。
 - JUMP-10 深叠加按实际上传的块内 FP32 边界判定。每轴每个 1/4 像素区间至多 8 种不同的内部切点，两轴最大片段数与块内层数的乘积不超过 32768。重复边界只合并切点统计，不能合并图层。超过 4096 条候选或不满足任一路径的工作上界时整块交回扫描。可由每种边在最近格壁下坐标唯一且 25N ≤ 32768 充分判定。见 regular_certificate_implies_exact_cut_budget、deep_cut_budget_counts_distinct_interior_coordinates 与 rejected_fills_recover_layer_order。
+- JUMP-11 水平带按整块行互斥分配输出，输入覆盖完整 Mitchell 支撑，保留原曲线、全局层号和相对边序。分带前检查总边引用 ≤ 5e/4，单带 ≤ e/2。各带按自身边数执行 JUMP-05，和不超过原预算。分带检查失败时不修改输出，退回全局扫描。按带序合并并重定位表头、背景和设备目录，任一错误整帧失效。见 excessive_band_overlap_leaves_the_frame_untouched 和 overlay_scan_bands。
 - DRIVE-08 设备分桶计划中 dirty_start 为设备矩形前缀长度。此类实例永远进入可见列表。超过 32 条引用的矩形块与跳变子行共用密集任务列表，目录地址互斥，槽号按 uint2 计。前缀用已知长度直接调度，后缀用设备可见数减去前缀长度间接调度，其和等于间接绘制数。前缀和后缀各自允许为空。
 - DRIVE-09 设备分桶时 0 ≤ grid_count ≤ dirty_start。前 grid_count 个矩形块独立积分，只允许将实例与块头成对重排。块内画序不变，子区目录之后独占 76×76 对 uint2。每个样本由恰好一个子区写入，支撑域交集归右侧和下侧。子区目录发布后才积分，全部积分发布后才卷积。空前缀不分配样本也不调度积分。见 overlay_rect_bins。
