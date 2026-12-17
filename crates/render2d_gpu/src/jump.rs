@@ -415,9 +415,9 @@ impl Frame2d {
                 input.item(self.instances[i as usize], &self.words, scale as f64);
             }
         }
-        let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
         if selected.is_some() {
-            crate::jump_bins::build(self, extent, &mut spans, true)?;
+            let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
+            crate::jump_bins::build(self, extent, &mut spans, true, &Default::default())?;
             if self.jump_stats.paths {
                 self.schedule_geometry(extent, scale)?;
             }
@@ -429,7 +429,18 @@ impl Frame2d {
         self.tiles.data.clear();
         self.tiles.count = 0;
         self.tiles.stride = 1;
-        crate::jump_bins::build(self, extent, &mut spans, false)
+        let rects = if self.rect_bins
+            && self.device_bins
+            && !self.cache_enabled
+            && self.filter == crate::ReconstructionFilter::Mitchell
+        {
+            crate::jump_rect::Rectangles::extract(self, &mut input.edges, &input.colors, extent)?
+        } else {
+            Default::default()
+        };
+
+        let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
+        crate::jump_bins::build(self, extent, &mut spans, false, &rects)
     }
 }
 

@@ -142,6 +142,7 @@ pub(super) fn build(
     extent: [u32; 2],
     spans: &mut Vec<Span>,
     local: bool,
+    rects: &crate::jump_rect::Rectangles,
 ) -> Result<(), Error> {
     let [cols, rows] = extent.map(|d| d.div_ceil(16) as usize);
     let (halo, q) = if f.filter == ReconstructionFilter::Box {
@@ -259,6 +260,10 @@ pub(super) fn build(
             if before != active.len() {
                 background = None;
                 constant = uniform || bg[..height].iter().all(|v| *v == bg[0]);
+            }
+            if rects.owns(j * cols + i) {
+                run = None;
+                continue;
             }
             if active.is_empty() && constant && bg[0] == [0.; 4] {
                 continue;
@@ -427,7 +432,7 @@ mod tests {
                     });
                 }
             }
-            build(&mut f, [96, 16], &mut spans, false).unwrap();
+            build(&mut f, [96, 16], &mut spans, false, &Default::default()).unwrap();
             assert_eq!(f.instances.len(), 6);
             let tables: Vec<_> = f
                 .instances

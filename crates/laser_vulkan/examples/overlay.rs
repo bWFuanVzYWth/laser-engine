@@ -219,6 +219,7 @@ fn main() -> Result<()> {
     };
     frame.set_axis_mode(overlay::axis_mode());
     frame.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
+    frame.set_rect_bins(std::env::var("LASER_RECT_BINS").as_deref() != Ok("0"));
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
     if let Some(bytes) = budget {

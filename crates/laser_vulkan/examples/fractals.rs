@@ -146,6 +146,7 @@ impl Studio {
     fn new(state: State) -> Result<Self> {
         let mut frame = Frame2d::default();
         frame.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
+        frame.set_rect_bins(std::env::var("LASER_RECT_BINS").as_deref() != Ok("0"));
         let text = TextSystem::new(
             [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
             Default::default(),

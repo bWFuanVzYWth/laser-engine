@@ -1,5 +1,7 @@
 # Jump 设备分桶与精度选择
 
+后续在同一计划上加入了[设备矩形排列](rect-bins.md)。本文测量对应提交 b1300c5，未启用该路径。
+
 ## 分工与边界
 
 Vulkan 的 overlay、fractals 和 bench 在完整扫描、Mitchell、无缓存时默认启用。通用 Frame2d 默认关闭，后端需显式调用 set_device_bins(true)。局部混合、Box、直接积分和缓存沿原计划执行。启动时首次创建额外计算管线的开销不在稳态数据内。

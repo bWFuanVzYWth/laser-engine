@@ -292,6 +292,7 @@ impl Overlay {
                         c"bin_scan",
                         c"bin_scatter",
                         c"bin_rows",
+                        c"rect_main",
                         c"jump_main",
                     ])
                     .map(|(code, name)| {
@@ -459,6 +460,9 @@ impl Overlay {
             let groups = dirty.div_ceil(256);
             // 前两步生成局部秩、全局前缀和间接参数。散射后两列任务由设备消费。
             for (i, k) in self.bins.as_ref().unwrap().iter().enumerate() {
+                if i == 4 && self.push.dirty_start == 0 {
+                    continue;
+                }
                 unsafe {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
                     d.cmd_push_constants(
@@ -472,8 +476,16 @@ impl Overlay {
                         0 | 2 => d.cmd_dispatch(cmd, groups, 1, 1),
                         1 => d.cmd_dispatch(cmd, 1, 1, 1),
                         3 => d.cmd_dispatch_indirect(cmd, commands, 32),
-                        4 => d.cmd_dispatch_indirect(cmd, commands, 0),
+                        4 => {
+                            let count = self.push.dirty_start;
+                            d.cmd_dispatch(cmd, count.min(65535), 4, count.div_ceil(65535))
+                        }
+                        5 => d.cmd_dispatch_indirect(cmd, commands, 0),
                         _ => unreachable!(),
+                    }
+                    // 两个重建核的输出范围互斥，最后统一发布。
+                    if i == 4 {
+                        continue;
                     }
                     let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
                     let mut access = vk::AccessFlags::SHADER_READ;
@@ -484,7 +496,7 @@ impl Overlay {
                         stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
                         access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
                     }
-                    if i == 4 {
+                    if i == 5 {
                         stage = vk::PipelineStageFlags::VERTEX_SHADER
                             | vk::PipelineStageFlags::FRAGMENT_SHADER;
                     }

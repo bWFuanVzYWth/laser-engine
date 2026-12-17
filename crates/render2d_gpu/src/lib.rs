@@ -20,12 +20,13 @@ fn check_len<T>(count: usize) -> Result<(), Error> {
 }
 
 mod axis;
-/// 设备分桶的局部计数、全局归并、槽序生成、子行索引与重建。
-pub const DEVICE_BINS: [&[u8]; 5] = [
+/// 设备分桶的局部计数、全局归并、槽序生成、子行索引、矩形排列与跳变重建。
+pub const DEVICE_BINS: [&[u8]; 6] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_count.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_scan.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_scatter.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_rows.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_rect.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_jump.spv")),
 ];
 /// 解析颜色跳变片段的 Mitchell 重建。
@@ -37,6 +38,7 @@ mod jump_bins;
 mod jump_curve;
 mod jump_order;
 mod jump_polynomial;
+mod jump_rect;
 mod jump_sweep;
 mod roots;
 pub use axis::{AxisMode, AxisStats};
@@ -119,7 +121,7 @@ pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Instance {
-    // 平行四边形用 rect.zw 与 params.yz 存两条边，其余用左上角与尺寸。
+    // 平行四边形用 rect.zw 与 params.yz 存两条边。设备区间用 rect.z 存宽，rect.w 位存子行槽号。
     rect: [f32; 4],
     color: [f32; 4],
     // 普通路径的 w 为本帧交点表槽位，0 表示直接求根。
@@ -164,6 +166,7 @@ pub enum Error {
 pub struct Frame2d {
     jump_stats: JumpStats,
     device_bins: bool,
+    rect_bins: bool,
     device_words: u32,
     axis_mode: AxisMode,
     axes: axis::Axes,
@@ -224,6 +227,13 @@ impl Frame2d {
             self.compiled = None;
         }
         self.device_bins = enabled;
+    }
+    /// 下次准备允许设备直接排列矩形。需要同时启用设备分桶。
+    pub fn set_rect_bins(&mut self, enabled: bool) {
+        if self.rect_bins != enabled {
+            self.compiled = None;
+        }
+        self.rect_bins = enabled;
     }
     /// 当前帧设备分桶所需的临时字节数。零表示常规块表。
     pub fn device_bin_bytes(&self) -> u64 {

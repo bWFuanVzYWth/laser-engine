@@ -73,6 +73,9 @@ fn describe_tiles(
         let stride = overlay.reference_stride();
         let i = raw[h[2] as usize] & if stride == 1 { 0xfffff } else { u32::MAX };
         let item = items[i as usize];
+        if item[8] == 5f32.to_bits() {
+            return words[item[9] as usize];
+        }
         if item[8] != 4f32.to_bits() {
             return (h[3] - h[2]) / stride;
         }
@@ -189,6 +192,7 @@ fn main() -> Result<()> {
     };
     overlay.set_axis_mode(overlay::axis_mode());
     overlay.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
+    overlay.set_rect_bins(std::env::var("LASER_RECT_BINS").as_deref() != Ok("0"));
     overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
     if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
         overlay.set_grid_budget(s.parse()?);

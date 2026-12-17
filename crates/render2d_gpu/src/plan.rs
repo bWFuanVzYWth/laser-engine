@@ -133,6 +133,8 @@ impl Planner {
             return Ok(FramePlan {
                 tiles: TilePlan {
                     data: &[],
+                    // 设备分桶的矩形前缀长度。余下可见区间使用间接重建。
+                    dirty_start: frame.jump_stats.rect_tiles as u32,
                     dirty_count: frame.tile_count(),
                     ..Default::default()
                 },

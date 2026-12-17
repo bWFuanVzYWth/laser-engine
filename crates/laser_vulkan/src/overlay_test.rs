@@ -2184,3 +2184,83 @@ fn overlay_device_bins() -> TestResult<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_rect_bins() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    let mut frame = Frame2d::default();
+    frame.set_device_bins(true);
+    let extent = [193, 97];
+    for scene in 0..4 {
+        let mut list = DrawList::new();
+        let screen = Rect::new(0., 0., 130., 66.);
+        if scene == 1 {
+            list.canvas(screen)
+                .fill_rect(screen, Color::linear(0.23, 0.4, 0.1, 1.));
+        }
+        let clip = if scene == 2 {
+            Rect::new(1.125, 1.15, 126., 61.)
+        } else {
+            screen
+        };
+        let mut c = list.canvas(clip);
+        for i in 0..1800 {
+            let x = ((i * 227) % 1073) as f32 * 0.12;
+            let y = ((i * 127) % 503) as f32 * 0.13;
+            let alpha = if i % 3 == 0 { 0.6 } else { 0.113 };
+            c.fill_rect(
+                Rect::new(x, y, 1.42, 1.21),
+                Color::linear((i % 17) as f32 / 17., 0.1, 0.8, alpha),
+            );
+        }
+        if scene == 2 {
+            c.rounded_rect(
+                Rect::new(43.5, 12.3, 21., 21.),
+                9.,
+                Color::linear(0.2, 0.7, 1., 0.7),
+            );
+            for i in 0..33 {
+                c.fill_rect(
+                    Rect::new(22. + i as f32 * 0.001, 33., 2., 1.9),
+                    Color::linear(0.91, 0.02, 0.9, 0.11),
+                );
+            }
+        }
+        if scene == 3 {
+            c.fill_rect(screen, Color::linear(60000., 0., 0., 0.125));
+        }
+        frame.set_rect_bins(false);
+        frame.prepare(&list, &mut text, extent, 1.5)?;
+        let reference = render_clear(&mut gpu, &mut overlay, &frame, 0.)?;
+        frame.set_rect_bins(true);
+        frame.prepare(&list, &mut text, extent, 1.5)?;
+        let stats = frame.jump_stats().unwrap();
+        assert_eq!(stats.rect_tiles > 0, scene != 3, "{stats:?}");
+        if scene == 0 {
+            assert_eq!(stats.edges, 0, "{stats:?}");
+        }
+        if scene == 2 {
+            assert!(stats.edges > 66, "{stats:?}");
+        }
+        let actual = render_clear(&mut gpu, &mut overlay, &frame, 0.)?;
+        let mut max = 0f32;
+        let mut square = 0f64;
+        for (a, b) in reference.chunks_exact(2).zip(actual.chunks_exact(2)) {
+            let decode = |x: &[u8]| half::f16::from_le_bytes([x[0], x[1]]).to_f32();
+            let delta = (decode(a) - decode(b)).abs();
+            assert!(delta.is_finite());
+            max = max.max(delta);
+            square += f64::from(delta).powi(2);
+        }
+        let rms = (square / (reference.len() / 2) as f64).sqrt();
+        eprintln!("rect scene={scene} {stats:?} max={max} rms={rms}");
+        assert!(max <= 0.001 && rms < 0.00005);
+    }
+    Ok(())
+}

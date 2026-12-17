@@ -14,6 +14,8 @@ cargo run --release -p laser_vulkan --features display-tests,overlay --example f
 --scene dragon --level 13 --paused --clean --filter box
 ```
 
+Mitchell 下允许设备直接排列重叠小矩形。默认网格蕨可以在 Nsight 中查看 `rect_main` 和 `jump_main`。环境变量 `LASER_DEVICE_BINS=1;LASER_RECT_BINS=0` 只关闭矩形排列，保留间接分桶。圆点仍由通用扫描处理。
+
 ## 交互
 
 | 键 | 功能 |

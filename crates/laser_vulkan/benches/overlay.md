@@ -1,5 +1,7 @@
 # Vulkan 4K 覆盖层基准
 
+用 `LASER_RECT_BINS=0` 可单独关闭[设备矩形排列](../../../docs/render2d/rect-bins.md)。日志中 rect_tiles 是独占输出的块数，rect_layers 是完全移出主机扫描的层数，rect_refs 按块计矩形引用。references 仅计其余扫描引用。复测可用 `LASER_SCENE=fern;LASER_LEVEL=16;LASER_MOTION=orbit;LASER_FILTER=mitchell;LASER_CACHE=0;LASER_PIPELINED=1;LASER_RECT_BINS=1`。
+
 Vulkan bench、overlay 与 fractals 示例默认允许[设备分桶](../../../docs/render2d/device-bins.md)。用 `LASER_DEVICE_BINS=0` 对照主机分桶。仅完整扫描、禁用缓存的 Mitchell 帧触发，日志出现 `device bins` 时可核对候选区间、原块数、前景和临时字节。此时 table_bytes 是诊断表长度，实际不上传该表。
 
 `LASER_PIPELINED=1` 在原串行测量后重放同一段采样序列。标准错误另报 pipelined_fps，包含场景生成、准备、上传、提交与末帧等待，允许准备与上一帧 GPU 重叠，不含窗口呈现。标准输出 CSV 保持串行口径。Nsight Graphics 的 Environment 可填 `LASER_SCENE=fern;LASER_LEVEL=16;LASER_FILTER=mitchell;LASER_CACHE=0;LASER_DEVICE_BINS=1`。

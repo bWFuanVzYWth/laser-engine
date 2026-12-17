@@ -369,7 +369,10 @@ func groupState(Instance item, uint2 corner) -> uint {
 }
 #endif
 
-#ifdef JUMP
+#ifdef RECT_BINS
+#include "rect_bins.slang"
+#define mitchell_main rect_main
+#elif defined(JUMP)
 #define mitchell_main jump_main
 #elif defined(EDGE_ROWS)
 #include "edge.slang"
@@ -382,10 +385,17 @@ func groupState(Instance item, uint2 corner) -> uint {
     let work = group.x + group.z * 65535u;
     let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
 #ifdef DEVICE_BINS
-    if (work >= view.grid[1].y)
+#ifdef RECT_BINS
+    if (work >= view.dirtyStart)
         return;
     let tile = work;
-    let run = view.grid[6u + work].x;
+    let run = work;
+#else
+    let tile = work + view.dirtyStart;
+    if (tile >= view.grid[1].y)
+        return;
+    let run = view.grid[6u + tile].x;
+#endif
     let item = view.instances[run];
     let corner = uint2(item.rect.xy) + offset;
     let range = uint2(run, 0);
@@ -446,7 +456,27 @@ func groupState(Instance item, uint2 corner) -> uint {
     let width = same.x ? 1u : 44u;
     let height = same.y ? 1u : 44u;
 
-#ifdef EDGE_ROWS
+#ifdef RECT_BINS
+    // 分两轮共用 176 个掩码，与滤波样本合计不超过 16 KiB。
+    let root = asuint(item.params.y);
+    for (uint h = 0; h < 2u; h++) {
+        if (h != 0u)
+            GroupMemoryBarrierWithGroupSync();
+        rectMasks(root, group.y, corner, item.rect.xy, lane, h);
+        for (uint i = lane; i < 44u * 22u; i += 128u) {
+            let part = i / 121u;
+            let xy =
+                uint2((part % 4u) * 11u + i % 11u, (part / 4u) * 11u + (i % 121u) / 11u + h * 22u);
+            let origin =
+                clamp(float2(corner) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
+            let mask =
+                axisMasks[part * 22u + xy.x % 11u] & axisMasks[part * 22u + 11u + xy.y % 11u];
+            let table = rectList(root, group.y, part + h * 8u);
+            samples[xy.y * 44u + xy.x] =
+                packColor(rectIntegral(root, table.x, mask, origin - item.rect.xy, item.color));
+        }
+    }
+#elif defined(EDGE_ROWS)
     var indexed = false;
 #ifdef SPATIAL
     if (range.y - range.x == view.refStride) {

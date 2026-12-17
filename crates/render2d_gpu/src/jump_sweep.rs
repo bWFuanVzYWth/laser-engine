@@ -135,7 +135,13 @@ pub struct JumpStats {
     pub local_tiles: usize,
     /// Mitchell 允许对独立路径块复用已有的路径管线。
     pub paths: bool,
-    /// 裁剪后的单调边数。
+    /// 设备直接排列的块数，位于实例前缀。
+    pub rect_tiles: usize,
+    /// 设备排列块中的矩形引用数。
+    pub rect_refs: usize,
+    /// 从扫描中完全移出的图层数。
+    pub rect_layers: usize,
+    /// 裁剪后仍需主机扫描的单调边数。
     pub edges: usize,
     /// 相邻边次序证书的求解次数。
     pub certificates: usize,

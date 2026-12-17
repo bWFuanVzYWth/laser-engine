@@ -47,8 +47,10 @@ func inclusive(uint2 value, uint lane) -> uint2 {
         GroupMemoryBarrierWithGroupSync();
     }
     if (lane == 0u) {
-        view.grid[0] = uint2(min(carry.x, 65535u), 4u);
-        view.grid[1] = uint2((carry.x + 65534u) / 65535u, carry.x);
+        // 直接排列的前缀不会被压缩，余下工作由间接调度消费。
+        let jobs = carry.x - view.dirtyStart;
+        view.grid[0] = uint2(min(jobs, 65535u), 4u);
+        view.grid[1] = uint2((jobs + 65534u) / 65535u, carry.x);
         view.grid[2] = uint2(6u, carry.x);
         view.grid[3] = uint2(0);
         view.grid[4] = uint2(min(carry.y, 65535u), (carry.y + 65534u) / 65535u);
