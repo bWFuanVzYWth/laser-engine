@@ -37,8 +37,6 @@ struct Push {
     area_lookup: u32,
     stamp_lookup: u32,
     stamp_base: u32,
-    nested: u32,
-    bounded_cells: u32,
 }
 const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL_GRAPHICS;
 struct Target {
@@ -46,8 +44,6 @@ struct Target {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     filtered: vk::Pipeline,
-    sweep_box: vk::Pipeline,
-    jump_box: vk::Pipeline,
     device: ash::Device,
     pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
@@ -68,8 +64,6 @@ impl Drop for Target {
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.filtered, None);
-            self.device.destroy_pipeline(self.sweep_box, None);
-            self.device.destroy_pipeline(self.jump_box, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_render_pass(self.pass, None);
         }
@@ -78,9 +72,8 @@ impl Drop for Target {
 
 /// 唯一设备会话拥有队列、命令池和显示图像。先释放绘制管线，再释放目标。
 pub(crate) struct Overlay {
+    limit: u32,
     target: Target,
-    sweep_box: bool,
-    jump_box: bool,
     planner: Planner,
     options: Options,
     work: Work,
@@ -92,6 +85,8 @@ pub(crate) struct Overlay {
     push: Push,
     tiles: Option<Upload>,
     pipelines: [Option<ComputePipeline>; Kernel::COUNT],
+    bins: Option<Vec<ComputePipeline>>,
+    driven: bool,
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
@@ -149,8 +144,6 @@ impl Overlay {
             layout: Default::default(),
             pipeline: Default::default(),
             filtered: Default::default(),
-            sweep_box: Default::default(),
-            jump_box: Default::default(),
             device: gpu.device.clone(),
             pass,
             framebuffer: vk::Framebuffer::null(),
@@ -164,14 +157,17 @@ impl Overlay {
                 None,
             )?
         };
-        target.pipeline = target.create_pipeline(render2d_gpu::FRAGMENT, c"fragment_main")?;
+        target.pipeline = target.create_pipeline(render2d_gpu::JUMP_BOX, c"jump_box_main")?;
         target.filtered = target.create_pipeline(render2d_gpu::FILTERED, c"filtered_main")?;
         let stamp_enabled = std::env::var("LASER_STAMP").as_deref() == Ok("1");
         Ok(Self {
             target,
-            sweep_box: false,
-            jump_box: false,
             planner: Planner::default(),
+            limit: unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }
+                .limits
+                .max_storage_buffer_range
+                .min(render2d_gpu::MAX_BUFFER_BYTES as u32)
+                & !3,
             work: Work::default(),
             state: CacheState::Empty,
             buffer: None,
@@ -181,11 +177,9 @@ impl Overlay {
             push: Push::default(),
             tiles: None,
             pipelines: Default::default(),
+            bins: None,
+            driven: false,
             options: Options {
-                disable_nested: std::env::var("LASER_NESTED").as_deref() == Ok("0"),
-                bounded_cells: std::env::var("LASER_BOUNDED_CELLS").as_deref() == Ok("1"),
-                disable_sweep: std::env::var("LASER_SWEEP").as_deref() == Ok("0"),
-                defer_complex: std::env::var("LASER_DEFER").as_deref() == Ok("1"),
                 glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
                 stamp_enabled,
                 area_enabled: std::env::var("LASER_AREA").as_deref() == Ok("1"),
@@ -221,15 +215,48 @@ impl Overlay {
         if frame.tile_count() == 0 {
             return Ok(());
         }
-        // Box 无计算管线和中间缓冲开销，首次启用 Mitchell 时才创建。
-        let filtered = if frame.filter() == ReconstructionFilter::Mitchell {
+        // 先检查完整布局，失败时不替换已分配的缓冲。
+        let filtered_bytes = if frame.filter() == ReconstructionFilter::Mitchell {
             const _: () = assert!(Frame2d::TILE_SIDE == 16);
-            let bytes = u64::from(frame.tile_count()) * 256 * 8;
-            if self.filtered.as_ref().is_none_or(|b| b.size < bytes) {
-                self.planner.invalidate();
+            u64::from(frame.tile_count()) * 256 * 8
+        } else {
+            0
+        };
+        if filtered_bytes > 0
+            && self
+                .filtered
+                .as_ref()
+                .is_none_or(|b| b.size < filtered_bytes)
+        {
+            self.planner.invalidate();
+        }
+        let plan = self.planner.plan(frame, self.options)?;
+        self.driven = frame.device_bin_bytes() != 0;
+        for bytes in [
+            frame.instances().len() as u64,
+            frame.outlines().len() as u64,
+            plan.tiles.data.len() as u64 + size_of_val(plan.tail) as u64,
+            plan.bytes,
+            filtered_bytes,
+        ] {
+            if bytes > u64::from(self.limit) {
+                return Err(render2d_gpu::Error::BufferTooLarge {
+                    bytes: bytes as usize,
+                    limit: self.limit as usize,
+                }
+                .into());
+            }
+        }
+        // Box 无计算管线和中间缓冲开销，首次启用 Mitchell 时才创建。
+        let filtered = if filtered_bytes > 0 {
+            if self
+                .filtered
+                .as_ref()
+                .is_none_or(|b| b.size < filtered_bytes)
+            {
                 self.filtered = Some(Buffer::new(
                     gpu,
-                    bytes.next_power_of_two(),
+                    capacity(filtered_bytes, self.limit),
                     vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
                     false,
                 )?);
@@ -238,19 +265,6 @@ impl Overlay {
         } else {
             0
         };
-        self.jump_box = filtered == 0 && frame.jump_stats().is_some();
-        if self.jump_box && self.target.jump_box == vk::Pipeline::null() {
-            self.target.jump_box = self
-                .target
-                .create_pipeline(render2d_gpu::JUMP_BOX, c"jump_box_main")?;
-        }
-        self.sweep_box = filtered == 0 && self.options.sweep(frame);
-        if self.sweep_box && self.target.sweep_box == vk::Pipeline::null() {
-            self.target.sweep_box = self
-                .target
-                .create_pipeline(render2d_gpu::SWEEP_BOX, c"sweep_box_main")?;
-        }
-        let plan = self.planner.plan(frame, self.options)?;
         self.work = plan.work;
         let render2d_gpu::TilePlan {
             data,
@@ -268,6 +282,23 @@ impl Overlay {
             self.count = frame.tile_count();
             self.state = CacheState::Prepared;
             return Ok(());
+        }
+        if self.driven && self.bins.is_none() {
+            self.bins = Some(
+                render2d_gpu::DEVICE_BINS
+                    .into_iter()
+                    .zip([
+                        c"bin_count",
+                        c"bin_scan",
+                        c"bin_scatter",
+                        c"bin_rows",
+                        c"jump_main",
+                    ])
+                    .map(|(code, name)| {
+                        ComputePipeline::new(gpu, code, name, size_of::<Push>() as u32)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            );
         }
         for task in self.work.stages.iter().chain(&self.work.batches) {
             let index = task.kernel as usize;
@@ -290,20 +321,14 @@ impl Overlay {
                 Stamp => (render2d_gpu::STAMP, c"stamp_main"),
                 Glyph => (render2d_gpu::GLYPH, c"glyph_main"),
                 GlyphGather => (render2d_gpu::GLYPH_GATHER, c"glyph_gather_main"),
-                GlyphMixed => (render2d_gpu::GLYPH_MIXED, c"mitchell_main"),
                 Gather => (render2d_gpu::GATHER, c"gather_main"),
-                Area => (render2d_gpu::REUSE_MITCHELL[0], c"mitchell_main"),
-                AreaPath => (render2d_gpu::REUSE_MITCHELL[1], c"path_main"),
-                AreaSpatial => (render2d_gpu::REUSE_MITCHELL[2], c"path_main"),
+                AreaPath => (render2d_gpu::REUSE_MITCHELL[0], c"path_main"),
+                AreaSpatial => (render2d_gpu::REUSE_MITCHELL[1], c"path_main"),
                 SpatialEdge => (render2d_gpu::SPATIAL_EDGE_MITCHELL, c"edge_main"),
                 Spatial => (render2d_gpu::SPATIAL_MITCHELL, c"path_main"),
                 Edge => (render2d_gpu::EDGE_MITCHELL, c"edge_main"),
                 Path => (render2d_gpu::PATH_MITCHELL, c"path_main"),
-                Rect => (render2d_gpu::RECT_MITCHELL, c"mitchell_main"),
-                Sweep => (render2d_gpu::SWEEP, c"sweep_main"),
                 Jump => (render2d_gpu::JUMP, c"jump_main"),
-                Deferred => (render2d_gpu::DEFERRED, c"mitchell_main"),
-                General => (render2d_gpu::MITCHELL, c"mitchell_main"),
             };
             self.pipelines[index] = Some(ComputePipeline::new(
                 gpu,
@@ -312,16 +337,18 @@ impl Overlay {
                 size_of::<Push>() as u32,
             )?);
         }
-        let grid = if grid_count > 0 || self.work.area.count > 0 || self.work.stamp.glyphs {
+        let grid = if self.driven
+            || grid_count > 0
+            || self.work.area.count > 0
+            || self.work.stamp.glyphs
+        {
             if self.grid.as_ref().is_none_or(|b| b.size < bytes) {
-                // 大型交点表追加单通道结果后可能刚越过 64 MiB，限制空闲尾部。
-                let capacity = bytes
-                    .next_power_of_two()
-                    .min(bytes.next_multiple_of(8 << 20));
+                let capacity = capacity(bytes, self.limit);
                 self.grid = Some(Buffer::new(
                     gpu,
                     capacity,
-                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                    vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::INDIRECT_BUFFER,
                     false,
                 )?);
             }
@@ -331,7 +358,7 @@ impl Overlay {
         };
         let instances = frame.instances();
         let outlines = frame.outlines();
-        let base = upload(gpu, &mut self.buffer, instances, 0, &[])?;
+        let base = upload(gpu, self.limit, &mut self.buffer, instances, 0, &[])?;
         let prefix = if self.outline_id == frame.outline_id() {
             self.copied
         } else {
@@ -340,7 +367,7 @@ impl Overlay {
         let glyphs = if outlines.is_empty() {
             base
         } else {
-            upload(gpu, &mut self.curves, outlines, prefix, &[])?
+            upload(gpu, self.limit, &mut self.curves, outlines, prefix, &[])?
         };
         self.outline_id = frame.outline_id();
         self.copied = frame.persistent_bytes();
@@ -348,13 +375,18 @@ impl Overlay {
             instances: base,
             outlines: glyphs,
             scale: [frame.scale(); 2],
-            tiles: upload(
-                gpu,
-                &mut self.tiles,
-                data,
-                0,
-                bytemuck::cast_slice(plan.tail),
-            )?,
+            tiles: if self.driven {
+                0
+            } else {
+                upload(
+                    gpu,
+                    self.limit,
+                    &mut self.tiles,
+                    data,
+                    0,
+                    bytemuck::cast_slice(plan.tail),
+                )?
+            },
             dirty_start,
             dirty_count,
             stride: frame.reference_stride(),
@@ -363,10 +395,12 @@ impl Overlay {
             area_lookup: self.work.area.lookup,
             area_base: self.work.area.base,
             stamp_base: self.work.stamp.base,
-            nested: u32::from(!self.options.disable_nested),
-            bounded_cells: u32::from(self.options.bounded_cells),
             stamp_lookup: self.work.stamp.lookup,
-            filtered_count: if filtered == 0 { 0 } else { frame.tile_count() },
+            filtered_count: if filtered == 0 {
+                0
+            } else {
+                frame.tile_count() | (u32::from(self.driven) << 31)
+            },
             filtered,
             extent: frame.extent(),
             grid,
@@ -419,7 +453,55 @@ impl Overlay {
             target.framebuffer = unsafe { target.device.create_framebuffer(&info, None)? };
         }
         let dirty = self.push.dirty_count;
-        if dirty != 0 {
+        if self.driven {
+            let d = &target.device;
+            let commands = self.grid.as_ref().unwrap().raw;
+            let groups = dirty.div_ceil(256);
+            // 前两步生成局部秩、全局前缀和间接参数。散射后两列任务由设备消费。
+            for (i, k) in self.bins.as_ref().unwrap().iter().enumerate() {
+                unsafe {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
+                    d.cmd_push_constants(
+                        cmd,
+                        k.layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        bytemuck::bytes_of(&self.push),
+                    );
+                    match i {
+                        0 | 2 => d.cmd_dispatch(cmd, groups, 1, 1),
+                        1 => d.cmd_dispatch(cmd, 1, 1, 1),
+                        3 => d.cmd_dispatch_indirect(cmd, commands, 32),
+                        4 => d.cmd_dispatch_indirect(cmd, commands, 0),
+                        _ => unreachable!(),
+                    }
+                    let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
+                    let mut access = vk::AccessFlags::SHADER_READ;
+                    if i == 0 {
+                        access |= vk::AccessFlags::SHADER_WRITE;
+                    }
+                    if i == 1 {
+                        stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                        access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+                    }
+                    if i == 4 {
+                        stage = vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER;
+                    }
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        stage,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(access)],
+                        &[],
+                        &[],
+                    );
+                }
+            }
+        } else if dirty != 0 {
             let d = &target.device;
             unsafe {
                 for stage in self.work.stages {
@@ -506,10 +588,6 @@ impl Overlay {
                 vk::PipelineBindPoint::GRAPHICS,
                 if self.push.filtered_count != 0 {
                     target.filtered
-                } else if self.jump_box {
-                    target.jump_box
-                } else if self.sweep_box {
-                    target.sweep_box
                 } else {
                     target.pipeline
                 },
@@ -537,7 +615,11 @@ impl Overlay {
                     extent,
                 }],
             );
-            d.cmd_draw(cmd, 6, self.count, 0, 0);
+            if self.driven {
+                d.cmd_draw_indirect(cmd, self.grid.as_ref().unwrap().raw, 16, 1, 16);
+            } else {
+                d.cmd_draw(cmd, 6, self.count, 0, 0);
+            }
             d.cmd_end_render_pass(cmd);
         }
         self.count = 0;
@@ -622,8 +704,20 @@ impl Upload {
 }
 
 // 前帧 fence 已完成。扩容时复制整个前缀，映射失败时保留原缓冲和原代次。
+// 小缓冲倍增，大缓冲最多留 8 MiB 余量，靠近设备上限时按实际需求分配。
+fn capacity(bytes: u64, limit: u32) -> u64 {
+    let rounded = bytes
+        .next_power_of_two()
+        .min(bytes.next_multiple_of(8 << 20));
+    if rounded > u64::from(limit) {
+        bytes
+    } else {
+        rounded
+    }
+}
 fn upload(
     gpu: &Gpu,
+    limit: u32,
     slot: &mut Option<Upload>,
     bytes: &[u8],
     prefix: usize,
@@ -631,7 +725,7 @@ fn upload(
 ) -> Result<u64> {
     let size = bytes.len() as u64 + tail.len() as u64;
     let replacement = if slot.as_ref().is_none_or(|old| old.buffer.size < size) {
-        let size = size.next_power_of_two();
+        let size = capacity(size, limit);
         let usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let fallback = || Buffer::new(gpu, size, usage, true).and_then(Upload::new);
         Some(if std::env::var("LASER_LOCAL").as_deref() != Ok("1") {

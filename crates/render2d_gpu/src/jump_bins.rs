@@ -2,21 +2,16 @@
 use crate::{
     Batch, Error, Frame2d, Instance, ReconstructionFilter,
     jump_curve::{Curve, SCALE},
-    jump_sweep::{Rgba, Span},
+    jump_sweep::{Geometry, Rgba, Span},
 };
 // 一条完全位于单个积分格内的直线，对同行的所有格只贡献两个矩。
 // 以左右格壁上整高的等效跳变表示，保持 ∫dy 和 ∫x dy，共用原积分器。
-#[derive(Default)]
-struct Moments {
-    count: usize,
-    left: Rgba,
-    right: Rgba,
-}
 fn cell(s: &Span, step: i64) -> Option<(i64, i64)> {
     if s.hi - s.lo > step {
         return None;
     }
-    let Curve::Bezier(p) = s.curve else {
+    let curve = s.curve();
+    let Curve::Bezier(p) = curve else {
         return None;
     };
     if p.degree != 1 {
@@ -27,8 +22,8 @@ fn cell(s: &Span, step: i64) -> Option<(i64, i64)> {
         return None;
     }
     let q = SCALE / step as f64;
-    let a = s.curve.x(s.lo as f64 / SCALE) * q;
-    let b = s.curve.x(s.hi as f64 / SCALE) * q;
+    let a = curve.x(s.lo as f64 / SCALE) * q;
+    let b = curve.x(s.hi as f64 / SCALE) * q;
     let x = a.min(b).floor() as i64;
     (a.max(b) <= x as f64 + 1.).then_some((x, y))
 }
@@ -36,56 +31,83 @@ fn fold(spans: &mut Vec<Span>, step: i64) {
     if spans.len() < 64 {
         return;
     }
-    let mut bins = std::collections::BTreeMap::<(i64, i64), Moments>::new();
+    // 同格、同序成组。只排序键和片段号，避免重复检索和为单例构造矩。
+    let mut keys: Vec<_> = spans
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| cell(s, step).map(|key| (key, i)))
+        .collect();
+    keys.sort_unstable();
     let q = SCALE / step as f64;
-    for s in spans.iter() {
-        let Some((x, y)) = cell(s, step) else {
+    let mut walls = Vec::new();
+    let mut folded = false;
+    for group in keys.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() <= 2 {
             continue;
-        };
-        let m = bins.entry((x, y)).or_default();
-        let h = (s.hi - s.lo) as f64 / step as f64;
-        let a = s.curve.x(s.lo as f64 / SCALE) * q - x as f64;
-        let b = s.curve.x(s.hi as f64 / SCALE) * q - x as f64;
-        let t = 0.5 * (a + b);
-        m.count += 1;
-        for k in 0..4 {
-            let v = s.jump[k] * h;
-            m.left[k] += v * (1. - t);
-            m.right[k] += v * t;
         }
-    }
-    bins.retain(|_, m| m.count > 2);
-    if bins.is_empty() {
-        return;
-    }
-    spans.retain(|s| !cell(s, step).is_some_and(|key| bins.contains_key(&key)));
-    for ((x, y), m) in bins {
-        let lo = y * step;
-        let hi = lo + step;
-        for (wall, jump) in [(x, m.left), (x + 1, m.right)] {
-            if jump == [0.; 4] {
-                continue;
+        folded = true;
+        let (x, y) = group[0].0;
+        let mut left = [0.; 4];
+        let mut right = [0.; 4];
+        for &(_, i) in group {
+            let s = &mut spans[i];
+            let h = (s.hi - s.lo) as f64 / step as f64;
+            let a = s.curve().x(s.lo as f64 / SCALE) * q - x as f64;
+            let b = s.curve().x(s.hi as f64 / SCALE) * q - x as f64;
+            let t = 0.5 * (a + b);
+            for k in 0..4 {
+                let v = s.jump[k] * h;
+                left[k] += v * (1. - t);
+                right[k] += v * t;
             }
-            let u = wall as f64 / q;
-            spans.push(Span {
-                curve: Curve::line([u, lo as f64 / SCALE], [u, hi as f64 / SCALE]),
-                lo,
-                hi,
-                jump,
-            });
+            s.hi = s.lo;
         }
+        let lo = y * step;
+        for (wall, jump) in [(x, left), (x + 1, right)] {
+            if jump != [0.; 4] {
+                walls.push(Span {
+                    geometry: Geometry::Wall(wall as f64 / q),
+                    lo,
+                    hi: lo + step,
+                    jump,
+                });
+            }
+        }
+    }
+    if folded {
+        spans.retain(|s| s.lo < s.hi);
+        spans.append(&mut walls);
     }
 }
+// 竖边只需要 left。其余控制点集中在当前行，活动集移动不复制整条曲线。
 struct Row {
-    curve: Curve,
+    curve: usize,
     lo: f64,
     hi: f64,
     left: f64,
     jump: Rgba,
 }
-fn pack(words: &mut Vec<u32>, e: &Row, x: f64, y: f64) {
+const WALL: usize = usize::MAX;
+fn pack(words: &mut Vec<u32>, curves: &[Curve], e: &Row, x: f64, y: f64, lines: bool) {
+    if e.curve == WALL {
+        let u = ((e.left - x) as f32).to_bits();
+        if !lines {
+            words.push(1);
+        }
+        words.extend([
+            u,
+            ((e.lo - y) as f32).to_bits(),
+            u,
+            ((e.hi - y) as f32).to_bits(),
+        ]);
+        if !lines {
+            words.extend([0; 4]);
+        }
+        words.extend(e.jump.map(|v| (v as f32).to_bits()));
+        return;
+    }
     let mut data = [0f32; 8];
-    let kind = match e.curve {
+    let kind = match curves[e.curve] {
         Curve::Bezier(p) => {
             for j in 0..=p.degree {
                 data[j * 2] = (p.points[j][0] - x) as f32;
@@ -107,89 +129,104 @@ fn pack(words: &mut Vec<u32>, e: &Row, x: f64, y: f64) {
             0
         }
     };
-    words.push(kind);
-    words.extend(data.map(f32::to_bits));
+    if lines {
+        words.extend(data[..4].iter().map(|v| v.to_bits()));
+    } else {
+        words.push(kind);
+        words.extend(data.map(f32::to_bits));
+    }
     words.extend(e.jump.map(|v| (v as f32).to_bits()));
 }
-pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) -> Result<(), Error> {
+pub(super) fn build(
+    f: &mut Frame2d,
+    extent: [u32; 2],
+    spans: &mut Vec<Span>,
+    local: bool,
+) -> Result<(), Error> {
     let [cols, rows] = extent.map(|d| d.div_ceil(16) as usize);
-    if cols.saturating_mul(rows) > 1 << 20 {
-        return Err(Error::Capacity);
-    }
     let (halo, q) = if f.filter == ReconstructionFilter::Box {
         (0., 1)
     } else {
         (1.5, 4)
     };
+    let device = f.device_bins && !local && !f.cache_enabled && q == 4;
+    let mut pairs = 0usize;
     fold(spans, SCALE as i64 / q);
     f.jump_stats.reduced = spans.len();
     let height = if q == 1 { 16 } else { 76 };
     let mut by_row: Vec<Vec<_>> = (0..rows).map(|_| Vec::new()).collect();
-    let mut count = 0;
-    for s in spans {
-        let a = s.lo as f64 / SCALE;
-        let b = s.hi as f64 / SCALE;
-        let first = ((a - halo) / 16.) as usize;
-        let end = (((b + halo) / 16.).ceil() as usize).min(rows);
-        for (j, row) in by_row.iter_mut().enumerate().take(end).skip(first) {
-            count += 1;
-            if count > 1 << 20 {
-                return Err(Error::Capacity);
-            }
-            let y = (j * 16) as f64;
-            let lo = a.max(y - halo);
-            let hi = b.min(y + 16. + halo);
-            if lo >= hi {
-                continue;
-            }
-            // 切段已反解两个端点参数。按切段端点取单调范围，避免再次求根。
-            let curve = s.curve.section(lo, hi);
-            let (left, right) = match curve {
-                Curve::Bezier(p) => p.bounds(0),
-                Curve::Arc(..) => {
-                    let a = curve.x(lo);
-                    let b = curve.x(hi);
-                    (a.min(b), a.max(b))
-                }
-            };
-            let col = (((right + halo) / 16.) as usize).min(cols - 1);
-            row.push((
-                col,
-                Row {
-                    curve,
-                    lo,
-                    hi,
-                    left,
-                    jump: s.jump,
-                },
-            ));
+    // 跨行只复制引用。裁短后的完整控制点仅在当前块行存活。
+    for s in spans.iter() {
+        let first = ((s.lo as f64 / SCALE - halo) / 16.) as usize;
+        let end = (((s.hi as f64 / SCALE + halo) / 16.).ceil() as usize).min(rows);
+        for row in by_row.iter_mut().take(end).skip(first) {
+            row.push(s);
         }
     }
     let mut columns: Vec<Vec<Row>> = (0..cols).map(|_| Vec::new()).collect();
     let mut active = Vec::new();
+    let mut curves = Vec::new();
     let mut lists: [Vec<u32>; 76] = std::array::from_fn(|_| Vec::new());
     for (j, row) in by_row.into_iter().enumerate() {
         if row.is_empty() {
             continue;
         }
         // 整行边界以外为透明。避免累加尾差使视口左侧生成空块。
+        curves.clear();
         let mut left = cols;
         let mut right = 0;
-        for (i, r) in row {
-            left = left.min(((r.left - halo) / 16.) as usize);
-            right = right.max(i);
-            if r.left > 0. || r.curve.x(r.lo).max(r.curve.x(r.hi)) > 0. {
-                columns[i].push(r)
+        let y = (j * 16) as f64;
+        for s in row {
+            let a = s.lo as f64 / SCALE;
+            let b = s.hi as f64 / SCALE;
+            let lo = a.max(y - halo);
+            let hi = b.min(y + 16. + halo);
+            if lo >= hi {
+                continue;
+            }
+            // 切段已反解两个端点参数。按切段端点取单调范围，避免再次求根。
+            let (curve, xmin, xmax, visible) = match s.geometry {
+                Geometry::Wall(x) => (WALL, x, x, x > 0.),
+                Geometry::Original(c) => {
+                    let part = c.section(lo, hi);
+                    let (xmin, xmax) = match part {
+                        Curve::Bezier(p) => p.bounds(0),
+                        Curve::Arc(..) => {
+                            let a = part.x(lo);
+                            let b = part.x(hi);
+                            (a.min(b), a.max(b))
+                        }
+                    };
+                    let id = curves.len();
+                    curves.push(part);
+                    (id, xmin, xmax, xmin > 0. || part.x(lo).max(part.x(hi)) > 0.)
+                }
+            };
+            let col = (((xmax + halo) / 16.) as usize).min(cols - 1);
+            left = left.min(((xmin - halo) / 16.) as usize);
+            right = right.max(col);
+            if visible {
+                columns[col].push(Row {
+                    curve,
+                    lo,
+                    hi,
+                    left: xmin,
+                    jump: s.jump,
+                });
             }
         }
-        let y = (j * 16) as f64;
         let mut bg = [[0.; 4]; 76];
         // 只遇到贯穿块行的边时保留一个背景值。首次部分覆盖时再展开。
         let mut uniform = true;
+        // 本行背景只在某条边离开活动集时变化，连续块复用同一份子行表。
+        let mut background = None;
+        let mut constant = true;
+        let mut run: Option<usize> = None;
         active.clear();
         for i in (left..=right).rev() {
             let x = (i * 16) as f64;
             active.append(&mut columns[i]);
+            let before = active.len();
             active.retain(|e| {
                 if e.left < x + 16. + halo {
                     return true;
@@ -216,27 +253,74 @@ pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) ->
                 }
                 false
             });
-            let constant = uniform || bg[..height].iter().all(|v| *v == bg[0]);
+            if before != active.len() || !active.is_empty() {
+                run = None;
+            }
+            if before != active.len() {
+                background = None;
+                constant = uniform || bg[..height].iter().all(|v| *v == bg[0]);
+            }
             if active.is_empty() && constant && bg[0] == [0.; 4] {
                 continue;
             }
+            // 右侧贡献未变且本块无活动边，整个区间的所有列具有相同支撑。
+            if device && active.is_empty() {
+                if let Some(id) = run {
+                    f.instances[id].rect[0] = x as f32;
+                    f.instances[id].rect[2] += 16.;
+                    f.tiles.data[4 * id] = x as u32;
+                    continue;
+                }
+                run = Some(f.instances.len());
+            }
+            // 饱和项仍需穿过独立块传给左侧。只在累加后筛选输出。
+            if local {
+                let dest = f.tiles.offsets[j * cols + i];
+                if dest == 0 {
+                    continue;
+                }
+                f.tiles.data[dest as usize] = f.instances.len() as u32;
+            }
             let words = &mut f.words;
-            if words.len() + height * 4 + 13 * active.len() + 2 > 1 << 24 {
-                return Err(Error::Capacity);
-            }
+            let bg_addr = if constant {
+                // 常量由实例颜色携带。
+                u32::MAX
+            } else if let Some(offset) = background {
+                offset
+            } else {
+                crate::check_len::<u32>(words.len() + height * 4)?;
+                let offset = words.len() as u32;
+                for rgba in &bg[..height] {
+                    words.extend(rgba.map(|v| (v as f32).to_bits()));
+                }
+                background = Some(offset);
+                offset
+            };
             let table = words.len();
-            // 常量背景最常见，整块共享一个值。
-            let n = if constant { 1 } else { height };
-            words.extend([active.len() as u32, n as u32]);
-            for rgba in &bg[..n] {
-                words.extend(rgba.map(|v| (v as f32).to_bits()));
-            }
+            let lines = !active.is_empty()
+                && active.iter().all(|e| {
+                    e.curve == WALL || matches!(curves[e.curve], Curve::Bezier(p) if p.degree == 1)
+                });
+            let stride = if lines { 8 } else { 13 };
+            // 表头的最高位表示子行索引，次高位表示纯直线。
+            // 以下 30 位保存条数或绝对字偏移。单缓冲上限保证标志位空闲。
+            let flag = u32::from(lines) << 30;
+            crate::check_len::<u32>(table + 2 + stride * active.len())?;
+            crate::check_len::<Instance>(f.instances.len() + 1)?;
+            words.extend([flag | active.len() as u32, bg_addr]);
             let base = words.len();
             for e in &active {
-                pack(words, e, x, y)
+                pack(words, &curves, e, x, y, lines)
             }
             // 高密度短片段只发给相交子行。限制额外表长，整高长边仍用连续布局。
-            if active.len() >= 16 {
+            let mut scratch = 0;
+            if device && active.len() >= 16 {
+                // 每个子行一个长度，之后每 32 个候选至多产生一对掩码和起点。
+                let size = height * (1 + active.len().div_ceil(32));
+                crate::check_len::<[u32; 2]>(pairs + size)?;
+                scratch = (pairs + 1) as u32;
+                pairs += size;
+            } else if active.len() >= 16 {
                 let mut extra = height + 1;
                 for list in &mut lists[..height] {
                     list.clear()
@@ -249,12 +333,12 @@ pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) ->
                         break;
                     }
                     for list in &mut lists[a..b] {
-                        list.push((base + 13 * id) as u32)
+                        list.push((base + stride * id) as u32)
                     }
                 }
-                if extra <= active.len() * 6 && words.len() + extra <= 1 << 24 {
+                if extra <= active.len() * 6 && words.len() + extra <= crate::MAX_WORDS {
                     let index = words.len();
-                    words[table] = 0x8000_0000 | index as u32;
+                    words[table] = 0x8000_0000 | flag | index as u32;
                     words.resize(index + height + 1, 0);
                     for (k, list) in lists[..height].iter().enumerate() {
                         words[index + k] = words.len() as u32;
@@ -264,30 +348,49 @@ pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) ->
                 }
             }
             f.jump_stats.references += active.len();
-            let flat_y = constant && active.iter().all(|e| {
-                matches!(e.curve,Curve::Bezier(p) if p.degree==1 && p.points[0][0]==p.points[1][0])
-                    && e.lo <= y - halo
-                    && e.hi >= y + 16. + halo
-            });
+            let flat_y = constant
+                && active.iter().all(|e| {
+                    (e.curve == WALL || curves[e.curve].wall().is_some())
+                        && e.lo <= y - halo
+                        && e.hi >= y + 16. + halo
+                });
             f.instances.push(Instance {
-                rect: [x as f32, y as f32, 16., 16.],
+                rect: [
+                    x as f32,
+                    y as f32,
+                    16.,
+                    if device { f32::from_bits(scratch) } else { 16. },
+                ],
                 color: bg[0].map(|v| v as f32),
                 params: [
                     4.,
-                    table as f32,
+                    f32::from_bits(table as u32),
                     u8::from(active.is_empty()) as f32,
                     u8::from(flat_y) as f32,
                 ],
             });
-            f.tiles.data.extend([x as u32, y as u32, 0, 0]);
+            if !local {
+                f.tiles.data.extend([x as u32, y as u32, 0, 0]);
+            }
         }
     }
+    if local {
+        return Ok(());
+    }
     let n = f.instances.len() as u32;
+    if device && n > 0 {
+        // 六对间接参数，每槽一对局部秩和两列互斥输出，每组一对前缀。
+        let size = 2 * (6 + 3 * n as usize + n.div_ceil(256) as usize + pairs);
+        crate::check_len::<u32>(size)?;
+        f.device_words = size as u32;
+    }
     f.tiles.count = n;
+    let stride = if n <= 1 << 20 { 1 } else { 2 };
+    f.tiles.stride = stride;
     let bounds = [0., 0., extent[0] as f32, extent[1] as f32];
     for (i, h) in f.tiles.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        h[2] = 4 * n + 4 + i as u32;
-        h[3] = h[2] + 1;
+        h[2] = 4 * n + 4 + i as u32 * stride;
+        h[3] = h[2] + stride;
     }
     if n != 0 {
         f.batches.push(Batch {
@@ -296,7 +399,11 @@ pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) ->
             range: 0..n,
         });
         f.tiles.data.extend(bounds.map(f32::to_bits));
-        f.tiles.data.extend(0..n);
+        if stride == 1 {
+            f.tiles.data.extend(0..n);
+        } else {
+            f.tiles.data.extend((0..n).flat_map(|i| [i, 4 * n]));
+        }
     }
     Ok(())
 }
@@ -305,8 +412,52 @@ pub(super) fn build(f: &mut Frame2d, extent: [u32; 2], spans: &mut Vec<Span>) ->
 mod tests {
     use super::*;
     #[test]
+    fn shared_background_and_indexed_lines_keep_their_addresses() {
+        for filter in [ReconstructionFilter::Mitchell, ReconstructionFilter::Box] {
+            let mut f = Frame2d::default();
+            f.set_filter(filter);
+            let mut spans = Vec::new();
+            for i in 0..30 {
+                for (x, d) in [(2., -1.), (94., 1.)] {
+                    spans.push(Span {
+                        geometry: Geometry::Wall(x),
+                        lo: (i as f64 * 0.5 * SCALE) as i64,
+                        hi: ((i as f64 + 1.) * 0.5 * SCALE) as i64,
+                        jump: [d; 4],
+                    });
+                }
+            }
+            build(&mut f, [96, 16], &mut spans, false).unwrap();
+            assert_eq!(f.instances.len(), 6);
+            let tables: Vec<_> = f
+                .instances
+                .iter()
+                .map(|it| it.params[1].to_bits() as usize)
+                .collect();
+            let tag = f.words[tables[0]];
+            assert_eq!(tag >> 30, 3);
+            let index = (tag & 0x3fff_ffff) as usize;
+            assert_eq!(index, tables[0] + 2 + 30 * 8);
+            let height = if filter == ReconstructionFilter::Box {
+                16
+            } else {
+                76
+            };
+            let refs = &f.words[f.words[index] as usize..f.words[index + height] as usize];
+            let repeats = if height == 16 { 1 } else { 2 };
+            assert_eq!(refs.len(), 30 * repeats);
+            for (i, &addr) in refs.iter().enumerate() {
+                assert_eq!(addr as usize, tables[0] + 2 + (i / repeats) * 8);
+            }
+            let bg = f.words[tables[1] + 1];
+            assert_ne!(bg, u32::MAX);
+            assert!(tables[2..].iter().all(|&t| f.words[t + 1] == bg));
+        }
+    }
+    #[test]
     fn wall_moments_preserve_all_columns_including_saturated_ones() {
         for step in [SCALE as i64, SCALE as i64 / 4] {
+            let mut curves = Vec::new();
             let mut spans = Vec::new();
             for i in 0..96 {
                 let q = step as f64 / SCALE;
@@ -316,8 +467,11 @@ mod tests {
                 let u = (i % 16) as f64 / 16.;
                 let a = [(x + u) * q, lo as f64 / SCALE];
                 let b = [(x + 1. - u) * q, hi as f64 / SCALE];
+                curves.push((Curve::line(a, b), lo, hi, i));
+            }
+            for &(ref curve, lo, hi, i) in &curves {
                 spans.push(Span {
-                    curve: Curve::line(a, b),
+                    geometry: Geometry::Original(curve),
                     lo,
                     hi,
                     jump: [0.5, -0.25, (i % 5) as f64, -0.75],
@@ -327,8 +481,8 @@ mod tests {
                 s.iter()
                     .filter(|p| p.lo / step == y)
                     .map(|p| {
-                        let a = p.curve.x(p.lo as f64 / SCALE);
-                        let b = p.curve.x(p.hi as f64 / SCALE);
+                        let a = p.curve().x(p.lo as f64 / SCALE);
+                        let b = p.curve().x(p.hi as f64 / SCALE);
                         let fraction =
                             ((a + b) * 0.5 * SCALE / step as f64 - x as f64).clamp(0., 1.);
                         fraction * (p.hi - p.lo) as f64 / step as f64 * p.jump[k]

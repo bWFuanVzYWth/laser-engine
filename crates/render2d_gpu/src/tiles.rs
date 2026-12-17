@@ -7,7 +7,7 @@ pub(super) const SIDE: u32 = 16;
 pub(super) struct Tiles {
     pub(super) data: Vec<u32>,
     pub(super) count: u32,
-    offsets: Vec<u32>,
+    pub(super) offsets: Vec<u32>,
     pub(super) stride: u32,
 }
 
@@ -62,13 +62,12 @@ fn visit(
     scale: f32,
     extent: [u32; 2],
     halo: f32,
-    skip: u32,
     mut add: impl FnMut(usize, u32, u32),
 ) {
     let columns = extent[0].div_ceil(SIDE);
     for (clip, batch) in batches.iter().enumerate() {
         let [l, t, r, b] = batch.bounds;
-        for index in batch.range.start.max(skip)..batch.range.end {
+        for index in batch.range.clone() {
             let item = instances[index as usize];
             let [mut x, mut y, mut w, mut h] = item.rect.map(|c| c * scale);
             if item.params[0] == 2. {
@@ -114,13 +113,6 @@ fn visit(
 }
 
 impl Tiles {
-    // 两份块表交替写入，屏幕计数临时区始终只有一份。
-    pub(super) fn exchange(&mut self, other: &mut Tiles) {
-        std::mem::swap(&mut self.data, &mut other.data);
-        std::mem::swap(&mut self.count, &mut other.count);
-        std::mem::swap(&mut self.stride, &mut other.stride);
-    }
-
     pub(super) fn build(
         &mut self,
         instances: &[Instance],
@@ -128,19 +120,6 @@ impl Tiles {
         scale: f32,
         extent: [u32; 2],
         filter: ReconstructionFilter,
-    ) -> Result<(), Error> {
-        self.rebuild(instances, batches, scale, extent, filter, None)
-    }
-
-    // 仅单字引用含相对批次号。双字中的裁剪地址随块数变化，直接重新分块。
-    pub(super) fn rebuild(
-        &mut self,
-        instances: &[Instance],
-        batches: &[Batch],
-        scale: f32,
-        extent: [u32; 2],
-        filter: ReconstructionFilter,
-        previous: Option<(&mut Tiles, u32)>,
     ) -> Result<(), Error> {
         // 块端的像素中心距块边缘半个像素。
         let halo = match filter {
@@ -156,52 +135,16 @@ impl Tiles {
         let n = columns
             .checked_mul(extent[1].div_ceil(SIDE))
             .ok_or(Error::Capacity)? as usize;
+        crate::check_len::<u32>(n)?;
         let offsets = &mut self.offsets;
         offsets.clear();
         offsets.try_reserve(n).map_err(|_| Error::Capacity)?;
         offsets.resize(n, 0);
         let mut references = 0usize;
-        let mut skip = 0;
-        let mut headers = &mut [][..];
-        let mut old_refs = &[][..];
-        if let Some((old, keep)) = previous
-            && keep > 0
-            && old.stride == 1
-            && instances.len() <= 1 << 20
-            && batches.len() <= 1 << 12
-        {
-            skip = keep;
-            let base = 4 * old.count as usize;
-            let (head, body) = old.data.split_at_mut(base);
-            // 旧块头临时改存相对引用起点及保留条数。尾部变化不会打乱前缀顺序。
-            for h in head.chunks_exact_mut(4) {
-                let start = h[2] as usize - base;
-                let src = &body[start..h[3] as usize - base];
-                let len = if src[src.len() - 1] & 0xfffff < keep {
-                    src.len()
-                } else {
-                    src.partition_point(|word| word & 0xfffff < keep)
-                };
-                offsets[((h[1] / SIDE) * columns + h[0] / SIDE) as usize] = len as u32;
-                references += len;
-                h[2] = start as u32;
-                h[3] = len as u32;
-            }
-            headers = head;
-            old_refs = body;
-        }
-        visit(
-            instances,
-            batches,
-            scale,
-            extent,
-            halo,
-            skip,
-            |tile, _, _| {
-                offsets[tile] += 1;
-                references += 1;
-            },
-        );
+        visit(instances, batches, scale, extent, halo, |tile, _, _| {
+            offsets[tile] += 1;
+            references += 1;
+        });
         self.count = offsets.iter().filter(|&&n| n != 0).count() as u32;
         // 紧凑块头 [左, 上, 开始, 结束] 后为裁剪框。引用低 20 位实例、高 12 位批次。
         // 超出任一范围则整帧切换为 [实例, 裁剪地址]，着色器分支在帧内一致。
@@ -214,9 +157,7 @@ impl Tiles {
         let clips = self.count as usize * 4;
         let mut cursor = clips + 4 * batches.len();
         let size = cursor + stride * references;
-        if size > u32::MAX as usize {
-            return Err(Error::Capacity);
-        }
+        crate::check_len::<u32>(size)?;
         self.data.try_reserve(size).map_err(|_| Error::Capacity)?;
         for (id, offset) in offsets.iter_mut().enumerate() {
             if *offset == 0 {
@@ -236,21 +177,12 @@ impl Tiles {
             self.data.extend(batch.bounds.map(f32::to_bits));
         }
         self.data.resize(size, 0);
-        for h in headers.chunks_exact(4) {
-            let offset = &mut offsets[((h[1] / SIDE) * columns + h[0] / SIDE) as usize];
-            let src = h[2] as usize;
-            let dst = *offset as usize;
-            let len = h[3] as usize;
-            self.data[dst..dst + len].copy_from_slice(&old_refs[src..src + len]);
-            *offset += h[3];
-        }
         visit(
             instances,
             batches,
             scale,
             extent,
             halo,
-            skip,
             |tile, index, clip| {
                 let dst = offsets[tile] as usize;
                 if stride == 1 {
@@ -295,7 +227,6 @@ mod tests {
                     1.,
                     extent,
                     halo,
-                    0,
                     |i, _, _| hit[i] = true,
                 );
                 assert!(hit.iter().filter(|&&v| v).count() < 256);

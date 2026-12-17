@@ -1,21 +1,37 @@
-//! 扫描线的秩序列。每个活动边占一个 AVL 节点，子树记录大小，按秩交换无需修改树形。
+//! 扫描线的秩序列。AVL 内部节点只路由，叶子按秩紧密存放连续边号。
+//! 最大移动量由叶容量限制。分裂与合并阈值错开，单次编辑只改变一层高度。
+const BLOCK: usize = 256;
 type Link = Option<Box<Node>>;
 struct Node {
-    id: usize,
+    ids: Vec<usize>,
     child: [Link; 2],
     size: usize,
     height: i32,
+    last: usize,
 }
-fn size(t: &Link) -> usize {
-    t.as_ref().map_or(0, |n| n.size)
+fn leaf(ids: Vec<usize>) -> Box<Node> {
+    Box::new(Node {
+        size: ids.len(),
+        last: *ids.last().unwrap(),
+        ids,
+        child: [None, None],
+        height: 1,
+    })
 }
 fn height(t: &Link) -> i32 {
     t.as_ref().map_or(0, |n| n.height)
 }
 impl Node {
     fn update(&mut self) {
-        self.size = 1 + size(&self.child[0]) + size(&self.child[1]);
-        self.height = 1 + height(&self.child[0]).max(height(&self.child[1]));
+        if let [Some(l), Some(r)] = &self.child {
+            self.size = l.size + r.size;
+            self.height = 1 + l.height.max(r.height);
+            self.last = r.last;
+        } else {
+            self.size = self.ids.len();
+            self.height = 1;
+            self.last = *self.ids.last().unwrap();
+        }
     }
 }
 fn rotate(tree: &mut Link, k: usize) {
@@ -40,41 +56,63 @@ fn balance(t: &mut Link) {
         rotate(t, k);
     }
 }
+
 fn insert(t: &mut Link, i: usize, id: usize) {
-    if let Some(n) = t {
-        let left = size(&n.child[0]);
-        if i <= left {
+    let Some(n) = t else {
+        *t = Some(leaf(vec![id]));
+        return;
+    };
+    if let Some(left) = &n.child[0] {
+        let pivot = left.size;
+        if i <= pivot {
             insert(&mut n.child[0], i, id)
         } else {
-            insert(&mut n.child[1], i - left - 1, id)
+            insert(&mut n.child[1], i - pivot, id)
         }
-        balance(t)
+        balance(t);
     } else {
-        *t = Some(Box::new(Node {
-            id,
-            child: [None, None],
-            size: 1,
-            height: 1,
-        }));
+        if n.ids.len() == BLOCK {
+            let mut right = n.ids.split_off(BLOCK / 2);
+            let mut left = std::mem::take(&mut n.ids);
+            if i <= left.len() {
+                left.insert(i, id)
+            } else {
+                right.insert(i - left.len(), id)
+            }
+            n.child = [Some(leaf(left)), Some(leaf(right))];
+        } else {
+            n.ids.insert(i, id);
+        }
+        n.update();
     }
 }
 fn remove(t: &mut Link, i: usize) -> usize {
     let n = t.as_mut().unwrap();
-    let left = size(&n.child[0]);
-    let old = if i < left {
-        remove(&mut n.child[0], i)
-    } else if i > left {
-        remove(&mut n.child[1], i - left - 1)
-    } else {
-        let old = n.id;
-        if n.child[1].is_none() {
-            *t = n.child[0].take();
-            return old;
+    let Some(left) = &n.child[0] else {
+        let id = n.ids.remove(i);
+        if n.ids.is_empty() {
+            *t = None;
+        } else {
+            n.update();
         }
-        n.id = remove(&mut n.child[1], 0);
-        old
+        return id;
     };
-    balance(t);
+    let pivot = left.size;
+    let k = usize::from(i >= pivot);
+    let old = remove(&mut n.child[k], i - k * pivot);
+    if n.child[k].is_none() {
+        *t = n.child[1 - k].take();
+    } else if let [Some(l), Some(r)] = &mut n.child
+        && l.height == 1
+        && r.height == 1
+        && l.size + r.size <= BLOCK / 2
+    {
+        l.ids.append(&mut r.ids);
+        l.update();
+        *t = n.child[0].take();
+    } else {
+        balance(t);
+    }
     old
 }
 #[derive(Default)]
@@ -84,46 +122,45 @@ impl Order {
         let mut t = &self.0;
         let mut count = 0;
         while let Some(n) = t {
-            let k = before(n.id);
-            if k {
-                count += 1 + size(&n.child[0])
+            let Some(left) = &n.child[0] else {
+                return count + n.ids.partition_point(|&id| before(id));
+            };
+            let right = before(left.last);
+            if right {
+                count += left.size;
             }
-            t = &n.child[usize::from(k)];
+            t = &n.child[usize::from(right)];
         }
         count
     }
     pub(super) fn get(&self, mut i: usize) -> Option<usize> {
         let mut t = &self.0;
         while let Some(n) = t {
-            let left = size(&n.child[0]);
-            if i == left {
-                return Some(n.id);
-            }
-            if i < left {
-                t = &n.child[0]
-            } else {
-                i -= left + 1;
-                t = &n.child[1]
-            }
+            let Some(left) = &n.child[0] else {
+                return n.ids.get(i).copied();
+            };
+            let k = usize::from(i >= left.size);
+            i -= k * left.size;
+            t = &n.child[k];
         }
         None
     }
-    // 相邻边交换只更改载荷，保持秩和树高，不触发分配或旋转。
+    // 相邻交换可能跨叶，沿途同步更新最右边号。
     pub(super) fn replace(&mut self, mut i: usize, id: usize) {
         let mut t = &mut self.0;
-        loop {
-            let n = t.as_mut().unwrap();
-            let left = size(&n.child[0]);
-            if i == left {
-                n.id = id;
+        while let Some(n) = t {
+            if i + 1 == n.size {
+                n.last = id;
+            }
+            let Some(left) = &n.child[0] else {
+                n.ids[i] = id;
                 return;
-            }
-            let side = usize::from(i > left);
-            if side != 0 {
-                i -= left + 1;
-            }
-            t = &mut n.child[side];
+            };
+            let k = usize::from(i >= left.size);
+            i -= k * left.size;
+            t = &mut n.child[k];
         }
+        unreachable!()
     }
     pub(super) fn insert(&mut self, i: usize, id: usize) {
         insert(&mut self.0, i, id)
@@ -135,6 +172,46 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn block_boundaries_follow_replacements_and_merges() {
+        fn check(n: &Node) {
+            if let [Some(l), Some(r)] = &n.child {
+                assert!(n.ids.is_empty());
+                assert_eq!(n.size, l.size + r.size);
+                assert_eq!(n.last, r.last);
+                assert_eq!(n.height, 1 + l.height.max(r.height));
+                assert!((l.height - r.height).abs() <= 1);
+                check(l);
+                check(r);
+            } else {
+                assert!(n.child.iter().all(Option::is_none));
+                assert!((1..=BLOCK).contains(&n.size));
+                assert_eq!(n.size, n.ids.len());
+                assert_eq!(n.last, *n.ids.last().unwrap());
+                assert_eq!(n.height, 1);
+            }
+        }
+        let mut t = Order::default();
+        let mut a = Vec::new();
+        for i in 0..4096 {
+            let id = (i * 2347 % 4096) * 2;
+            let pos = a.partition_point(|&j| j < id);
+            a.insert(pos, id);
+            t.insert(pos, id);
+        }
+        for (i, id) in a.iter_mut().enumerate() {
+            *id += 1;
+            t.replace(i, *id);
+            assert_eq!(t.rank(|j| j < *id), i);
+        }
+        while !a.is_empty() {
+            check(t.0.as_deref().unwrap());
+            let i = 2347 % a.len();
+            assert_eq!(t.remove(i), a.remove(i));
+            assert_eq!(t.get(i), a.get(i).copied());
+        }
+        assert!(t.0.is_none());
+    }
     #[test]
     fn ranks_survive_rotations() {
         let mut t = Order::default();

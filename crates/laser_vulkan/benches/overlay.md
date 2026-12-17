@@ -1,5 +1,9 @@
 # Vulkan 4K 覆盖层基准
 
+Vulkan bench、overlay 与 fractals 示例默认允许[设备分桶](../../../docs/render2d/device-bins.md)。用 `LASER_DEVICE_BINS=0` 对照主机分桶。仅完整扫描、禁用缓存的 Mitchell 帧触发，日志出现 `device bins` 时可核对候选区间、原块数、前景和临时字节。此时 table_bytes 是诊断表长度，实际不上传该表。
+
+`LASER_PIPELINED=1` 在原串行测量后重放同一段采样序列。标准错误另报 pipelined_fps，包含场景生成、准备、上传、提交与末帧等待，允许准备与上一帧 GPU 重叠，不含窗口呈现。标准输出 CSV 保持串行口径。Nsight Graphics 的 Environment 可填 `LASER_SCENE=fern;LASER_LEVEL=16;LASER_FILTER=mitchell;LASER_CACHE=0;LASER_DEVICE_BINS=1`。
+
 在 laser-engine 根目录运行。需要支持 Vulkan 光追的设备。默认每组预热 24 帧，再记录 80 帧。标准错误输出每组 GPU P50、P95 和末帧 RGBA8 的 SHA-256。
 
 ```powershell
@@ -10,7 +14,7 @@ cargo bench -p laser_vulkan --features overlay,display-tests --bench overlay |
     Set-Content -Encoding utf8 target/overlay.csv
 ```
 
-默认关闭场景与图块复用，用于测量全量路径。设置 `$env:LASER_CACHE = 1` 后重跑相同命令可测静态复用。示例程序使用 `--cache`。首帧与切换场景仍会触发编译或更新。Box 仅复用 CPU 场景，Mitchell 还复用设备上的二维前景。日志中的 grid jobs 是全量计划，实际执行的调度请看抓帧。静态测试无法估计动画或大范围失效的尾延迟。
+默认关闭场景与图块复用，用于测量全量路径。设置 `$env:LASER_CACHE = 1` 后重跑相同命令可测静态复用。示例程序使用 `--cache`。首帧与切换场景仍会触发编译或更新。Box 仅复用 CPU 场景，Mitchell 还可复用设备上的二维前景，扫描表变化时整体失效。日志中的 grid jobs 是全量计划，实际执行的调度请看抓帧。静态测试无法估计动画或大范围失效的尾延迟。
 
 设置 `$env:LASER_MOVE = 1` 会逐帧交替显示和隐藏左上角的半透明光标，扰动靠前的块及部分文字。分别用 `LASER_CACHE=0` 和 `LASER_CACHE=1` 对照，保持预热帧数与采样帧数相同，让末帧处于相同状态。该模式包含重新编译及图块比较的 CPU 成本。将 `LASER_MOVE` 设为 0 恢复静态场景。
 
@@ -82,11 +86,7 @@ LASER_GLYPH=1;LASER_STAMP=1;LASER_LOCAL=0;LASER_EDGE_ROWS=0
 
 同一帧中的独立路径块可以汇合单通道重建值，剩余块使用紧凑交点表进行完整有序合成。首帧至少有 128 个独立块且占非空块的一半，仍要求所有普通路径处于小字形支持范围。改色时只有布局、几何、引用、预算和透明剔除均不变才复用交点和重建图。用 `--scene text --motion mixed --cache` 和前述字形开关抓帧，稳定后应跳过求交与字形重建。
 
-`LASER_DEFER=1` 给通用 Mitchell 管线增加一次 32 节点探测，然后重新分配困难子格。独立块、矩形专用管线、面积复用和紧凑交点表的混合块保留原调度。该模式默认关闭。用 `--scene crossing` 对照，环境变量单行填写。
-
-```text
-LASER_DEFER=1;LASER_GLYPH=0;LASER_STAMP=0;LASER_AREA=0;LASER_EDGE_ROWS=0
-```
+以下为旧管线的历史消融结果。当前版本统一使用 Jump。
 
 RTX 4090，3840×2160，Release，Mitchell。开关按关、开、开、关交错，每轮预热 12 帧、记录 48 帧，每档合并 96 帧。GPU 计时单位为 ms。
 
@@ -369,10 +369,18 @@ cargo test -p laser_vulkan --features overlay --lib overlay_quality -- --ignored
 
 ## 直边透明合成
 
-第 9 个场景默认启用[直边分带积分](../../../docs/render2d/sweep.md)。用 `LASER_NESTED=0;LASER_SWEEP=0;LASER_DEFER=0` 恢复旧细分。显式打开 LASER_DEFER 时关闭分带，便于重现旧版重排对照。
+第 9 个场景使用 Jump。
 
 另有六个显式压力场景，bench 设 LASER_SCENE，example 用 --scene。dense、deep、shuffled、curves、comb 和 diagonal 分别覆盖密集约束、深层引用、乱序、圆弧、不同宽度平行带和长斜边。详见[计算量放大审查和运行参数](../../../docs/render2d/amplification.md)。块统计在计时区外输出。
 
-## 有序边事件实验
+## 有序边事件
 
-使用 `LASER_JUMP=1` 强制走 CPU 相邻边扫描和 GPU 颜色差积分，默认关闭。输出 JumpStats 记录交换、前缀更新和实际非零片段。见[复杂度推导、适用范围及 4K 对照](../../../docs/render2d/jump.md)。该模式可能因无法判定的曲线次序或容量不足显式失败。direct_refs 表示经验证的直接积分引用，paths 表示可复用独立小路径，spans 与 reduced 分别为格壁合并前后的片段数。
+所有示例和 bench 使用有序边事件与通过验证的直接积分。旧积分器及其模式开关已退役。输出 JumpStats 记录交换、前缀更新和实际非零片段。见[复杂度推导、适用范围及 4K 对照](../../../docs/render2d/jump.md)。该模式可能因无法判定的曲线次序或容量不足显式失败。direct_refs 表示经验证的直接积分引用，paths 表示可复用独立小路径，spans 与 reduced 分别为格壁合并前后的片段数。
+
+树和蕨叶通过 LASER_SCENE=tree 或 fern 选择。详见[分形压力回归](../../../docs/render2d/fractals.md)。块引用分布按扫描片段或直接图元计数，未计子行索引造成的重读。outline_bytes 包含扫描表和轮廓。
+
+## 混合曲线求交
+
+显式选择 LASER_SCENE=bezier（窗口参数 --scene bezier）。4K 下铺排 16×9 组镜像的二次和三次 Bézier、圆及斜线，调整组间的亚像素相位。每组都有多种边相交且透明度小于 1。它不参加默认八场景。原 curves 场景只测近重合的圆。
+
+设置 LASER_UI_PROBES 为已有目录时，bench 在计时结束后写出末帧的 RGBA8 PNG，文件名含场景和滤波器，同名文件会覆盖。比较时关闭缓存，确保预热、运动相位与帧数一致。显示缓冲的差异不能替代线性参考积分。

@@ -134,6 +134,7 @@ impl Frame2d {
         )?;
         // 空间分类仅对持久字形有效，表前一字为根地址，零表示回退。
         if let Some(index) = &mut self.spatial {
+            super::check_len::<u32>(self.words.len() + 1)?;
             self.words.push(0);
             index.bytes += 4;
         }
@@ -194,13 +195,11 @@ pub(super) fn pack(
         return Err(Error::Invalid);
     }
     let bands = curves.len().div_ceil(4).clamp(1, 16);
-    // 实例以 f32 存表偏移，全部偏移限制在整数精确区间。
-    if words.len() + 2 * bands + curves.len() * (8 + bands) > 1 << 24 {
-        return Err(Error::Capacity);
-    }
-    let table = words.len();
-    words.resize(table + 2 * bands, 0);
-    let base = words.len();
+    // 每条曲线占 8 字，标签只需 26 位槽号，余下 6 位记录首带和次数。
+    let base = (words.len() + 2 * bands).next_multiple_of(8);
+    let table = base - 2 * bands;
+    super::check_len::<u32>(base + 8 * curves.len())?;
+    words.resize(base, 0);
     for curve in curves.iter_mut() {
         for j in 0..4 {
             for i in 0..2 {
@@ -226,8 +225,9 @@ pub(super) fn pack(
             let first = ((a as f32 * bands as f32) as usize).min(bands - 1);
             if a != b && first <= band && b as f32 * bands as f32 >= band as f32 {
                 // 记录首带，像素跨带时只积分一次。
+                super::check_len::<u32>(words.len() + 1)?;
                 words.push(
-                    (curves[i].degree as u32) << 30 | (first as u32) << 24 | (base + 8 * i) as u32,
+                    (curves[i].degree as u32) << 30 | (first as u32) << 26 | (base / 8 + i) as u32,
                 );
             }
         }
@@ -247,6 +247,20 @@ pub(super) fn pack(
 mod tests {
     use super::*;
     #[test]
+    fn control_slot_above_old_word_limit() {
+        let mut words = Vec::with_capacity((1 << 24) + 32);
+        words.resize((1 << 24) + 1, 0);
+        let mut curves = [Piece::new(OutlineSegment::Line([[0., 0.], [1., 1.]]))];
+        let g = pack(&mut words, &mut curves, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let table = g.table as usize;
+        assert!(table > 1 << 24);
+        let tag = words[words[table] as usize];
+        assert_eq!((tag & 0x03ff_ffff) as usize * 8, table + 2);
+        assert_eq!(words[table + 4], 1f32.to_bits());
+    }
+    #[test]
     fn perpendicular_lines_are_binned_and_sorted() {
         let mut curves = [
             [[0., 0.], [0., 1.]],
@@ -256,8 +270,8 @@ mod tests {
         .map(|p| Piece::new(OutlineSegment::Line(p)));
         let mut words = Vec::new();
         pack(&mut words, &mut curves, &mut Vec::new()).unwrap();
-        assert_eq!(&words[..2], &[26, 28]);
-        assert_eq!(&words[26..], &[0x4000000a, 0x40000002, 0]);
+        assert_eq!(&words[6..8], &[32, 34]);
+        assert_eq!(&words[32..], &[0x40000002, 0x40000001, 0]);
     }
     #[test]
     fn split_preserves_cubic_and_shared_extrema() {

@@ -26,33 +26,6 @@ func convolve(uint start, uint stride) -> float4 {
     return sum;
 }
 
-// 从右向左扫描。整组内路径按 x 或 y 严格分离时，每个子区域最多命中一个实例。
-// 仅处理不受裁剪影响的常规文字。相邻外框间保留一个完整子区域作为余量。
-func separatedPaths(uint2 range, uint2 corner) -> bool {
-    if (view.scale.x != 1.0)
-        return false;
-    let lo = max(float2(corner) - 1.5, 0.0);
-    let hi = min(float2(corner) + 9.5, float2(view.extent));
-    var limit = float2(1.e8);
-    var separated = bool2(true);
-    for (var i = range.y; i > range.x;) {
-        i -= view.refStride;
-        let item = view.instances[instanceAt(i)];
-        if (item.params.x != 1.0)
-            return false;
-        let clip = clipAt(i, lo);
-        if (any(clip.xy > 0.0) || any(clip.zw < hi - lo))
-            return false;
-        let a = item.rect.xy;
-        let b = a + item.rect.zw;
-        separated = separated & (b + 0.5 <= limit);
-        if (!any(separated) || any(abs(item.rect) > 65536.0))
-            return false;
-        limit = a;
-    }
-    return true;
-}
-
 // 每个绘制实例使用一个 16 位块号。块号从 1 开始，面积数据的字偏移可以为零。
 func areaBlock(uint id) -> uint {
     let pair = view.tiles[view.areaLookup + id / 2u];
@@ -75,8 +48,8 @@ func areaAddress(uint block) -> uint {
     let cell = uint2(i % pitch.x, i / pitch.x);
     let a = (frac(item.rect.xy * 4.0) - float2(cell)) * 0.25;
     uint unused;
-    let area = pathCoverage(a, item.rect.zw, float2(0.25), uint(item.params.y), uint(item.params.z),
-                            uint(item.params.w), cell, unused);
+    let area = pathCoverage(a, item.rect.zw, float2(0.25), asuint(item.params.y),
+                            uint(item.params.z), asuint(item.params.w), cell, unused);
     ((float *)view.grid)[areaAddress(areaBlock(id)) + i] = area;
 }
 
@@ -126,7 +99,7 @@ groupshared uint2 rowMasks[96];
 // 行带中的引用连续存放。记录首地址和跨带去重后的有效边位集，按原顺序访问。
 // 先检查整个范围，过长时不做预扫描，整行退回原遍历。
 func glyphRowMask(Instance item, float y) -> uint2 {
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     let bands = uint(item.params.z);
 
     let rows =
@@ -140,9 +113,9 @@ func glyphRowMask(Instance item, float y) -> uint2 {
         let end = view.outlines[slot + 1u];
         for (var i = view.outlines[slot]; i < end; ++i) {
             let tag = view.outlines[i];
-            if (row > rows.x && ((tag >> 24) & 15u) < row)
+            if (row > rows.x && ((tag >> 26) & 15u) < row)
                 continue;
-            let addr = tag & 0xffffffu;
+            let addr = curveAddress(tag);
             let degree = tag >> 30;
             let a = mad(item.rect.w, asfloat(view.outlines[addr + 1u]), y);
             let d = mad(item.rect.w, asfloat(view.outlines[addr + 2u * degree + 1u]), y);
@@ -157,7 +130,7 @@ func glyphRowMask(Instance item, float y) -> uint2 {
 
 // 只有同一行内的子格共享纵向裁剪，横向裁剪和积分仍逐格进行。
 func maskedArea(Instance item, float2 origin, uint2 cell, uint2 heads) -> float {
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     let bands = uint(item.params.z);
     let size = item.rect.zw;
     var mask = rowMasks[cell.y];
@@ -167,7 +140,7 @@ func maskedArea(Instance item, float2 origin, uint2 cell, uint2 heads) -> float 
 #ifdef AXIS
                             0u,
 #else
-                            uint(item.params.w),
+                            asuint(item.params.w),
 #endif
                             cell, unused);
     }
@@ -175,7 +148,7 @@ func maskedArea(Instance item, float2 origin, uint2 cell, uint2 heads) -> float 
     while (mask.y != 0u) {
         let tag = view.outlines[mask.x + firstbitlow(mask.y)];
         mask.y &= mask.y - 1u;
-        let addr = tag & 0xffffffu;
+        let addr = curveAddress(tag);
         let degree = tag >> 30u;
         let a = control(addr, origin, size);
         let d = control(addr + 2u * degree, origin, size);
@@ -189,7 +162,7 @@ func maskedArea(Instance item, float2 origin, uint2 cell, uint2 heads) -> float 
                                 heads + (addr - table - 2 * bands) / 4, cell);
 #else
             area += partialArea(a, d, origin, size, float2(0.25), addr, degree, table, bands,
-                                uint(item.params.w), cell);
+                                asuint(item.params.w), cell);
 #endif
     }
     return abs(area);
@@ -312,8 +285,8 @@ func isolatedPath(uint2 range, float2 origin) -> float4 {
             area = ((float *)view.grid)[areaAddress(block) + cell.y * pitch.x + cell.x];
         else
 #endif
-            area = pathCoverage(a, size, float2(0.25), uint(item.params.y), uint(item.params.z),
-                                uint(item.params.w), cell, unused);
+            area = pathCoverage(a, size, float2(0.25), asuint(item.params.y), uint(item.params.z),
+                                asuint(item.params.w), cell, unused);
         let color = item.color * saturate(area * 16.0);
         if (color.a <= 0.0)
             return float4(0.0);
@@ -324,46 +297,32 @@ func isolatedPath(uint2 range, float2 origin) -> float4 {
 
 // 整个滤波支撑域都在直边之间时，沿该轴的所有子区域相同。
 // 逐层求交，包含裁剪、圆角和边框内缘。曲线与斜边保留完整二维计算。
-func invariantAxes(uint2 range, uint2 corner, out float4 solid, out bool isolated) -> bool2 {
-    isolated = false;
+func invariantAxes(uint2 range, uint2 corner, out float4 solid) -> bool2 {
     solid = float4(0.0);
-    var through = 1.0;
     let lo = max(float2(corner) - 1.5, 0.0);
     let hi = min(float2(corner) + 9.5, float2(view.extent));
     var same = bool2(true);
     for (var i = range.y; i > range.x;) {
         i -= view.refStride;
         let item = view.instances[instanceAt(i)];
-#ifdef JUMP
         // 已扫描的块仅有一个实例。空边表沿 x 恒定，贯穿整行的竖边沿 y 恒定。
         if (item.params.x == 4.) {
             solid = item.color;
             return item.params.zw != 0.;
         }
-#endif
-        if (!rectanglesOnly && item.params.x != 0.0) {
-            if (i + view.refStride == range.y && item.params.x == 1.0)
-                isolated = separatedPaths(range, corner);
+        if (item.params.x != 0.0)
             return bool2(false);
-        }
         let clip = clipAt(i, lo);
         let a = mad(item.rect.xy, view.scale, -lo);
         let b = a + item.rect.zw * view.scale;
-        // 用首尾两个子区域原点做与 evaluate 一致的排除测试。
+        // 用首尾两个子区域原点做与直接积分一致的排除测试。
         if (any(mad(item.rect.xy, view.scale, -(hi - 0.25)) >= 0.25) || any(b <= 0.0))
             continue;
         let inset = max(item.params.y, item.params.z) * view.scale.x;
         same = same & (max(a + inset, clip.xy) <= 0.0) & (min(b - inset, clip.zw) >= hi - lo);
         // 两轴均恒定时整组位于填充内部或描边的孔洞内。
         if (all(same) && item.params.z == 0.0) {
-#ifdef JUMP
             solid += item.color;
-#else
-            solid += through * item.color;
-            through *= 1.0 - item.color.a;
-            if (through == 0.0)
-                break;
-#endif
         }
         if (!any(same))
             break;
@@ -390,7 +349,7 @@ func cellState(uint addr, uint2 p) -> uint {
 
 // 支撑域宽 11 像素，限制每轴覆盖至多两个细格，四角即可穷尽所有相交格。
 func groupState(Instance item, uint2 corner) -> uint {
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     if (table >= view.spatialEnd || any(item.rect.zw <= 352.0))
         return 0u;
     let addr = view.outlines[table - 1u];
@@ -410,53 +369,6 @@ func groupState(Instance item, uint2 corner) -> uint {
 }
 #endif
 
-#ifdef LINE_SWEEP
-#include "sweep.slang"
-#define mitchell_main sweep_main
-#endif
-#ifdef SPLIT_CELLS
-// 每个线程独占一个掩码，标记最多 16 个超出探测预算的子格。
-groupshared uint deferred[128];
-
-func sampleOrigin(uint2 corner, uint i) -> float2 {
-    let xy = uint2(i % 44u, i / 44u);
-    return clamp(float2(corner) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
-}
-
-func resolveGroup(uint2 range, uint2 corner, uint lane) {
-    var mask = 0u;
-    for (var i = lane; i < 1936u; i += 128u) {
-        let color = resolveCell(range, sampleOrigin(corner, i), 0.25, true);
-        if (color.a < 0.)
-            mask |= 1u << (i / 128u);
-        else
-            samples[i] = packColor(color);
-    }
-    deferred[lane] = mask;
-    GroupMemoryBarrierWithGroupSync();
-    // 依次处理序号 lane + 128*k 的置位项。先定位再执行，避免在各个掩码内串行等待。
-    // 从根重算以保持积分顺序，探测阶段不写这些子格。
-    var j = 0u;
-    var rank = lane;
-    for (;;) {
-        while (j < 128u) {
-            let count = countbits(deferred[j]);
-            if (rank < count)
-                break;
-            rank -= count;
-            j++;
-        }
-        if (j >= 128u)
-            break;
-        var bits = deferred[j];
-        for (var k = 0u; k < rank; ++k)
-            bits &= bits - 1u;
-        let i = j + 128u * firstbitlow(bits);
-        samples[i] = packColor(resolvePixel(range, sampleOrigin(corner, i), 0.25));
-        rank += 128u;
-    }
-}
-#endif
 #ifdef JUMP
 #define mitchell_main jump_main
 #elif defined(EDGE_ROWS)
@@ -468,13 +380,23 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
 [shader("compute")][numthreads(128, 1, 1)] func mitchell_main(uint3 group : SV_GroupID,
                                                               uint lane : SV_GroupIndex) {
     let work = group.x + group.z * 65535u;
+    let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
+#ifdef DEVICE_BINS
+    if (work >= view.grid[1].y)
+        return;
+    let tile = work;
+    let run = view.grid[6u + work].x;
+    let item = view.instances[run];
+    let corner = uint2(item.rect.xy) + offset;
+    let range = uint2(run, 0);
+#else
     if (work >= view.dirtyCount)
         return;
     let tile = view.dirtyStart == 0u ? work : view.tiles[view.dirtyStart + work];
     let header = tile * 4u;
-    let offset = uint2(group.y % 2u, group.y / 2u) * 8u;
     let corner = uint2(view.tiles[header], view.tiles[header + 1]) + offset;
     let range = uint2(view.tiles[header + 2], view.tiles[header + 3]);
+#endif
 #ifdef PATH_ONLY
 #ifdef SPATIAL
     if (range.y - range.x == view.refStride) {
@@ -490,7 +412,6 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
     }
 #endif
     let solid = float4(0.0);
-    let isolated = true;
     // 块的候选集可能完全错过当前组的支撑域。使用与子区域相同的求值顺序。
     let lo = max(float2(corner) - 1.5, 0.0);
     let lastOrigin = min(float2(corner) + 9.25, float2(view.extent) - 0.25);
@@ -504,13 +425,12 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
     }
     let same = bool2(empty);
 #else
-    float4 solid;
-    bool isolated;
-#ifdef SPLIT_CELLS
-    let same = bool2(false);
-    solid = float4(0.);
+#ifdef DEVICE_BINS
+    let solid = item.color;
+    let same = item.params.zw != 0.;
 #else
-    let same = invariantAxes(range, corner, solid, isolated);
+    float4 solid;
+    let same = invariantAxes(range, corner, solid);
 #endif
 #endif
     let x = lane % 8u;
@@ -526,9 +446,7 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
     let width = same.x ? 1u : 44u;
     let height = same.y ? 1u : 44u;
 
-#ifdef SPLIT_CELLS
-    resolveGroup(range, corner, lane);
-#elif defined(EDGE_ROWS)
+#ifdef EDGE_ROWS
     var indexed = false;
 #ifdef SPATIAL
     if (range.y - range.x == view.refStride) {
@@ -556,13 +474,8 @@ func resolveGroup(uint2 range, uint2 corner, uint lane) {
         let origin = clamp(float2(corner) + local, 0.0, float2(view.extent) - 0.25);
 #ifdef JUMP
         samples[xy.y * width + xy.x] = packColor(jumpPixel(range, origin, 0.25));
-#elif defined(LINE_SWEEP)
-        samples[xy.y * width + xy.x] = packColor(sweepCell(range, origin));
 #else
-        if (!rectanglesOnly && isolated)
-            samples[xy.y * width + xy.x] = packColor(isolatedPath(range, origin));
-        else
-            samples[xy.y * width + xy.x] = packColor(resolvePixel(range, origin, 0.25));
+        samples[xy.y * width + xy.x] = packColor(isolatedPath(range, origin));
 #endif
     }
 #endif

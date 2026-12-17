@@ -7,14 +7,6 @@ use crate::{
 /// 本次允许的实验路径。逐边模式与同帧复用互斥。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
-    /// 对非矩形通用块启用复杂子格重排。额外探测开销仅适合高遮挡场景。
-    pub defer_complex: bool,
-    /// 禁用直边分带合成，用于与原自适应细分对照。
-    pub disable_sweep: bool,
-    /// 关闭局部包含与平移层归并，供原细分路径对照。
-    pub disable_nested: bool,
-    /// 允许超过节点预算的子格以较浅深度完整重算，可能增加遮挡误差。默认保留深度 16。
-    pub bounded_cells: bool,
     /// 逐行积分独立路径。
     pub edge_rows: bool,
     /// 同相位面积复用。
@@ -25,21 +17,11 @@ pub struct Options {
     pub glyph_enabled: bool,
 }
 
-impl Options {
-    /// 显式选择重排时保留旧的遮挡求值。分带管线对不支持的子格自行回退。
-    pub fn sweep(self, frame: &Frame2d) -> bool {
-        !self.disable_sweep
-            && !self.defer_complex
-            && !frame.rectangles_only()
-            && frame.instances.iter().any(|i| i.params[0] == 2.)
-    }
-}
-
 /// 一次派发所需的计算管线。枚举顺序只用于本地管线缓存。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kernel {
     #[default]
-    General,
+    Jump,
     AxisGrid,
     AxisProject,
     AxisRows,
@@ -53,18 +35,12 @@ pub enum Kernel {
     Integrate,
     Stamp,
     Glyph,
-    Deferred,
-    Sweep,
-    Jump,
-    Rect,
     Path,
     Spatial,
-    Area,
     AreaPath,
     AreaSpatial,
     Gather,
     GlyphGather,
-    GlyphMixed,
     Edge,
     SpatialEdge,
 }
@@ -138,21 +114,40 @@ impl Planner {
     }
 
     /// 仅在上一份写入已完成或失效后调用。失败或放弃执行时调用 invalidate。
+    /// 未成功准备的帧返回 Invalid，已准备的空场景生成零工作计划。
     pub fn plan<'a>(
         &'a mut self,
         frame: &'a Frame2d,
         options: Options,
     ) -> Result<FramePlan<'a>, Error> {
+        if frame.extent().contains(&0) {
+            self.invalidate();
+            return Err(Error::Invalid);
+        }
         if options != self.options {
             self.invalidate();
             self.options = options;
+        }
+        if frame.device_bin_bytes() != 0 {
+            self.invalidate();
+            return Ok(FramePlan {
+                tiles: TilePlan {
+                    data: &[],
+                    dirty_count: frame.tile_count(),
+                    ..Default::default()
+                },
+                tail: &[],
+                bytes: frame.device_bin_bytes(),
+                cached: false,
+                work: Work::default(),
+            });
         }
         if let Some((work, bytes)) = frame.axis_plan.filter(|_| frame.tile_count() > 0) {
             self.invalidate();
             let tiles = TilePlan {
                 data: frame.tile_data(),
                 grid_count: work.stages[0].count,
-                dirty_start: 0,
+                dirty_start: work.stamp.slots,
                 dirty_count: frame.tile_count(),
             };
             return Ok(FramePlan {
@@ -249,21 +244,6 @@ impl Planner {
             (_, _, true) => Spatial,
             _ => Path,
         };
-        let other = if frame.jump_enabled {
-            Jump
-        } else if stamp.glyphs {
-            GlyphMixed
-        } else if area.count > 0 {
-            Area
-        } else if frame.rectangles_only() {
-            Rect
-        } else if dirty > isolated && options.sweep(frame) {
-            Sweep
-        } else if options.defer_complex {
-            Deferred
-        } else {
-            General
-        };
         let stages = [
             Dispatch::new(
                 if stamp.glyphs { GlyphGrid } else { Grid },
@@ -285,7 +265,7 @@ impl Planner {
                 0,
             ),
             Dispatch::new(path, isolated - stamp.hits, stamp.hits),
-            Dispatch::new(other, dirty - isolated, isolated),
+            Dispatch::new(Jump, dirty - isolated, isolated),
         ];
         Ok(FramePlan {
             tiles,

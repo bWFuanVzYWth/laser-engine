@@ -25,7 +25,7 @@ impl RasterKey {
     fn new(item: &Instance) -> Self {
         let [x, y, w, h] = item.rect;
         Self {
-            geometry: GeometryId(item.params[1] as u32),
+            geometry: GeometryId(item.params[1].to_bits()),
             size: [w, h],
             phase: [(x * 4.).fract(), (y * 4.).fract()],
         }
@@ -305,8 +305,7 @@ impl super::Frame2d {
         let budget = self
             .grid_budget
             .unwrap_or(u64::MAX)
-            .saturating_sub(u64::from(base) * 4)
-            .min(32 * 1024 * 1024);
+            .saturating_sub(u64::from(base) * 4);
         let mut words = 0u32;
         // 23 px 最多占 93×93 子格，按 8 行取整后不超过 96 行。
         // 含滤波支撑后最多 28×28 个输出。不可见的实例没有有效光栅身份。
@@ -583,6 +582,7 @@ mod tests {
             .build(&f.instances, &f.batches, 1., f.extent, f.filter)
             .unwrap();
         let mut scratch = StampScratch::default();
+        f.jump_stats.paths = true;
         for budget in [0, 256, 4096] {
             f.grid_budget = Some(1024 + budget);
             let plan = crate::TilePlan {

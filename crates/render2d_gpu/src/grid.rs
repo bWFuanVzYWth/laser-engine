@@ -6,7 +6,7 @@ const EDGES: usize = 8;
 const CHUNK: u32 = 64;
 pub(super) const JOB_WORDS: usize = 6;
 // 每个槽保存一个子区域左右（或上下）边界的两个 FP32 参数，零地址表示直接积分。
-const MAX_SLOTS: u32 = 16 * 1024 * 1024;
+const MAX_SLOTS: u32 = (super::MAX_BUFFER_BYTES / 8) as u32;
 
 #[derive(Default)]
 pub(super) struct Grid {
@@ -29,9 +29,7 @@ pub(super) fn pack(
     let length = |i| span(i, 0) + span(i, 1);
     order.sort_unstable_by(|&i, &j| length(j).total_cmp(&length(i)));
     let n = 1 + order.len() + 2 * order.len().div_ceil(EDGES);
-    if words.len() + n > 1 << 24 {
-        return Err(Error::Capacity);
-    }
+    super::check_len::<u32>(words.len() + n)?;
     words.try_reserve(n).map_err(|_| Error::Capacity)?;
     words.push(order.len() as u32);
     for chunk in order.chunks(EDGES) {
@@ -45,7 +43,7 @@ pub(super) fn pack(
             );
         }
         for &i in chunk {
-            words.push((curves[i].degree as u32) << 30 | (base + 8 * i) as u32);
+            words.push((curves[i].degree as u32) << 30 | (base / 8 + i) as u32);
         }
     }
     Ok(())
@@ -101,7 +99,7 @@ pub(super) fn schedule(
             if limit == 0 {
                 continue;
             }
-            let table = item.params[1] as usize;
+            let table = item.params[1].to_bits() as usize;
             let base = table + 2 * item.params[2] as usize;
             let mut meta = words[base - 1] as usize;
             let mut left = words[meta];
@@ -127,12 +125,13 @@ pub(super) fn schedule(
                     break;
                 }
                 let groups = stride.div_ceil(CHUNK);
+                crate::check_len::<u32>(jobs.len() + groups as usize * JOB_WORDS)?;
                 jobs.try_reserve(groups as usize * JOB_WORDS)
                     .map_err(|_| Error::Capacity)?;
                 for group in 0..groups {
                     jobs.extend([
                         index,
-                        (meta as u32 + 2) | (count << 24),
+                        (meta as u32 + 2) | ((count - 1) << 29),
                         sx | (sy << 16),
                         dst,
                         group * CHUNK,
@@ -144,12 +143,11 @@ pub(super) fn schedule(
                 left -= count;
             }
             if left == 0 {
-                items[index as usize].params[3] = header as f32;
+                items[index as usize].params[3] = f32::from_bits(header);
                 grid.slots = dst;
             }
         }
     }
-    u32::try_from(jobs.len()).map_err(|_| Error::Capacity)?;
     if limit == 0 {
         return Ok(Grid::default());
     }
@@ -178,7 +176,7 @@ mod tests {
         let mut items = [0., 32.25, 64.125, 96.125].map(|x| Instance {
             rect: [x, 0., 12., 8.],
             color: [1.; 4],
-            params: [1., glyph.table as f32, glyph.bands as f32, 0.],
+            params: [1., f32::from_bits(glyph.table), glyph.bands as f32, 0.],
         });
         items[3].rect[2] = 13.;
         let batch = Batch {
@@ -212,7 +210,7 @@ mod tests {
         let item = Instance {
             rect: [0., 0., 512., 100.],
             color: [1.; 4],
-            params: [1., glyph.table as f32, glyph.bands as f32, 0.],
+            params: [1., f32::from_bits(glyph.table), glyph.bands as f32, 0.],
         };
         let batch = Batch {
             range: 0..2,
@@ -243,9 +241,12 @@ mod tests {
         for (i, job) in jobs[1..].chunks_exact(JOB_WORDS).enumerate() {
             assert_eq!(job[4], i as u32 % n * CHUNK);
             assert_eq!(job[0], i as u32 / (2 * n));
-            assert_eq!(job[1] >> 24, if i as u32 / n % 2 == 0 { 8 } else { 1 });
+            assert_eq!(
+                (job[1] >> 29) + 1,
+                if i as u32 / n % 2 == 0 { 8 } else { 1 }
+            );
         }
-        let one = items[1].params[3] as u64 * 8;
+        let one = items[1].params[3].to_bits() as u64 * 8;
         let (limited, partial, g) = run(one);
         assert_eq!(g.count, 2 * n);
         assert_eq!(g.slots as u64 * 8, one);

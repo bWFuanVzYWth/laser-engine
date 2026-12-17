@@ -5,6 +5,9 @@ edition = "2024"
 authors = ["linlin"]
 license = "GPL-3.0-only"
 
+[features]
+reference = []
+
 [dependencies]
 kurbo = "0.13"
 linesweeper = "0.5"

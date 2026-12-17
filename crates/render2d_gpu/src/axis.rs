@@ -41,12 +41,13 @@ pub(super) struct Axes {
     candidates: Vec<[u32; 3]>,
     images: Vec<[u32; 4]>,
     narrow: Vec<u32>,
+    slots: Vec<u32>,
     // Y 表地址、桶内图数、下一张图的写入位置。
     buckets: Vec<[u32; 3]>,
 }
 fn key(item: &super::Instance, axis: usize) -> [u32; 3] {
     [
-        item.params[1] as u32,
+        item.params[1].to_bits(),
         item.rect[axis + 2].to_bits(),
         (item.rect[axis] * 4.).fract().to_bits(),
     ]
@@ -64,10 +65,14 @@ impl Axes {
         tail: &mut Vec<u32>,
     ) -> Option<(Work, u64)> {
         let n = f.instances.len();
+        let mixed = f.jump_stats.local_tiles != 0;
         if !(128..=65535).contains(&n)
             || f.scale != 1.
             || f.filter != ReconstructionFilter::Mitchell
             || f.instances.iter().any(|i| {
+                if mixed && i.params[0] != 1. {
+                    return false;
+                }
                 i.params[0] != 1.
                     || i.rect[2] > 23.
                     || i.rect[3] > 23.
@@ -80,7 +85,7 @@ impl Axes {
         if mode == AxisMode::Packed
             && f.instances
                 .iter()
-                .all(|i| i.rect[2].max(i.rect[3]) <= 11.75)
+                .all(|i| i.params[0] != 1. || i.rect[2].max(i.rect[3]) <= 11.75)
         {
             return None;
         }
@@ -89,12 +94,13 @@ impl Axes {
             dirty_count: f.tile_count(),
             ..Default::default()
         };
-        if f.split_paths(&plan, tail) != f.tile_count() {
+        let hits = f.split_paths(&plan, &mut self.slots);
+        if hits == 0 || (!mixed && hits != f.tile_count()) {
             return None;
         }
         let prefix = u32::try_from(f.tiles.data.len()).ok()?;
         let rows = mode != AxisMode::Cell;
-        let limit = (f.grid_budget.unwrap_or(u64::MAX) / 4).min(32 * 1024 * 1024) as u32;
+        let limit = (f.grid_budget.unwrap_or(u64::MAX) / 4).min(crate::MAX_WORDS as u64) as u32;
         let mut stats = AxisStats::default();
         if limit == 0 {
             return None;
@@ -118,9 +124,12 @@ impl Axes {
         let mut horiz = 0u32;
 
         for (id, it) in f.instances.iter().enumerate() {
+            if it.params[0] != 1. {
+                continue;
+            }
             // 重建图按整像素平移共享，命中后只需保留实例到像素块的映射。
             let bucket = slot([
-                it.params[1] as u32,
+                it.params[1].to_bits(),
                 it.rect[0].fract().to_bits(),
                 it.rect[1].fract().to_bits(),
             ]);
@@ -138,7 +147,7 @@ impl Axes {
                 }
             }
             *prev = id as u32 + 1;
-            let table = it.params[1] as usize;
+            let table = it.params[1].to_bits() as usize;
             let base = table + 2 * it.params[2] as usize;
             let mut axes = [0; 2];
             for axis in 0..2 {
@@ -177,7 +186,7 @@ impl Axes {
                         tail.try_reserve(5).ok()?;
                         tail.extend([
                             id as u32 | (axis as u32) << 16,
-                            (m as u32 + 2) | (count << 24),
+                            (m as u32 + 2) | ((count - 1) << 29),
                             axes[axis],
                             words,
                             pitch,
@@ -279,12 +288,20 @@ impl Axes {
         let narrow_start = tail.len();
         tail.extend_from_slice(&self.narrow);
         let groups = (narrow_start - row_start) as u32;
-        if words + horiz + pixels > limit || prefix as usize + tail.len() > u32::MAX as usize {
+        let end = prefix as usize + tail.len();
+        if words + horiz + pixels > limit || end + self.slots.len() > crate::MAX_WORDS {
             return None;
         }
         stats.grid_bytes = words as u64 * 4;
         stats.horizontal_bytes = horiz as u64 * 4;
         stats.row_groups = (tail.len() - row_start) as u32;
+        let slots = if self.slots.is_empty() {
+            0
+        } else {
+            tail.try_reserve(self.slots.len()).ok()?;
+            tail.extend_from_slice(&self.slots);
+            end as u32
+        };
         stats.tile_upload_bytes = (prefix as u64 + tail.len() as u64) * 4;
 
         let images = prefix + image_start as u32;
@@ -294,7 +311,8 @@ impl Axes {
             base: words + horiz,
             count: stats.images,
             start: images,
-            hits: f.tile_count(),
+            hits,
+            slots,
             bytes: pixels as u64 * 4,
             ..Default::default()
         };
@@ -341,7 +359,10 @@ impl Axes {
                 images,
             ),
         ];
-        work.batches[0] = Dispatch::new(Kernel::GlyphGather, f.tile_count(), 0);
+        work.batches[0] = Dispatch::new(Kernel::GlyphGather, hits, 0);
+        if hits < f.tile_count() {
+            work.batches[2] = Dispatch::new(Kernel::Jump, f.tile_count() - hits, hits);
+        }
         Some((work, (words + horiz + pixels) as u64 * 4))
     }
 }

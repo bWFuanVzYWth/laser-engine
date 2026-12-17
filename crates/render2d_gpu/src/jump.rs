@@ -11,6 +11,25 @@ struct Input {
     colors: Vec<Rgba>,
     clip: [f64; 4],
 }
+fn collinear(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> bool {
+    let diff = |x: f64, y: f64| {
+        let d = x - y;
+        let u = x - d;
+        let residual = (x - (d + u)) + (u - y);
+        (residual == 0.).then_some(d)
+    };
+    let (Some(x), Some(y), Some(u), Some(v)) = (
+        diff(b[0], a[0]),
+        diff(b[1], a[1]),
+        diff(q[0], a[0]),
+        diff(q[1], a[1]),
+    ) else {
+        return false;
+    };
+    let product = x * v;
+    product == y * u && x.mul_add(v, -product) == y.mul_add(u, -product)
+}
+
 impl Input {
     fn add(&mut self, c: Curve, a: f64, b: f64, winding: i32) {
         let [l, t, r, d] = self.clip;
@@ -59,17 +78,15 @@ impl Input {
         if a > b {
             p.points[..=p.degree].reverse()
         }
-        // 只折叠能由控制点直接确认的仿射直线。一般近似共线曲线保持原阶数。
+        // 单调段所有控制点严格共线时，非匀速参数也表示同一条直线。
+        // 检查差和乘积的舍入残差，禁止用距离阈值吞掉近共线弯曲。
         let first = p.points[0];
         let last = p.points[p.degree];
-        let affine = p.points[1..p.degree].iter().enumerate().all(|(j, point)| {
-            (0..2).all(|axis| {
-                let u = point[axis] - first[axis];
-                let v = last[axis] - first[axis];
-                u * p.degree as f64 == v * (j + 1) as f64
-            })
-        });
-        if affine {
+        if p.degree > 1
+            && p.points[1..p.degree]
+                .iter()
+                .all(|&q| collinear(first, last, q))
+        {
             p.points = [first, last, [0.; 2], [0.; 2]];
             p.degree = 1;
         }
@@ -100,10 +117,10 @@ impl Input {
         for band in 0..bands {
             let i = table + 2 * band;
             for &tag in &words[words[i] as usize..words[i + 1] as usize] {
-                if (tag >> 24) & 63 != band as u32 {
+                if (tag >> 26) & 15 != band as u32 {
                     continue;
                 }
-                let addr = (tag & 0xffffff) as usize;
+                let addr = (tag & 0x03ff_ffff) as usize * 8;
                 let read = |i: usize| f32::from_bits(words[addr + i]) as f64;
                 let degree = (tag >> 30) as usize;
                 let mut p = Piece {
@@ -120,7 +137,7 @@ impl Input {
     fn item(&mut self, item: Instance, words: &[u32], scale: f64) {
         let [kind, a, b, _] = item.params;
         if kind == 3. {
-            for i in (a as usize..b as usize).step_by(10) {
+            for i in (a.to_bits() as usize..b.to_bits() as usize).step_by(10) {
                 let read = |j: usize| f32::from_bits(words[i + j]) as f64;
                 self.colors.push(std::array::from_fn(|j| read(6 + j)));
                 self.path(
@@ -139,7 +156,7 @@ impl Input {
         let rect = item.rect.map(|v| v as f64 * scale);
         let [x, y, w, h] = rect;
         if kind == 1. {
-            self.path(words, a as usize, b as usize, rect)
+            self.path(words, a.to_bits() as usize, b as usize, rect)
         } else if kind == 2. {
             let u = a as f64 * scale;
             let v = b as f64 * scale;
@@ -167,27 +184,16 @@ impl Input {
     }
 }
 impl Frame2d {
-    /// 下次准备改用有界事件扫描。失败返回错误，不回退到逐格递归。只复用完全相同的主机快照，不使用局部更新。已证明分离的小路径可复用轴。
-    pub fn set_jump_enabled(&mut self, on: bool) {
-        if on != self.jump_enabled {
-            self.extent = [0; 2];
-            self.compiled = None;
-            self.jump_enabled = on;
-        }
-    }
-    /// 最近成功准备的事件统计，普通路径返回空。
+    /// 最近成功准备的事件统计。尚未准备或准备失败时返回空。
     pub fn jump_stats(&self) -> Option<crate::JumpStats> {
-        (self.jump_enabled && !self.extent.contains(&0)).then_some(self.jump_stats)
+        (!self.extent.contains(&0)).then_some(self.jump_stats)
     }
     // 单一公共裁剪下，所有相交图元都必须是先画的填充包含后画的图元。
     // 先限制总引用再分块，防止仅为验证就展开 N 张全屏覆盖表。
     fn direct_jumps_eligible(&self, extent: [u32; 2], scale: f32) -> bool {
         let blocks = u64::from(extent[0].div_ceil(16)) * u64::from(extent[1].div_ceil(16));
-        if blocks > 1 << 20
-            || self.batches.len() != 1
-            || scale != 1.
-            || self.instances.len() > 1 << 20
-        {
+        // 直接证明需要稠密索引，超出单缓冲范围交给通用扫描。
+        if blocks > crate::MAX_WORDS as u64 || self.batches.is_empty() || scale != 1. {
             return false;
         }
         let mut budget = 32 * (blocks + self.instances.len() as u64);
@@ -222,7 +228,19 @@ impl Frame2d {
         let data = &self.tiles.data;
         let paths = self.instances.iter().all(|a| a.params[0] == 1.);
         let reuse = paths && self.filter == crate::ReconstructionFilter::Mitchell;
-        let unclipped = self.batches[0].bounds == [0., 0., extent[0] as f32, extent[1] as f32];
+        // 多裁剪只允许逐块验证独立路径，包含链仍然要求共同裁剪。
+        if self.batches.len() != 1 && !reuse {
+            return Ok(false);
+        }
+        let unclipped = self.batches.len() == 1
+            && self.batches[0].bounds == [0., 0., extent[0] as f32, extent[1] as f32];
+        // 混排中的小路径优先复用专用管线，避免光标移到字间时整帧转入直接逐格积分。
+        if !paths
+            && self.instances.iter().any(|a| a.params[0] == 1.)
+            && (0..self.tiles.count).any(|slot| self.isolated_tile(data, slot, unclipped, extent))
+        {
+            return Ok(false);
+        }
         // 单轴依次分离只需比较相邻投影。小图层组共享一次全局包含性证明。
         let ordered = !reuse
             && (0..2).any(|k| {
@@ -235,15 +253,16 @@ impl Frame2d {
         let global = !reuse && !ordered && self.instances.len() <= 16;
         let all: [u32; 16] = std::array::from_fn(|i| i as u32);
         let mut parent = Vec::new();
+        let stride = self.tiles.stride as usize;
         let mut refs = 0;
         for (slot, h) in data[..4 * count].as_chunks::<4>().0.iter().enumerate() {
             let ids = &data[h[2] as usize..h[3] as usize];
-            if ids.len() > 16 {
+            if ids.len() > 16 * stride {
                 return Ok(false);
             }
-            refs += ids.len();
+            refs += ids.len() / stride;
             if reuse {
-                if !self.isolated_tile(data, slot as u32, unclipped) {
+                if !self.isolated_tile(data, slot as u32, unclipped, extent) {
                     return Ok(false);
                 }
                 continue;
@@ -251,15 +270,16 @@ impl Frame2d {
             if ordered || (global && slot != 0) {
                 continue;
             }
-            let ids = if global {
-                &all[..self.instances.len()]
+            let (ids, step) = if global {
+                (&all[..self.instances.len()], 1)
             } else {
-                ids
+                (ids, stride)
             };
-            for (j, &id) in ids.iter().enumerate() {
+            for j in (0..ids.len()).step_by(step) {
+                let id = ids[j];
                 let a = self.instances[id as usize];
                 let [x, y, w, h] = a.rect.map(f64::from);
-                for &prev in &ids[..j] {
+                for &prev in ids[..j].iter().step_by(step) {
                     let b = self.instances[prev as usize];
                     let [l, t, u, v] = b.rect.map(f64::from);
                     if x + w <= l || l + u <= x || y + h <= t || t + v <= y {
@@ -309,7 +329,73 @@ impl Frame2d {
         }
         Ok(true)
     }
+    // 直接路径已按支撑域分块，但只有部分块通过。对其余块的候选取并集，
+    // 依原顺序只扫描一次。跨块轮廓可以同时参与独立积分和扫描。
+    fn local_candidates(&mut self, extent: [u32; 2]) -> Option<Vec<bool>> {
+        let count = self.tiles.count as usize;
+        if count == 0 || self.tiles.stride != 1 || !self.instances.iter().any(|i| i.params[0] == 1.)
+        {
+            return None;
+        }
+        let bounds = self.batches[0].bounds;
+        let unclipped =
+            self.batches.len() == 1 && bounds == [0., 0., extent[0] as f32, extent[1] as f32];
+        let mut slots = Vec::new();
+        let mut refs = 0;
+        for (slot, h) in self.tiles.data[..4 * count]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if h[3] - h[2] <= 16
+                && self.isolated_tile(&self.tiles.data, slot as u32, unclipped, extent)
+            {
+                refs += (h[3] - h[2]) as usize;
+            } else {
+                slots.push(slot);
+            }
+        }
+        if refs == 0 || self.instances.len() + slots.len() + 1 > 1 << 20 {
+            return None;
+        }
+        self.jump_stats.local_tiles = slots.len();
+        self.jump_stats.direct_refs = refs;
+        self.jump_stats.paths = self.filter == crate::ReconstructionFilter::Mitchell;
+        if slots.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut selected = vec![false; self.instances.len()];
+        let columns = extent[0].div_ceil(16);
+        // 复用分块计数表。零表示保留直接积分，其他值指向块的首个引用。
+        self.tiles.offsets.fill(0);
+        let clear = self.instances.len() as u32;
+        for &slot in &slots {
+            let h = slot * 4;
+            let data = &mut self.tiles.data;
+            let first = data[h + 2] as usize;
+            for &id in &data[first..data[h + 3] as usize] {
+                selected[(id & 0xfffff) as usize] = true;
+            }
+            self.tiles.offsets[((data[h + 1] / 16) * columns + data[h] / 16) as usize] =
+                first as u32;
+            data[h + 3] = first as u32 + 1;
+            data[first] = clear;
+        }
+        // 完全抵消的区域可能没有扫描输出，先引用透明矩形。
+        self.instances.push(Instance {
+            rect: [0.; 4],
+            color: [0.; 4],
+            params: [0.; 4],
+        });
+        Some(selected)
+    }
+
     pub(super) fn jumps(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
+        let selected = self.local_candidates(extent);
+        if selected.as_ref().is_some_and(Vec::is_empty) {
+            return self.schedule_geometry(extent, scale);
+        }
         let mut input = Input::default();
         for batch in &self.batches {
             let [l, t, r, b] = batch.bounds.map(f64::from);
@@ -323,21 +409,27 @@ impl Frame2d {
                 continue;
             }
             for i in batch.range.clone() {
-                input.item(self.instances[i as usize], &self.words, scale as f64);
-                if input.edges.len() > 1 << 20 || input.colors.len() > 1 << 20 {
-                    return Err(Error::Capacity);
+                if selected.as_ref().is_some_and(|mask| !mask[i as usize]) {
+                    continue;
                 }
+                input.item(self.instances[i as usize], &self.words, scale as f64);
             }
         }
-        self.jump_stats = Default::default();
         let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
+        if selected.is_some() {
+            crate::jump_bins::build(self, extent, &mut spans, true)?;
+            if self.jump_stats.paths {
+                self.schedule_geometry(extent, scale)?;
+            }
+            return Ok(());
+        }
         self.words.truncate(self.transient.unwrap());
         self.instances.clear();
         self.batches.clear();
         self.tiles.data.clear();
         self.tiles.count = 0;
         self.tiles.stride = 1;
-        crate::jump_bins::build(self, extent, &mut spans)
+        crate::jump_bins::build(self, extent, &mut spans, false)
     }
 }
 
@@ -368,7 +460,26 @@ mod tests {
         assert!(frame.direct_jumps([16, 16], 1.).unwrap());
     }
     #[test]
-    fn same_affine_line_stays_one_order() {
+    fn direct_path_checks_candidate_clip_before_publication() {
+        use render2d::{Color, DrawList, OutlineSegment::Line, Rect};
+        let mut list = DrawList::new();
+        list.canvas(Rect::new(0., 0., 8., 16.)).fill_path(
+            &[
+                Line([[1., 1.], [11., 1.]]),
+                Line([[11., 1.], [11., 11.]]),
+                Line([[11., 11.], [1., 1.]]),
+            ],
+            Color::WHITE,
+        );
+        let mut frame = Frame2d::default();
+        frame
+            .prepare(&list, &mut crate::tests::fonts(), [16; 2], 1.)
+            .unwrap();
+        assert!(!frame.jump_stats().unwrap().paths);
+        assert!(frame.jump_stats().unwrap().edges > 0);
+    }
+    #[test]
+    fn collinear_pieces_share_one_order_even_at_different_speeds() {
         let mut input = Input {
             clip: [0., 0., 8., 8.],
             colors: vec![[1.; 4]],
@@ -376,11 +487,13 @@ mod tests {
         };
         for (degree, points) in [
             (1, [[0., 0.], [6., 6.], [0.; 2], [0.; 2]]),
+            (3, [[0., 0.], [0., 0.], [1., 1.], [6., 6.]]),
             (2, [[0., 0.], [3., 3.], [6., 6.], [0.; 2]]),
             (3, [[0., 0.], [2., 2.], [4., 4.], [6., 6.]]),
         ] {
             input.piece(Piece { degree, points });
         }
+        assert!(!collinear([0., 0.], [6., 6.], [1., 1. + f64::EPSILON]));
         for pair in input.edges.windows(2) {
             assert_eq!(pair[0].next(pair[1], 0, true).unwrap(), None);
         }

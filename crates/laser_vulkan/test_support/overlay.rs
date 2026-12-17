@@ -4,9 +4,9 @@ use render2d::{
     text::{TextStyle, TextSystem},
 };
 
-pub(crate) const SCENES: [&str; 15] = [
+pub(crate) const SCENES: [&str; 16] = [
     "hud", "layers", "cards", "bars", "text", "large", "tiny", "overdraw", "crossing", "dense",
-    "deep", "curves", "shuffled", "diagonal", "comb",
+    "deep", "curves", "shuffled", "diagonal", "comb", "bezier",
 ];
 
 pub(crate) fn fonts() -> Result<TextSystem> {
@@ -171,6 +171,39 @@ fn scene(name: &str, text: &mut TextSystem, motion: &str, step: usize) -> Result
                     Point::new(-4., 4.),
                     Color::linear(0.05 + 0.01 * i as f32, 0.4, 0.8, 0.07),
                 );
+            }
+        }
+        "bezier" => {
+            use render2d::OutlineSegment::{Cubic, Quadratic};
+            // 每组两片交叠的曲线轮廓、一段圆和一束斜线。扰动相位以覆盖不同量化落点。
+            for row in 0..9 {
+                for col in 0..16 {
+                    let x = 120. + 240. * col as f32 + row as f32 / 32.;
+                    let y = 120. + 240. * row as f32 + col as f32 / 64.;
+                    for mirror in [1., -1.] {
+                        let pt = |u: f32, v: f32| [x + mirror * u, y + v];
+                        let a = pt(-83., -68.);
+                        let b = pt(58., 72.);
+                        c.fill_path(
+                            &[
+                                Cubic([a, pt(75., -52.), pt(-50., 45.), b]),
+                                Quadratic([b, pt(-114., 56.), a]),
+                            ],
+                            Color::linear(0.23, 0.46 + mirror * 0.31, 0.94, 0.72),
+                        );
+                    }
+                    c.rounded_rect(
+                        Rect::new(x - 57., y - 61., 114., 114.),
+                        57.,
+                        Color::linear(0.98, 0.42, 0.15, 0.52),
+                    );
+                    c.parallelogram(
+                        Point::new(x - 80., y + 25.),
+                        Point::new(156., -63.),
+                        Point::new(3., 7.5),
+                        Color::WHITE.opacity(0.7),
+                    );
+                }
             }
         }
         "curves" => {

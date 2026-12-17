@@ -10,7 +10,7 @@ func axisPoly(uint addr, uint degree, bool rev, uint axis, float shift, float si
     let d = mad(size, asfloat(view.outlines[addr + 2 * degree + axis]), shift);
     var p = rev ? float4(d, c, b, a) : float4(a, b, c, d);
     if (degree == 2)
-        p.yz = lerp(p.xw, float2(b), 2. / 3.);
+        p.yz = float2(b);
     return p;
 }
 
@@ -25,10 +25,10 @@ func axisPoly(uint addr, uint degree, bool rev, uint axis, float shift, float si
     let item = view.instances[info & 65535u];
     let pack = view.tiles[j + 1];
     let k = lane / 16;
-    if (k >= pack >> 24)
+    if (k > (pack >> 29))
         return;
-    let tag = view.outlines[(pack & 0xffffffu) + k];
-    let addr = tag & 0xffffffu;
+    let tag = view.outlines[(pack & 0x1fffffffu) + k];
+    let addr = curveAddress(tag);
     let degree = tag >> 30;
     let rev = asfloat(view.outlines[addr + 1]) > asfloat(view.outlines[addr + 2 * degree + 1]);
     let pitch = view.tiles[j + 4];
@@ -44,29 +44,30 @@ func axisPoly(uint addr, uint degree, bool rev, uint axis, float shift, float si
     let first = uint(floor(max(0., min(p.x, p.w)) * 4.));
     let data = (uint *)view.grid;
     if (lane % 16 == 0) {
-        let h = view.tiles[j + 2] + (addr - uint(item.params.y) - 2 * uint(item.params.z)) / 4;
+        let h = view.tiles[j + 2] + (addr - asuint(item.params.y) - 2 * uint(item.params.z)) / 4;
         data[h] = first | (pitch << 16);
         data[h + 1] = dst;
     }
     for (var i = lane % 16; i < pitch; i += 16) {
         let t = root(axisPoly(addr, degree, rev, axis, shift - (float(first + i) - 1.) * .25, size),
-                     0.);
+                     0., degree);
         data[dst + i * step] = asuint(t);
 #ifdef PROJECT
         if (axis == 1)
-            data[dst + i * step + 1] = asuint(valueAt(axisPoly(addr, degree, rev, 0, 0., 1.), t));
+            data[dst + i * step + 1] =
+                asuint(valueAt(cubicControls(axisPoly(addr, degree, rev, 0, 0., 1.), degree), t));
 #endif
     }
 }
 
 // 越过保护格时回到局部求根，不能读取相邻曲线的参数。
-func axisPair(uint slot, uint cell, uint stride, float4 p, out uint offset) -> float2 {
+func axisPair(uint slot, uint cell, uint stride, float4 p, uint degree, out uint offset) -> float2 {
     let data = (uint *)view.grid;
     let head = data[slot];
     let local = cell + 1u - (head & 65535u);
     if (local >= (head >> 16) - 1u) {
         offset = 0;
-        return float2(root(p, 0.), root(p, .25));
+        return float2(root(p, 0., degree), root(p, .25, degree));
     }
     offset = data[slot + 1] + local * stride;
     return asfloat(uint2(data[offset], data[offset + stride]));
@@ -80,9 +81,10 @@ func axisPartial(uint addr, uint degree, float2 a, float2 b, float2 origin, floa
     let x = axisPoly(addr, degree, rev, 0, origin.x, size.x);
     let y = axisPoly(addr, degree, rev, 1, origin.y, size.y);
     uint unused;
-    let tx = axisPair(headers.x, cell.x, 1, x, unused);
-    let ty = axisPair(headers.y, cell.y, 1, y, unused);
-    return (rev ? -1. : 1.) * intervalArea(x, y, float2(.25), tx, ty);
+    let tx = axisPair(headers.x, cell.x, 1, x, degree, unused);
+    let ty = axisPair(headers.y, cell.y, 1, y, degree, unused);
+    return (rev ? -1. : 1.) *
+           intervalArea(cubicControls(x, degree), cubicControls(y, degree), float2(.25), tx, ty);
 }
 
 // 每个线程独占一行。以列为主序存放差分，同行内无需组屏障。
@@ -105,7 +107,7 @@ func horizontalRow(uint j, uint row, uint lane) {
     let heads = uint2(view.tiles[j + 1], view.tiles[j + 2]);
     let origin = (frac(item.rect.xy * 4.) - float2(0., row)) * .25;
     let bands = uint(item.params.z);
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     let rows =
         min(uint2(saturate((float2(0., .25) - origin.y) / size.y) * float(bands)), bands - 1);
     for (var k = 0u; k < pitch.x; k++)
@@ -114,9 +116,9 @@ func horizontalRow(uint j, uint row, uint lane) {
         let end = view.outlines[table + 2 * band + 1];
         for (var i = view.outlines[table + 2 * band]; i < end; i++) {
             let tag = view.outlines[i];
-            if (band > rows.x && ((tag >> 24) & 15u) < band)
+            if (band > rows.x && ((tag >> 26) & 15u) < band)
                 continue;
-            let addr = tag & 0xffffffu;
+            let addr = curveAddress(tag);
             let degree = tag >> 30;
             let a = control(addr, origin, size);
             let b = control(addr + 2 * degree, origin, size);
@@ -132,7 +134,7 @@ func horizontalRow(uint j, uint row, uint lane) {
             } else {
                 py = axisPoly(addr, degree, rev, 1, origin.y, size.y);
                 uint at;
-                ty = axisPair(slots.y, row, 2, py, at);
+                ty = axisPair(slots.y, row, 2, py, degree, at);
                 if (at != 0) {
                     let data = (float *)view.grid;
                     xx = mad(size.x, float2(data[at + 1], data[at + 3]), origin.x);
@@ -153,7 +155,7 @@ func horizontalRow(uint j, uint row, uint lane) {
                 } else {
                     let px = axisPoly(addr, degree, rev, 0, shift, size.x);
                     uint unused;
-                    let tx = axisPair(slots.x, k, 1, px, unused);
+                    let tx = axisPair(slots.x, k, 1, px, degree, unused);
                     // 单调片段与两个有序根区间相交。保护格可整段计入或跳过。
                     let rising = px.w >= px.x;
                     if (max(tx.x, tx.y) < ty.x)
@@ -161,7 +163,9 @@ func horizontalRow(uint j, uint row, uint lane) {
                     else if (min(tx.x, tx.y) > ty.y)
                         area = rising ? 0. : dy * .25;
                     else
-                        area = (rev ? -1. : 1.) * intervalArea(px, py, float2(.25), tx, ty);
+                        area = (rev ? -1. : 1.) * intervalArea(cubicControls(px, degree),
+                                                               cubicControls(py, degree),
+                                                               float2(.25), tx, ty);
                 }
                 if (k > 0)
                     changes[(k - 1) * 32 + lane] += prev - area;

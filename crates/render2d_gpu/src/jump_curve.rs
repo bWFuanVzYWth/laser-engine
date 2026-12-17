@@ -1,5 +1,5 @@
 //! 双轴单调边。事件高度量化到 2^-26 物理像素，积分保留原曲线。
-use crate::{Error, glyph::Piece};
+use crate::{Error, glyph::Piece, roots::invert as root};
 pub(super) const SCALE: f64 = 67108864.;
 pub(super) fn y_at(t: i64) -> f64 {
     (t as f64 + 0.5) / SCALE
@@ -26,32 +26,6 @@ fn at(p: Piece, t: f64, axis: usize) -> f64 {
     }
     a[0]
 }
-fn root(p: Piece, axis: usize, v: f64) -> f64 {
-    let a = p.points[0][axis];
-    let b = p.points[p.degree][axis];
-    if a == b {
-        return 0.;
-    }
-    if p.degree == 1 {
-        return ((v - a) / (b - a)).clamp(0., 1.);
-    }
-    if (b > a && v <= a) || (b < a && v >= a) {
-        return 0.;
-    }
-    if (b > a && v >= b) || (b < a && v <= b) {
-        return 1.;
-    }
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..52 {
-        let mid = (lo + hi) * 0.5;
-        if (at(p, mid, axis) < v) == (b > a) {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    (lo + hi) * 0.5
-}
 fn leg(r: f64, d: f64) -> f64 {
     ((r - d) * (r + d)).max(0.).sqrt()
 }
@@ -62,9 +36,18 @@ impl Curve {
             points: [a, b, [0.; 2], [0.; 2]],
         })
     }
+    pub(super) fn wall(&self) -> Option<f64> {
+        match self {
+            Self::Bezier(p) if p.degree == 1 && p.points[0][0] == p.points[1][0] => {
+                Some(p.points[0][0])
+            }
+            _ => None,
+        }
+    }
     pub(super) fn x(self, y: f64) -> f64 {
         match self {
             Self::Arc([cx, cy], r, _) => cx + r.signum() * leg(r.abs(), y - cy),
+            Self::Bezier(p) if p.degree == 1 && p.points[0][0] == p.points[1][0] => p.points[0][0],
             Self::Bezier(p) => at(p, root(p, 1, y), 0),
         }
     }
@@ -125,6 +108,55 @@ impl Edge {
         let b = rhs.curve.x(y_at(t));
         a < b || (a == b && tie)
     }
+    // 区间端点分别有序、逆序，且已知只有一次翻转。返回第一个逆序的刻度。
+    fn transition(self, b: Self, mut lo: i64, mut hi: i64, tie: bool) -> i64 {
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.before(b, mid, tie) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    }
+
+    // 候选来自整条隐式曲线，也可能属于另一象限、延长线或相切点。
+    // 只在两边共同活动的区间验证。两个根间补查一次，覆盖根舍入到同一侧的情况。
+    fn exchanges(
+        self,
+        b: Self,
+        t: i64,
+        last: i64,
+        tie: bool,
+        p: Piece,
+        roots: &[f64],
+    ) -> Option<i64> {
+        let mut lo = t;
+        for &u in roots {
+            let j = tick(at(p, u, 1));
+            if j < lo {
+                continue;
+            }
+            if j > last.saturating_add(1) {
+                break;
+            }
+            for k in [lo + (j - lo) / 2, j - 1, j, j.saturating_add(1)] {
+                if k <= lo || k > last {
+                    continue;
+                }
+                if !self.before(b, k, tie) {
+                    return Some(self.transition(b, lo, k, tie));
+                }
+                lo = k;
+            }
+        }
+        if lo < last && !self.before(b, last, tie) {
+            return Some(self.transition(b, lo, last, tie));
+        }
+        None
+    }
+
     // 证书只关心下次次序翻转。对于相切和多重根，先验证有序区间再二分。
     pub(super) fn next(self, b: Self, t: i64, tie: bool) -> Result<Option<i64>, Error> {
         let last = self.end.min(b.end) - 1;
@@ -133,43 +165,44 @@ impl Edge {
         }
         let left = self.curve;
         let right = b.curve;
+        // 竖边横坐标与稳定边号在整个共同活动区间保持不变。
+        if left.wall().is_some() && right.wall().is_some() {
+            return Ok(None);
+        }
         match (left, right) {
             (Curve::Bezier(p), Curve::Bezier(q))
-                if p.points == q.points && p.degree == q.degree =>
+                if p.degree == q.degree && p.points[..=p.degree] == q.points[..=q.degree] =>
             {
                 return Ok(None);
             }
-            (Curve::Bezier(p), Curve::Bezier(q)) if p.degree == 1 && q.degree == 1 => {
+            // 两条直线之差是线性的。竖线与双轴单调曲线之差也单调，
+            // 即便高阶相切使大量相邻刻度舍入到同一 x，次序也至多翻转一次。
+            (Curve::Bezier(p), Curve::Bezier(q))
+                if (p.degree == 1 && q.degree == 1)
+                    || (p.degree == 1 && p.points[0][0] == p.points[1][0])
+                    || (q.degree == 1 && q.points[0][0] == q.points[1][0]) =>
+            {
                 if self.before(b, last, tie) {
                     return Ok(None);
                 }
-                // 线性差值预测交换高度。验证相邻两个量化位置，近退化时仍走原二分。
-                let start = y_at(t);
-                let end = y_at(last);
-                let a = right.x(start) - left.x(start);
-                let gap = left.x(end) - right.x(end);
-                if a + gap > 0. {
-                    let guess = tick(start + (end - start) * (a / (a + gap)));
-                    for j in [guess, guess.saturating_add(1)] {
-                        if t < j
-                            && j <= last
-                            && self.before(b, j - 1, tie)
-                            && !self.before(b, j, tie)
-                        {
-                            return Ok(Some(j));
-                        }
+                // 竖线直接反解另一条曲线的 x，只在量化落点异常时二分。
+                let guess = if p.degree != 1 {
+                    tick(left.y(q.points[0][0]))
+                } else if q.degree != 1 {
+                    tick(right.y(p.points[0][0]))
+                } else {
+                    let start = y_at(t);
+                    let end = y_at(last);
+                    let a = right.x(start) - left.x(start);
+                    let gap = left.x(end) - right.x(end);
+                    tick(start + (end - start) * (a / (a + gap)))
+                };
+                for j in [guess, guess.saturating_add(1)] {
+                    if t < j && j <= last && self.before(b, j - 1, tie) && !self.before(b, j, tie) {
+                        return Ok(Some(j));
                     }
                 }
-                let (mut lo, mut hi) = (t, last);
-                while hi - lo > 1 {
-                    let mid = (lo + hi) / 2;
-                    if self.before(b, mid, tie) {
-                        lo = mid
-                    } else {
-                        hi = mid
-                    }
-                }
-                return Ok(Some(hi));
+                return Ok(Some(self.transition(b, t, last, tie)));
             }
             (Curve::Arc([x, y], r, _), Curve::Arc([u, v], s, _)) => {
                 let dx = u - x;
@@ -198,6 +231,10 @@ impl Edge {
         {
             return Ok(None);
         }
+        if let Some((p, roots)) = crate::jump_polynomial::candidates(left, right) {
+            return Ok(self.exchanges(b, t, last, tie, p, roots.as_slice()));
+        }
+        // 结式接近零或临界值不可靠时，保留有界的几何判定。
         let mut stack = [(0i64, 0i64); 64];
         stack[0] = (t + 1, last);
         let mut len = 1;
@@ -228,7 +265,7 @@ impl Edge {
             {
                 continue;
             }
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             stack[len] = (mid + 1, hi);
             stack[len + 1] = (lo, mid);
             len += 2;
@@ -268,6 +305,75 @@ mod tests {
             t = left.next(right, t, left.layer == 0).unwrap().unwrap();
             assert_eq!(t, tick(y));
         }
+        assert_eq!(b.next(a, t, false).unwrap(), None);
+        // 在真实活动边中重复预约同一对，验证交换后方向与起点仍重新判定。
+        let wall = |x, layer| Edge {
+            curve: Curve::line([x, 0.], [x, 3.]),
+            layer,
+            winding: -1,
+            ..a
+        };
+        for pair in [
+            [a, b, wall(4., 0), wall(5., 1)],
+            [b, a, wall(4., 0), wall(5., 1)],
+        ] {
+            let mut stats = crate::JumpStats::default();
+            crate::jump_sweep::sweep(&pair, &[[0.5; 4]; 2], &mut stats).unwrap();
+            assert_eq!(stats.swaps, 3);
+        }
+    }
+
+    #[test]
+    fn tangent_does_not_exchange_and_clipping_skips_earlier_roots() {
+        let edge = Edge {
+            curve: Curve::Bezier(Piece {
+                degree: 2,
+                points: [[0., 0.], [0., 0.5], [1., 1.], [0.; 2]],
+            }),
+            layer: 0,
+            winding: 1,
+            start: 0,
+            end: tick(1.),
+        };
+        // y-1/4 与 y² 仅在 y=1/2 接触。
+        let mut line = Edge {
+            curve: Curve::line([-0.25, 0.], [0.75, 1.]),
+            layer: 1,
+            ..edge
+        };
+        assert_eq!(line.next(edge, 0, true).unwrap(), None);
+        // 向内平移，第一次交换在 1/4，第二次在 3/4。
+        line.curve = Curve::line([-0.1875, 0.], [0.8125, 1.]);
+        assert_eq!(line.next(edge, 0, true).unwrap(), Some(tick(0.25)));
+        assert_eq!(edge.next(line, tick(0.5), false).unwrap(), Some(tick(0.75)));
+        line.end = tick(0.625);
+        assert_eq!(edge.next(line, tick(0.5), false).unwrap(), None);
+    }
+    #[test]
+    fn vertical_tangent_cubic_finds_first_changed_tick() {
+        let a = Edge {
+            curve: Curve::Bezier(Piece {
+                degree: 3,
+                points: [
+                    [176., 2496.],
+                    [176., 2498.666748046875],
+                    [176., 2501.333251953125],
+                    [184., 2504.],
+                ],
+            }),
+            layer: 0,
+            winding: 1,
+            start: tick(2496.),
+            end: tick(2504.),
+        };
+        let b = Edge {
+            curve: Curve::line([176., 2496.], [176., 2504.]),
+            layer: 1,
+            winding: -1,
+            ..a
+        };
+        let t = a.next(b, a.start, true).unwrap().unwrap();
+        assert!(a.before(b, t - 1, true) && !a.before(b, t, true));
         assert_eq!(b.next(a, t, false).unwrap(), None);
     }
     #[test]

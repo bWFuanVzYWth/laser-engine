@@ -18,7 +18,7 @@ use winit::{
 };
 
 const HELP: &str =
-    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw|crossing|dense|deep|curves|shuffled|diagonal|comb] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase|mixed|recolor]
+    "overlay [--scene hud|layers|cards|bars|text|large|tiny|overdraw|crossing|dense|deep|curves|shuffled|diagonal|comb|bezier] [--filter mitchell|box] [--frames N] [--grid-bytes N] [--cache] [--motion static|blink|cursor|edit|tint|scroll|phase|mixed|recolor]
 Defaults: text, mitchell, continuous. Keys: 1-9 scene, Space filter, Esc exit.";
 
 struct App {
@@ -218,7 +218,7 @@ fn main() -> Result<()> {
         Frame2d::default()
     };
     frame.set_axis_mode(overlay::axis_mode());
-    frame.set_jump_enabled(std::env::var("LASER_JUMP").as_deref() == Ok("1"));
+    frame.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
     frame.set_cache_enabled(cache);
     frame.set_filter(filter);
     if let Some(bytes) = budget {

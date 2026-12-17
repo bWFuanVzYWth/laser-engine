@@ -24,35 +24,99 @@ func directPixel(uint2 range, float2 origin, float side) -> float4 {
                 area -= boxArea(a + d, a + size - d, max(r - d, 0.), pixel);
         } else {
             uint unused;
-            area = pathCoverage(a, size, pixel, uint(it.params.y), uint(it.params.z), 0u, uint2(0),
-                                unused);
+            area = pathCoverage(a, size, pixel, asuint(it.params.y), uint(it.params.z), 0u,
+                                uint2(0), unused);
         }
         sum += it.color * (clamp(area, 0., pixel.x * pixel.y) / (side * side));
     }
     return float4(sum.rgb, saturate(sum.a));
 }
+#ifdef DEVICE_BINS
+func nextEdge(uint j, uint slot, inout uint cursor, inout uint mask, inout uint first) -> uint {
+    if (slot == 0u)
+        return j;
+    if (mask == 0u) {
+        let entry = view.grid[cursor++];
+        mask = entry.x;
+        first = entry.y;
+    }
+    let index = first + firstbitlow(mask);
+    mask &= mask - 1u;
+    return index;
+}
+#endif
 func jumpPixel(uint2 range, float2 origin, float side) -> float4 {
+#ifdef DEVICE_BINS
+    let item = view.instances[range.x];
+#else
     let item = view.instances[instanceAt(range.x)];
     if (item.params.x != 4.)
         return directPixel(range, origin, side);
+#endif
     let p = origin - item.rect.xy;
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     let tag = view.outlines[table];
+#ifdef DEVICE_BINS
+    let indexed = false;
+#else
     let indexed = (tag >> 31) != 0u;
-    let height = view.outlines[table + 1];
+#endif
+    let lines = (tag & 0x40000000u) != 0u;
+    let payload = tag & 0x3fffffffu;
+    let background = view.outlines[table + 1];
     let row = uint(max(0., (p.y + (side == 1. ? 0. : 1.5)) / side));
-    var color = jumpColor(table + 2 + 4 * min(row, height - 1));
+    var color = item.color;
+    if (background != 0xffffffffu)
+        color = jumpColor(background + 4 * row);
     var correction = float4(0.);
-    let base = table + 2 + 4 * height;
+    let base = table + 2;
     var startRef = 0u;
-    var endRef = tag;
+    var endRef = payload;
     if (indexed) {
-        let i = (tag & 0x7fffffffu) + row;
+        let i = payload + row;
         startRef = view.outlines[i];
         endRef = view.outlines[i + 1];
     }
+#ifdef DEVICE_BINS
+    let slot = asuint(item.rect.w);
+    let blocks = (payload + 31u) / 32u;
+    var cursor = 6u + view.dirtyCount * 3u + (view.dirtyCount + 255u) / 256u + slot - 1u +
+                 row * (blocks + 1u);
+    var mask = 0u;
+    var first = 0u;
+    if (slot != 0u) {
+        endRef = view.grid[cursor++].x;
+    }
+#endif
+    // 块内统一分支，直线循环不需要加载阶数与额外控制点。
+    if (lines) {
+        for (uint j = startRef; j < endRef; ++j) {
+            var index = j;
+#ifdef DEVICE_BINS
+            index = nextEdge(j, slot, cursor, mask, first);
+#endif
+            var addr = base + 8u * index;
+            if (indexed)
+                addr = view.outlines[j];
+            let ab = jumpColor(addr);
+            let a = ab.xy - p;
+            let d = ab.zw - p;
+            if (a.y >= side || d.y <= 0. || max(a.x, d.x) <= 0.)
+                continue;
+            let area = lineArea(a, d, float2(side));
+            let v = jumpColor(addr + 4) * (area / (side * side)) - correction;
+            precise float4 sum = color + v;
+            correction = (sum - color) - v;
+            color = sum;
+        }
+        return float4(color.rgb, saturate(color.a));
+    }
     for (uint j = startRef; j < endRef; ++j) {
-        var addr = base + 13 * j;
+        var index = j;
+#ifdef DEVICE_BINS
+        index = nextEdge(j, slot, cursor, mask, first);
+#endif
+        var addr = base + 13u * index;
         if (indexed)
             addr = view.outlines[j];
         let degree = view.outlines[addr];

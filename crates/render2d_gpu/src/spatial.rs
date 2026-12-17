@@ -59,7 +59,10 @@ impl Index {
         (self.count, self.bytes)
     }
     pub(super) fn add(&mut self, words: &mut Vec<u32>, table: u32, pieces: &[Piece]) {
-        if pieces.len() > 4096 || words.len() + 260 > 1 << 24 || words.try_reserve(260).is_err() {
+        if pieces.len() > 4096
+            || words.len() + 260 > super::MAX_WORDS
+            || words.try_reserve(260).is_err()
+        {
             return;
         }
         let mut boundary = [0u64; 64];

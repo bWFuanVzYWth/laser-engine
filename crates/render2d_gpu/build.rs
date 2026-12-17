@@ -1,16 +1,14 @@
 fn main() -> shader_build::Result<()> {
     let out = shader_build::output_dir(&[])?;
-    for stage in ["vertex", "fragment"] {
-        shader_build::compile_entry(
-            &out,
-            "shaders/render2d.slang",
-            &format!("{stage}_main"),
-            stage,
-            "spirv_1_5",
-            &[],
-            &format!("{stage}.spv"),
-        )?;
-    }
+    shader_build::compile_entry(
+        &out,
+        "shaders/render2d.slang",
+        "vertex_main",
+        "vertex",
+        "spirv_1_5",
+        &[],
+        "vertex.spv",
+    )?;
     shader_build::compile_entry(
         &out,
         "shaders/render2d.slang",
@@ -23,15 +21,6 @@ fn main() -> shader_build::Result<()> {
     shader_build::compile_entry(
         &out,
         "shaders/render2d.slang",
-        "sweep_box_main",
-        "fragment",
-        "spirv_1_5",
-        &["-DBOX_SWEEP=1"],
-        "sweep_box.spv",
-    )?;
-    shader_build::compile_entry(
-        &out,
-        "shaders/render2d.slang",
         "jump_box_main",
         "fragment",
         "spirv_1_5",
@@ -40,10 +29,23 @@ fn main() -> shader_build::Result<()> {
     )?;
     for (entry, file, defines) in [
         ("jump_main", "jump.spv", &["-DJUMP=1"] as &[&str]),
-        ("mitchell_main", "mitchell.spv", &[] as &[&str]),
-        ("sweep_main", "sweep.spv", &["-DLINE_SWEEP=1"]),
-        ("mitchell_main", "deferred.spv", &["-DSPLIT_CELLS=1"]),
-        ("mitchell_main", "rect.spv", &["-DRECT_ONLY=1"]),
+        (
+            "bin_count",
+            "bin_count.spv",
+            &["-DJUMP=1", "-DDEVICE_BINS=1"],
+        ),
+        ("bin_scan", "bin_scan.spv", &["-DJUMP=1", "-DDEVICE_BINS=1"]),
+        (
+            "bin_scatter",
+            "bin_scatter.spv",
+            &["-DJUMP=1", "-DDEVICE_BINS=1"],
+        ),
+        ("bin_rows", "bin_rows.spv", &["-DJUMP=1", "-DDEVICE_BINS=1"]),
+        (
+            "jump_main",
+            "bin_jump.spv",
+            &["-DJUMP=1", "-DDEVICE_BINS=1"],
+        ),
         ("path_main", "path.spv", &["-DPATH_ONLY=1"]),
         ("edge_main", "edge.spv", &["-DPATH_ONLY=1", "-DEDGE_ROWS=1"]),
         (
@@ -56,7 +58,6 @@ fn main() -> shader_build::Result<()> {
             "spatial_edge.spv",
             &["-DPATH_ONLY=1", "-DEDGE_ROWS=1", "-DSPATIAL=1"],
         ),
-        ("mitchell_main", "reuse.spv", &["-DREUSE_AREA=1"]),
         (
             "path_main",
             "reuse_path.spv",
@@ -68,7 +69,6 @@ fn main() -> shader_build::Result<()> {
             &["-DPATH_ONLY=1", "-DSPATIAL=1", "-DREUSE_AREA=1"],
         ),
         ("glyph_main", "glyph.spv", &["-DGLYPH_GRID=1"]),
-        ("mitchell_main", "glyph_mixed.spv", &["-DGLYPH_GRID=1"]),
         ("glyph_grid_main", "glyph_grid.spv", &["-DGLYPH_GRID=1"]),
         (
             "glyph_gather_main",

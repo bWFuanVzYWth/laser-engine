@@ -5,7 +5,7 @@ groupshared uint activeBits[4];
 groupshared int winding[4];
 
 func classifyEdges(Instance item, uint2 corner, uint lane) -> bool {
-    let table = uint(item.params.y);
+    let table = asuint(item.params.y);
     let bands = uint(item.params.z);
     let a = item.rect.xy - max(float2(corner) - 1.5, 0.);
     let b = item.rect.xy - min(float2(corner) + 9.25, float2(view.extent) - 0.25);
@@ -18,7 +18,7 @@ func classifyEdges(Instance item, uint2 corner, uint lane) -> bool {
     var t = 0u;
     if (start + lane < end) {
         let tag = view.outlines[start + lane];
-        let addr = tag & 0xffffffu;
+        let addr = curveAddress(tag);
         let degree = tag >> 30;
         let first = asfloat(uint2(view.outlines[addr], view.outlines[addr + 1]));
         let last =
@@ -28,7 +28,7 @@ func classifyEdges(Instance item, uint2 corner, uint lane) -> bool {
         let size = item.rect.zw;
         // 两条相邻带共享的边只取首份。更多带或更长的列表直接回退。
         let dup = rows.x != rows.y && start + lane >= view.outlines[table + 2 * rows.y] &&
-                  ((tag >> 24) & 15u) < rows.y;
+                  ((tag >> 26) & 15u) < rows.y;
         if (!dup && mad(hi.x, size.x, a.x) > 0 && mad(hi.y, size.y, a.y) > 0 &&
             mad(lo.y, size.y, b.y) < 0.25) {
             t = tag;
@@ -104,7 +104,7 @@ func edgeRows(uint2 range, uint2 corner, uint tid, bool indexed) {
         if (dy >= 0.25 || dy + item.rect.w <= 0.0 || dx.y >= 0.25 || dx.x + item.rect.z <= 0.0)
             continue;
         let size = item.rect.zw;
-        let table = uint(item.params.y);
+        let table = asuint(item.params.y);
         let bands = uint(item.params.z);
         let rows =
             min(uint2(saturate((float2(0.0, 0.25) - dy) / size.y) * float(bands)), bands - 1);
@@ -132,10 +132,10 @@ func edgeRows(uint2 range, uint2 corner, uint tid, bool indexed) {
                     bits &= bits - 1u;
                 } else {
                     tag = view.outlines[i++];
-                    if (row > rows.x && ((tag >> 24) & 15u) < row)
+                    if (row > rows.x && ((tag >> 26) & 15u) < row)
                         continue;
                 }
-                let addr = tag & 0xffffffu;
+                let addr = curveAddress(tag);
                 let degree = tag >> 30;
                 let origin = float2(dx.x, dy);
                 let first = control(addr, origin, size);
@@ -157,7 +157,7 @@ func edgeRows(uint2 range, uint2 corner, uint tid, bool indexed) {
                     if (lo < x1) {
                         let rowCell = uint(y * 4.) - asuint(int(floor(item.rect.y * 4.)));
                         let xx = rowProjection(first, last, origin, size, addr, degree, table,
-                                               bands, uint(item.params.w), rowCell);
+                                               bands, asuint(item.params.w), rowCell);
                         lo = uint(clamp(floor(4. * min(xx.x, xx.y)) - 1., float(lo), float(x1)));
                         stop = uint(clamp(ceil(4. * max(xx.x, xx.y)) + 1., float(lo), float(x1)));
                     }
@@ -190,7 +190,7 @@ func edgeRows(uint2 range, uint2 corner, uint tid, bool indexed) {
                         break;
                     let cell = uint2(float2(x, y) * 4.0) - asuint(int2(floor(item.rect.xy * 4.0)));
                     let v = partialArea(f, l, o, size, float2(0.25), addr, degree, table, bands,
-                                        uint(item.params.w), cell);
+                                        asuint(item.params.w), cell);
                     samples[base + k].y = asuint(asfloat(samples[base + k].y) + v);
                 }
             }

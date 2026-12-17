@@ -40,11 +40,11 @@ func axisRoots(uint addr, uint degree, bool reverse, uint axis, float origin, fl
     let c = mad(size, asfloat(view.outlines[addr + 4u + axis]), origin);
     var p = reverse ? float4(d, c, b, a) : float4(a, b, c, d);
     if (degree == 2u)
-        p.yz = lerp(p.xw, float2(b), 2.0 / 3.0);
+        p.yz = float2(b);
 #ifdef GLYPH_GRID
-    return float2(root(p, 0.0), 0.0);
+    return float2(root(p, 0.0, degree), 0.0);
 #else
-    return float2(root(p, 0.0), root(p, 0.25));
+    return float2(root(p, 0.0, degree), root(p, 0.25, degree));
 #endif
 }
 
@@ -60,12 +60,12 @@ func axisRoots(uint addr, uint degree, bool reverse, uint axis, float origin, fl
     let start = view.gridStart + 6u * job;
     let edges = view.tiles[start + 1u];
     let k = lane / 16u;
-    if (k >= (edges >> 24))
+    if (k > (edges >> 29))
         return;
     let item = view.instances[view.tiles[start]];
-    let tag = view.outlines[(edges & 0xffffffu) + k];
+    let tag = view.outlines[(edges & 0x1fffffffu) + k];
     let degree = tag >> 30;
-    let addr = tag & 0xffffffu;
+    let addr = curveAddress(tag);
     let pos = item.rect.xy * view.scale;
     let size = item.rect.zw * view.scale;
     let a = control(addr, float2(0.), size);
@@ -79,8 +79,8 @@ func axisRoots(uint addr, uint degree, bool reverse, uint axis, float origin, fl
     let dst = view.tiles[start + 3u] + k * stride;
     let offset = view.tiles[start + 4u];
     if (lane % 16u == 0u && offset == 0u) {
-        let base = uint(item.params.y) + 2u * uint(item.params.z);
-        let header = uint(item.params.w) + (addr - base) / 4u;
+        let base = asuint(item.params.y) + 2u * uint(item.params.z);
+        let header = asuint(item.params.w) + (addr - base) / 4u;
         // 相对于实例所在的子区域，允许不同位置共享相同参数表。
 #ifdef GLYPH_GRID
         let rel = asuint(first - int2(floor(pos * 4.0)) + 1);

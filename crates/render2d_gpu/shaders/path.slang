@@ -1,10 +1,25 @@
-// 单调三次曲线与像素边界的交点。先平移目标，再用二分约束 Newton 迭代。
-func root(float4 p, float target) -> float {
+// 二次段以 (a,b,b,d) 存入寄存器，求根保留原阶，仅积分时精确升阶。
+func cubicControls(float4 p, uint degree) -> float4 {
+    if (degree == 2u)
+        p.yz = lerp(p.xw, p.yy, 2. / 3.);
+    return p;
+}
+
+// 单调段与轴线只有一个内部根。统一定向使两端异号。
+func root(float4 p, float target, uint degree) -> float {
     p = (p - target) * (p.w < p.x ? -1.0 : 1.0);
     if (p.x >= 0.0)
         return 0.0;
     if (p.w <= 0.0)
         return 1.0;
+    if (degree == 2u) {
+        // 令 s=t/(1-t)，方程变成 a+2bs+ds²=0。按 b 的符号选择共轭式，
+        // 直接返回 t，避免 s 在末端溢出。归一化避免坐标平方溢出。
+        let q = p.xyw / max(-p.x, p.w);
+        let h = sqrt(q.y * q.y - q.x * q.z) + abs(q.y);
+        let nd = q.y < 0. ? float2(h, q.z) : float2(-q.x, h);
+        return nd.x / (nd.x + nd.y);
+    }
     var lo = 0.0;
     var hi = 1.0;
     var t = -p.x / (p.w - p.x);
@@ -48,13 +63,13 @@ func integrand(float4 x, float4 y, float t) -> float {
 }
 
 // 已按 y 递增定向。x 在区间内单调，只有右侧饱和段和中段有贡献。
-func curveArea(float4 x, float4 y, float2 pixel, uint slot, uint2 cell) -> float {
+func curveArea(float4 x, float4 y, float2 pixel, uint slot, uint2 cell, uint degree) -> float {
     float2 tx, ty;
     if (!gridInterval(slot, cell, tx, ty)) {
-        tx = float2(root(x, 0.0), root(x, pixel.x));
-        ty = float2(root(y, 0.0), root(y, pixel.y));
+        tx = float2(root(x, 0.0, degree), root(x, pixel.x, degree));
+        ty = float2(root(y, 0.0, degree), root(y, pixel.y, degree));
     }
-    return intervalArea(x, y, pixel, tx, ty);
+    return intervalArea(cubicControls(x, degree), cubicControls(y, degree), pixel, tx, ty);
 }
 func intervalArea(float4 x, float4 y, float2 pixel, float2 tx, float2 ty) -> float {
     let low = max(y.x, 0.);
@@ -88,17 +103,14 @@ func partialArea(float2 first, float2 last, float2 origin, float2 size, float2 p
     let d = reverse ? first : last;
     var b = control(addr + 2, origin, size);
     var c = b;
-    if (degree == 2u) {
-        // 精确升阶，保留原二次曲线的参数化。
-        c = lerp(d, b, 2.0 / 3.0);
-        b = lerp(a, b, 2.0 / 3.0);
-    } else {
+    if (degree == 3u) {
         let other = control(addr + 4, origin, size);
         c = reverse ? b : other;
         b = reverse ? other : b;
     }
-    let integral = curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel,
-                             grid == 0u ? 0u : grid + (addr - table - 2u * bands) / 4u, cell);
+    let integral =
+        curveArea(float4(a.x, b.x, c.x, d.x), float4(a.y, b.y, c.y, d.y), pixel,
+                  grid == 0u ? 0u : grid + (addr - table - 2u * bands) / 4u, cell, degree);
     return reverse ? -integral : integral;
 }
 
@@ -116,9 +128,9 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
         let end = view.outlines[slot + 1];
         for (var i = view.outlines[slot]; i < end; ++i) {
             let tag = view.outlines[i];
-            if (row > rows.x && ((tag >> 24) & 15u) < row)
+            if (row > rows.x && ((tag >> 26) & 15u) < row)
                 continue;
-            let addr = tag & 0xffffffu;
+            let addr = curveAddress(tag);
             let degree = tag >> 30;
             let first = control(addr, origin, size);
             let last = control(addr + 2 * degree, origin, size);
@@ -132,7 +144,7 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
                 continue;
             if (min(a.x, d.x) < pixel.x || dy < pixel.y) {
                 multiple = multiple || edge != 0u;
-                edge = (tag & 0xc0ffffffu) | (reverse ? 0x01000000u : 0u);
+                edge = (tag & 0xc3ffffffu) | (reverse ? 0x04000000u : 0u);
             }
             if (min(a.x, d.x) >= pixel.x) {
                 area += (reverse ? -dy : dy) * pixel.x;
@@ -145,6 +157,6 @@ func pathCoverage(float2 origin, float2 size, float2 pixel, uint table, uint ban
     if (multiple)
         edge = 0;
     else if (area < 0.0 && edge != 0u)
-        edge |= 0x02000000u;
+        edge |= 0x08000000u;
     return abs(area);
 }

@@ -4,7 +4,30 @@ use render2d::{
     text::{OutlineKey, TextSystem},
 };
 use std::ops::Range;
+/// 与 wgpu-hal 存储绑定范围一致，向下对齐到完整的 32 位字。
+pub const MAX_BUFFER_BYTES: usize = i32::MAX as usize & !3;
+const MAX_WORDS: usize = MAX_BUFFER_BYTES / 4;
+
+fn check_len<T>(count: usize) -> Result<(), Error> {
+    let bytes = count.saturating_mul(size_of::<T>());
+    if bytes > MAX_BUFFER_BYTES {
+        return Err(Error::BufferTooLarge {
+            bytes,
+            limit: MAX_BUFFER_BYTES,
+        });
+    }
+    Ok(())
+}
+
 mod axis;
+/// 设备分桶的局部计数、全局归并、槽序生成、子行索引与重建。
+pub const DEVICE_BINS: [&[u8]; 5] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_count.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_scan.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_scatter.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_rows.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_jump.spv")),
+];
 /// 解析颜色跳变片段的 Mitchell 重建。
 pub const JUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jump.spv"));
 /// 解析颜色跳变片段的 Box 积分。
@@ -13,11 +36,11 @@ mod jump;
 mod jump_bins;
 mod jump_curve;
 mod jump_order;
+mod jump_polynomial;
 mod jump_sweep;
-pub use jump_sweep::JumpStats;
-/// 直边遮罩按交点分带合成。
-pub const SWEEP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sweep.spv"));
+mod roots;
 pub use axis::{AxisMode, AxisStats};
+pub use jump_sweep::JumpStats;
 /// 单轴实验管线 axis_grid。
 pub const AXIS_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_grid.spv"));
 /// 单轴实验管线 axis_project。
@@ -45,16 +68,8 @@ pub use raster::{AreaPlan, StampPlan, StampScratch};
 mod spatial;
 mod tiles;
 mod topology;
-/// 仅含矩形、圆角和边框时使用的 Mitchell 特化。
-pub const RECT_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect.spv"));
 /// 二维实例展开入口。
 pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vertex.spv"));
-/// 解析面积覆盖入口。
-pub const FRAGMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fragment.spv"));
-
-/// 方框滤波的直边遮罩分带合成入口。
-pub const SWEEP_BOX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sweep_box.spv"));
-
 /// 只读取已重建的有符号 FP16 前景，不引入解析求值的寄存器需求。
 pub const FILTERED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/filtered.spv"));
 
@@ -67,12 +82,6 @@ pub enum ReconstructionFilter {
     #[default]
     Mitchell,
 }
-/// Mitchell–Netravali 分块计算入口。
-pub const MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mitchell.spv"));
-
-/// 对复杂混合区域先限量探测，再将未完成子格重新分配给连续线程。
-pub const DEFERRED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deferred.spv"));
-
 /// 已验证互不遮挡且无局部裁剪的路径块。
 pub const PATH_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/path.spv"));
 
@@ -85,9 +94,8 @@ pub const SPATIAL_MITCHELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sp
 pub const SPATIAL_EDGE_MITCHELL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spatial_edge.spv"));
 
-/// 带有同帧面积复用的通用、独立路径、空间分类管线。
-pub const REUSE_MITCHELL: [&[u8]; 3] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/reuse.spv")),
+/// 带有同帧面积复用的独立路径、空间分类管线。
+pub const REUSE_MITCHELL: [&[u8]; 2] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/reuse_path.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/reuse_spatial.spv")),
 ];
@@ -103,8 +111,6 @@ pub const STAMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stamp.spv"));
 /// 将已重建的字形按实例着色并写回独立块。
 pub const GATHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather.spv"));
 
-/// 独立字形与混合块共用同一紧凑交点缓冲。
-pub const GLYPH_MIXED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_mixed.spv"));
 /// 单字形工作组专用，按网格线保存一个 FP32 参数。
 pub const GLYPH_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_grid.spv"));
 /// Mitchell 子区域与单调曲线的交点预计算。
@@ -117,6 +123,7 @@ struct Instance {
     rect: [f32; 4],
     color: [f32; 4],
     // 普通路径的 w 为本帧交点表槽位，0 表示直接求根。
+    // 路径表、分区首尾、跳变表和求交表偏移按 u32 原位存储，不参与浮点运算。
     params: [f32; 4],
 }
 const _: () = assert!(size_of::<Instance>() == 48);
@@ -142,6 +149,9 @@ pub enum Error {
     Invalid,
     #[error("could not allocate outline identity")]
     Identity,
+    /// 单个缓冲所需字节数超过可绑定范围。
+    #[error("2D buffer requires {bytes} bytes, limit is {limit} bytes")]
+    BufferTooLarge { bytes: usize, limit: usize },
     #[error("2D frame exceeds capacity")]
     Capacity,
     #[error("external images are not registered")]
@@ -152,18 +162,16 @@ pub enum Error {
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
-    jump_enabled: bool,
     jump_stats: JumpStats,
+    device_bins: bool,
+    device_words: u32,
     axis_mode: AxisMode,
     axes: axis::Axes,
     axis_tail: Vec<u32>,
     axis_plan: Option<(Work, u64)>,
     cache_enabled: bool,
     compiled: Option<DrawList>,
-    prefix_instances: usize,
-    glyph_slots: Vec<u32>,
-    previous_tiles: tiles::Tiles,
-    rectangles_only: bool,
+    direct: bool,
     filter: ReconstructionFilter,
     instances: Vec<Instance>,
     batches: Vec<Batch>,
@@ -199,7 +207,7 @@ fn glyph_instance(g: render2d::GlyphRequest, t: glyph::Glyph) -> Result<Instance
             t.size[1] * em,
         ],
         color: g.color.to_array(),
-        params: [1., t.table as f32, t.bands as f32, 0.],
+        params: [1., f32::from_bits(t.table), t.bands as f32, 0.],
     })
 }
 fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
@@ -210,9 +218,27 @@ fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
     (!clip.is_empty() && r > x && b > y).then(|| [x, y, r - x, b - y])
 }
 impl Frame2d {
-    /// 下次完整准备时尝试单轴求交。启用跨帧缓存或不满足独立性时使用常规计划。
+    /// 允许支持设备分桶的后端使用紧凑横向区间。影响下次准备，不能混用两种布局。
+    pub fn set_device_bins(&mut self, enabled: bool) {
+        if self.device_bins != enabled {
+            self.compiled = None;
+        }
+        self.device_bins = enabled;
+    }
+    /// 当前帧设备分桶所需的临时字节数。零表示常规块表。
+    pub fn device_bin_bytes(&self) -> u64 {
+        if self.extent.contains(&0) {
+            0
+        } else {
+            u64::from(self.device_words) * 4
+        }
+    }
+    /// 下次准备时尝试单轴求交。启用设备图块缓存或不满足独立性时使用常规计划。
     pub fn set_axis_mode(&mut self, mode: AxisMode) {
-        self.axis_mode = mode;
+        if self.axis_mode != mode {
+            self.compiled = None;
+            self.axis_mode = mode;
+        }
     }
     /// 实验性两级字形分类。仅在单位缩放的独立路径调度中使用。
     pub fn with_spatial_index() -> Self {
@@ -225,21 +251,19 @@ impl Frame2d {
     pub fn spatial_stats(&self) -> (usize, usize) {
         self.spatial.as_ref().map_or((0, 0), spatial::Index::stats)
     }
-    /// 同时允许 CPU 场景复用和后端 Mitchell 图块复用。默认关闭。
+    /// 允许完整 CPU 和 Mitchell 前景快照复用。仅直接积分允许跨帧局部更新。
     pub fn set_cache_enabled(&mut self, enabled: bool) {
         self.cache_enabled = enabled;
         if !enabled {
             self.compiled = None;
-            self.glyph_slots = Vec::new();
-            self.previous_tiles = tiles::Tiles::default();
         }
     }
     /// 后端可选择在缓存预算内保存上一帧。
     pub fn cache_enabled(&self) -> bool {
-        self.cache_enabled && !self.jump_enabled
+        self.cache_enabled
     }
 
-    /// 限制求交表可使用的字节数，默认至多 128 MiB。零预算逐子区域直接积分。
+    /// 限制求交表可使用的字节数，默认采用单缓冲上限。零预算逐子区域直接积分。
     /// 仅影响下次 prepare，已准备帧仍使用原表。
     pub fn set_grid_budget(&mut self, bytes: u64) {
         if self.next_grid_budget != Some(bytes) {
@@ -254,10 +278,6 @@ impl Frame2d {
             self.extent = [0; 2];
         }
     }
-    /// 当前帧是否允许使用矩形特化。空帧不调度。
-    pub fn rectangles_only(&self) -> bool {
-        self.rectangles_only
-    }
     /// 当前帧采用的重建核。
     pub fn filter(&self) -> ReconstructionFilter {
         self.filter
@@ -271,33 +291,19 @@ impl Frame2d {
         extent: [u32; 2],
         scale: f32,
     ) -> Result<(), Error> {
-        self.axis_plan = None;
         self.grid_budget = self.next_grid_budget;
         if self.extent == extent
             && !extent.contains(&0)
             && self.scale == scale
             && self.font == Some(text.id())
             && let Some(old) = &self.compiled
+            && old == list
         {
-            if old == list {
-                return Ok(());
-            }
-            if !self.jump_enabled
-                && !self.glyph_slots.is_empty()
-                && let Some(range) = old.glyph_changes(list)
-            {
-                if range.len() <= 256 && self.update_glyphs(list, range, extent, scale)? {
-                    return Ok(());
-                }
-            } else if !self.jump_enabled
-                && self.tiles.data.capacity() <= 4 * 1024 * 1024
-                && old.same_before_shapes(list)
-            {
-                return self.update_shapes(list, text, extent, scale);
-            }
+            return Ok(());
         }
         self.extent = [0; 2];
-        self.previous_tiles = tiles::Tiles::default();
+        self.axis_plan = None;
+        self.device_words = 0;
         self.grid = grid::Grid::default();
         self.rasters.clear();
         self.tiles.count = 0;
@@ -324,44 +330,22 @@ impl Frame2d {
             return Err(Error::Invalid);
         }
         list.validate()?;
-        self.glyph_slots.clear();
-        if self.cache_enabled()
-            && list.glyphs().len() <= 1 << 20
-            && self.glyph_slots.try_reserve(list.glyphs().len()).is_ok()
-        {
-            self.glyph_slots.resize(list.glyphs().len(), u32::MAX);
-        }
-        let tail = list.shape_tail();
-        self.expand(&list.ops()[..tail], list, text, extent, scale)?;
-        self.prefix_instances = self.instances.len();
-        self.expand(&list.ops()[tail..], list, text, extent, scale)?;
+        self.expand(list.ops(), list, text, extent, scale)?;
         self.compile_geometry(list, scale)?;
-        if self.jump_enabled {
-            self.jump_stats = Default::default();
-            if !self.direct_jumps(extent, scale)? {
-                self.jumps(extent, scale)?;
-            }
-        } else {
-            self.bin(extent, scale)?;
+        self.jump_stats = Default::default();
+        self.direct = self.direct_jumps(extent, scale)?;
+        if !self.direct {
+            self.jumps(extent, scale)?;
         }
-        self.finish(list, extent, scale);
+        self.finish(list, extent, scale)?;
         Ok(())
-    }
-
-    fn bin(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
-        self.grid = grid::Grid::default();
-        self.rasters.clear();
-        self.tiles
-            .build(&self.instances, &self.batches, scale, extent, self.filter)?;
-        self.schedule_geometry(extent, scale)
     }
 
     fn schedule_geometry(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
         if self.filter == ReconstructionFilter::Mitchell && self.tiles.count > 0 {
-            if self.axis_mode != AxisMode::Off && !self.cache_enabled() && scale == 1. {
+            if self.axis_mode != AxisMode::Off && scale == 1. {
                 self.extent = extent;
                 self.scale = scale;
-                self.rectangles_only = false;
                 let mut axes = std::mem::take(&mut self.axes);
                 let mut tail = std::mem::take(&mut self.axis_tail);
                 tail.clear();
@@ -384,128 +368,6 @@ impl Frame2d {
                 self.grid_budget.unwrap_or(u64::MAX),
             )?;
         }
-        Ok(())
-    }
-
-    // 槽号来自成功展开的字形。不可见、空轮廓或未驻留的替换字形回退完整编译。
-    fn update_glyphs(
-        &mut self,
-        list: &DrawList,
-        range: Range<usize>,
-        extent: [u32; 2],
-        scale: f32,
-    ) -> Result<bool, Error> {
-        self.extent = [0; 2];
-        list.validate()?;
-        let old = self.compiled.as_ref().unwrap();
-        let mut rebin = false;
-        for i in range {
-            let g = list.glyphs()[i];
-            if g == old.glyphs()[i] {
-                continue;
-            }
-            if Some(g.font_set) != self.font {
-                return Err(Error::Invalid);
-            }
-            let Some(slot) = self.instances.get_mut(self.glyph_slots[i] as usize) else {
-                // 空格或被整批裁去的字形没有实例。只改颜色不会使其产生轮廓。
-                let prior = old.glyphs()[i];
-                if g.cache_key == prior.cache_key
-                    && g.scale == prior.scale
-                    && g.origin == prior.origin
-                {
-                    continue;
-                }
-                return Ok(false);
-            };
-            let key: OutlineKey = g.cache_key.into();
-            let Ok(j) = self.keys.binary_search_by_key(&key, |v| v.0) else {
-                return Ok(false);
-            };
-            let Some(t) = self.keys[j].1 else {
-                return Ok(false);
-            };
-            let mut next = glyph_instance(g, t)?;
-            rebin |= slot.rect != next.rect
-                || slot.params[..3] != next.params[..3]
-                || (slot.color[3] == 0.) != (next.color[3] == 0.);
-            next.params[3] = slot.params[3];
-            *slot = next;
-        }
-        if rebin {
-            for item in &mut self.instances {
-                item.params[3] = 0.;
-            }
-            self.bin(extent, scale)?;
-        }
-        self.finish(list, extent, scale);
-        Ok(true)
-    }
-    // 末尾形状不消费轮廓和求交表。先回滚实例及合并过的末批，再重放尾部。
-    fn update_shapes(
-        &mut self,
-        list: &DrawList,
-        text: &mut TextSystem,
-        extent: [u32; 2],
-        scale: f32,
-    ) -> Result<(), Error> {
-        self.extent = [0; 2];
-        list.validate()?;
-        let old = self.compiled.as_ref().unwrap();
-        let tail = list.shape_tail();
-        let mut keep = self.prefix_instances;
-        // 若首个形状批次只在末端追加、截断或修改，保留其共同部分。
-        if let (
-            Some(DrawOp::Shapes { range: a, clip: x }),
-            Some(DrawOp::Shapes { range: b, clip: y }),
-        ) = (old.ops().get(tail), list.ops().get(tail))
-            && x == y
-            && scissor(*x, scale, extent).is_some()
-            && a.start == b.start
-        {
-            let left = &old.shapes()[a.start as usize..a.end as usize];
-            let right = &list.shapes()[b.start as usize..b.end as usize];
-            keep += left.iter().zip(right).take_while(|(l, r)| l == r).count();
-        }
-        self.instances.truncate(self.prefix_instances);
-        while self
-            .batches
-            .last()
-            .is_some_and(|b| b.range.start as usize >= self.prefix_instances)
-        {
-            self.batches.pop();
-        }
-        if let Some(batch) = self.batches.last_mut() {
-            batch.range.end = self.prefix_instances as u32;
-        }
-        self.expand(&list.ops()[tail..], list, text, extent, scale)?;
-        self.tiles.exchange(&mut self.previous_tiles);
-        self.tiles.rebuild(
-            &self.instances,
-            &self.batches,
-            scale,
-            extent,
-            self.filter,
-            Some((&mut self.previous_tiles, keep as u32)),
-        )?;
-        let start = self.tiles.data.len();
-        let len = self.grid.count as usize * grid::JOB_WORDS;
-        u32::try_from(start + len).map_err(|_| Error::Capacity)?;
-        self.tiles
-            .data
-            .try_reserve(len)
-            .map_err(|_| Error::Capacity)?;
-        let old = &self.previous_tiles.data;
-        self.tiles.data.extend_from_slice(&old[old.len() - len..]);
-        self.grid.start = if self.filter == ReconstructionFilter::Mitchell
-            && self.tiles.count > 0
-            && self.grid_budget.unwrap_or(u64::MAX) >= 8
-        {
-            start as u32
-        } else {
-            0
-        };
-        self.finish(list, extent, scale);
         Ok(())
     }
 
@@ -568,15 +430,13 @@ impl Frame2d {
                         let Some(t) = self.glyph(text, g.cache_key.into())? else {
                             continue;
                         };
-                        if let Some(slot) = self.glyph_slots.get_mut(i as usize) {
-                            *slot = self.instances.len() as u32;
-                        }
                         self.instances.push(glyph_instance(g, t)?);
                     }
                 }
                 DrawOp::Images { .. } => unreachable!(),
             }
-            let end = u32::try_from(self.instances.len()).map_err(|_| Error::Capacity)?;
+            check_len::<Instance>(self.instances.len())?;
+            let end = self.instances.len() as u32;
             if end == start {
                 continue;
             }
@@ -603,6 +463,23 @@ impl Frame2d {
         }
         Ok(())
     }
+    /// 单位缩放的测试参考输入。仅展开原始轮廓，跳过事件扫描和 GPU 分块。
+    /// 返回值为实例和轮廓的原始字，不能作为已准备帧提交。
+    #[cfg(feature = "reference")]
+    pub fn reference_geometry(
+        list: &DrawList,
+        text: &mut TextSystem,
+        extent: [u32; 2],
+    ) -> Result<(Vec<[f32; 12]>, Vec<u32>), Error> {
+        let mut frame = Self::default();
+        list.validate()?;
+        frame.expand(list.ops(), list, text, extent, 1.)?;
+        frame.compile_geometry(list, 1.)?;
+        Ok((
+            bytemuck::cast_slice(frame.instances()).to_vec(),
+            frame.words,
+        ))
+    }
     fn compile_geometry(&mut self, list: &DrawList, scale: f32) -> Result<(), Error> {
         self.transient = Some(self.words.len());
         for (index, range, style) in &self.paths {
@@ -615,7 +492,7 @@ impl Frame2d {
             if let Some(t) = glyph::pack(&mut self.words, &mut self.pieces, &mut self.order)? {
                 let instance = &mut self.instances[*index];
                 instance.rect = [t.origin[0], t.origin[1], t.size[0], t.size[1]];
-                instance.params = [1., t.table as f32, t.bands as f32, 0.];
+                instance.params = [1., f32::from_bits(t.table), t.bands as f32, 0.];
             }
         }
         for (index, range) in &self.partitions {
@@ -623,9 +500,7 @@ impl Frame2d {
             let mut hi = [f32::NEG_INFINITY; 2];
             // 每个面存储表偏移、带数、包围盒和预乘 RGBA。
             let start = self.words.len();
-            if range.len() > ((1 << 24) - start) / 10 {
-                return Err(Error::Capacity);
-            }
+            check_len::<u32>(start + range.len() * 10)?;
             self.words.resize(start + 10 * range.len(), 0);
             let mut cursor = start;
             for (edges, color) in &list.faces()[range.clone()] {
@@ -649,12 +524,20 @@ impl Frame2d {
             if cursor != start {
                 let instance = &mut self.instances[*index];
                 instance.rect = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]];
-                instance.params = [3., start as f32, cursor as f32, 0.];
+                instance.params = [
+                    3.,
+                    f32::from_bits(start as u32),
+                    f32::from_bits(cursor as u32),
+                    0.,
+                ];
             }
         }
         Ok(())
     }
-    fn finish(&mut self, list: &DrawList, extent: [u32; 2], scale: f32) {
+    fn finish(&mut self, list: &DrawList, extent: [u32; 2], scale: f32) -> Result<(), Error> {
+        if self.filter == ReconstructionFilter::Mitchell {
+            check_len::<[u16; 4 * 16 * 16]>(self.tiles.count as usize)?;
+        }
         if self.cache_enabled
             && !self
                 .compiled
@@ -663,9 +546,9 @@ impl Frame2d {
         {
             self.compiled = None;
         }
-        self.rectangles_only = self.instances.iter().all(|item| item.params[0] == 0.);
         self.extent = extent;
         self.scale = scale;
+        Ok(())
     }
     fn push(&mut self, rect: Rect, color: Color, params: [f32; 4]) {
         self.instances.push(Instance {
@@ -700,7 +583,7 @@ impl Frame2d {
     }
     /// 每个块占据的物理像素边长。
     pub const TILE_SIDE: u32 = tiles::SIDE;
-    /// 非空块数量。每块一次实例化绘制，块内由着色器按顺序合成。
+    /// 前景槽数。设备分桶时按横向区间计，实际绘制数量由间接命令决定。
     pub fn tile_count(&self) -> u32 {
         if self.extent.contains(&0) {
             0
@@ -712,7 +595,7 @@ impl Frame2d {
     pub fn reference_stride(&self) -> u32 {
         self.tiles.stride
     }
-    /// 每帧重建的块头、裁剪框、实例索引和可选求交任务。与持久轮廓前缀分开上传。
+    /// 每帧重建的块头、裁剪框、实例索引和可选求交任务。设备分桶时仅供诊断，上传范围以 FramePlan 为准。
     pub fn tile_data(&self) -> &[u8] {
         bytemuck::cast_slice(&self.tiles.data)
     }
@@ -737,12 +620,66 @@ impl Frame2d {
 mod tests {
     use super::*;
     use render2d::{Point, text::TextStyle};
-    fn fonts() -> TextSystem {
+    pub(super) fn fonts() -> TextSystem {
         TextSystem::new(
             [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
             Default::default(),
         )
         .unwrap()
+    }
+    #[test]
+    fn invalid_frame_and_prepared_empty_scene_are_distinct() {
+        let mut planner = Planner::default();
+        let mut frame = Frame2d::default();
+        let mut text = fonts();
+        assert!(matches!(
+            planner.plan(&frame, Options::default()),
+            Err(Error::Invalid)
+        ));
+        frame
+            .prepare(&DrawList::new(), &mut text, [32; 2], 1.)
+            .unwrap();
+        assert_eq!(frame.extent(), [32; 2]);
+        let plan = planner.plan(&frame, Options::default()).unwrap();
+        assert_eq!(plan.tiles.dirty_count, 0);
+        assert_eq!(plan.bytes, 0);
+        assert!(
+            plan.work
+                .stages
+                .iter()
+                .chain(&plan.work.batches)
+                .all(|task| task.count == 0)
+        );
+    }
+    #[test]
+    fn single_buffer_boundary_and_retry() {
+        assert_eq!(MAX_BUFFER_BYTES, 2_147_483_644);
+        check_len::<u32>(MAX_WORDS).unwrap();
+        assert!(matches!(
+            check_len::<u32>(MAX_WORDS + 1),
+            Err(Error::BufferTooLarge { .. })
+        ));
+        let mut text = fonts();
+        let mut frame = Frame2d::default();
+        let mut list = DrawList::new();
+        let rect = Rect::new(0., 0., 16384., 16384.);
+        list.canvas(rect).fill_rect(rect, Color::WHITE);
+        // 一百万个活动块的 Mitchell 目标恰好达到 2 GiB，不能截断或分批发布。
+        assert!(matches!(
+            frame.prepare(&list, &mut text, [16384; 2], 1.),
+            Err(Error::BufferTooLarge {
+                bytes: 2_147_483_648,
+                limit: MAX_BUFFER_BYTES
+            })
+        ));
+        assert_eq!(frame.tile_count(), 0);
+        assert!(frame.jump_stats().is_none());
+        assert!(matches!(
+            Planner::default().plan(&frame, Options::default()),
+            Err(Error::Invalid)
+        ));
+        frame.prepare(&list, &mut text, [32; 2], 1.).unwrap();
+        assert_eq!(frame.tile_count(), 4);
     }
     #[test]
     fn jump_cache_switch_and_failure_do_not_reuse_partial_tables() {
@@ -756,18 +693,24 @@ mod tests {
             Color::WHITE,
         );
         let mut planner = Planner::default();
-        for enabled in [true, false, true] {
-            f.set_jump_enabled(enabled);
+        for filter in [
+            ReconstructionFilter::Mitchell,
+            ReconstructionFilter::Box,
+            ReconstructionFilter::Mitchell,
+        ] {
+            f.set_filter(filter);
             for _ in 0..2 {
                 f.prepare(&list, &mut text, [32; 2], 1.).unwrap();
-                assert_eq!(f.jump_stats().is_some(), enabled);
+                assert!(f.jump_stats().is_some());
                 let plan = planner.plan(&f, Options::default()).unwrap();
-                assert_eq!(plan.work.batches[2].kernel == Kernel::Jump, enabled);
+                assert_eq!(plan.work.batches[2].kernel, Kernel::Jump);
             }
         }
+        f.prepare(&list, &mut text, [65536; 2], 1.).unwrap();
+        assert!(f.tile_count() < 100);
         assert!(matches!(
-            f.prepare(&list, &mut text, [65536; 2], 1.),
-            Err(Error::Capacity)
+            f.prepare(&list, &mut text, [0, 2], 1.),
+            Err(Error::Invalid)
         ));
         assert_eq!(f.tile_count(), 0);
         assert!(f.jump_stats().is_none());
@@ -858,6 +801,15 @@ mod tests {
             assert!(p.bytes <= budget);
         }
         f.set_cache_enabled(true);
+        for _ in 0..2 {
+            f.prepare(&list, &mut text, extent, 1.).unwrap();
+            assert!(f.jump_stats().unwrap().paths);
+            let plan = planner.plan(&f, Options::default()).unwrap();
+            assert_eq!(plan.work.axis.images, 16);
+            assert_eq!(plan.bytes, bytes);
+            assert!(!plan.cached);
+        }
+        f.set_axis_mode(AxisMode::Off);
         f.prepare(&list, &mut text, extent, 1.).unwrap();
         assert_eq!(
             planner
@@ -885,7 +837,8 @@ mod tests {
             .border(clip, 1., 1., Color::WHITE);
         c.fill_rect(clip, Color::WHITE);
         let mut f = Frame2d::default();
-        f.prepare(&list, &mut fonts(), [32, 32], 2.).unwrap();
+        f.expand(list.ops(), &list, &mut fonts(), [32, 32], 2.)
+            .unwrap();
         assert_eq!(f.batches().len(), 3);
         assert_eq!(f.batches()[0].clip, [0, 2, 32, 30]);
         assert_eq!(f.batches()[0].range, 0..2);
@@ -939,7 +892,8 @@ mod tests {
             list.canvas(rect).fill_rect(rect, Color::WHITE);
         }
         let mut f = Frame2d::default();
-        f.prepare(&list, &mut fonts(), [8, 8], 1.).unwrap();
+        f.expand(list.ops(), &list, &mut fonts(), [8, 8], 1.)
+            .unwrap();
         assert_eq!(f.batches.len(), 2);
         assert_eq!(f.batches[0].clip, f.batches[1].clip);
         assert_eq!(f.batches[1].bounds, [0.75, 0., 4.75, 4.]);
@@ -1051,13 +1005,13 @@ mod tests {
                 Color::WHITE,
             );
             f.prepare(&list, &mut t, [800, 240], scale).unwrap();
-            assert_eq!(f.instances.len(), 4);
+            assert_eq!(list.glyphs().len(), 4);
             assert_eq!(f.keys.len(), 4);
             assert_eq!(t.stats().raster_glyphs, 0);
             assert_eq!(
-                f.outlines(),
+                &f.outlines()[..f.persistent_bytes()],
                 reference
-                    .get_or_insert_with(|| f.outlines().to_vec())
+                    .get_or_insert_with(|| f.outlines()[..f.persistent_bytes()].to_vec())
                     .as_slice()
             );
         }

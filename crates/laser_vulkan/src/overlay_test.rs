@@ -156,6 +156,14 @@ fn scene(text: &mut TextSystem) -> TestResult<DrawList> {
 }
 
 fn render_linear(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestResult<Vec<u8>> {
+    render_clear(gpu, overlay, frame, 1.)
+}
+fn render_clear(
+    gpu: &mut Gpu,
+    overlay: &mut Overlay,
+    frame: &Frame2d,
+    alpha: f32,
+) -> TestResult<Vec<u8>> {
     let [width, height] = frame.extent();
     let extent = vk::Extent2D { width, height };
     let target = Image::new(
@@ -192,7 +200,7 @@ fn render_linear(gpu: &mut Gpu, overlay: &mut Overlay, frame: &Frame2d) -> TestR
             target.raw,
             L::GENERAL,
             &vk::ClearColorValue {
-                float32: [0., 0., 0., 1.],
+                float32: [0., 0., 0., alpha],
             },
             &[color_range()],
         );
@@ -317,25 +325,8 @@ fn overlay_quality() -> TestResult<()> {
     frame.set_filter(ReconstructionFilter::Mitchell);
     frame.prepare(&list, &mut text, [W, H], 1.)?;
     check_grid(&mut gpu, &mut overlay, &mut text)?;
-    let (_, jobs, bytes) = frame.grid_dispatch();
-    assert!(jobs > 0 && bytes > 0);
-    let accelerated = render_linear(&mut gpu, &mut overlay, &frame)?;
-    for budget in [0, bytes / 2] {
-        frame.set_grid_budget(budget);
-        frame.prepare(&list, &mut text, [W, H], 1.)?;
-        let (_, n, used) = frame.grid_dispatch();
-        assert!(used <= budget && n < jobs && (n == 0) == (budget == 0));
-        let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
-        assert!(
-            accelerated == reference,
-            "grid changed FP16 output at budget {budget}, differing bytes {}",
-            accelerated
-                .iter()
-                .zip(&reference)
-                .filter(|(a, b)| a != b)
-                .count()
-        );
-    }
+    assert!(frame.jump_stats().unwrap().edges > 0);
+    assert_eq!(frame.grid_dispatch().1, 0);
     // 非整数 DPI 下预计算和直接积分必须使用相同像素局部坐标。
     frame.set_grid_budget(0);
     frame.prepare(&list, &mut text, [800, 400], 1.25)?;
@@ -595,6 +586,16 @@ fn check_mitchell(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -
     canvas.fill_rect(Rect::new(0., 16.25, 10., 0.5), Color::WHITE);
     let mut frame = Frame2d::default();
     frame.prepare(&list, text, [35, 33], 1.)?;
+    // 模拟设备绑定上限：差一个字时拒绝，同一帧恢复上限后可以重试。
+    let limit = overlay.limit;
+    let needed = frame.tile_count() * 2048;
+    overlay.limit = needed - 4;
+    let error = overlay.update(gpu, &frame).unwrap_err();
+    assert!(error.to_string().contains(&needed.to_string()), "{error}");
+    assert_eq!(overlay.count, 0);
+    overlay.limit = needed;
+    overlay.update(gpu, &frame)?;
+    overlay.limit = limit;
     let read = render_linear(gpu, overlay, &frame)?;
     let value = |x: usize, y: usize| {
         let i = 8 * (y * 35 + x);
@@ -682,7 +683,8 @@ fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> Te
     let mut frame = Frame2d::default();
     frame.prepare(&list, text, [321, 145], 1.)?;
     let (_, jobs, _) = frame.grid_dispatch();
-    assert!(jobs > 16);
+    assert!(frame.jump_stats().unwrap().edges > 0);
+    assert_eq!(jobs, 0);
     frame.set_cache_enabled(true);
     let accelerated = render_linear(gpu, overlay, &frame)?;
     assert_eq!(overlay.work(), (frame.tile_count(), jobs));
@@ -699,8 +701,8 @@ fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> Te
         let actual = render_linear(gpu, overlay, &frame)?;
         if x == 31.75 {
             let (dirty, selected) = overlay.work();
-            assert!(dirty > 0 && dirty < frame.tile_count());
-            assert!(selected > 0 && selected < jobs);
+            assert_eq!(dirty, frame.tile_count());
+            assert_eq!(selected, 0);
         }
         let mut full = Frame2d::default();
         full.prepare(&changed, text, [321, 145], 1.)?;
@@ -721,7 +723,14 @@ fn check_grid(gpu: &mut Gpu, overlay: &mut Overlay, text: &mut TextSystem) -> Te
         "grid changed repeated glyphs or long curves"
     );
     // 第二个字形引用第一个的表。仅第二个变色时也要重新调度共享任务。
-    let layout = text.layout("8", 48., style)?;
+    let layout = text.layout(
+        "8",
+        48.,
+        TextStyle {
+            font_size: 24.,
+            ..style
+        },
+    )?;
     let glyph = text.resolve(&layout).unwrap();
     let scenes = [Color::WHITE, Color::linear(2., 0., 0., 0.5)].map(|color| {
         let mut list = DrawList::new();
@@ -770,7 +779,7 @@ fn overlay_edge_rows() -> TestResult<()> {
             for phase in [0., 0.125, 0.37, 0.9375] {
                 let mut list = DrawList::new();
                 let mut c = list.canvas(Rect::new(0., 0., 513., 281.));
-                for (y, size) in [(0., 9.), (19., 20.), (50., 133.)] {
+                for (y, size) in [(0., 9.), (19., 20.)] {
                     let layout = text.layout(
                         "鬱O8",
                         510.,
@@ -787,6 +796,29 @@ fn overlay_edge_rows() -> TestResult<()> {
                         Color::linear(2., 0.15, 0.3, 0.71),
                     );
                 }
+                // 小路径经分离证明走逐边特化，大路径必须走 Jump。
+                frame.prepare(&list, &mut text, [513, 281], 1.)?;
+                let expected = render_linear(&mut gpu, &mut normal, &frame)?;
+                let actual = render_linear(&mut gpu, &mut edges, &frame)?;
+                assert!(edges.work.batches[1].count > 0);
+                assert_eq!(edges.work.batches[1].kernel, kernel);
+                compare_reference(&frame, None, &expected, &actual, 61);
+                let layout = text.layout(
+                    "鬱O8",
+                    510.,
+                    TextStyle {
+                        font_size: 133.,
+                        line_height: 159.6,
+                        wrap: false,
+                        ..Default::default()
+                    },
+                )?;
+                let mut c = list.canvas(Rect::new(0., 0., 513., 281.));
+                c.text(
+                    &text.resolve(&layout).unwrap(),
+                    Point::new(phase - 1., 50. + phase),
+                    Color::linear(2., 0.15, 0.3, 0.71),
+                );
                 for x in [phase - 2., phase + 86., phase + 493.] {
                     let a = [x, 212.5];
                     let b = [x + 48.73, 251.0625];
@@ -803,10 +835,10 @@ fn overlay_edge_rows() -> TestResult<()> {
                 frame.prepare(&list, &mut text, [513, 281], 1.)?;
                 let expected = render_linear(&mut gpu, &mut normal, &frame)?;
                 let actual = render_linear(&mut gpu, &mut edges, &frame)?;
-                assert!(edges.work.batches[1].count > 0);
-                assert_eq!(edges.work.batches[1].kernel, kernel);
-                eprintln!("kernel={kernel:?} phase={phase} budget={budget}");
-                compare_reference(&frame, &expected, &actual, 61);
+                assert_eq!(edges.work.batches[2].kernel, Kernel::Jump);
+                assert!(edges.work.batches[2].count > 0);
+                let raw = Frame2d::reference_geometry(&list, &mut text, frame.extent())?;
+                compare_reference(&frame, Some(&raw), &expected, &actual, 61);
             }
         }
     }
@@ -878,9 +910,14 @@ fn reference_edge(p: [[f64; 2]; 4], n: usize) -> f64 {
 
 // 从上传前的 FP32 轮廓读取各边一次，绕过 GPU 分带筛选、交点表、扫描和 FP16 中间量。
 // 仅用于本测试的单位缩放、无裁剪且互相分离的路径。
-fn edge_reference(frame: &Frame2d, x: usize, y: usize) -> [f64; 3] {
-    let data: &[u32] = bytemuck::cast_slice(frame.outlines());
-    let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
+fn edge_reference(frame: &Frame2d, raw: Option<&RawGeometry>, x: usize, y: usize) -> [f64; 3] {
+    let (items, data): (&[[f32; 12]], &[u32]) = match raw {
+        Some((items, data)) => (items, data),
+        None => (
+            bytemuck::cast_slice(frame.instances()),
+            bytemuck::cast_slice(frame.outlines()),
+        ),
+    };
     let weights = [3925., 3067., 1813., 667., 41., -153., -119., -25.];
     let weight = |i: usize| weights[7usize.saturating_sub(i).max(i.saturating_sub(8))] / 18432.;
     let mut out = [0.; 3];
@@ -892,12 +929,12 @@ fn edge_reference(frame: &Frame2d, x: usize, y: usize) -> [f64; 3] {
         }
         let mut curves = vec![];
         for band in 0..v[10] as usize {
-            let slot = v[9] as usize + band * 2;
+            let slot = item[9].to_bits() as usize + band * 2;
             for &tag in &data[data[slot] as usize..data[slot + 1] as usize] {
-                if ((tag >> 24) & 15) as usize != band {
+                if ((tag >> 26) & 15) as usize != band {
                     continue;
                 }
-                let addr = (tag & 0xffffff) as usize;
+                let addr = (tag & 0x03ff_ffff) as usize * 8;
                 let n = (tag >> 30) as usize;
                 let mut points = [[0.; 2]; 4];
                 for j in 0..=n {
@@ -928,7 +965,14 @@ fn edge_reference(frame: &Frame2d, x: usize, y: usize) -> [f64; 3] {
     out
 }
 
-fn compare_reference(frame: &Frame2d, expected: &[u8], actual: &[u8], step: usize) {
+type RawGeometry = (Vec<[f32; 12]>, Vec<u32>);
+fn compare_reference(
+    frame: &Frame2d,
+    raw: Option<&RawGeometry>,
+    expected: &[u8],
+    actual: &[u8],
+    step: usize,
+) {
     assert_eq!(expected.len(), actual.len());
     let width = frame.extent()[0] as usize;
     let mut count = 0;
@@ -946,7 +990,7 @@ fn compare_reference(frame: &Frame2d, expected: &[u8], actual: &[u8], step: usiz
             continue;
         }
         changed += usize::from(a != b);
-        let reference = edge_reference(frame, i % width, i / width);
+        let reference = edge_reference(frame, raw, i % width, i / width);
         for (variant, px) in [a, b].iter().enumerate() {
             for k in 0..3 {
                 let v = half::f16::from_le_bytes([px[k * 2], px[k * 2 + 1]]).to_f64();
@@ -1009,17 +1053,14 @@ fn overlay_spatial() -> TestResult<()> {
             let mut overlay = Overlay::new(&gpu)?;
             overlay.options.edge_rows = edge;
             let actual = render_linear(&mut gpu, &mut overlay, &indexed)?;
-            assert!(
-                matches!(
-                    overlay.work.batches[1].kernel,
-                    Kernel::Spatial | Kernel::SpatialEdge
-                ) && overlay.work.batches[1].count > 0
-            );
+            assert_eq!(overlay.work.batches[2].kernel, Kernel::Jump);
+            assert!(overlay.work.batches[2].count > 0);
+            let raw = Frame2d::reference_geometry(&list, &mut text, extent)?;
             eprintln!(
                 "size={size} edge={edge} index={:?}",
                 indexed.spatial_stats()
             );
-            compare_reference(&indexed, &expected, &actual, 4093);
+            compare_reference(&indexed, Some(&raw), &expected, &actual, 4093);
         }
     }
     Ok(())
@@ -1098,20 +1139,20 @@ fn overlay_area_reuse() -> TestResult<()> {
                         assert_eq!((jobs, bytes, overlay.work.area.base), (0, 0, 0));
                         assert!(overlay.pipelines[Kernel::Grid as usize].is_none());
                     }
-                    compare_reference(&frame, &a, &b, 521);
-                } else if stamp {
+                    compare_reference(&frame, None, &a, &b, 521);
+                } else if stamp || step >= 2 {
                     if step == 1 {
                         assert_eq!(overlay.work().0, 0);
                     } else {
                         assert_eq!(overlay.work().0, frame.tile_count());
                     }
-                    if step != 2 {
+                    if stamp && step != 2 {
                         assert!(first == b);
                     }
                     let mut uncached = Overlay::new(&gpu)?;
                     uncached.options.edge_rows = false;
                     uncached.options.area_enabled = true;
-                    uncached.options.stamp_enabled = true;
+                    uncached.options.stamp_enabled = stamp;
                     assert!(render_linear(&mut gpu, &mut uncached, &full)? == b);
                 } else {
                     assert_eq!(overlay.work.area.count, 0);
@@ -1178,7 +1219,7 @@ fn overlay_glyph_phases() -> TestResult<()> {
             f.tile_count(),
             f.raster_count()
         );
-        compare_reference(&f, &expected, &actual, 521);
+        compare_reference(&f, None, &expected, &actual, 521);
         let mut independent = Frame2d::default();
 
         let mut experiment = Overlay::new(&gpu)?;
@@ -1193,7 +1234,7 @@ fn overlay_glyph_phases() -> TestResult<()> {
             let image = render_linear(&mut gpu, &mut experiment, &independent)?;
             eprintln!("{label} {mode:?} {:?}", experiment.work.axis);
             assert!(experiment.work.axis.images > 0);
-            compare_reference(&independent, &expected, &image, 521);
+            compare_reference(&independent, None, &expected, &image, 521);
         }
         independent.set_grid_budget(0);
         independent.prepare(&list, &mut text, extent, 1.)?;
@@ -1206,7 +1247,7 @@ fn overlay_glyph_phases() -> TestResult<()> {
             // 跨带行按连续引用总数检查，去重前超过 32 项时必须整行回退。
             let items: &[[f32; 12]] = bytemuck::cast_slice(f.instances());
             let data: &[u32] = bytemuck::cast_slice(f.outlines());
-            let table = items[0][9] as usize;
+            let table = items[0][9].to_bits() as usize;
             let bands = items[0][10] as usize;
             let height = items[0][3];
             let phase = (items[0][1] * 4.).fract();
@@ -1320,17 +1361,15 @@ fn overlay_hdr_and_mixed_reuse() -> TestResult<()> {
             assert_eq!(
                 over.work.batches[2],
                 render2d_gpu::Dispatch {
-                    kernel: Kernel::GlyphMixed,
+                    kernel: Kernel::Jump,
                     count: 1,
                     start: 511
                 }
             );
         }
         if step >= 2 {
-            assert_eq!(over.work.stamp.count, 0);
-            assert_eq!(over.work.stamp.lookup == 0, step == 2);
-            assert_eq!(over.work().1, 0);
-            assert_eq!(over.work().0, if step == 2 { 1 } else { 4 });
+            // 扫描表变更使完整前景失效，完全相同的快照仍然复用。
+            assert_eq!(over.work().0, f.tile_count());
         }
         assert!(px == render_linear(&mut gpu, &mut over, &f)?);
         assert_eq!(over.work().0, 0);
@@ -1340,7 +1379,7 @@ fn overlay_hdr_and_mixed_reuse() -> TestResult<()> {
 
 #[test]
 #[ignore = "requires a Vulkan RT adapter and validation layers"]
-fn overlay_deferred_cells() -> TestResult<()> {
+fn overlay_close_edges_replay() -> TestResult<()> {
     let mut gpu = Gpu::new(None, true, false, Default::default())?;
     let mut text = TextSystem::new(
         [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
@@ -1360,11 +1399,9 @@ fn overlay_deferred_cells() -> TestResult<()> {
         );
     }
     frame.prepare(&list, &mut text, [32, 32], 1.)?;
-    overlay.options.disable_sweep = true;
     let expected = render_linear(&mut gpu, &mut overlay, &frame)?;
-    overlay.options.defer_complex = true;
     let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
-    assert_eq!(overlay.work.batches[2].kernel, Kernel::Deferred);
+    assert_eq!(overlay.work.batches[2].kernel, Kernel::Jump);
     assert!(actual == expected);
     Ok(())
 }
@@ -1485,26 +1522,23 @@ fn overlay_sweep() -> TestResult<()> {
             }
             frame.prepare(&list, &mut text, extent, 1.)?;
             let pixels = render_linear(&mut gpu, &mut overlay, &frame)?;
-            if filter == ReconstructionFilter::Box {
-                assert!(overlay.sweep_box);
-            } else {
-                assert_eq!(overlay.work.batches[2].kernel, render2d_gpu::Kernel::Sweep);
+            if filter == ReconstructionFilter::Mitchell {
+                assert_eq!(overlay.work.batches[2].kernel, render2d_gpu::Kernel::Jump);
             }
-            let mut events = Frame2d::default();
-            events.set_jump_enabled(true);
-            events.set_filter(filter);
-            events.prepare(&list, &mut text, extent, 1.)?;
-            let jump_pixels = render_linear(&mut gpu, &mut overlay, &events)?;
-            let items: &[[f32; 12]] = bytemuck::cast_slice(frame.instances());
-            let layers: Vec<_> = items
+            // 参考取自原始绘制列表，事件扫描已把 GPU 实例替换为跳变表。
+            let layers: Vec<_> = list
+                .shapes()
                 .iter()
-                .map(|item| {
-                    let [x, y, w, h, r, g, b, a, kind, vx, vy, _] = item.map(f64::from);
-                    let (u, v) = if kind == 0. {
-                        ([w, 0.], [0., h])
-                    } else {
-                        ([w, h], [vx, vy])
-                    };
+                .map(|s| {
+                    let [r, g, b, a] = s.color.to_array().map(f64::from);
+                    let [o, du, dv] = s.basis.unwrap_or([
+                        Point::new(s.rect.x, s.rect.y),
+                        Point::new(s.rect.width, 0.),
+                        Point::new(0., s.rect.height),
+                    ]);
+                    let [x, y] = [o.x, o.y].map(f64::from);
+                    let u = [du.x, du.y].map(f64::from);
+                    let v = [dv.x, dv.y].map(f64::from);
                     (
                         [
                             [x, y],
@@ -1556,15 +1590,6 @@ fn overlay_sweep() -> TestResult<()> {
                 for k in 0..3 {
                     let actual =
                         half::f16::from_le_bytes([pixel[2 * k], pixel[2 * k + 1]]).to_f64();
-                    let offset = i * 8 + 2 * k;
-                    let jump =
-                        half::f16::from_le_bytes([jump_pixels[offset], jump_pixels[offset + 1]])
-                            .to_f64();
-                    assert!(
-                        (jump - reference[k]).abs() < 0.002,
-                        "jump i={i} k={k} actual={jump} reference={:?}",
-                        reference[k]
-                    );
                     let err = (actual - reference[k]).abs();
                     assert!(err.is_finite());
                     peak = peak.max(err);
@@ -1576,7 +1601,7 @@ fn overlay_sweep() -> TestResult<()> {
             eprintln!("sweep {filter:?} long={long} step={step} peak={peak} rms={rms}");
             assert!(peak < 0.002 && rms < 0.0003);
         }
-        // 同一斜边触发约束溢出或引用溢出，回退不能留下部分积分。
+        // 重合的同色图层等价于按透射率连乘归约的单层。
         for count in [17, 33] {
             let mut list = DrawList::new();
             let mut c = list.canvas(Rect::new(0., 0., 32., 32.));
@@ -1589,9 +1614,15 @@ fn overlay_sweep() -> TestResult<()> {
                 );
             }
             frame.prepare(&list, &mut text, extent, 1.)?;
-            overlay.options.disable_sweep = true;
             let legacy = render_linear(&mut gpu, &mut overlay, &frame)?;
-            overlay.options.disable_sweep = false;
+            list.clear();
+            list.canvas(Rect::new(0., 0., 32., 32.)).parallelogram(
+                Point::new(2.25, 1.5),
+                Point::new(24., 22.),
+                Point::new(-2., 2.),
+                Color::linear(0.2, 0.5, 1., 1. - 0.75f32.powi(count)),
+            );
+            frame.prepare(&list, &mut text, extent, 1.)?;
             let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
             for (a, b) in legacy.chunks_exact(2).zip(actual.chunks_exact(2)) {
                 let value = |p: &[u8]| half::f16::from_le_bytes([p[0], p[1]]).to_f32();
@@ -1695,10 +1726,7 @@ fn overlay_deep_masks() -> TestResult<()> {
                 }
             }
         }
-        for (jump, filter) in [false, true].into_iter().flat_map(|jump| {
-            [ReconstructionFilter::Box, ReconstructionFilter::Mitchell].map(|f| (jump, f))
-        }) {
-            frame.set_jump_enabled(jump);
+        for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
             frame.set_filter(filter);
             frame.prepare(&list, &mut text, [8, 8], 1.)?;
             let data = render_linear(&mut gpu, &mut overlay, &frame)?;
@@ -1731,7 +1759,7 @@ fn overlay_deep_masks() -> TestResult<()> {
                 }
             }
             eprintln!(
-                "jump={jump} layers={count} permuted={permuted} round={round} {filter:?} peak={peak}"
+                "jump layers={count} permuted={permuted} round={round} {filter:?} peak={peak}"
             );
             assert!(peak < 0.002);
         }
@@ -1775,27 +1803,11 @@ fn overlay_parallel_bands() -> TestResult<()> {
         } else {
             energy * 16. * (3067f64 / 18432.).powi(2)
         };
-        frame.set_jump_enabled(true);
-        frame.prepare(&list, &mut text, [8, 8], 1.)?;
         assert_eq!(frame.jump_stats().unwrap().reduced, 2);
         let data = render_linear(&mut gpu, &mut overlay, &frame)?;
         let i = (4 * 8 + 4) * 8 + 4;
         let blue = half::f16::from_le_bytes([data[i], data[i + 1]]).to_f64();
         assert!((blue - expected).abs() < 0.00001);
-        frame.set_jump_enabled(false);
-        frame.prepare(&list, &mut text, [8, 8], 1.)?;
-        for (disable, bounded) in [(false, false), (true, true), (true, false)] {
-            overlay.options.disable_nested = disable;
-            overlay.options.bounded_cells = bounded;
-            let data = render_linear(&mut gpu, &mut overlay, &frame)?;
-            let i = (4 * 8 + 4) * 8 + 4;
-            let actual = half::f16::from_le_bytes([data[i], data[i + 1]]).to_f64();
-            let err = (actual - expected).abs();
-            eprintln!(
-                "bands {filter:?} disable={disable} bounded={bounded} expected={expected} err={err}"
-            );
-            assert!(err.is_finite() && (disable || err < 0.0002));
-        }
     }
     Ok(())
 }
@@ -1813,7 +1825,6 @@ fn overlay_jump_curves() -> TestResult<()> {
     let mut frame = Frame2d::default();
 
     use render2d::OutlineSegment::*;
-    frame.set_jump_enabled(true);
     let mut list = DrawList::new();
     let mut canvas = list.canvas(Rect::new(1.125, 1.375, 29.25, 22.5));
     let red = Color::linear(1., 0., 0., 0.75);
@@ -1921,7 +1932,6 @@ fn overlay_jump_direct() -> TestResult<()> {
     overlay.options = Options::default();
     let mut frame = Frame2d::default();
 
-    frame.set_jump_enabled(true);
     for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
         frame.set_filter(filter);
         let mut reference = Vec::new();
@@ -1978,6 +1988,199 @@ fn overlay_jump_direct() -> TestResult<()> {
             eprintln!("direct {filter:?} peak={peak}");
             assert!(peak < 0.0015);
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_jump_local() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    overlay.options = Options::default();
+    let mut frame = Frame2d::default();
+    frame.set_axis_mode(render2d_gpu::AxisMode::Packed);
+    let layout = text.layout(
+        "O",
+        80.,
+        TextStyle {
+            font_size: 18.,
+            line_height: 22.,
+            wrap: false,
+            ..Default::default()
+        },
+    )?;
+    for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        frame.set_filter(filter);
+        for separate_clip in [false, true] {
+            let mut list = DrawList::new();
+            let screen = Rect::new(0., 0., 528., 272.);
+            let mut c = list.canvas(screen);
+            let line = text.resolve(&layout).unwrap();
+            for i in 0..128 {
+                c.text(
+                    &line,
+                    Point::new(
+                        8.25 + (i % 16) as f32 * 32. + i as f32 / 256.,
+                        4.5 + (i / 16) as f32 * 32.,
+                    ),
+                    Color::WHITE,
+                );
+            }
+            let rect = Rect::new(14.125, 9.5, 5., 27.);
+            let clip = if separate_clip {
+                Rect::new(15.25, 10., 20., 13.)
+            } else {
+                screen
+            };
+            list.canvas(clip)
+                .fill_rect(rect, Color::linear(0.1, 0.5, 0.9, 0.65));
+            frame.prepare(&list, &mut text, [528, 272], 1.)?;
+            let stats = frame.jump_stats().unwrap();
+            assert!(stats.direct_refs > 0 && (1..=6).contains(&stats.local_tiles));
+            let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
+            if filter == ReconstructionFilter::Mitchell {
+                assert!(overlay.work.axis.images > 0);
+                assert_eq!(overlay.work.batches[2].count, stats.local_tiles as u32);
+            }
+            // 添加透明四边形，使相同像素通过完整事件扫描生成。
+            list.canvas(screen).parallelogram(
+                Point::new(1., 1.),
+                Point::new(2., 0.),
+                Point::new(0., 2.),
+                Color::TRANSPARENT,
+            );
+            frame.prepare(&list, &mut text, [528, 272], 1.)?;
+            let full = frame.jump_stats().unwrap();
+            assert!(full.direct_refs == 0 && full.edges > 10 * stats.edges);
+            let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
+            let mut peak = 0f32;
+            for (x, y) in actual
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(reference.as_chunks::<2>().0)
+            {
+                let err = (half::f16::from_le_bytes(*x).to_f32()
+                    - half::f16::from_le_bytes(*y).to_f32())
+                .abs();
+                assert!(err.is_finite());
+                peak = peak.max(err);
+            }
+            eprintln!("local {filter:?} separate_clip={separate_clip} peak={peak}");
+            assert!(peak < 0.0015);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan RT adapter and validation layers"]
+fn overlay_device_bins() -> TestResult<()> {
+    let mut gpu = Gpu::new(None, true, false, Default::default())?;
+    let mut text = TextSystem::new(
+        [include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf").to_vec()],
+        Default::default(),
+    )?;
+    let mut overlay = Overlay::new(&gpu)?;
+    let mut frame = Frame2d::default();
+    for (kind, width, height) in [
+        (0, 1021, 509),
+        (1, 515, 127),
+        (2, 577, 320),
+        (3, 321, 97),
+        (4, 319, 191),
+        (5, 1024, 128),
+        (6, 1024, 80),
+        // 超过 256 组前缀与一次 dispatch 的 x 维上限，下一帧缩回小视口。
+        (7, 4097, 4097),
+        (0, 113, 79),
+    ] {
+        let mut list = DrawList::new();
+        let w = width as f32;
+        let h = height as f32;
+        let mut c = list.canvas(Rect::new(0., 0., w, h));
+        for i in 0..match kind {
+            1 => 512,
+            7 => 257,
+            _ => 200,
+        } {
+            let x = (i * 131 % width) as f32;
+            let y = (i * 43 % height) as f32;
+            let t = i as f32;
+            match kind {
+                0 => c.fill_rect(
+                    Rect::new(x + 0.125, y + 0.03125, w * 0.42, 25.33),
+                    Color::linear(0.7, 0.55, 0.3, 0.19),
+                ),
+                1 => c.fill_rect(
+                    Rect::new(4. + t / 2048., 2. + t / 8192., w - 11., h - 9.),
+                    Color::linear(1., 0.3, 0.2, 1. / 8192.),
+                ),
+                2 => c.rounded_rect(
+                    Rect::new(x * 0.1, y * 0.1, 21.5, 21.5),
+                    10.75,
+                    Color::linear(0.7, 0.1, 0.25, 0.12),
+                ),
+                3 => c.fill_rect(
+                    Rect::new(2. + x * 0.34, y * 0.2 + 0.125, 130.3125, 68.75),
+                    Color::linear(if i % 2 == 0 { 60000. } else { 0.1 }, 0.001, 1., 0.06),
+                ),
+                5 => c.fill_rect(
+                    Rect::new(x * 0.45 + 0.00001 * t, y * 0.4, 370.3125, 64.7777),
+                    Color::linear(1., 0.4, 0.05, 0.071),
+                ),
+                6 => c.fill_rect(
+                    Rect::new(15.25 + t * 4.125, 2.63 + t / 1024., 1.5, 67.078),
+                    Color::linear(60000., 0.1, 1., 0.9),
+                ),
+                7 => c.fill_rect(
+                    Rect::new(0.25 + t * 16., 0.125, 18.5, h - 0.25),
+                    Color::linear(0.5, 0.2, 0.1, 0.6),
+                ),
+                _ => c.fill_rect(Rect::new(x, y, 33., 19.), Color::linear(0., 0., 0., 1e-12)),
+            }
+        }
+        let mut images = Vec::new();
+        for enabled in [false, true] {
+            frame.set_device_bins(enabled);
+            frame.prepare(
+                &list,
+                &mut text,
+                [width, height],
+                if kind == 6 { 1.125 } else { 1. },
+            )?;
+            assert_eq!(frame.device_bin_bytes() > 0, enabled);
+            if kind == 7 {
+                assert!(frame.tile_count() > 65536);
+            }
+            images.push(render_clear(&mut gpu, &mut overlay, &frame, 0.)?);
+        }
+        let mut max = [0f32; 4];
+        let mut sq = [0f64; 4];
+        let mut changed = [0usize; 4];
+        for (i, (a, b)) in images[0]
+            .chunks_exact(2)
+            .zip(images[1].chunks_exact(2))
+            .enumerate()
+        {
+            let decode = |x: &[u8]| half::f16::from_le_bytes([x[0], x[1]]).to_f32();
+            let diff = (decode(a) - decode(b)).abs();
+            assert!(diff.is_finite());
+            let k = i % 4;
+            max[k] = max[k].max(diff);
+            sq[k] += f64::from(diff).powi(2);
+            changed[k] += usize::from(diff != 0.);
+        }
+        eprintln!(
+            "case {kind} {width} max={max:?} rms={:?} changed={changed:?}",
+            sq.map(|x| (x / (width * height) as f64).sqrt())
+        );
+        assert_eq!(max, [0.; 4]);
     }
     Ok(())
 }

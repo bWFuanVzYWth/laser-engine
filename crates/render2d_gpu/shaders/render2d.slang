@@ -27,12 +27,24 @@ struct View {
     uint areaLookup;
     uint stampLookup;
     uint stampBase;
-    uint nested;
-    uint boundedCells;
 };
 [[vk::push_constant]] ConstantBuffer<View> view;
 
-#include "composite.slang"
+func curveAddress(uint tag) -> uint {
+    return (tag & 0x03ffffffu) << 3;
+}
+
+func instanceAt(uint index) -> uint {
+    return view.tiles[index] & (view.refStride == 1u ? 0xfffffu : 0xffffffffu);
+}
+func clipAt(uint index, float2 origin) -> float4 {
+    var addr = view.clipBase + 4u * (view.tiles[index] >> 20u);
+    if (view.refStride != 1u)
+        addr = view.tiles[index + 1u];
+    return asfloat(uint4(view.tiles[addr], view.tiles[addr + 1], view.tiles[addr + 2],
+                         view.tiles[addr + 3])) -
+           origin.xyxy;
+}
 #include "coverage.slang"
 #include "grid.slang"
 #include "mitchell.slang"
@@ -52,6 +64,12 @@ struct VertexOutput {
         : float2[6] = {
               float2(0, 0), float2(1, 0), float2(0, 1), float2(0, 1), float2(1, 0), float2(1, 1),
     };
+    if ((view.filteredCount & 0x80000000u) != 0u) {
+        let run = view.grid[6u + instance_id].x;
+        let r = view.instances[run].rect;
+        let pos = r.xy + corners[vertex_id] * float2(r.z, 16.);
+        return {float4(pos * view.transform - 1.0, 0.0, 1.0), uint2(instance_id, 0)};
+    }
     let base = 4 * instance_id;
     let origin = float2(view.tiles[base], view.tiles[base + 1]);
     let pos = origin + corners[vertex_id] * 16.0;
@@ -69,13 +87,7 @@ struct VertexOutput {
 
 #ifdef JUMP
 #include "jump.slang"
+#ifdef DEVICE_BINS
+#include "device_bins.slang"
 #endif
-#ifdef BOX_SWEEP
-#include "sweep.slang"
-[shader("fragment")] float4 sweep_box_main(VertexOutput input) : SV_Target0 {
-    return sweepCell(input.range, input.position.xy - 0.5);
-}
 #endif
-[shader("fragment")] float4 fragment_main(VertexOutput input) : SV_Target0 {
-    return resolvePixel(input.range, input.position.xy - 0.5, 1.0);
-}

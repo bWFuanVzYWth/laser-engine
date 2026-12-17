@@ -25,6 +25,8 @@ light_tree = { path = "../light_tree" }
 shader_build = { path = "../shader_build" }
 
 [dev-dependencies]
+render2d_gpu = { path = "../render2d_gpu", features = ["reference"] }
+ui = { path = "../ui" }
 render2d = { path = "../render2d", features = ["text"] }
 png = "0.18"
 shader_build = { path = "../shader_build" }
@@ -77,4 +79,8 @@ required-features = ["display-tests", "overlay"]
 
 [[example]]
 name = "overlay"
+required-features = ["display-tests", "overlay"]
+
+[[example]]
+name = "fractals"
 required-features = ["display-tests", "overlay"]

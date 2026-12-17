@@ -29,6 +29,7 @@ pub struct TilePlan<'a> {
 #[derive(Default)]
 pub struct TileCache {
     whole_only: bool,
+    direct: bool,
     grid_budget: Option<u64>,
     reconstruction_modes: [bool; 2],
     extent: [u32; 2],
@@ -73,7 +74,7 @@ impl Frame2d {
         if h[3] - h[2] > 8 * stride {
             return false;
         }
-        let paths = || refs(data, h, self.tile_count(), stride);
+        let paths = || refs(data, h, self.tiles.count, stride);
         for (i, [id, _]) in paths().enumerate() {
             let a = self.instances[id as usize].rect;
             for [prev, _] in paths().take(i) {
@@ -87,11 +88,18 @@ impl Frame2d {
     }
 
     // 覆盖四组的滤波支撑域，优先用一次线性扫描验证有序路径。
-    pub(super) fn isolated_tile(&self, data: &[u32], slot: u32, unclipped: bool) -> bool {
+    // 事件路径在发布前调用，视口和引用起点必须来自本次分块。
+    pub(super) fn isolated_tile(
+        &self,
+        data: &[u32],
+        slot: u32,
+        unclipped: bool,
+        extent: [u32; 2],
+    ) -> bool {
         let h = &data[slot as usize * 4..][..4];
         let mut end = [f32::NEG_INFINITY; 2];
         let mut axes = [true; 2];
-        for [id, clip] in refs(data, h, self.tile_count(), self.reference_stride()) {
+        for [id, clip] in refs(data, h, self.tiles.count, self.reference_stride()) {
             let item = &self.instances[id as usize];
             if item.params[0] != 1. || item.rect.iter().any(|v| v.abs() > 65536.) {
                 return false;
@@ -101,7 +109,7 @@ impl Frame2d {
                 for k in 0..2 {
                     if f32::from_bits(bounds[k]) > (h[k] as f32 - 1.5).max(0.)
                         || f32::from_bits(bounds[k + 2])
-                            < (h[k] as f32 + 17.5).min(self.extent[k] as f32)
+                            < (h[k] as f32 + 17.5).min(extent[k] as f32)
                     {
                         return false;
                     }
@@ -123,18 +131,19 @@ impl Frame2d {
     pub fn split_paths(&self, plan: &TilePlan<'_>, order: &mut Vec<u32>) -> u32 {
         order.clear();
         let n = plan.dirty_count as usize;
-        if (self.jump_enabled && !self.jump_stats.paths)
+        // 事件模式已在准备时逐块验证分离性，且不跨帧重排或复用物理槽。
+        if self.jump_stats.paths && self.jump_stats.local_tiles == 0 {
+            return plan.dirty_count;
+        }
+        if !self.jump_stats.paths
             || n == 0
             || self.scale != 1.
-            || self.rectangles_only
             || plan.data.len() / 4 + n > u32::MAX as usize
             || order.try_reserve(n).is_err()
         {
             return 0;
         }
         let data: &[u32] = bytemuck::cast_slice(plan.data);
-        let unclipped = self.batches.len() == 1
-            && self.batches[0].bounds == [0., 0., self.extent[0] as f32, self.extent[1] as f32];
         order.resize(n, 0);
         let mut front = 0;
         let mut back = n;
@@ -144,7 +153,12 @@ impl Frame2d {
             } else {
                 data[plan.dirty_start as usize + i]
             };
-            if self.isolated_tile(data, slot, unclipped) {
+            let independent = {
+                // 混排保留原路径引用，扫描块只引用预合成实例或透明占位。
+                let first = data[slot as usize * 4 + 2] as usize;
+                self.instances[(data[first] & 0xfffff) as usize].params[0] == 1.
+            };
+            if independent {
                 order[front] = slot;
                 front += 1;
             } else {
@@ -199,7 +213,7 @@ impl TileCache {
                 let item = &self.instances[x[0] as usize];
                 // 路径和分区的首地址均在 params.y。临时数据变化不影响普通形状和持久字形。
                 let kind = item.params[0];
-                (kind == 0. || kind == 2. || (item.params[1] as usize) < stable)
+                (kind == 0. || kind == 2. || (item.params[1].to_bits() as usize) < stable)
                     && self.tiles[l..l + 4] == f.tiles.data[r..r + 4]
                     && bytemuck::bytes_of(item) == bytemuck::bytes_of(&f.instances[y[0] as usize])
             })
@@ -310,8 +324,10 @@ impl TileCache {
             return None;
         }
         // 格式切换时相同字数可表示不同的候选数量，禁止逐对比较。
-        let compatible =
-            self.extent == f.extent && self.scale == f.scale && self.stride == f.reference_stride();
+        let compatible = std::mem::replace(&mut self.direct, f.direct) == f.direct
+            && self.extent == f.extent
+            && self.scale == f.scale
+            && self.stride == f.reference_stride();
         let stable = if self.outline_id != f.outline_id() {
             0
         } else if self.persistent == persistent && self.words == transient {
@@ -343,8 +359,10 @@ impl TileCache {
                                 self.tiles[start..start + 4] == *h
                             },
                         )));
-        let whole =
-            n >= 128 && ((stamps && f.has_area_candidates()) || (glyphs && f.glyph_candidates()));
+        // 扫描块的实例指向帧内跳变表，只接受整个输入与瞬态数据都相同的快照。
+        let whole = !f.direct
+            || n >= 128
+                && ((stamps && f.has_area_candidates()) || (glyphs && f.glyph_candidates()));
         let previous = std::mem::replace(&mut self.whole_only, whole);
         let previous_budget = std::mem::replace(&mut self.grid_budget, f.grid_budget);
         let modes = [stamps, glyphs];
@@ -357,7 +375,8 @@ impl TileCache {
             return Some(TilePlan::default());
         }
         // 只有颜色可变。块引用、裁剪、曲线代次、参数地址和透明剔除必须不变。
-        let recolor = last != Previous::Whole
+        let recolor = f.direct
+            && last != Previous::Whole
             && same_inputs
             && whole
             && self.instances.iter().zip(&f.instances).all(|(a, b)| {
@@ -481,6 +500,7 @@ mod tests {
             extent: [16, 16],
             scale: 1.,
             cache_enabled: true,
+            direct: true,
             ..Default::default()
         };
         f.instances = vec![
@@ -523,12 +543,12 @@ mod tests {
                 item.rect = [x, y, 4., 4.];
                 item.params[0] = 1.;
             }
-            assert!(f.isolated_tile(&f.tiles.data, 0, true));
+            assert!(f.isolated_tile(&f.tiles.data, 0, true, f.extent));
             f.instances[3].rect[0] = 3.;
-            assert!(!f.isolated_tile(&f.tiles.data, 0, true));
+            assert!(!f.isolated_tile(&f.tiles.data, 0, true, f.extent));
             f.instances[3].rect = [7., 7., 4., 4.];
             f.instances[3].params[0] = 0.;
-            assert!(!f.isolated_tile(&f.tiles.data, 0, true));
+            assert!(!f.isolated_tile(&f.tiles.data, 0, true, f.extent));
         }
     }
 
@@ -547,21 +567,30 @@ mod tests {
                 .build(&f.instances, &f.batches, 1., f.extent, f.filter)
                 .unwrap();
             let mut cache = TileCache::default();
-            let mut order = Vec::new();
-            assert_eq!(f.split_paths(&cache.plan(&f).unwrap(), &mut order), 2);
-            assert_eq!(order, [0, 2, 1]);
+            let slots = |f: &Frame2d, plan: TilePlan<'_>| {
+                let data = bytemuck::cast_slice(plan.data);
+                (0..plan.dirty_count)
+                    .map(|i| {
+                        if plan.dirty_start == 0 {
+                            i
+                        } else {
+                            data[(plan.dirty_start + i) as usize]
+                        }
+                    })
+                    .filter(|&i| f.isolated_tile(data, i, false, f.extent))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(slots(&f, cache.plan(&f).unwrap()), [0, 2]);
             f.instances[1].rect[0] = 7.49;
             f.instances[3].color[0] = 0.;
             let plan = cache.plan(&f).unwrap();
             assert_eq!(plan.dirty_count, 2);
-            assert_eq!(f.split_paths(&plan, &mut order), 1);
-            assert_eq!(order, [2, 0]);
+            assert_eq!(slots(&f, plan), [2]);
             f.batches[0].bounds[2] = 49.;
             f.tiles
                 .build(&f.instances, &f.batches, 1., f.extent, f.filter)
                 .unwrap();
-            assert_eq!(f.split_paths(&cache.plan(&f).unwrap(), &mut order), 0);
-            assert!(order.is_empty());
+            assert!(slots(&f, cache.plan(&f).unwrap()).is_empty());
         }
     }
 

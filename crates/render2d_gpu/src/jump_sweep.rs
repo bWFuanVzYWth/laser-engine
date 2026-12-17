@@ -4,46 +4,97 @@ use crate::{
     jump_curve::{Curve, Edge},
     jump_order::Order,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 pub(super) type Rgba = [f64; 4];
-#[derive(Clone, Copy, Default)]
+// 将原归约树的左右选择编码成高位优先的路径。去掉单子树节点时保留
+// 所有非空分叉的求值顺序，包括图层数不是二的幂的情形。
+fn paths(keys: &mut [u32], key: u32, bit: u32) {
+    match keys.len() {
+        0 => (),
+        1 => keys[0] = key,
+        n => {
+            let (left, right) = keys.split_at_mut(n / 2);
+            paths(left, key, bit >> 1);
+            paths(right, key | bit, bit >> 1);
+        }
+    }
+}
+#[derive(Default, Clone, Copy)]
 struct Node {
-    children: [u32; 2],
-    winding: i32,
+    key: u32,
+    // 非零时为分叉位。叶子仅用第一槽保存有符号绕数。
+    bit: u32,
+    slots: [u32; 2],
     color: Rgba,
 }
 struct States<'a> {
     arena: Vec<Node>,
+    keys: Vec<u32>,
+    leaves: Vec<u32>,
     colors: &'a [Rgba],
 }
-impl States<'_> {
-    fn update(&mut self, root: u32, lo: usize, hi: usize, e: Edge) -> Result<u32, Error> {
-        let mut n = self.arena[root as usize];
-        if hi - lo == 1 {
-            n.winding += e.winding;
-            n.color = if n.winding != 0 {
-                self.colors[lo]
-            } else {
-                [0.; 4]
-            };
-        } else {
-            let mid = (lo + hi) / 2;
-            if e.layer < mid {
-                n.children[0] = self.update(n.children[0], lo, mid, e)?
-            } else {
-                n.children[1] = self.update(n.children[1], mid, hi, e)?
-            }
-            let [back, front] = n.children.map(|i| self.arena[i as usize].color);
-            n.color = std::array::from_fn(|i| front[i] + (1. - front[3]) * back[i]);
-        }
-        if n.winding == 0 && n.children == [0; 2] {
-            return Ok(0);
-        }
-        if self.arena.len() >= 4_194_304 {
+impl<'a> States<'a> {
+    fn new(colors: &'a [Rgba]) -> Result<Self, Error> {
+        if colors.len() > u32::MAX as usize {
             return Err(Error::Capacity);
         }
+        let mut keys = vec![0; colors.len()];
+        paths(&mut keys, 0, 1 << 31);
+        Ok(Self {
+            arena: vec![Node::default()],
+            colors,
+            keys,
+            leaves: vec![0; colors.len()],
+        })
+    }
+    fn push(&mut self, n: Node) -> Result<u32, Error> {
+        let id = u32::try_from(self.arena.len()).map_err(|_| Error::Capacity)?;
         self.arena.push(n);
-        Ok((self.arena.len() - 1) as u32)
+        Ok(id)
+    }
+    fn update(&mut self, root: u32, layer: usize, winding: i32) -> Result<u32, Error> {
+        let key = self.keys[layer];
+        let mut n = self.arena[root as usize];
+        let diff = n.key ^ key;
+        if root == 0 || (diff == 0 && n.bit == 0) {
+            let w = n.slots[0] as i32 + winding;
+            if w == 0 {
+                return Ok(0);
+            }
+            // 同层的相同绕数叶可跨任意历史根共享。每层仅留最近一次，按层号直取。
+            let prev = self.leaves[layer];
+            if prev != 0 && self.arena[prev as usize].slots[0] == w as u32 {
+                return Ok(prev);
+            }
+            let leaf = self.push(Node {
+                key,
+                bit: 0,
+                slots: [w as u32, 0],
+                color: self.colors[layer],
+            })?;
+            self.leaves[layer] = leaf;
+            return Ok(leaf);
+        }
+        // bit 为二的幂或叶子的零。最高差异位高于分叉位时，必须在旧子树上方分叉。
+        if (diff >> 1) >= n.bit {
+            let bit = 1 << diff.ilog2();
+            n = Node {
+                key,
+                bit,
+                slots: [root; 2],
+                color: [0.; 4],
+            };
+            n.slots[usize::from(key & bit != 0)] = 0;
+        }
+        let side = usize::from(key & n.bit != 0);
+        let child = self.update(n.slots[side], layer, winding)?;
+        if child == 0 {
+            return Ok(n.slots[1 - side]);
+        }
+        n.slots[side] = child;
+        let [back, front] = n.slots.map(|i| self.arena[i as usize].color);
+        n.color = std::array::from_fn(|i| front[i] + (1. - front[3]) * back[i]);
+        self.push(n)
     }
 }
 #[derive(Default, Clone, Copy)]
@@ -53,18 +104,36 @@ struct Prefix {
     jump: Rgba,
 }
 #[derive(Clone, Copy)]
-pub(super) struct Span {
-    pub curve: Curve,
+pub(super) enum Geometry<'a> {
+    Wall(f64),
+    Original(&'a Curve),
+}
+#[derive(Clone, Copy)]
+pub(super) struct Span<'a> {
+    pub geometry: Geometry<'a>,
     pub lo: i64,
     pub hi: i64,
     pub jump: Rgba,
 }
+impl Span<'_> {
+    pub(super) fn curve(&self) -> Curve {
+        match self.geometry {
+            Geometry::Original(c) => *c,
+            Geometry::Wall(x) => Curve::line(
+                [x, self.lo as f64 / crate::jump_curve::SCALE],
+                [x, self.hi as f64 / crate::jump_curve::SCALE],
+            ),
+        }
+    }
+}
 /// 每次完整准备的实际工作量。只统计单调边之后的事件路径。
 #[derive(Default, Clone, Copy, Debug)]
 pub struct JumpStats {
-    /// 已证明可独立积分的块引用总量。非零时没有构造扫描线。
+    /// 已证明可独立积分的块引用总量。混合帧可同时包含扫描块。
     pub direct_refs: usize,
-    /// 直接路径中所有实例都是独立的小路径，可以在 Mitchell 下复用轴和字形。
+    /// 局部扫描接管的块数，完整扫描和纯直接积分时为零。
+    pub local_tiles: usize,
+    /// Mitchell 允许对独立路径块复用已有的路径管线。
     pub paths: bool,
     /// 裁剪后的单调边数。
     pub edges: usize,
@@ -83,35 +152,47 @@ pub struct JumpStats {
     /// 持久归约树节点总数。
     pub nodes: usize,
 }
-pub(super) fn sweep(
-    edges: &[Edge],
+pub(super) fn sweep<'a>(
+    edges: &'a [Edge],
     colors: &[Rgba],
     stats: &mut JumpStats,
-) -> Result<Vec<Span>, Error> {
+) -> Result<Vec<Span<'a>>, Error> {
     stats.edges = edges.len();
     // 即使浮点误判制造了伪事件，交换数和前缀更新都不能突破二次界。
     let square = edges.len().saturating_mul(edges.len());
-    let swap_limit = square.saturating_mul(20).min(1 << 22);
-    let update_limit = square.saturating_mul(4).min(1 << 23);
-    let mut states = States {
-        arena: vec![Node::default()],
-        colors,
-    };
+    let swap_limit = square.saturating_mul(20);
+    let update_limit = square.saturating_mul(4);
+    let mut states = States::new(colors)?;
     let mut prefix = vec![Prefix::default(); edges.len()];
     let mut active = Order::default();
-    let mut spans = Vec::new();
-    let mut events = BTreeSet::new();
-    let mut next = vec![None; edges.len()];
-    const START: usize = usize::MAX;
-    const END: usize = START - 1;
+    let mut spans = Vec::with_capacity(edges.len());
+    // 端点固定且只消费一次。动态树只保存相邻边的可撤销交换事件。
+    // 一条左边最多持有一个预约。交换严格早于两端的结束刻度，因此 MAX 可作空值。
+    const NONE: i64 = i64::MAX;
+    let mut events = BTreeSet::<(i64, usize)>::new();
+    let mut next = vec![NONE; edges.len()];
+    let cancel = |i: usize, next: &mut [i64], events: &mut BTreeSet<(i64, usize)>| {
+        if next[i] != NONE {
+            events.remove(&(next[i], i));
+            next[i] = NONE;
+        }
+    };
+    let mut ends = Vec::with_capacity(2 * edges.len());
     for (i, e) in edges.iter().enumerate() {
-        events.insert((e.start, i, START));
-        events.insert((e.end, i, END));
+        ends.push((e.start, i * 2));
+        ends.push((e.end, i * 2 + 1));
     }
+    ends.sort_unstable();
+    let mut ends = ends.into_iter().peekable();
     // 一个高度内多次查秩和排序时复用曲线横坐标。每条边只保留最后一次求值。
-    let mut cache = vec![(-1i64, 0.); edges.len()];
+    // 物理裁剪后事件非负，竖边可在全部高度复用一次求值。
+    const FIXED: i64 = i64::MIN;
+    let mut cache: Vec<_> = edges
+        .iter()
+        .map(|e| e.curve.wall().map_or((NONE, 0.), |x| (FIXED, x)))
+        .collect();
     let mut x_at = |i: usize, t: i64| {
-        if cache[i].0 != t {
+        if cache[i].0 != t && cache[i].0 != FIXED {
             cache[i] = (t, edges[i].curve.x(crate::jump_curve::y_at(t)))
         }
         cache[i].1
@@ -121,13 +202,13 @@ pub(super) fn sweep(
         let y = x_at(b, t);
         x < y || (x == y && a < b)
     };
-    let close = |i: usize, p: Prefix, t: i64, spans: &mut Vec<Span>| -> Result<(), Error> {
+    let close = |i: usize, p: Prefix, t: i64, spans: &mut Vec<Span<'a>>| -> Result<(), Error> {
         if p.from < t && p.jump != [0.; 4] {
-            if spans.len() >= 1 << 20 {
-                return Err(Error::Capacity);
-            }
             spans.push(Span {
-                curve: edges[i].curve,
+                geometry: edges[i]
+                    .curve
+                    .wall()
+                    .map_or(Geometry::Original(&edges[i].curve), Geometry::Wall),
                 lo: p.from,
                 hi: t,
                 jump: p.jump,
@@ -138,27 +219,24 @@ pub(super) fn sweep(
     let renew_at = |active: &Order,
                     r: usize,
                     t: i64,
-                    next: &mut [Option<(i64, usize, usize)>],
-                    events: &mut BTreeSet<(i64, usize, usize)>,
+                    next: &mut [i64],
+                    events: &mut BTreeSet<(i64, usize)>,
                     stats: &mut JumpStats|
      -> Result<(), Error> {
         let Some(i) = active.get(r) else {
             return Ok(());
         };
-        if let Some(event) = next[i].take() {
-            events.remove(&event);
-        }
+        cancel(i, next, events);
         if let Some(j) = active.get(r + 1) {
             stats.certificates += 1;
             if let Some(y) = edges[i].next(edges[j], t, i < j)? {
-                let event = (y, i, j);
-                next[i] = Some(event);
-                events.insert(event);
+                next[i] = y;
+                events.insert((y, i));
             }
         }
         Ok(())
     };
-    let save = |spans: &mut Vec<Span>,
+    let save = |spans: &mut Vec<Span<'a>>,
                 p: &mut Prefix,
                 i: usize,
                 t: i64,
@@ -188,22 +266,33 @@ pub(super) fn sweep(
     let mut cross = Vec::new();
     let mut removed = Vec::new();
     let mut ranks = Vec::new();
-    while let Some(&(t, _, _)) = events.first() {
+    let mut dirty = Vec::new();
+    let mut touched = vec![false; edges.len()];
+    let mut delta = vec![0i32; colors.len()];
+    loop {
+        let t = match (ends.peek(), events.first()) {
+            (Some(a), Some(b)) => a.0.min(b.0),
+            (Some(a), None) => a.0,
+            (None, Some(b)) => b.0,
+            (None, None) => break,
+        };
         start.clear();
         end.clear();
         cross.clear();
         removed.clear();
         ranks.clear();
-        while events.first().is_some_and(|e| e.0 == t) {
-            let (_, id, j) = events.pop_first().unwrap();
-            match j {
-                START => start.push(id),
-                END => end.push(id),
-                _ => {
-                    next[id] = None;
-                    cross.push(id)
-                }
+        dirty.clear();
+        while let Some((_, k)) = ends.next_if(|e| e.0 == t) {
+            if k & 1 == 0 {
+                start.push(k / 2);
+            } else {
+                end.push(k / 2);
             }
+        }
+        while events.first().is_some_and(|e| e.0 == t) {
+            let (_, id) = events.pop_first().unwrap();
+            next[id] = NONE;
+            cross.push(id);
         }
         // 孤立交换只改变中间一个前缀。交换后第二条边的根与交换前完全相同，
         // 先验证两侧邻接，复合交点仍由下方的通用逻辑处理。
@@ -223,7 +312,7 @@ pub(super) fn sweep(
                 }
                 let root = prev.map_or(0, |a| prefix[a].root);
                 let last = prefix[j].root;
-                let middle = states.update(root, 0, colors.len(), edges[j])?;
+                let middle = states.update(root, edges[j].layer, edges[j].winding)?;
                 save(
                     &mut spans,
                     &mut prefix[j],
@@ -261,29 +350,31 @@ pub(super) fn sweep(
             removed.push((r, i));
         }
         removed.sort_unstable();
-        let mut changes = BTreeMap::<usize, Vec<(usize, i32)>>::new();
+
         let mut check = BTreeSet::new();
         for (k, (r, i)) in removed.iter().copied().enumerate() {
-            if let Some(event) = next[i].take() {
-                events.remove(&event);
-            }
+            cancel(i, &mut next, &mut events);
             close(i, prefix[i], t, &mut spans)?;
             active.remove(r - k);
-            changes
-                .entry(r - k)
-                .or_default()
-                .push((edges[i].layer, -edges[i].winding));
+            dirty.push((r - k, edges[i].layer, -edges[i].winding));
             if r > k {
                 check.insert(r - k - 1);
             }
         }
+        // 复合交点的交换次数可达平方级，每个受影响的秩只记一次。
+        let mut mark = |r: usize| {
+            if !touched[r] {
+                touched[r] = true;
+                dirty.push((r, 0, 0));
+            }
+        };
         for &i in &cross {
             let r = active.rank(|j| before(j, i, t - 1));
             if active.get(r) != Some(i) {
                 return Err(Error::JumpPredicate);
             }
             check.insert(r);
-            changes.entry(r).or_default();
+            mark(r);
         }
         // 一次交换只可能破坏两侧的邻接。相同高度内每次成功交换减少一个逆序对。
         while let Some(r) = check.pop_first() {
@@ -299,8 +390,8 @@ pub(super) fn sweep(
             }
             active.replace(r, j);
             active.replace(r + 1, i);
-            changes.entry(r).or_default();
-            changes.entry(r + 1).or_default();
+            mark(r);
+            mark(r + 1);
             if r > 0 {
                 check.insert(r - 1);
             }
@@ -317,45 +408,43 @@ pub(super) fn sweep(
             }
         });
         ranks.extend(start.iter().map(|&id| active.rank(|j| before(j, id, t))));
-        let mut dirty = BTreeMap::<usize, Vec<(usize, i32)>>::new();
-        for (r, delta) in changes {
-            let pos = r + ranks.partition_point(|&x| x <= r);
-            dirty.entry(pos).or_default().extend(delta);
+        for (r, _, d) in &mut dirty {
+            if *d == 0 {
+                touched[*r] = false;
+            }
+            *r += ranks.partition_point(|&x| x <= *r);
         }
         for (k, i) in start.iter().copied().enumerate() {
             let r = ranks[k] + k;
             active.insert(r, i);
-            dirty
-                .entry(r)
-                .or_default()
-                .push((edges[i].layer, edges[i].winding));
+            dirty.push((r, edges[i].layer, edges[i].winding));
         }
-        // 只重建改变的相邻对证书，队列中每条活动边最多一个未来事件。
-        let mut renew = BTreeSet::new();
-        for &r in dirty.keys() {
-            renew.insert(r);
-            if r > 0 {
-                renew.insert(r - 1);
+        dirty.sort_unstable_by_key(|e| e.0);
+        // 有序编辑的相邻对也是有序的，只需跳过前一处已处理的邻居。
+        let mut first = 0;
+        for &(r, _, _) in &dirty {
+            for rank in first.max(r.saturating_sub(1))..=r {
+                renew_at(&active, rank, t, &mut next, &mut events, stats)?;
             }
+            first = r + 1;
         }
-        for r in renew {
-            renew_at(&active, r, t, &mut next, &mut events, stats)?;
-        }
-        // 前缀净变化归零即可跳到下一处编辑，水平边只访问真正跨越的活动边。
-        let mut delta = BTreeMap::<usize, i32>::new();
+        // 非零项计数归零即证明整张差分表恢复为空，不必逐高度重置。
+        let mut changed = 0usize;
         let mut r = 0;
-        while !dirty.is_empty() || !delta.is_empty() {
-            if delta.is_empty() {
-                r = *dirty.first_key_value().unwrap().0;
+        let mut edits = dirty.as_slice();
+        while !edits.is_empty() || changed != 0 {
+            if changed == 0 {
+                r = edits[0].0;
             }
-            if let Some(ds) = dirty.remove(&r) {
-                for (layer, d) in ds {
-                    let v = delta.entry(layer).or_default();
-                    *v += d;
-                    if *v == 0 {
-                        delta.remove(&layer);
-                    }
+            while let Some(&(pos, layer, d)) = edits.first() {
+                if pos != r {
+                    break;
                 }
+                edits = &edits[1..];
+                let v = &mut delta[layer];
+                changed += usize::from(*v == 0);
+                *v += d;
+                changed -= usize::from(*v == 0);
             }
             if let Some(i) = active.get(r) {
                 let root = if r == 0 {
@@ -363,9 +452,9 @@ pub(super) fn sweep(
                 } else {
                     prefix[active.get(r - 1).unwrap()].root
                 };
-                let new = states.update(root, 0, colors.len(), edges[i])?;
+                let new = states.update(root, edges[i].layer, edges[i].winding)?;
                 save(&mut spans, &mut prefix[i], i, t, root, new, &states, stats)?;
-            } else if !delta.is_empty() {
+            } else if changed != 0 {
                 return Err(Error::JumpPredicate);
             }
             r += 1;
@@ -387,6 +476,39 @@ mod tests {
             winding: w,
             start: 0,
             end: tick(10.),
+        }
+    }
+    #[test]
+    fn compressed_roots_match_full_reduction_and_survive_edits() {
+        fn reduce(colors: &[Rgba], winding: &[i32]) -> Rgba {
+            if colors.len() == 1 {
+                return if winding[0] == 0 { [0.; 4] } else { colors[0] };
+            }
+            let m = colors.len() / 2;
+            let back = reduce(&colors[..m], &winding[..m]);
+            let front = reduce(&colors[m..], &winding[m..]);
+            std::array::from_fn(|i| front[i] + (1. - front[3]) * back[i])
+        }
+        for n in [1, 2, 3, 5, 13, 32, 33, 127, 257] {
+            let colors: Vec<_> = (0..n)
+                .map(|i| [i as f64 * 0.013, 0.03, -0.7, 0.17])
+                .collect();
+            let mut tree = States::new(&colors).unwrap();
+            let mut winding = vec![0; n];
+            let mut saved = Vec::new();
+            let mut root = 0;
+            for d in [1, 1, -1, -1] {
+                for i in 0..n {
+                    let j = (i * 19) % n;
+                    winding[j] += d;
+                    root = tree.update(root, j, d).unwrap();
+                    saved.push((root, reduce(&colors, &winding)));
+                }
+            }
+            assert_eq!(root, 0);
+            for (id, expected) in saved {
+                assert_eq!(tree.arena[id as usize].color, expected);
+            }
         }
     }
     #[test]
@@ -466,7 +588,7 @@ mod tests {
                     }
                     let got: f64 = spans
                         .iter()
-                        .filter(|p| p.lo <= t && t < p.hi && p.curve.x(y) > x)
+                        .filter(|p| p.lo <= t && t < p.hi && p.curve().x(y) > x)
                         .map(|p| p.jump[0])
                         .sum();
                     assert!((rgb - got).abs() < 1e-12, "({x},{y}) {got} != {rgb}");

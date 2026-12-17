@@ -1,6 +1,8 @@
 //! 4K 离屏稳态测试。固定排版，每帧重新准备实例、分块、上传和提交。
 #[path = "../test_support/display.rs"]
 mod fixture;
+#[path = "../test_support/fractal_scene.rs"]
+mod fractal_scene;
 
 #[path = "../test_support/overlay.rs"]
 mod overlay;
@@ -32,7 +34,7 @@ fn describe_axis(frame: &Frame2d, plan: &render2d_gpu::FramePlan<'_>) {
     for job in plan.tail[begin..].chunks_exact(4).take(a.images as usize) {
         let item = items[job[0] as usize];
         let bands = item[10] as usize;
-        let table = item[9] as usize;
+        let table = item[9].to_bits() as usize;
         let width = (item[2] * 4.).ceil() as u32 + 1;
         for y in 0..=(item[3] * 4.).ceil() as u32 {
             let origin = ((item[1] * 4.).fract() - y as f32) * 0.25;
@@ -53,29 +55,97 @@ fn describe_axis(frame: &Frame2d, plan: &render2d_gpu::FramePlan<'_>) {
         plan.bytes, plan.work.stages
     );
 }
+fn describe_tiles(
+    name: &str,
+    filter: ReconstructionFilter,
+    overlay: &Frame2d,
+    fractal: Option<&fractal_scene::Scene>,
+) {
+    // 只读最后一帧的块表。引用槽位不代表实际执行次数。
+    if let Some(s) = overlay.jump_stats() {
+        eprintln!("jump {s:?}");
+    }
+    let raw: &[u32] = bytemuck::cast_slice(overlay.tile_data());
+    // 扫描块只有一个表实例。还原该表引用的真实片段数，避免将密集块报告为 1。
+    let items: &[[u32; 12]] = bytemuck::cast_slice(overlay.instances());
+    let words: &[u32] = bytemuck::cast_slice(overlay.outlines());
+    let load = |h: &[u32]| {
+        let stride = overlay.reference_stride();
+        let i = raw[h[2] as usize] & if stride == 1 { 0xfffff } else { u32::MAX };
+        let item = items[i as usize];
+        if item[8] != 4f32.to_bits() {
+            return (h[3] - h[2]) / stride;
+        }
+        let base = item[9];
+        let tag = words[base as usize];
+        let payload = tag & 0x3fff_ffff;
+        if tag >> 31 == 0 {
+            payload
+        } else {
+            let stride = if tag & 0x4000_0000 != 0 { 8 } else { 13 };
+            (payload - base - 2) / stride
+        }
+    };
+    let mut lens: Vec<_> = raw
+        .chunks_exact(4)
+        .take(overlay.tile_count() as usize)
+        .map(load)
+        .collect();
+    lens.sort_unstable();
+    let percentile = |q: usize| {
+        lens.get((lens.len() * q).div_ceil(100).saturating_sub(1))
+            .copied()
+            .unwrap_or(0)
+    };
+    let refs = lens.iter().copied().map(u64::from).sum::<u64>();
+    eprintln!(
+        "{name} {filter:?} instances={} tiles={} refs={} p50={} p95={} p99={} max={} table_bytes={} outline_bytes={}",
+        overlay.instances().len() / 48,
+        lens.len(),
+        refs,
+        percentile(50),
+        percentile(95),
+        percentile(99),
+        percentile(100),
+        raw.len() * 4,
+        overlay.outlines().len()
+    );
+    if overlay.device_bin_bytes() != 0 {
+        eprintln!(
+            "device bins scratch_bytes={} runs={} source_tiles={} foreground_bytes={}",
+            overlay.device_bin_bytes(),
+            items.len(),
+            items
+                .iter()
+                .map(|item| f32::from_bits(item[2]) as usize / 16)
+                .sum::<usize>(),
+            items.len() * 2048
+        );
+    }
+    if let Some(scene) = fractal {
+        scene.describe();
+        let hot = raw
+            .chunks_exact(4)
+            .take(overlay.tile_count() as usize)
+            .max_by_key(|h| load(h));
+        let top = lens
+            .iter()
+            .rev()
+            .take(lens.len().div_ceil(100))
+            .map(|x| u64::from(*x))
+            .sum::<u64>();
+        eprintln!(
+            "max_tile_xy={:?} top_1pct_refs={top}/{refs}",
+            hot.map(|h| [h[0], h[1]])
+        );
+    }
+}
 fn main() -> Result<()> {
     let warm = count("LASER_WARMUP", 24)?;
     let frames = count("LASER_FRAMES", 80)?;
-    if frames == 0 {
+    if frames == 0 || warm.checked_add(frames).is_none() {
         return Err("LASER_FRAMES must be positive".into());
     }
-    let mut text = fonts()?;
-    let mut gpu = fixture::renderer(SIZE, drt::DisplayTransform::Clamp, true, false)?;
-    gpu.set_stage_timing(true)?;
-    gpu.set_exposure(drt::PrimeDrtSettings::DEFAULT, 0.)?;
-    let input = fixture::frame(3, 1.);
-    let mut overlay = if std::env::var("LASER_SPATIAL").as_deref() == Ok("1") {
-        Frame2d::with_spatial_index()
-    } else {
-        Frame2d::default()
-    };
-    overlay.set_axis_mode(overlay::axis_mode());
-    overlay.set_jump_enabled(std::env::var("LASER_JUMP").as_deref() == Ok("1"));
-    overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
-    if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
-        overlay.set_grid_budget(s.parse()?);
-    }
-    println!("scene,filter,frame,prepare_us,upload_us,overlay_us,wall_us");
     let moving = count("LASER_MOVE", 0)? != 0;
     let motion = std::env::var("LASER_MOTION").unwrap_or_else(|_| {
         if moving {
@@ -91,30 +161,95 @@ fn main() -> Result<()> {
         )
         .then(|| "text".into())
     });
+    let cpu_only = count("LASER_GEOMETRY_ONLY", 0)? != 0;
+    let mut fractal = selection
+        .as_deref()
+        .filter(|s| matches!(*s, "tree" | "fern"))
+        .map(|s| fractal_scene::Scene::new(s, &motion))
+        .transpose()?;
+    let size = fractal.as_ref().map_or(SIZE, fractal_scene::Scene::size);
+    let scale = fractal.as_ref().map_or(1., |s| s.scale);
+    let filters: &[_] = match std::env::var("LASER_FILTER").as_deref() {
+        Ok("box") => &[ReconstructionFilter::Box],
+        Ok("mitchell") => &[ReconstructionFilter::Mitchell],
+        Err(_) => &[ReconstructionFilter::Box, ReconstructionFilter::Mitchell],
+        _ => return Err("invalid LASER_FILTER".into()),
+    };
     if let Some(name) = &selection
+        && fractal.is_none()
         && !SCENES.contains(&name.as_str())
     {
         return Err("unknown LASER_SCENE".into());
     }
-    for name in SCENES {
+    let mut text = fonts()?;
+    let mut overlay = if std::env::var("LASER_SPATIAL").as_deref() == Ok("1") {
+        Frame2d::with_spatial_index()
+    } else {
+        Frame2d::default()
+    };
+    overlay.set_axis_mode(overlay::axis_mode());
+    overlay.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
+    overlay.set_cache_enabled(count("LASER_CACHE", 0)? != 0);
+    if let Ok(s) = std::env::var("LASER_GRID_BYTES") {
+        overlay.set_grid_budget(s.parse()?);
+    }
+    if cpu_only {
+        let scene = fractal
+            .as_mut()
+            .ok_or("LASER_GEOMETRY_ONLY requires tree or fern")?;
+        for &filter in filters {
+            overlay.set_filter(filter);
+            let list = scene.frame(0, filter, &mut text);
+            overlay.prepare(list, &mut text, size, scale)?;
+            describe_tiles(selection.as_deref().unwrap(), filter, &overlay, Some(scene));
+        }
+        return Ok(());
+    }
+    let mut gpu = fixture::renderer(size, drt::DisplayTransform::Clamp, true, false)?;
+    gpu.set_stage_timing(true)?;
+    gpu.set_exposure(drt::PrimeDrtSettings::DEFAULT, 0.)?;
+    let input = if fractal.is_some() {
+        fixture::frame(0, 0.)
+    } else {
+        fixture::frame(3, 1.)
+    };
+    println!("scene,filter,frame,prepare_us,upload_us,overlay_us,wall_us");
+    for name in SCENES.into_iter().chain(["tree", "fern"]) {
         // 极端遮挡单独运行，默认八个场景保持与历史数据可比。
         if selection.as_deref().map_or(
             matches!(
                 name,
-                "crossing" | "dense" | "deep" | "curves" | "shuffled" | "diagonal" | "comb"
+                "crossing"
+                    | "dense"
+                    | "deep"
+                    | "curves"
+                    | "shuffled"
+                    | "diagonal"
+                    | "comb"
+                    | "bezier"
+                    | "tree"
+                    | "fern"
             ),
             |s| s != name,
         ) {
             continue;
         }
-        let sequence = Sequence::new(name, &motion, &mut text)?;
-        for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
+        let sequence = if fractal.is_none() {
+            Some(Sequence::new(name, &motion, &mut text)?)
+        } else {
+            None
+        };
+        for &filter in filters {
             overlay.set_filter(filter);
             let mut rows = Vec::with_capacity(frames);
             for n in 0..warm + frames {
-                let list = sequence.frame(n);
+                let list = if let Some(scene) = &mut fractal {
+                    scene.frame(n, filter, &mut text)
+                } else {
+                    sequence.as_ref().unwrap().frame(n)
+                };
                 let start = Instant::now();
-                overlay.prepare(list, &mut text, SIZE, 1.)?;
+                overlay.prepare(list, &mut text, size, scale)?;
                 let prepared = Instant::now();
                 gpu.set_overlay(&overlay)?;
                 let uploaded = Instant::now();
@@ -141,34 +276,26 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            // 只读最后一帧的块表。引用槽位不代表实际执行次数。
-            if let Some(s) = overlay.jump_stats() {
-                eprintln!("jump {s:?}");
+            // 串行分项计时外另测吞吐。set_overlay 收回前帧资源，允许准备与前帧设备工作重叠。
+            if std::env::var("LASER_PIPELINED").as_deref() == Ok("1") && frames > 0 {
+                let start = Instant::now();
+                for n in warm..warm + frames {
+                    let list = if let Some(scene) = &mut fractal {
+                        scene.frame(n, filter, &mut text)
+                    } else {
+                        sequence.as_ref().unwrap().frame(n)
+                    };
+                    overlay.prepare(list, &mut text, size, scale)?;
+                    gpu.set_overlay(&overlay)?;
+                    gpu.submit(bytemuck::cast_slice(&input))?;
+                }
+                gpu.wait_for_frame()?;
+                eprintln!(
+                    "{name} {filter:?} pipelined_fps={:.3}",
+                    frames as f64 / start.elapsed().as_secs_f64()
+                );
             }
-            let raw: &[u32] = bytemuck::cast_slice(overlay.tile_data());
-            let mut lens: Vec<_> = raw
-                .chunks_exact(4)
-                .take(overlay.tile_count() as usize)
-                .map(|h| (h[3] - h[2]) / overlay.reference_stride())
-                .collect();
-            lens.sort_unstable();
-            let percentile = |q: usize| {
-                lens.get((lens.len() * q).div_ceil(100).saturating_sub(1))
-                    .copied()
-                    .unwrap_or(0)
-            };
-            let refs = lens.iter().copied().map(u64::from).sum::<u64>();
-            eprintln!(
-                "{name} {filter:?} instances={} tiles={} refs={} p50={} p95={} p99={} max={} table_bytes={}",
-                overlay.instances().len() / 48,
-                lens.len(),
-                refs,
-                percentile(50),
-                percentile(95),
-                percentile(99),
-                percentile(100),
-                raw.len() * 4
-            );
+            describe_tiles(name, filter, &overlay, fractal.as_ref());
             let (_, jobs, bytes) = overlay.grid_dispatch();
             eprintln!(
                 "{name} {filter:?} grid jobs={jobs} bytes={bytes} rasters={}",
@@ -225,7 +352,19 @@ fn main() -> Result<()> {
                 let plan = planner.plan(&overlay, render2d_gpu::Options::default())?;
                 describe_axis(&overlay, &plan);
             }
-            let hash = Sha256::digest(gpu.read_display()?)
+            let display = gpu.read_display()?;
+            if let Some(dir) = std::env::var_os("LASER_UI_PROBES") {
+                let path = std::path::PathBuf::from(dir).join(format!("{name}-{filter:?}.png"));
+                let mut enc = png::Encoder::new(
+                    std::io::BufWriter::new(std::fs::File::create(path)?),
+                    size[0],
+                    size[1],
+                );
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()?.write_image_data(&display)?;
+            }
+            let hash = Sha256::digest(display)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
@@ -234,6 +373,20 @@ fn main() -> Result<()> {
             }
             let mut times = rows.iter().map(|v| v[2]).collect::<Vec<_>>();
             times.sort_unstable_by(f64::total_cmp);
+            if fractal.is_some() {
+                let worst = rows
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a[2].total_cmp(&b[2]))
+                    .unwrap()
+                    .0;
+                eprintln!(
+                    "GPU p99/max {:.3}/{:.3} ms worst_sample={worst} sequence_index={}",
+                    times[(frames * 99).div_ceil(100) - 1] / 1e3,
+                    times[frames - 1] / 1e3,
+                    warm + worst
+                );
+            }
             eprintln!(
                 "{name} {filter:?} GPU p50/p95 {:.3}/{:.3} ms sha256={hash}",
                 times[frames.div_ceil(2) - 1] / 1e3,
