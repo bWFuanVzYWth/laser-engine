@@ -5,7 +5,9 @@ use crate::{
     jump_curve::{Curve, Edge, SCALE},
 };
 
-const MAX_TILE_REFS: usize = 4096;
+// 全块只做线性分桶。积分阶段单个子区仍至多访问 4096 层。
+const MAX_REGION_REFS: usize = 4096;
+const MAX_TILE_REFS: usize = 4 * MAX_REGION_REFS;
 const SPLIT_REFS: usize = 256;
 const CUT_BUDGET: usize = 32768;
 
@@ -331,32 +333,40 @@ fn pack(
         record[..4].copy_from_slice(&[l - x, t - y, r - x, b - y].map(|v| (v as f32).to_bits()));
         record[4..].copy_from_slice(&colors[fill.layer].map(f32::to_bits));
     }
-    refs.len() <= 32
-        || regular_cuts(&dst[1..])
-        || simple_cuts(&dst[1..])
-        || shallow_regions(refs, fills, x, y, extent)
+    let packed = &dst[1..];
+    if refs.len() <= 32 || regular_cuts(packed) {
+        return true;
+    }
+    let limit = cut_limit(packed);
+    refs.len() <= limit || bounded_regions(packed, x as f32, y as f32, extent, limit)
 }
 
-// 每个 8×8 工作组的 44×44 子格分成 4×4 份。相邻工作组的支撑域有重叠。
-fn shallow_regions(refs: &[u32], fills: &[Fill], x: f64, y: f64, extent: [u32; 2]) -> bool {
-    let mut counts = [0u8; 64];
-    for &id in refs {
-        let [l, t, r, b] = fills[id as usize].bounds;
-        let hits = |lo: f64, hi: f64, base: f64, limit: u32| {
+// 用与 binRectangles 相同的局部 FP32 范围计数，包含视口钳位和重叠支撑。
+// 全块的切点上界也适用于子集。仅在全块判据失败时细查实际访问的层数。
+fn bounded_regions(packed: &[u32], x: f32, y: f32, extent: [u32; 2], limit: usize) -> bool {
+    let mut counts = [0u16; 64];
+    let ranges = |base: f32, n: u32| {
+        [-1.5, 1.25, 4., 6.75, 6.5, 9.25, 12., 14.75].map(|off| {
+            let p = base + off;
+            let clamp = |v: f32| v.clamp(0., n as f32 - 0.25) - base;
+            (clamp(p), clamp(p + 2.5) + 0.25)
+        })
+    };
+    let xs = ranges(x, extent[0]);
+    let ys = ranges(y, extent[1]);
+    for rect in packed.as_chunks::<8>().0 {
+        let [l, t, r, b] = std::array::from_fn(|k| f32::from_bits(rect[k]));
+        let hits = |lo: f32, hi: f32, ranges: &[(f32, f32); 8]| {
             let mut mask = 0u32;
-            for (k, off) in [-1.5, 1.25, 4., 6.75, 6.5, 9.25, 12., 14.75]
-                .into_iter()
-                .enumerate()
-            {
-                let start = (base + off).min(limit as f64 - 0.25);
-                if lo < base + off + 2.75 && hi > start {
+            for (k, &(a, b)) in ranges.iter().enumerate() {
+                if lo < b && hi > a {
                     mask |= 1 << k;
                 }
             }
             mask
         };
-        let mx = hits(l, r, x, extent[0]);
-        let mut my = hits(t, b, y, extent[1]);
+        let mx = hits(l, r, &xs);
+        let mut my = hits(t, b, &ys);
         while my != 0 {
             let iy = my.trailing_zeros();
             my &= my - 1;
@@ -366,10 +376,9 @@ fn shallow_regions(refs: &[u32], fills: &[Fill], x: f64, y: f64, extent: [u32; 2
                 bits &= bits - 1;
                 let slot = (iy / 4) * 32 + (ix / 4) * 16 + (iy % 4) * 4 + ix % 4;
                 let n = &mut counts[slot as usize];
-                if *n == 32 {
+                if *n as usize == limit {
                     return false;
                 }
-
                 *n += 1;
             }
         }
@@ -403,7 +412,12 @@ fn regular_cuts(packed: &[u32]) -> bool {
 }
 
 // 对深叠加只接受每轴每个子格内切点种类有界的块。按传给设备的局部 FP32 去重。
+#[cfg(test)]
 fn simple_cuts(packed: &[u32]) -> bool {
+    packed.len() / 8 <= cut_limit(packed)
+}
+
+fn cut_limit(packed: &[u32]) -> usize {
     let mut cuts = [[0u32; 8]; 152];
     let mut counts = [0u8; 152];
     let mut parts = [1usize; 2];
@@ -426,14 +440,14 @@ fn simple_cuts(packed: &[u32]) -> bool {
                 continue;
             }
             if n == 8 {
-                return false;
+                return 32;
             }
             v[n] = key;
             counts[index] += 1;
             parts[axis] = parts[axis].max(n + 2);
         }
     }
-    parts[0] * parts[1] * (packed.len() / 8) <= CUT_BUDGET
+    (CUT_BUDGET / (parts[0] * parts[1])).min(MAX_REGION_REFS)
 }
 
 #[cfg(test)]
@@ -532,6 +546,52 @@ mod tests {
         assert!(!result.owns(0));
         assert_eq!(edges.len(), 2);
         assert!(f.instances.is_empty() && f.words.is_empty());
+    }
+    #[test]
+    fn budgets_follow_regions_even_when_layers_interleave() {
+        // 每个子区最多 4096 层，四个角在画序上交错。
+        let mut f = Frame2d::default();
+        let mut edges = Vec::new();
+        let fills: Vec<_> = (0..MAX_TILE_REFS)
+            .map(|i| {
+                rect(
+                    i,
+                    if i & 1 == 0 { 3. } else { 12. },
+                    if i & 2 == 0 { 3. } else { 12. },
+                )
+            })
+            .collect();
+        let out = Rectangles::extract(
+            &mut f,
+            &mut edges,
+            &vec![[0.2; 4]; fills.len()],
+            [16, 16],
+            &fills,
+        )
+        .unwrap();
+        assert!(out.owns(0));
+        assert!(edges.is_empty());
+        assert_eq!(f.words[0] as usize, fills.len());
+        // 两个相邻区域的支撑相交，各自独立时能通过的集合在公共区域内超限。
+        let mut packed = vec![[0u32; 8]; 4097];
+        for (i, r) in packed.iter_mut().enumerate() {
+            let x = if i % 2 == 0 { 6.5f32 } else { 6.625 };
+            r[..4].copy_from_slice(&[x, 6.5, x + 0.125, 6.75].map(f32::to_bits));
+        }
+        assert!(!bounded_regions(
+            bytemuck::cast_slice(&packed),
+            0.,
+            0.,
+            [16, 16],
+            4096
+        ));
+        assert!(bounded_regions(
+            bytemuck::cast_slice(&packed[..4096]),
+            0.,
+            0.,
+            [16, 16],
+            4096
+        ));
     }
     #[test]
     fn regular_certificate_implies_exact_cut_budget() {

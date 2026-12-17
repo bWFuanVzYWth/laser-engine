@@ -2227,7 +2227,7 @@ fn overlay_rect_bins() -> TestResult<()> {
     let mut frame = Frame2d::default();
     frame.set_device_bins(true);
     let extent = [193, 97];
-    for scene in 0..6 {
+    for scene in 0..7 {
         let mut list = DrawList::new();
         let screen = Rect::new(0., 0., 130., 66.);
         if scene == 1 {
@@ -2240,7 +2240,18 @@ fn overlay_rect_bins() -> TestResult<()> {
             screen
         };
         let mut c = list.canvas(clip);
-        for i in 0..1800 {
+        if scene == 6 {
+            // 单块超过 4096 层，各子区仍有界。交错画序使掩码跨越多个 128 项分组。
+            for i in 0..6144 {
+                let x = if i & 1 == 0 { 2. } else { 8. };
+                let y = if i & 2 == 0 { 2. } else { 8. };
+                c.fill_rect(
+                    Rect::new(x, y, 0.75, 0.75),
+                    Color::linear((i % 7) as f32 / 7., 0.1, 0.4, 0.01),
+                );
+            }
+        }
+        for i in 0..if scene == 6 { 0 } else { 1800 } {
             let x = ((i * 227) % 1073) as f32 * 0.12;
             let y = ((i * 127) % 503) as f32 * 0.13;
             let alpha = if i % 3 == 0 { 0.6 } else { 0.113 };
@@ -2293,7 +2304,7 @@ fn overlay_rect_bins() -> TestResult<()> {
         let stats = frame.jump_stats().unwrap();
         assert_eq!(stats.rect_tiles > 0, scene != 3, "{stats:?}");
         assert_eq!(stats.split_tiles > 0, scene >= 4, "{stats:?}");
-        if scene == 0 || scene == 4 {
+        if scene == 0 || scene == 4 || scene == 6 {
             assert_eq!(stats.edges, 0, "{stats:?}");
         }
         if scene == 2 {

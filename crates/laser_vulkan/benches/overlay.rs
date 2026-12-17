@@ -237,7 +237,7 @@ fn main() -> Result<()> {
     let cpu_only = count("LASER_GEOMETRY_ONLY", 0)? != 0;
     let mut fractal = selection
         .as_deref()
-        .filter(|s| matches!(*s, "tree" | "fern"))
+        .filter(|s| matches!(*s, "tree" | "fern" | "dragon"))
         .map(|s| fractal_scene::Scene::new(s, &motion))
         .transpose()?;
     let size = fractal.as_ref().map_or(SIZE, fractal_scene::Scene::size);
@@ -272,7 +272,7 @@ fn main() -> Result<()> {
     if cpu_only {
         let scene = fractal
             .as_mut()
-            .ok_or("LASER_GEOMETRY_ONLY requires tree or fern")?;
+            .ok_or("LASER_GEOMETRY_ONLY requires tree, fern or dragon")?;
         for &filter in filters {
             overlay.set_filter(filter);
             let list = scene.frame(0, filter, &mut text);
@@ -293,7 +293,7 @@ fn main() -> Result<()> {
         fixture::frame(3, 1.)
     };
     println!("scene,filter,frame,prepare_us,upload_us,overlay_us,wall_us");
-    for name in SCENES.into_iter().chain(["tree", "fern"]) {
+    for name in SCENES.into_iter().chain(["tree", "fern", "dragon"]) {
         // 极端遮挡单独运行，默认八个场景保持与历史数据可比。
         if selection.as_deref().map_or(
             matches!(
@@ -308,6 +308,7 @@ fn main() -> Result<()> {
                     | "bezier"
                     | "tree"
                     | "fern"
+                    | "dragon"
             ),
             |s| s != name,
         ) {

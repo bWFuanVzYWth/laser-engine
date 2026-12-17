@@ -28,10 +28,11 @@ pub(super) struct Scene {
 impl Scene {
     pub(super) fn new(name: &str, motion: &str) -> Result<Self> {
         let mut state = State::default();
-        state.kind = if name == "tree" {
-            Kind::Tree
-        } else {
-            Kind::Fern
+        state.kind = match name {
+            "tree" => Kind::Tree,
+            "fern" => Kind::Fern,
+            "dragon" => Kind::Dragon,
+            _ => return Err("unknown fractal".into()),
         };
         state.configure_fern()?;
         let orbit = match motion {
@@ -40,7 +41,7 @@ impl Scene {
             _ => return Err("fractals require static or orbit motion".into()),
         };
         let diagnostic = state.kind == Kind::Fern && !matches!(state.mark, Mark::Grid);
-        let default = if state.kind == Kind::Tree || diagnostic {
+        let default = if state.kind != Kind::Fern || diagnostic {
             12
         } else {
             18
@@ -52,11 +53,12 @@ impl Scene {
         }
         state.clean = super::count("LASER_CLEAN", 0)? != 0;
         let size = match std::env::var("LASER_FRACTAL_SIZE").as_deref() {
+            Ok("3840x2054") => [3840, 2054],
             Ok("1440x900") => [1440, 900],
             Ok("3840x2160") | Err(_) => SIZE,
             _ => return Err("unsupported LASER_FRACTAL_SIZE".into()),
         };
-        let default_scale = if size == SIZE { 1.5 } else { 1. };
+        let default_scale = if size[0] == SIZE[0] { 1.5 } else { 1. };
         let scale =
             std::env::var("LASER_FRACTAL_SCALE").map_or(Ok(default_scale), |x| x.parse::<f32>())?;
         if !(1.0..=2.).contains(&scale) || size[1] as f32 / scale < 680. {

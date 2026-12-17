@@ -47,7 +47,7 @@
 |编号|当前实现和证据|仍需验证或由调用方保证|
 |---|---|---|
 |CORE、ID、UI|[View](../../crates/ui/src/view.rs) 和候选发布按输入、构建信息、字体及布局有效性判定复用。见 view_reuses_only_published_descriptions、abandoned_candidate_keeps_published_layout、space_change_cancels_old_capture|函数指针排除捕获，仍可隐读时钟、全局状态或产生业务副作用。输入相等性、资源版本及排定时序由调用方保证|
-|SCENE、GEO|[场景校验](../../crates/render2d/src/scene.rs) 与[拓扑规范化](../../crates/render2d_gpu/src/topology.rs) 处理填充规则，保留绘制序。分区的面须内部互不重叠。外部图像尚未注册时返回 Image|分区互斥由调用者保证。描边和布尔拓扑有容差，有限输入也可能在缩放、归一化或 FP32 运算中丢失可表示性|
+|SCENE、GEO|[场景校验](../../crates/render2d/src/scene.rs) 与[扫描](../../crates/render2d_gpu/src/jump_sweep.rs)处理普通填充规则，字形和描边保留[拓扑规范化](../../crates/render2d_gpu/src/topology.rs)，保留绘制序。分区的面须内部互不重叠。外部图像尚未注册时返回 Image|分区互斥由调用者保证。描边和布尔拓扑有容差，有限输入也可能在缩放、归一化或 FP32 运算中丢失可表示性|
 |SPATIAL、INTERSECT|[分块](../../crates/render2d_gpu/src/tiles.rs)、[独立性检查](../../crates/render2d_gpu/src/cache.rs)、[事件谓词](../../crates/render2d_gpu/src/jump_curve.rs)。见 direct_path_checks_candidate_clip_before_publication、three_exchanges_between_the_same_monotone_edges|极近交点、近切与异参数重合仍缺精确谓词保证。保守投影余量和浮点求根误差待证|
 |COVERAGE、VISIBILITY|[前缀扫描](../../crates/render2d_gpu/src/jump_sweep.rs) 与[跳变积分](../../crates/render2d_gpu/shaders/jump.slang)。见 overlay_deep_masks、overlay_jump_curves、overlay_jump_direct|事件量化和浮点求交可能改变局部拓扑|
 |COLOR、FILTER|[颜色类型](../../crates/color/src/display.rs)、[重建](../../crates/render2d_gpu/shaders/mitchell.slang) 与 [Vulkan 混合](../../crates/laser_vulkan/src/overlay.rs)。见 overlay_hdr_and_mixed_reuse、overlay_quality|负瓣、半精度饱和与不同舍入位置的组合尚无统一误差界。二维前景复用不包含三维背景|
@@ -92,7 +92,7 @@ Vulkan 完整扫描的 Mitchell 帧可启用[设备分桶](device-bins.md)。主
 - STORAGE-08 控制点起点按 8 个 u32 对齐。曲线标签从低到高依次为 26 位槽号、4 位首带、2 位次数。局部边键复用首带位存方向和符号，不能再按首带读取。求交包低 29 位存首个标签的字地址，高 3 位存有效曲线数减一。块引用能用低 20 位实例号和高 12 位批次号表示时用单字，否则全帧改用两个字，第二字为裁剪框绝对字地址。跨度、裁剪基址和顺序跨 CPU、GPU、参考积分及 bench 保持一致。
 - STORAGE-09 逐个校验实例、轮廓、块表连同追加任务、共享计算区和 Mitchell 前景。按最终使用范围检查，增长余量不得越界。前景按活动块数乘 2048 字节计，Box 无此项。普通分块另有按视口分配的 CPU 稠密计数表，不能从前景字节数推导主机峰值。准备阶段只掌握通用上限，设备限制和最终计划拼接长度由后端在分配前检查。
 - CACHE-10 可丢弃快照、同帧求交复用及局部候选的预算只控制优化资格。局部结果无法完整生成时撤销候选并从完整输入重算。已选布局的必需缓冲越界返回 BufferTooLarge，整帧拒绝，禁止截断、自动流式分批或降低滤波精度。容量检查不保证所有主机分配都能从内存耗尽中恢复。
-- GEO-07 填充规则在单调分解前规范化，描边采用圆端和圆连接，展开容差为 1/4096 物理像素。拓扑判断另有与包围盒和坐标量级相关的容差。GEO-03 约束保留阶数的曲线分解，不能据此声称偏移曲线、布尔重建和 FP32 归一化无损。
+- GEO-07 普通填充的非零与奇偶规则在扫描叶判定。字形和描边使用兼容转换，描边采用圆端和圆连接，展开容差为 1/4096 物理像素。拓扑判断另有与包围盒和坐标量级相关的容差。GEO-03 约束保留阶数的曲线分解，不能据此声称偏移曲线、布尔重建和 FP32 归一化无损。
 - COLOR-05 输入为显示线性 BT.709 预乘 RGBA，材质透明度范围 [0,1]，预乘 RGB 各分量绝对值至多 65504。sRGB 字节先解码再预乘。覆盖率、材质不透明度、局部合成 alpha、带符号颜色差及卷积后的 alpha 必须分别解释。只有完成单元合成才可限制其 alpha。Mitchell 负瓣经过重建后保留，最终以 ONE 和 ONE_MINUS_SRC_ALPHA 混入本帧显示目标。缓存不得依赖背景。
 - FILTER-04 Box 对 1 px 方格积分。Mitchell 在每轴 1/4 px 间距上取 16 个子格，子格起点在视口边缘钳到 [0, 尺寸−1/4]。块候选包含每侧 1.5 px 额外支撑。相同精度配置下验证常量、边缘和跨块连续性，切换滤波器须重新分块。
 
@@ -175,7 +175,7 @@ Vulkan 完整扫描的 Mitchell 帧可启用[设备分桶](device-bins.md)。主
 - JUMP-07 混合帧按输出块分区。独立块保留原始候选，其他块按完整支撑域取候选并集。每个选中的实例按原裁剪和绘制序进入扫描一次。相邻块可共享输入实例，不能重复发布同一输出块。饱和项必须在筛选输出前传播，完全抵消的块写透明。
 - JUMP-08 单轴重建只汇合独立槽，扫描槽由 Jump 写入。两个批次共享同一份槽序表，区间不交且并集为全部活动槽。每个扫描槽只有一个预合成实例或透明占位引用。缓存命中须保留这一对应关系。见 overlay_jump_local。
 - JUMP-09 [设备矩形排列](rect-bins.md)只消费完整滤波支撑内每层都能表示为同高区间、反向等幅的两条竖壁的块。首层铺满视口时可直接提供底色。每个子区按画序保留全部相交层。仅在每子区至多 32 层或满足 JUMP-10 时接管。任何扫描块需要的层都必须恢复两条边并按原层号归并，等位排序不变。设备块独占输出，扫描穿过该块仍需传播饱和项。见 saturated_region_keeps_shared_edges_for_the_scan、exact_mask_and_budget_fallback 与 overlay_rect_bins。
-- JUMP-10 深叠加按实际上传的块内 FP32 边界判定。每轴每个 1/4 像素区间至多 8 种不同的内部切点，两轴最大片段数与块内层数的乘积不超过 32768。重复边界只合并切点统计，不能合并图层。超过 4096 条候选或不满足任一路径的工作上界时整块交回扫描。可由每种边在最近格壁下坐标唯一且 25N ≤ 32768 充分判定。见 regular_certificate_implies_exact_cut_budget、deep_cut_budget_counts_distinct_interior_coordinates 与 rejected_fills_recover_layer_order。
+- JUMP-10 深叠加按实际上传的块内 FP32 边界判定。每轴每个 1/4 像素区间至多 8 种不同的内部切点，两轴最大片段数与任一积分子区的候选层数的乘积不超过 32768。重复边界只合并切点统计，不能合并图层。线性分桶每块最多 16384 条引用，各子区最多 4096 层。整块计数不能证明时按 binRectangles 的视口钳位、重叠范围和开区间比较逐子区验证。超过上限或不满足任一路径的工作上界时整块交回扫描。见 budgets_follow_regions_even_when_layers_interleave。可由每种边在最近格壁下坐标唯一且 25N ≤ 32768 充分判定。见 regular_certificate_implies_exact_cut_budget、deep_cut_budget_counts_distinct_interior_coordinates 与 rejected_fills_recover_layer_order。
 - JUMP-11 水平带按整块行互斥分配输出，输入覆盖完整 Mitchell 支撑，保留原曲线、全局层号和相对边序。分带前检查总边引用 ≤ 5e/4，单带 ≤ e/2。各带按自身边数执行 JUMP-05，和不超过原预算。分带检查失败时不修改输出，退回全局扫描。按带序合并并重定位表头、背景和设备目录，任一错误整帧失效。见 excessive_band_overlap_leaves_the_frame_untouched 和 overlay_scan_bands。
 - DRIVE-08 设备分桶的 BinPlan.rectangles 为设备矩形前缀长度，仅在推送常量 ABI 中编码为 dirty_start。阶段、直接组数、间接参数字节偏移和发布条件由 BinPlan.stages 提供。此类实例永远进入可见列表。超过 32 条引用的矩形块与跳变子行共用密集任务列表，目录地址互斥，槽号按 uint2 计。前缀用已知长度直接调度，后缀用设备可见数减去前缀长度间接调度，其和等于间接绘制数。前缀和后缀各自允许为空。
 - DRIVE-09 设备分桶时 0 ≤ split ≤ rectangles。仅在 ABI 中编码 split 为 grid_count。前 split 个矩形块独立积分，只允许将实例与块头成对重排。块内画序不变，子区目录之后独占 76×76 对 uint2。每个样本由恰好一个子区写入，支撑域交集归右侧和下侧。子区目录发布后才积分，全部积分发布后才卷积。空前缀不分配样本也不调度积分。矩形并行打包对候选表做独占前缀划分，完成后按原块序压实，引用任一被拒块的图层仍须参加扫描。见 parallel_rejection_compacts_following_tables 和 overlay_rect_bins。
