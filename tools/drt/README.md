@@ -35,7 +35,7 @@ cargo run --locked -p drt_workbench -- --trajectory --analysis --snapshot target
 
 `ui::desk` 提供控件、数值编辑和命中几何。布局只读业务状态，渲染提交后才发布该帧命中表，拖动保留按下时的轨道。静止时没有连续绘制。窗口、解码任务和 GPU 均由工作台持有。工具与原仓库互相独立。
 
-`laser_wgpu::overlay` 是可选的面板后端，复用 `render2d`、`render2d_gpu::Frame2d` 和引擎字体。仅支持矩形及单色矢量字形，使用 Box 分块、单调边积分和逐图元线性混合。圆角边缘近似，未实现通用路径、分区或 Mitchell 联合重建。未改变引擎默认滤波器。
+`laser_wgpu::overlay` 是可选的面板后端，复用 `render2d`、`render2d_gpu::Frame2d` 和引擎字体。仅支持矩形及单色矢量字形，使用 Box 分块。独立或有序包含的图层直接积分，重叠图层消费扫描器生成的有符号颜色跳变表。圆角按圆弓面积计算。工作台未开放通用路径、分区或 Mitchell 联合重建。未改变引擎默认滤波器。
 
 ```powershell
 cargo test --locked -p drt_workbench -p ui -p laser_wgpu --features laser_wgpu/overlay -- --include-ignored --test-threads=1

@@ -1,4 +1,4 @@
-//! 轻量面板后端。仅消费 Box 分块的矩形和单色字形，按图元预乘合成。
+//! 轻量面板后端。消费 Box 帧的直接积分记录和已扫描的颜色跳变表。
 //! 不支持一般路径、分区与 Mitchell 联合重建，不能替代完整的二维渲染器。
 use render2d_gpu::{Frame2d, ReconstructionFilter};
 use wgpu::{util::DeviceExt, *};
@@ -38,7 +38,6 @@ impl Overlay {
     /// 仅接受包含矩形与单色字形的 Box 帧，调用方须先完成 prepare 并设置全屏视口。
     pub fn draw(&self, device: &Device, pass: &mut RenderPass<'_>, frame: &Frame2d) {
         let extent = frame.extent();
-        let scale = frame.scale();
         assert_eq!(frame.filter(), ReconstructionFilter::Box);
         let n = frame.tile_count();
         if n == 0 {
@@ -47,10 +46,10 @@ impl Overlay {
         let info = [
             extent[0],
             extent[1],
-            scale.to_bits(),
             frame.reference_stride(),
             n * 4,
             Frame2d::TILE_SIDE,
+            0,
             0,
             0,
         ];

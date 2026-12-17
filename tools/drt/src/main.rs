@@ -332,6 +332,27 @@ mod tests {
             let mut l = layout::build(&mut r, &m, size, 1., None);
             l.image = Rect::new(345., 300., 1., 1.);
             let pixels = read_frame(&st, &m, &mut r, &l, format)?;
+            // 同时验证界面底色、叠放的彩色标记和字形。仅验证图像区无法发现整层透明。
+            if format == Rgba8UnormSrgb {
+                let rgb = |x: usize, y: usize| {
+                    let i = (y * size[0] as usize + x) * 4;
+                    [pixels[i], pixels[i + 1], pixels[i + 2]]
+                };
+                for (x, expected) in [(5, [30u8; 3]), (28, [132, 211, 196])] {
+                    let actual = rgb(x, 28);
+                    assert!(
+                        actual
+                            .into_iter()
+                            .zip(expected)
+                            .all(|(a, b)| a.abs_diff(b) <= 1),
+                        "toolbar pixel {x}: {actual:?}"
+                    );
+                }
+                assert!(
+                    (16..38).any(|y| (51..170).any(|x| rgb(x, y)[0] > 180)),
+                    "missing title"
+                );
+            }
             let i = 300 * 1000 + 345;
             if format == Rgba16Float {
                 let v = half::f16::from_le_bytes([pixels[i * 8], pixels[i * 8 + 1]]).to_f32();
@@ -343,6 +364,36 @@ mod tests {
                         .all(|v| v.abs_diff(188) <= 1)
                 );
                 assert_eq!(&pixels[(i + 1) * 4..(i + 1) * 4 + 3], &[23, 23, 23]);
+            }
+        }
+        // 同一包含链在单位缩放走直接积分，非单位缩放走扫描后的物理坐标。
+        let mut panel = Renderer::new(&st.device, &m.gpu, Rgba8UnormSrgb, size)?;
+        for scale in [1., 1.5] {
+            let l = layout::build(&mut panel, &m, size, scale, None);
+            panel.draw.clear();
+            let mut canvas = panel.draw.canvas(Rect::new(
+                0.,
+                0.,
+                size[0] as f32 / scale,
+                size[1] as f32 / scale,
+            ));
+            canvas.fill_rect(
+                Rect::new(2., 2., 60., 40.),
+                render2d::Color::linear(1., 0., 0., 1.),
+            );
+            canvas.fill_rect(
+                Rect::new(10., 10., 20., 20.),
+                render2d::Color::linear(0., 0., 1., 0.5),
+            );
+            let pixels = read_frame(&st, &m, &mut panel, &l, Rgba8UnormSrgb)?;
+            let at =
+                |x: f32| ((20. * scale) as usize * size[0] as usize + (x * scale) as usize) * 4;
+            for (x, rgb) in [(28., [188u8, 0, 188]), (32., [255, 0, 0])] {
+                let actual = &pixels[at(x)..at(x) + 3];
+                assert!(
+                    actual.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "scale={scale} x={x} color={actual:?}"
+                );
             }
         }
         // 2× 参考白高光经过扩展编码及 FP16 合成后不能被截成 1。
