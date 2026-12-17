@@ -327,7 +327,7 @@ mod tests {
             [b, a, wall(4., 0), wall(5., 1)],
         ] {
             let mut stats = crate::JumpStats::default();
-            crate::jump_sweep::sweep(&pair, &[[0.5; 4]; 2], &mut stats).unwrap();
+            crate::jump_sweep::sweep(&pair, &[[0.5; 4]; 2], &[], &mut stats).unwrap();
             assert_eq!(stats.swaps, 3);
         }
     }

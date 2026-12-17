@@ -1,0 +1,49 @@
+tree scale=1.5 level=15 extent=[3840, 2160] motion=static clean=false renderer=jump mark=Grid width=0.972
+quad side=16 limit=1 refs=4674/156267 layers=0/65535
+quad side=16 limit=4 refs=9823/156267 layers=26/65535
+quad side=16 limit=8 refs=16247/156267 layers=350/65535
+quad side=16 limit=16 refs=39327/156267 layers=5345/65535
+quad side=16 limit=32 refs=103739/156267 layers=32190/65535
+quad side=4 limit=1 refs=89594/757219 layers=1/65535
+quad side=4 limit=4 refs=237537/757219 layers=1149/65535
+quad side=4 limit=8 refs=488635/757219 layers=15764/65535
+quad side=4 limit=16 refs=734941/757219 layers=57829/65535
+quad side=4 limit=32 refs=757219/757219 layers=65535/65535
+quad side=1 limit=1 refs=1557095/8090350 layers=1/65535
+quad side=1 limit=4 refs=4699947/8090350 layers=4649/65535
+quad side=1 limit=8 refs=7530843/8090350 layers=38983/65535
+quad side=1 limit=16 refs=8089265/8090350 layers=65267/65535
+quad side=1 limit=32 refs=8090350/8090350 layers=65535/65535
+profile_us=JumpProfile { geometry: 4727, input: 8223, rects: 0, partition: 2370, parallel: 50067, merge: 5848, serial_scan: 0, serial_pack: 0, bands: [BandProfile { edges: 32165, swaps: 20084, updates: 59562, refs: 108318, scan: 28372, pack: 10549 }, BandProfile { edges: 32878, swaps: 22981, updates: 65766, refs: 117598, scan: 34031, pack: 12389 }, BandProfile { edges: 35031, swaps: 24487, updates: 70123, refs: 125344, scan: 33879, pack: 11195 }, BandProfile { edges: 35893, swaps: 20871, updates: 63660, refs: 118223, scan: 37141, pack: 12510 }, BandProfile { edges: 34914, swaps: 16761, updates: 54742, refs: 105807, scan: 30589, pack: 12388 }, BandProfile { edges: 33614, swaps: 16422, updates: 52983, refs: 103090, scan: 29496, pack: 12227 }, BandProfile { edges: 35309, swaps: 17441, updates: 55917, refs: 109827, scan: 26639, pack: 11789 }, BandProfile { edges: 33673, swaps: 14494, updates: 49509, refs: 98607, scan: 24788, pack: 11382 }] }
+jump JumpStats { direct_refs: 0, local_tiles: 0, paths: false, rect_tiles: 0, split_tiles: 0, rect_refs: 0, rect_layers: 0, edges: 264587, scan_bands: 8, certificates: 1017330, continuations: 124935, paired_events: 124010, swaps: 153541, updates: 472262, spans: 582617, reduced: 577385, references: 886814, nodes: 453310 }
+tree Mitchell instances=11989 tiles=11989 refs=886814 p50=25 p95=295 p99=495 max=1194 table_bytes=239796 outline_bytes=39726024
+device bins scratch_bytes=22761664 runs=11989 source_tiles=32400 foreground_bytes=24553472
+max_tile_xy=Some([1696, 432]) top_1pct_refs=73769/886814
+tree scale=1.5 level=12 extent=[3840, 2160] motion=static clean=false renderer=jump mark=Grid width=0.972
+quad side=16 limit=1 refs=5250/43894 layers=0/8191
+quad side=16 limit=4 refs=16313/43894 layers=379/8191
+quad side=16 limit=8 refs=33378/43894 layers=3579/8191
+quad side=16 limit=16 refs=43647/43894 layers=8002/8191
+quad side=16 limit=32 refs=43894/43894 layers=8191/8191
+quad side=4 limit=1 refs=106112/367458 layers=1/8191
+quad side=4 limit=4 refs=309813/367458 layers=2362/8191
+quad side=4 limit=8 refs=366441/367458 layers=7836/8191
+quad side=4 limit=16 refs=367458/367458 layers=8191/8191
+quad side=4 limit=32 refs=367458/367458 layers=8191/8191
+quad side=1 limit=1 refs=1834647/4889911 layers=1/8191
+quad side=1 limit=4 refs=4590456/4889911 layers=3085/8191
+quad side=1 limit=8 refs=4888238/4889911 layers=8001/8191
+quad side=1 limit=16 refs=4889911/4889911 layers=8191/8191
+quad side=1 limit=32 refs=4889911/4889911 layers=8191/8191
+profile_us=JumpProfile { geometry: 2891, input: 1196, rects: 0, partition: 309, parallel: 8197, merge: 2171, serial_scan: 0, serial_pack: 0, bands: [BandProfile { edges: 4279, swaps: 1285, updates: 5483, refs: 12585, scan: 5455, pack: 2514 }, BandProfile { edges: 4601, swaps: 2359, updates: 7222, refs: 16683, scan: 3143, pack: 3135 }, BandProfile { edges: 5366, swaps: 2625, updates: 8257, refs: 19117, scan: 3873, pack: 3665 }, BandProfile { edges: 4639, swaps: 1833, updates: 6299, refs: 15586, scan: 2964, pack: 3481 }, BandProfile { edges: 4934, swaps: 1682, updates: 6191, refs: 15768, scan: 4133, pack: 2912 }, BandProfile { edges: 5038, swaps: 1537, updates: 5942, refs: 15860, scan: 3353, pack: 3383 }, BandProfile { edges: 4554, swaps: 1513, updates: 5354, refs: 15498, scan: 2315, pack: 3699 }, BandProfile { edges: 4740, swaps: 1143, updates: 5050, refs: 14060, scan: 3437, pack: 3356 }] }
+jump JumpStats { direct_refs: 0, local_tiles: 0, paths: false, rect_tiles: 0, split_tiles: 0, rect_refs: 0, rect_layers: 0, edges: 35950, scan_bands: 8, certificates: 117036, continuations: 17314, paired_events: 17325, swaps: 13977, updates: 49798, spans: 66106, reduced: 65863, references: 125157, nodes: 44979 }
+tree Mitchell instances=11250 tiles=11250 refs=125157 p50=5 p95=41 p99=66 max=144 table_bytes=225016 outline_bytes=13876516
+device bins scratch_bytes=4434592 runs=11250 source_tiles=32400 foreground_bytes=23040000
+max_tile_xy=Some([2688, 752]) top_1pct_refs=9632/125157
+fern scale=1.5 level=18 extent=[3840, 2160] motion=static clean=false renderer=jump mark=Grid width=1.25
+profile_us=JumpProfile { geometry: 8582, input: 2941, rects: 10292, partition: 0, parallel: 0, merge: 0, serial_scan: 4805, serial_pack: 3087, bands: [] }
+jump JumpStats { direct_refs: 0, local_tiles: 0, paths: false, rect_tiles: 6321, split_tiles: 218, rect_refs: 450279, rect_layers: 262144, edges: 3047, scan_bands: 0, certificates: 6312, continuations: 487, paired_events: 510, swaps: 0, updates: 3549, spans: 3054, reduced: 3054, references: 6163, nodes: 5777 }
+fern Mitchell instances=8028 tiles=8028 refs=456442 p50=33 p95=196 p99=418 max=2240 table_bytes=160576 outline_bytes=15296092
+device bins scratch_bytes=20130864 runs=8028 source_tiles=32400 foreground_bytes=16441344
+fern points=262144 max_centers_per_pixel=125 xy_off_grid=350207/524288 xy_on_grid_after_f32_mul=450736 max_delta_px=0.000122070 view=Rect { x: 0.0, y: 62.0, width: 2266.0, height: 1334.0 }
+max_tile_xy=Some([2736, 272]) top_1pct_refs=48520/456442

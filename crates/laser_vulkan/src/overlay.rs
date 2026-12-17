@@ -3,7 +3,10 @@ use crate::compute::ComputePipeline;
 use crate::gpu::{Buffer, color_range};
 use crate::{Result, gpu::Gpu};
 use ash::vk;
-use render2d_gpu::{Frame2d, Kernel, Options, Planner, ReconstructionFilter, Work};
+use render2d_gpu::{
+    BinKernel, BinPlan, Frame2d, Kernel, Launch, Options, Planner, Publish, ReconstructionFilter,
+    Work,
+};
 
 #[derive(Default, PartialEq)]
 enum CacheState {
@@ -75,7 +78,7 @@ pub(crate) struct Overlay {
     limit: u32,
     target: Target,
     planner: Planner,
-    options: Options,
+    pub(crate) options: Options,
     work: Work,
     state: CacheState,
     buffer: Option<Upload>,
@@ -86,7 +89,7 @@ pub(crate) struct Overlay {
     tiles: Option<Upload>,
     pipelines: [Option<ComputePipeline>; Kernel::COUNT],
     bins: Option<Vec<ComputePipeline>>,
-    driven: bool,
+    bin_plan: Option<BinPlan>,
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
@@ -159,7 +162,6 @@ impl Overlay {
         };
         target.pipeline = target.create_pipeline(render2d_gpu::JUMP_BOX, c"jump_box_main")?;
         target.filtered = target.create_pipeline(render2d_gpu::FILTERED, c"filtered_main")?;
-        let stamp_enabled = std::env::var("LASER_STAMP").as_deref() == Ok("1");
         Ok(Self {
             target,
             planner: Planner::default(),
@@ -178,13 +180,8 @@ impl Overlay {
             tiles: None,
             pipelines: Default::default(),
             bins: None,
-            driven: false,
-            options: Options {
-                glyph_enabled: std::env::var("LASER_GLYPH").as_deref() == Ok("1"),
-                stamp_enabled,
-                area_enabled: std::env::var("LASER_AREA").as_deref() == Ok("1"),
-                edge_rows: std::env::var("LASER_EDGE_ROWS").as_deref() == Ok("1"),
-            },
+            bin_plan: None,
+            options: Options::default(),
             grid: None,
             filtered: None,
             count: 0,
@@ -231,7 +228,7 @@ impl Overlay {
             self.planner.invalidate();
         }
         let plan = self.planner.plan(frame, self.options)?;
-        self.driven = frame.device_bin_bytes() != 0;
+        self.bin_plan = plan.bins;
         for bytes in [
             frame.instances().len() as u64,
             frame.outlines().len() as u64,
@@ -272,6 +269,9 @@ impl Overlay {
             dirty_start,
             dirty_count,
         } = plan.tiles;
+        let (dirty_start, grid_count) = plan
+            .bins
+            .map_or((dirty_start, grid_count), |b| (b.rectangles, b.split));
         let cached = plan.cached;
         let bytes = plan.bytes;
         if cached && dirty_count == 0 {
@@ -283,21 +283,17 @@ impl Overlay {
             self.state = CacheState::Prepared;
             return Ok(());
         }
-        if self.driven && self.bins.is_none() {
+        if self.bin_plan.is_some() && self.bins.is_none() {
             self.bins = Some(
-                render2d_gpu::DEVICE_BINS
+                BinKernel::ALL
                     .into_iter()
-                    .zip([
-                        c"bin_count",
-                        c"bin_scan",
-                        c"bin_scatter",
-                        c"bin_rows",
-                        c"split_main",
-                        c"rect_main",
-                        c"jump_main",
-                    ])
-                    .map(|(code, name)| {
-                        ComputePipeline::new(gpu, code, name, size_of::<Push>() as u32)
+                    .map(|kernel| {
+                        ComputePipeline::new(
+                            gpu,
+                            kernel.shader(),
+                            kernel.entry(),
+                            size_of::<Push>() as u32,
+                        )
                     })
                     .collect::<Result<Vec<_>>>()?,
             );
@@ -339,7 +335,7 @@ impl Overlay {
                 size_of::<Push>() as u32,
             )?);
         }
-        let grid = if self.driven
+        let grid = if self.bin_plan.is_some()
             || grid_count > 0
             || self.work.area.count > 0
             || self.work.stamp.glyphs
@@ -377,7 +373,7 @@ impl Overlay {
             instances: base,
             outlines: glyphs,
             scale: [frame.scale(); 2],
-            tiles: if self.driven {
+            tiles: if self.bin_plan.is_some() {
                 0
             } else {
                 upload(
@@ -401,7 +397,7 @@ impl Overlay {
             filtered_count: if filtered == 0 {
                 0
             } else {
-                frame.tile_count() | (u32::from(self.driven) << 31)
+                frame.tile_count() | (u32::from(self.bin_plan.is_some()) << 31)
             },
             filtered,
             extent: frame.extent(),
@@ -455,15 +451,11 @@ impl Overlay {
             target.framebuffer = unsafe { target.device.create_framebuffer(&info, None)? };
         }
         let dirty = self.push.dirty_count;
-        if self.driven {
+        if let Some(plan) = self.bin_plan {
             let d = &target.device;
             let commands = self.grid.as_ref().unwrap().raw;
-            let groups = dirty.div_ceil(256);
-            // 前两步生成局部秩、全局前缀和间接参数。散射后两列任务由设备消费。
-            for (i, k) in self.bins.as_ref().unwrap().iter().enumerate() {
-                if (i == 4 && self.push.grid_count == 0) || (i == 5 && self.push.dirty_start == 0) {
-                    continue;
-                }
+            for (kernel, launch, publish) in plan.stages() {
+                let k = &self.bins.as_ref().unwrap()[kernel as usize];
                 unsafe {
                     d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
                     d.cmd_push_constants(
@@ -473,37 +465,26 @@ impl Overlay {
                         0,
                         bytemuck::bytes_of(&self.push),
                     );
-                    match i {
-                        0 | 2 => d.cmd_dispatch(cmd, groups, 1, 1),
-                        1 => d.cmd_dispatch(cmd, 1, 1, 1),
-                        3 => d.cmd_dispatch_indirect(cmd, commands, 32),
-                        4 => {
-                            let count = self.push.grid_count;
-                            d.cmd_dispatch(cmd, 64, count.min(65535), count.div_ceil(65535))
+                    match launch {
+                        Launch::Direct([x, y, z]) => d.cmd_dispatch(cmd, x, y, z),
+                        Launch::Indirect(offset) => {
+                            d.cmd_dispatch_indirect(cmd, commands, u64::from(offset))
                         }
-                        5 => {
-                            let count = self.push.dirty_start;
-                            d.cmd_dispatch(cmd, count.min(65535), 4, count.div_ceil(65535))
-                        }
-                        6 => d.cmd_dispatch_indirect(cmd, commands, 0),
-                        _ => unreachable!(),
-                    }
-                    // 两个重建核的输出范围互斥，最后统一发布。
-                    if i == 5 {
-                        continue;
                     }
                     let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
                     let mut access = vk::AccessFlags::SHADER_READ;
-                    if i == 0 {
-                        access |= vk::AccessFlags::SHADER_WRITE;
-                    }
-                    if i == 1 {
-                        stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
-                        access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
-                    }
-                    if i == 6 {
-                        stage = vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER;
+                    match publish {
+                        Publish::Independent => continue,
+                        Publish::Compute => {}
+                        Publish::ComputeWrite => access |= vk::AccessFlags::SHADER_WRITE,
+                        Publish::Commands => {
+                            stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
+                            access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+                        }
+                        Publish::Draw => {
+                            stage = vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        }
                     }
                     d.cmd_pipeline_barrier(
                         cmd,
@@ -632,7 +613,7 @@ impl Overlay {
                     extent,
                 }],
             );
-            if self.driven {
+            if self.bin_plan.is_some() {
                 d.cmd_draw_indirect(cmd, self.grid.as_ref().unwrap().raw, 16, 1, 16);
             } else {
                 d.cmd_draw(cmd, 6, self.count, 0, 0);

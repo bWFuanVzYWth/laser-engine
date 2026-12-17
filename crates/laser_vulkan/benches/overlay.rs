@@ -18,6 +18,73 @@ fn count(key: &str, default: usize) -> Result<usize> {
     }
 }
 
+// 离线评估按包围盒密度分流的极限。只统计树的四边形，忽略其他阻挡物和裁剪。
+// 二维差分不枚举包围盒内部；再对超预算块求积分图，查询整层能否退出扫描。
+fn describe_quads(list: &render2d::DrawList, size: [u32; 2], scale: f32) {
+    for side in [16, 4, 1] {
+        let [w, h] = size.map(|n| n.div_ceil(side) as usize + 1);
+        let mut count = vec![0i32; w * h];
+        let mut boxes = Vec::new();
+        let s = scale as f64;
+        for [p, a, b] in list.shapes().iter().filter_map(|shape| shape.basis) {
+            let axis = |x: f32, u: f32, v: f32, n: usize| {
+                let (x, u, v) = (x as f64, u as f64, v as f64);
+                let lo = (x + u.min(0.) + v.min(0.)) * s - 1.5;
+                let hi = (x + u.max(0.) + v.max(0.)) * s + 1.5;
+                (
+                    (lo / side as f64).floor() as usize,
+                    ((hi / side as f64).ceil() as usize).min(n - 1),
+                )
+            };
+            let (l, r) = axis(p.x, a.x, b.x, w);
+            let (t, d) = axis(p.y, a.y, b.y, h);
+            if l >= r || t >= d {
+                continue;
+            }
+            count[t * w + l] += 1;
+            count[t * w + r] -= 1;
+            count[d * w + l] -= 1;
+            count[d * w + r] += 1;
+            boxes.push([t * w + l, t * w + r, d * w + l, d * w + r]);
+        }
+        if boxes.is_empty() {
+            return;
+        }
+        for y in 0..h {
+            let mut row = 0;
+            for j in y * w..(y + 1) * w {
+                row += count[j];
+                count[j] = row + if y > 0 { count[j - w] } else { 0 };
+            }
+        }
+        let total = count.iter().map(|&n| n as u64).sum::<u64>();
+        let mut prefix = vec![0i32; w * h];
+        for limit in [1, 4, 8, 16, 32] {
+            let mut refs = 0u64;
+            for y in 1..h {
+                let mut row = 0;
+                for j in y * w + 1..(y + 1) * w {
+                    let n = count[j - w - 1];
+                    if n > limit {
+                        row += 1
+                    } else {
+                        refs += n as u64
+                    }
+                    prefix[j] = prefix[j - w] + row;
+                }
+            }
+            let layers = boxes
+                .iter()
+                .filter(|&&[a, b, c, d]| prefix[d] - prefix[c] == prefix[b] - prefix[a])
+                .count();
+            eprintln!(
+                "quad side={side} limit={limit} refs={refs}/{total} layers={layers}/{}",
+                boxes.len()
+            );
+        }
+    }
+}
+
 // 只在计时之外读取调度表。行带访问量是工作量代理，不等于 GPU 的有效曲线片段数。
 fn describe_axis(frame: &Frame2d, plan: &render2d_gpu::FramePlan<'_>) {
     let a = plan.work.axis;
@@ -62,6 +129,9 @@ fn describe_tiles(
     fractal: Option<&fractal_scene::Scene>,
 ) {
     // 只读最后一帧的块表。引用槽位不代表实际执行次数。
+    if let Some(p) = overlay.jump_profile() {
+        eprintln!("profile_us={p:?}");
+    }
     if let Some(s) = overlay.jump_stats() {
         eprintln!("jump {s:?}");
     }
@@ -190,6 +260,8 @@ fn main() -> Result<()> {
     } else {
         Frame2d::default()
     };
+    overlay.set_jump_profiling(count("LASER_JUMP_PROFILE", 0)? != 0);
+    let options = overlay::options();
     overlay.set_axis_mode(overlay::axis_mode());
     overlay.set_device_bins(std::env::var("LASER_DEVICE_BINS").as_deref() != Ok("0"));
     overlay.set_rect_bins(std::env::var("LASER_RECT_BINS").as_deref() != Ok("0"));
@@ -204,6 +276,9 @@ fn main() -> Result<()> {
         for &filter in filters {
             overlay.set_filter(filter);
             let list = scene.frame(0, filter, &mut text);
+            if count("LASER_QUAD_PROFILE", 0)? != 0 {
+                describe_quads(list, size, scale);
+            }
             overlay.prepare(list, &mut text, size, scale)?;
             describe_tiles(selection.as_deref().unwrap(), filter, &overlay, Some(scene));
         }
@@ -255,7 +330,7 @@ fn main() -> Result<()> {
                 let start = Instant::now();
                 overlay.prepare(list, &mut text, size, scale)?;
                 let prepared = Instant::now();
-                gpu.set_overlay(&overlay)?;
+                gpu.set_overlay_with_options(&overlay, options)?;
                 let uploaded = Instant::now();
                 if n == 0 {
                     eprintln!(
@@ -290,7 +365,7 @@ fn main() -> Result<()> {
                         sequence.as_ref().unwrap().frame(n)
                     };
                     overlay.prepare(list, &mut text, size, scale)?;
-                    gpu.set_overlay(&overlay)?;
+                    gpu.set_overlay_with_options(&overlay, options)?;
                     gpu.submit(bytemuck::cast_slice(&input))?;
                 }
                 gpu.wait_for_frame()?;
@@ -350,10 +425,11 @@ fn main() -> Result<()> {
                     plan.count, plan.bytes
                 );
             }
-            if filter == ReconstructionFilter::Mitchell && std::env::var_os("LASER_AXIS").is_some()
+            if filter == ReconstructionFilter::Mitchell
+                && overlay::axis_mode() != render2d_gpu::AxisMode::Off
             {
                 let mut planner = render2d_gpu::Planner::default();
-                let plan = planner.plan(&overlay, render2d_gpu::Options::default())?;
+                let plan = planner.plan(&overlay, options)?;
                 describe_axis(&overlay, &plan);
             }
             let display = gpu.read_display()?;

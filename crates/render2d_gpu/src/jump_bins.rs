@@ -144,6 +144,7 @@ pub(super) fn bands(
     extent: [u32; 2],
     edges: &[Edge],
     colors: &[[f32; 4]],
+    parity: &[bool],
     rects: &crate::jump_rect::Rectangles,
 ) -> Result<bool, Error> {
     if cfg!(target_family = "wasm")
@@ -155,16 +156,30 @@ pub(super) fn bands(
     {
         return Ok(false);
     }
+    let start = f.profile.as_ref().map(|_| std::time::Instant::now());
     // 两像素覆盖 Mitchell 的 1.5 像素支撑，外侧多留两个子格，
     // 防止截短的端段因同格折叠改变边界内的表示。
     const HALO: i64 = 2 * SCALE as i64;
     const N: usize = 8;
     const STEP: i64 = 16 * crate::jump_curve::SCALE as i64;
-    let mut starts: Vec<_> = edges.iter().map(|e| e.start / STEP).collect();
-    starts.sort_unstable();
+    // 只按屏幕块行统计起点。单次前缀扫描得到与全量排序相同的分位数。
+    let nrows = extent[1].div_ceil(16) as usize;
+    if nrows > edges.len() {
+        return Ok(false);
+    }
+    let mut starts = vec![0usize; nrows + 1];
+    for e in edges {
+        starts[(e.start / STEP) as usize] += 1;
+    }
     let mut cuts = [0; N + 1];
-    for k in 1..N {
-        cuts[k] = starts[k * edges.len() / N] * STEP;
+    let mut k = 1;
+    let mut sum = 0;
+    for (row, n) in starts.into_iter().enumerate() {
+        sum += n;
+        while k < N && sum > k * edges.len() / N {
+            cuts[k] = row as i64 * STEP;
+            k += 1;
+        }
     }
     cuts[N] = i64::MAX;
     if cuts.windows(2).any(|w| w[0] >= w[1]) {
@@ -186,6 +201,9 @@ pub(super) fn bands(
     if groups.iter().any(|g| g.len() > edges.len() / 2) {
         return Ok(false);
     }
+    if let Some(p) = &mut f.profile {
+        p.partition = crate::elapsed(start);
+    }
     std::thread::scope(|scope| {
         let mut tasks = Vec::new();
         for (k, group) in groups.iter().enumerate() {
@@ -193,32 +211,47 @@ pub(super) fn bands(
             let task = move || -> Result<_, Error> {
                 let range = (lo / STEP) as usize
                     ..((hi / STEP) as usize).min(extent[1].div_ceil(16) as usize);
+                let timer = start.map(|_| std::time::Instant::now());
                 let mut st = JumpStats::default();
                 let mut spans = scan(
                     group.len(),
                     |i| group[i],
                     colors,
+                    parity,
                     &mut st,
                     (lo - HALO).max(0),
                     hi.saturating_add(HALO),
                 )?;
-                let mut part = Frame2d {
-                    device_bins: true,
-                    filter: ReconstructionFilter::Mitchell,
-                    jump_stats: st,
-                    ..Default::default()
-                };
+                let scan = crate::elapsed(timer);
+                let mut words = Vec::with_capacity(spans.len() * 8);
+                let mut instances = Vec::new();
+                let mut tiles = crate::tiles::Tiles::default();
                 let mut pairs = 0;
                 rows(
-                    &mut part, extent, &mut spans, false, rects, range, &mut pairs,
+                    Output {
+                        words: &mut words,
+                        instances: &mut instances,
+                        tiles: &mut tiles,
+                        jump_stats: &mut st,
+                        filter: ReconstructionFilter::Mitchell,
+                        device: true,
+                    },
+                    extent,
+                    &mut spans,
+                    false,
+                    rects,
+                    range,
+                    &mut pairs,
                 )?;
-                Ok((
-                    part.words,
-                    part.instances,
-                    part.tiles.data,
-                    pairs,
-                    part.jump_stats,
-                ))
+                let timing = crate::BandProfile {
+                    edges: group.len(),
+                    refs: st.references,
+                    updates: st.updates,
+                    swaps: st.swaps,
+                    scan,
+                    pack: crate::elapsed(timer) - scan,
+                };
+                Ok((words, instances, tiles.data, pairs, st, timing))
             };
             // 最后一带交给调用线程。无法创建线程时仅就地执行该带，绝不重扫。
             let handle = if k + 1 == N {
@@ -238,6 +271,9 @@ pub(super) fn bands(
                 Err(done) => done?,
             });
         }
+        if let Some(p) = &mut f.profile {
+            p.parallel = crate::elapsed(start) - p.partition;
+        }
         let extra: usize = parts.iter().map(|part| part.0.len()).sum();
         crate::check_len::<u32>(f.words.len() + extra)?;
         f.words.reserve(extra);
@@ -245,7 +281,10 @@ pub(super) fn bands(
         stats.edges = edges.len();
         stats.scan_bands = N;
         let mut pairs = rects.pairs;
-        for (mut words, mut instances, mut headers, size, st) in parts {
+        for (mut words, mut instances, mut headers, size, st, timing) in parts {
+            if let Some(p) = &mut f.profile {
+                p.bands.push(timing);
+            }
             crate::check_len::<Instance>(f.instances.len() + instances.len())?;
             crate::check_len::<[u32; 2]>(pairs + size)?;
             // 设备路径只含连续记录，块表、背景及子行目录各平移一次。
@@ -266,6 +305,8 @@ pub(super) fn bands(
             f.words.append(&mut words);
             f.instances.append(&mut instances);
             f.tiles.data.append(&mut headers);
+            stats.continuations += st.continuations;
+            stats.paired_events += st.paired_events;
             stats.updates += st.updates;
             stats.certificates += st.certificates;
             stats.swaps += st.swaps;
@@ -275,6 +316,9 @@ pub(super) fn bands(
             stats.references += st.references;
         }
         finish(f, extent, pairs)?;
+        if let Some(p) = &mut f.profile {
+            p.merge = crate::elapsed(start) - p.partition - p.parallel;
+        }
         Ok(true)
     })
 }
@@ -288,7 +332,14 @@ pub(super) fn build(
 ) -> Result<(), Error> {
     let mut pairs = rects.pairs;
     rows(
-        f,
+        Output {
+            words: &mut f.words,
+            instances: &mut f.instances,
+            tiles: &mut f.tiles,
+            jump_stats: &mut f.jump_stats,
+            filter: f.filter,
+            device: f.device_bins && !f.cache_enabled,
+        },
         extent,
         spans,
         local,
@@ -302,8 +353,17 @@ pub(super) fn build(
     finish(f, extent, pairs)
 }
 
+// 块行只持有其输出，不可见路径缓存、资源身份和上次提交的设备状态。
+struct Output<'a> {
+    words: &'a mut Vec<u32>,
+    instances: &'a mut Vec<Instance>,
+    tiles: &'a mut crate::tiles::Tiles,
+    jump_stats: &'a mut JumpStats,
+    filter: ReconstructionFilter,
+    device: bool,
+}
 fn rows(
-    f: &mut Frame2d,
+    f: Output<'_>,
     extent: [u32; 2],
     spans: &mut Vec<Span>,
     local: bool,
@@ -317,7 +377,7 @@ fn rows(
     } else {
         (1.5, 4)
     };
-    let device = f.device_bins && !local && !f.cache_enabled && q == 4;
+    let device = f.device && !local && q == 4;
 
     fold(spans, SCALE as i64 / q);
     f.jump_stats.reduced = spans.len();
@@ -457,7 +517,7 @@ fn rows(
                 }
                 f.tiles.data[dest as usize] = f.instances.len() as u32;
             }
-            let words = &mut f.words;
+            let words = &mut *f.words;
             let bg_addr = if constant {
                 // 常量由实例颜色携带。
                 u32::MAX
@@ -615,6 +675,7 @@ mod tests {
                 [32, 1024],
                 &edges,
                 &vec![[0.1; 4]; 5000],
+                &[],
                 &Default::default()
             )
             .unwrap()

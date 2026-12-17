@@ -10,6 +10,7 @@ struct Input {
     edges: Vec<Edge>,
     colors: Vec<[f32; 4]>,
     clip: [f64; 4],
+    parity: Vec<bool>,
 }
 fn collinear(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> bool {
     let diff = |x: f64, y: f64| {
@@ -185,6 +186,33 @@ impl Input {
                 [x + u, y + v],
                 [x, y],
             ];
+            // 凸包完全在裁剪框内时直接生成有向边，省去逐边裁剪和通用曲线构造。
+            let [l, t, r, b] = self.clip;
+            if points[..4]
+                .iter()
+                .all(|&[x, y]| l <= x && x <= r && t <= y && y <= b)
+            {
+                let times = points.map(|p| tick(p[1]));
+                let layer = self.colors.len() - 1;
+                self.edges.reserve(4);
+                for i in 0..4 {
+                    let (j, k, winding) = if times[i] < times[i + 1] {
+                        (i, i + 1, 1)
+                    } else if times[i] > times[i + 1] {
+                        (i + 1, i, -1)
+                    } else {
+                        continue;
+                    };
+                    self.edges.push(Edge {
+                        curve: Curve::line(points[j], points[k]),
+                        layer,
+                        winding,
+                        start: times[j],
+                        end: times[k],
+                    });
+                }
+                return;
+            }
             for ab in points.windows(2) {
                 let Curve::Bezier(p) = Curve::line(ab[0], ab[1]) else {
                     unreachable!()
@@ -214,10 +242,14 @@ impl Frame2d {
         if blocks > crate::MAX_WORDS as u64 || self.batches.is_empty() || scale != 1. {
             return false;
         }
+        let mut mixed_fill = false;
+        let mut has_path = false;
         let mut budget = 32 * (blocks + self.instances.len() as u64);
         for a in &self.instances {
             let [x, y, w, h] = a.rect;
-            if !matches!(a.params[0], 0. | 1.)
+            mixed_fill |= a.params[0] == 6.;
+            has_path |= a.params[0] == 1.;
+            if !matches!(a.params[0], 0. | 1. | 6.)
                 || x.abs() > 65536.
                 || y.abs() > 65536.
                 || !(0.0..=65536.).contains(&w)
@@ -233,7 +265,7 @@ impl Frame2d {
             }
             budget -= n;
         }
-        true
+        !mixed_fill || has_path
     }
 
     pub(super) fn direct_jumps(&mut self, extent: [u32; 2], scale: f32) -> Result<bool, Error> {
@@ -242,6 +274,10 @@ impl Frame2d {
         }
         self.tiles
             .build(&self.instances, &self.batches, scale, extent, self.filter)?;
+        // 原始填充须经绕数扫描，保留本次分块供 local_candidates 接管其他独立字形。
+        if !self.paths.is_empty() && self.instances.iter().any(|i| i.params[0] == 6.) {
+            return Ok(false);
+        }
         let count = self.tiles.count as usize;
         let data = &self.tiles.data;
         let paths = self.instances.iter().all(|a| a.params[0] == 1.);
@@ -409,7 +445,13 @@ impl Frame2d {
         Some(selected)
     }
 
-    pub(super) fn jumps(&mut self, extent: [u32; 2], scale: f32) -> Result<(), Error> {
+    pub(super) fn jumps(
+        &mut self,
+        list: &render2d::DrawList,
+        extent: [u32; 2],
+        scale: f32,
+    ) -> Result<(), Error> {
+        let timer = self.profile.as_ref().map(|_| std::time::Instant::now());
         let selected = self.local_candidates(extent);
         if selected.as_ref().is_some_and(Vec::is_empty) {
             return self.schedule_geometry(extent, scale);
@@ -441,8 +483,14 @@ impl Frame2d {
             Vec::new()
         };
         let mut input = Input::default();
-        if pending {
-            input.colors.reserve(self.instances.len());
+        input.colors.reserve(self.instances.len());
+        if !pending && selected.is_none() && self.instances.len() >= 2048 {
+            let quads = self
+                .instances
+                .iter()
+                .filter(|it| it.params[0] == 2. && it.color[3] != 0.)
+                .count();
+            input.edges.reserve(4 * quads);
         }
         for batch in &self.batches {
             let [l, t, r, b] = batch.bounds.map(f64::from);
@@ -460,7 +508,27 @@ impl Frame2d {
                     continue;
                 }
                 let it = self.instances[i as usize];
-                if pending && it.params[..3] == [0.; 3] && it.color[3] != 0. {
+                if it.params[0] == 6. {
+                    if it.color[3] == 0. {
+                        continue;
+                    }
+                    let (_, range, style) = &self.paths[it.params[1].to_bits() as usize];
+                    if *style == render2d::PathStyle::Fill(render2d::FillRule::EvenOdd) {
+                        input.parity.resize(input.colors.len(), false);
+                        input.parity.push(true);
+                    }
+                    input.colors.push(it.color);
+                    for &seg in &list.segments()[range.clone()] {
+                        self.pieces.clear();
+                        Piece::new(seg).monotone(&mut self.pieces);
+                        for mut p in self.pieces.drain(..) {
+                            for q in &mut p.points[..=p.degree] {
+                                *q = q.map(|x| x * scale as f64);
+                            }
+                            input.piece(p);
+                        }
+                    }
+                } else if pending && it.params[..3] == [0.; 3] && it.color[3] != 0. {
                     let layer = input.colors.len();
                     input.colors.push(it.color);
                     let [x, y, w, h] = it.rect.map(|u| f64::from(u) * f64::from(scale));
@@ -484,8 +552,16 @@ impl Frame2d {
                 }
             }
         }
+        if let Some(p) = &mut self.profile {
+            p.input = crate::elapsed(timer);
+        }
         if selected.is_some() {
-            let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
+            let mut spans = sweep(
+                &input.edges,
+                &input.colors,
+                &input.parity,
+                &mut self.jump_stats,
+            )?;
             crate::jump_bins::build(self, extent, &mut spans, true, &Default::default())?;
             if self.jump_stats.paths {
                 self.schedule_geometry(extent, scale)?;
@@ -510,11 +586,34 @@ impl Frame2d {
             Default::default()
         };
 
-        if crate::jump_bins::bands(self, extent, &input.edges, &input.colors, &rects)? {
+        if let Some(p) = &mut self.profile {
+            p.rects = crate::elapsed(timer) - p.input;
+        }
+        if crate::jump_bins::bands(
+            self,
+            extent,
+            &input.edges,
+            &input.colors,
+            &input.parity,
+            &rects,
+        )? {
             return Ok(());
         }
-        let mut spans = sweep(&input.edges, &input.colors, &mut self.jump_stats)?;
-        crate::jump_bins::build(self, extent, &mut spans, false, &rects)
+        let scan_start = self.profile.as_ref().map(|_| std::time::Instant::now());
+        let mut spans = sweep(
+            &input.edges,
+            &input.colors,
+            &input.parity,
+            &mut self.jump_stats,
+        )?;
+        if let Some(p) = &mut self.profile {
+            p.serial_scan = crate::elapsed(scan_start);
+        }
+        crate::jump_bins::build(self, extent, &mut spans, false, &rects)?;
+        if let Some(p) = &mut self.profile {
+            p.serial_pack = crate::elapsed(scan_start) - p.serial_scan;
+        }
+        Ok(())
     }
 }
 

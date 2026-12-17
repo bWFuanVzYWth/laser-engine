@@ -42,6 +42,7 @@ fn bounds(layer: &[Edge]) -> [f64; 4] {
 #[derive(Default)]
 struct Tile {
     blocked: bool,
+    offset: usize,
     refs: Vec<u32>,
 }
 #[derive(Default)]
@@ -173,14 +174,68 @@ impl Rectangles {
         }
         let mut heaviest = 0;
         let mut pairs = 0;
-        let reserve = tiles
-            .iter()
-            .filter(|t| !t.blocked && !t.refs.is_empty())
-            .map(|t| 1 + 8 * t.refs.len())
-            .sum::<usize>();
-        if crate::check_len::<u32>(f.words.len() + reserve).is_ok() {
+        // 精确前缀划分独占写入区间。并行阶段不碰跨块共享的图层转移标志。
+        let mut reserve = 0;
+        for tile in &mut tiles {
+            tile.offset = reserve;
+            if !tile.blocked && !tile.refs.is_empty() {
+                reserve += 1 + 8 * tile.refs.len();
+            }
+        }
+        let begin = f.words.len();
+        let parallel = !cfg!(target_family = "wasm")
+            && reserve >= 500000
+            && crate::check_len::<u32>(begin + reserve).is_ok();
+        if parallel {
+            f.words.resize(begin + reserve, 0);
+            std::thread::scope(|scope| {
+                let mut rest = tiles.as_mut_slice();
+                let mut words = &mut f.words[begin..];
+                let mut first = 0;
+                let mut offset = 0;
+                for k in 1..=6 {
+                    let n = rest.partition_point(|t| {
+                        t.offset < (reserve / 6) * k + ((reserve % 6) * k) / 6
+                    });
+                    let (chunk, tail) = rest.split_at_mut(n);
+                    let next = tail.first().map_or(reserve, |t| t.offset);
+                    let (dest, after) = words.split_at_mut(next - offset);
+                    let mut job = move || {
+                        for (j, tile) in chunk.iter_mut().enumerate() {
+                            if tile.blocked || tile.refs.is_empty() {
+                                continue;
+                            }
+                            let at = tile.offset - offset;
+                            let i = first + j;
+                            tile.blocked = !pack(
+                                &mut dest[at..at + 1 + 8 * tile.refs.len()],
+                                &tile.refs,
+                                fills,
+                                colors,
+                                ((i % cols) * 16) as f64,
+                                ((i / cols) * 16) as f64,
+                                extent,
+                            );
+                        }
+                    };
+                    if k == 6 {
+                        job();
+                    } else {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, job)
+                            .map_err(|_| Error::Capacity)?;
+                    }
+                    first += n;
+                    offset = next;
+                    rest = tail;
+                    words = after;
+                }
+                Ok::<(), Error>(())
+            })?;
+        } else if crate::check_len::<u32>(begin + reserve).is_ok() {
             f.words.reserve(reserve);
         }
+        let mut cursor = begin;
         let mut owned = vec![false; n];
         for (i, tile) in tiles.into_iter().enumerate() {
             if tile.refs.is_empty() {
@@ -190,31 +245,34 @@ impl Rectangles {
             let y = ((i / cols) * 16) as f64;
             let dense = tile.refs.len() > 32;
 
-            let table = f.words.len();
-            if !tile.blocked {
-                crate::check_len::<u32>(table + 1 + 8 * tile.refs.len())?;
-                f.words.push(tile.refs.len() as u32);
-                for &id in &tile.refs {
-                    let fill = &fills[id as usize];
-                    let [l, t, r, b] = fill.bounds;
-                    f.words
-                        .extend([l - x, t - y, r - x, b - y].map(|v| (v as f32).to_bits()));
-                    f.words.extend(colors[fill.layer].map(f32::to_bits));
-                }
+            let table = cursor;
+            let size = 1 + 8 * tile.refs.len();
+            if !parallel && !tile.blocked {
+                crate::check_len::<u32>(table + size)?;
+                f.words.resize(table + size, 0);
             }
-            // 任一条件成立即有局部工作上界。其余情况撤销候选，保留整层参与扫描。
             if tile.blocked
-                || (dense
-                    && !regular_cuts(&f.words[table + 1..])
-                    && !simple_cuts(&f.words[table + 1..])
-                    && !shallow_regions(&tile.refs, fills, x, y, extent))
+                || (!parallel
+                    && !pack(
+                        &mut f.words[table..],
+                        &tile.refs,
+                        fills,
+                        colors,
+                        x,
+                        y,
+                        extent,
+                    ))
             {
-                f.words.truncate(table);
                 for j in tile.refs {
                     transfer[j as usize] = false;
                 }
                 continue;
             }
+            if parallel && table != begin + tile.offset {
+                let from = begin + tile.offset;
+                f.words.copy_within(from..from + size, table);
+            }
+            cursor += size;
             owned[i] = true;
             let split = tile.refs.len() >= SPLIT_REFS;
             let slot = if dense {
@@ -250,10 +308,33 @@ impl Rectangles {
             }
             f.jump_stats.rect_refs += tile.refs.len();
         }
+        f.words.truncate(cursor);
         f.jump_stats.rect_tiles = f.instances.len();
 
         Ok(Self { owned, pairs })
     }
+}
+
+fn pack(
+    dst: &mut [u32],
+    refs: &[u32],
+    fills: &[Fill],
+    colors: &[[f32; 4]],
+    x: f64,
+    y: f64,
+    extent: [u32; 2],
+) -> bool {
+    dst[0] = refs.len() as u32;
+    for (record, &id) in dst[1..].as_chunks_mut::<8>().0.iter_mut().zip(refs) {
+        let fill = &fills[id as usize];
+        let [l, t, r, b] = fill.bounds;
+        record[..4].copy_from_slice(&[l - x, t - y, r - x, b - y].map(|v| (v as f32).to_bits()));
+        record[4..].copy_from_slice(&colors[fill.layer].map(f32::to_bits));
+    }
+    refs.len() <= 32
+        || regular_cuts(&dst[1..])
+        || simple_cuts(&dst[1..])
+        || shallow_regions(refs, fills, x, y, extent)
 }
 
 // 每个 8×8 工作组的 44×44 子格分成 4×4 份。相邻工作组的支撑域有重叠。
@@ -362,6 +443,43 @@ mod tests {
         Fill {
             layer,
             bounds: [x, y, x + 1., y + 1.],
+        }
+    }
+    #[test]
+    fn parallel_rejection_compacts_following_tables() {
+        let mut f = Frame2d::default();
+        let mut edges = Vec::new();
+        let fills: Vec<_> = (0..65536)
+            .map(|i| {
+                let tile = i / 256;
+                let dx = if tile == 83 {
+                    (i % 256) as f64 / 512.
+                } else {
+                    0.
+                };
+                rect(
+                    i,
+                    (tile % 16 * 16 + 6) as f64 + dx,
+                    (tile / 16 * 16 + 6) as f64,
+                )
+            })
+            .collect();
+        let result = Rectangles::extract(
+            &mut f,
+            &mut edges,
+            &vec![[0.2; 4]; fills.len()],
+            [256, 256],
+            &fills,
+        )
+        .unwrap();
+        assert!(!result.owns(83));
+        assert_eq!(edges.len(), 512);
+        let size = 1 + 8 * 256;
+        assert_eq!(f.words.len(), 255 * size);
+        assert_eq!(f.instances.len(), 255);
+        for (i, it) in f.instances.iter().enumerate() {
+            assert_eq!(it.params[1].to_bits() as usize, i * size);
+            assert_eq!(f.words[i * size], 256);
         }
     }
     #[test]

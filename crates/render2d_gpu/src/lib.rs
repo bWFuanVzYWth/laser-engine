@@ -21,15 +21,29 @@ fn check_len<T>(count: usize) -> Result<(), Error> {
 
 mod axis;
 /// 设备分桶的局部计数、全局归并、槽序生成、子行索引、密集子区积分、矩形排列与跳变重建。
-pub const DEVICE_BINS: [&[u8]; 7] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_count.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_scan.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_scatter.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_rows.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_split.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_rect.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/bin_jump.spv")),
-];
+pub const DEVICE_BINS: [&[u8]; 7] = {
+    let mut codes: [&[u8]; 7] = [&[]; 7];
+    let mut i = 0;
+    while i < BinKernel::ALL.len() {
+        codes[i] = BinKernel::ALL[i].shader();
+        i += 1;
+    }
+    codes
+};
+impl BinKernel {
+    /// 对应设备阶段的 SPIR-V，入口名由 entry 给出。
+    pub const fn shader(self) -> &'static [u8] {
+        match self {
+            Self::Count => include_bytes!(concat!(env!("OUT_DIR"), "/bin_count.spv")),
+            Self::Scan => include_bytes!(concat!(env!("OUT_DIR"), "/bin_scan.spv")),
+            Self::Scatter => include_bytes!(concat!(env!("OUT_DIR"), "/bin_scatter.spv")),
+            Self::Rows => include_bytes!(concat!(env!("OUT_DIR"), "/bin_rows.spv")),
+            Self::Split => include_bytes!(concat!(env!("OUT_DIR"), "/bin_split.spv")),
+            Self::Rect => include_bytes!(concat!(env!("OUT_DIR"), "/bin_rect.spv")),
+            Self::Jump => include_bytes!(concat!(env!("OUT_DIR"), "/bin_jump.spv")),
+        }
+    }
+}
 /// 解析颜色跳变片段的 Mitchell 重建。
 pub const JUMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jump.spv"));
 /// 解析颜色跳变片段的 Box 积分。
@@ -44,6 +58,46 @@ mod jump_sweep;
 mod roots;
 pub use axis::{AxisMode, AxisStats};
 pub use jump_sweep::JumpStats;
+/// 可选的主机分阶段采样，单位微秒。并行区间记录墙钟，各带单列，不叠加到墙钟。
+#[derive(Default, Debug, Clone)]
+pub struct JumpProfile {
+    pub geometry: u64,
+    pub input: u64,
+    pub rects: u64,
+    pub partition: u64,
+    pub parallel: u64,
+    pub merge: u64,
+    pub serial_scan: u64,
+    pub serial_pack: u64,
+    pub bands: Vec<BandProfile>,
+}
+/// 单带的扫描与打包开销，包含其独占工作区分配。
+#[derive(Default, Debug, Clone, Copy)]
+pub struct BandProfile {
+    pub edges: usize,
+    pub swaps: usize,
+    pub updates: usize,
+    pub refs: usize,
+    pub scan: u64,
+    pub pack: u64,
+}
+impl Frame2d {
+    /// 开启逐帧主机分析。默认不读时钟，缓存整帧命中时各项为零。
+    pub fn set_jump_profiling(&mut self, enabled: bool) {
+        self.profile = enabled.then(JumpProfile::default);
+    }
+    /// 仅成功的准备结果可读取。
+    pub fn jump_profile(&self) -> Option<&JumpProfile> {
+        if self.extent.contains(&0) {
+            None
+        } else {
+            self.profile.as_ref()
+        }
+    }
+}
+fn elapsed(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| t.elapsed().as_micros() as u64)
+}
 /// 单轴实验管线 axis_grid。
 pub const AXIS_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_grid.spv"));
 /// 单轴实验管线 axis_project。
@@ -61,7 +115,9 @@ pub const AXIS_VERTICAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_
 /// 单轴实验管线 axis_cell。
 pub const AXIS_CELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_cell.spv"));
 mod plan;
-pub use plan::{Dispatch, FramePlan, Kernel, Options, Planner, Work};
+pub use plan::{
+    BinKernel, BinPlan, Dispatch, FramePlan, Kernel, Launch, Options, Planner, Publish, Work,
+};
 mod cache;
 pub use cache::{TileCache, TilePlan};
 mod glyph;
@@ -166,6 +222,7 @@ pub enum Error {
 #[derive(Default)]
 pub struct Frame2d {
     jump_stats: JumpStats,
+    profile: Option<JumpProfile>,
     device_bins: bool,
     rect_bins: bool,
     device_words: u32,
@@ -302,6 +359,10 @@ impl Frame2d {
         extent: [u32; 2],
         scale: f32,
     ) -> Result<(), Error> {
+        let timer = self.profile.as_mut().map(|p| {
+            *p = JumpProfile::default();
+            std::time::Instant::now()
+        });
         self.grid_budget = self.next_grid_budget;
         if self.extent == extent
             && !extent.contains(&0)
@@ -342,11 +403,14 @@ impl Frame2d {
         }
         list.validate()?;
         self.expand(list.ops(), list, text, extent, scale)?;
-        self.compile_geometry(list, scale)?;
+        self.compile_geometry(list, scale, false)?;
         self.jump_stats = Default::default();
         self.direct = self.direct_jumps(extent, scale)?;
+        if let Some(p) = &mut self.profile {
+            p.geometry = elapsed(timer);
+        }
         if !self.direct {
-            self.jumps(extent, scale)?;
+            self.jumps(list, extent, scale)?;
         }
         self.finish(list, extent, scale)?;
         Ok(())
@@ -485,15 +549,47 @@ impl Frame2d {
         let mut frame = Self::default();
         list.validate()?;
         frame.expand(list.ops(), list, text, extent, 1.)?;
-        frame.compile_geometry(list, 1.)?;
+        frame.compile_geometry(list, 1., true)?;
         Ok((
             bytemuck::cast_slice(frame.instances()).to_vec(),
             frame.words,
         ))
     }
-    fn compile_geometry(&mut self, list: &DrawList, scale: f32) -> Result<(), Error> {
+    fn compile_geometry(
+        &mut self,
+        list: &DrawList,
+        scale: f32,
+        reference: bool,
+    ) -> Result<(), Error> {
         self.transient = Some(self.words.len());
-        for (index, range, style) in &self.paths {
+        for (id, (index, range, style)) in self.paths.iter().enumerate() {
+            // 填充直接保留原始控制点和填充规则。旧的规范化流只供离线对照和描边使用。
+            if !reference && matches!(style, render2d::PathStyle::Fill(_)) {
+                // 混合帧只用控制点凸包筛选块，扫描仍从原输入读取曲线。
+                let mut lo = [f32::INFINITY; 2];
+                let mut hi = [f32::NEG_INFINITY; 2];
+                for seg in &list.segments()[range.clone()] {
+                    for q in seg.points() {
+                        for axis in 0..2 {
+                            lo[axis] = lo[axis].min(q[axis]);
+                            hi[axis] = hi[axis].max(q[axis]);
+                        }
+                    }
+                }
+                self.instances[*index].rect = [
+                    lo[0],
+                    lo[1],
+                    (hi[0] - lo[0]).next_up(),
+                    (hi[1] - lo[1]).next_up(),
+                ];
+                self.instances[*index].params = [
+                    6.,
+                    f32::from_bits(u32::try_from(id).map_err(|_| Error::Capacity)?),
+                    0.,
+                    0.,
+                ];
+                continue;
+            }
             topology::prepare(
                 &list.segments()[range.clone()],
                 *style,

@@ -4,7 +4,7 @@ use crate::{
     AreaPlan, Error, Frame2d, ReconstructionFilter, StampPlan, StampScratch, TileCache, TilePlan,
 };
 
-/// 本次允许的实验路径。逐边模式与同帧复用互斥。
+/// 本次允许的执行路径。逐边模式与同帧复用互斥。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
     /// 逐行积分独立路径。
@@ -15,6 +15,16 @@ pub struct Options {
     pub stamp_enabled: bool,
     /// 对低复用的小路径按实例重建。
     pub glyph_enabled: bool,
+}
+
+impl Options {
+    /// 允许规划器按相位复用重建图或面积，低复用小字按实例重建。
+    pub const RECOMMENDED: Self = Self {
+        edge_rows: false,
+        area_enabled: true,
+        stamp_enabled: true,
+        glyph_enabled: true,
+    };
 }
 
 /// 一次派发所需的计算管线。枚举顺序只用于本地管线缓存。
@@ -85,6 +95,8 @@ pub struct Work {
 }
 /// 不可变借用持续到上传结束。data 与 tail 须按顺序拼接。
 pub struct FramePlan<'a> {
+    /// 设备分桶与常规图块任务互斥，后端只在写入推送常量时复用字段。
+    pub bins: Option<BinPlan>,
     /// 块头、裁剪、引用和本帧任务。
     pub tiles: TilePlan<'a>,
     /// 追加的槽序和查找表。
@@ -131,11 +143,12 @@ impl Planner {
         if frame.device_bin_bytes() != 0 {
             self.invalidate();
             return Ok(FramePlan {
+                bins: Some(BinPlan {
+                    runs: frame.tile_count(),
+                    rectangles: frame.jump_stats.rect_tiles as u32,
+                    split: frame.jump_stats.split_tiles as u32,
+                }),
                 tiles: TilePlan {
-                    data: &[],
-                    // 设备分桶的矩形前缀长度。余下可见区间使用间接重建。
-                    dirty_start: frame.jump_stats.rect_tiles as u32,
-                    grid_count: frame.jump_stats.split_tiles as u32,
                     dirty_count: frame.tile_count(),
                     ..Default::default()
                 },
@@ -154,6 +167,7 @@ impl Planner {
                 dirty_count: frame.tile_count(),
             };
             return Ok(FramePlan {
+                bins: None,
                 tiles,
                 tail: &frame.axis_tail,
                 bytes,
@@ -271,6 +285,7 @@ impl Planner {
             Dispatch::new(Jump, dirty - isolated, isolated),
         ];
         Ok(FramePlan {
+            bins: None,
             tiles,
             tail: order,
             bytes,
@@ -283,5 +298,148 @@ impl Planner {
                 batches,
             },
         })
+    }
+}
+
+/// 设备分桶按稳定区间序压缩可见列表，前 split 个矩形先独立积分。
+#[derive(Clone, Copy, Debug)]
+pub struct BinPlan {
+    runs: u32,
+    pub rectangles: u32,
+    pub split: u32,
+}
+/// 顺序与设备程序表一致。只有连续的互斥输出允许省略发布屏障。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinKernel {
+    Count,
+    Scan,
+    Scatter,
+    Rows,
+    Split,
+    Rect,
+    Jump,
+}
+/// 直接工作组数量或设备命令区中的字节偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Direct([u32; 3]),
+    Indirect(u32),
+}
+/// 阶段结束后的可见性要求。Independent 仅允许后继写入互斥范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publish {
+    Compute,
+    ComputeWrite,
+    Commands,
+    Draw,
+    Independent,
+}
+impl BinKernel {
+    pub const ALL: [Self; 7] = [
+        Self::Count,
+        Self::Scan,
+        Self::Scatter,
+        Self::Rows,
+        Self::Split,
+        Self::Rect,
+        Self::Jump,
+    ];
+    /// 与编译后的 Slang 入口同名。
+    pub fn entry(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Count => c"bin_count",
+            Self::Scan => c"bin_scan",
+            Self::Scatter => c"bin_scatter",
+            Self::Rows => c"bin_rows",
+            Self::Split => c"split_main",
+            Self::Rect => c"rect_main",
+            Self::Jump => c"jump_main",
+        }
+    }
+}
+impl BinPlan {
+    /// 省略空的直接派发。间接参数由 Scan 在本帧覆盖写入，偏移单位为字节。
+    pub fn stages(self) -> impl Iterator<Item = (BinKernel, Launch, Publish)> {
+        use BinKernel::*;
+        use Launch::*;
+        use Publish::*;
+        BinKernel::ALL.into_iter().filter_map(move |kernel| {
+            if self.runs == 0 {
+                return None;
+            }
+            let groups = self.runs.div_ceil(256);
+            let blocks = Direct([groups.min(65535), groups.div_ceil(65535), 1]);
+            let (launch, publish) = match kernel {
+                Count => (blocks, ComputeWrite),
+                Scan => (Direct([1, 1, 1]), Commands),
+                Scatter => (blocks, Compute),
+                Rows => (Indirect(32), Compute),
+                Split if self.split == 0 => return None,
+                Split => (
+                    Direct([64, self.split.min(65535), self.split.div_ceil(65535)]),
+                    Compute,
+                ),
+                Rect if self.rectangles == 0 => return None,
+                Rect => (
+                    Direct([
+                        self.rectangles.min(65535),
+                        4,
+                        self.rectangles.div_ceil(65535),
+                    ]),
+                    Independent,
+                ),
+                Jump => (Indirect(0), Draw),
+            };
+            Some((kernel, launch, publish))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bin_plan_publishes_indirect_and_skips_empty_prefixes() {
+        use BinKernel::*;
+        use Launch::*;
+        use Publish::*;
+        let p = BinPlan {
+            runs: 65536,
+            rectangles: 0,
+            split: 0,
+        };
+        assert_eq!(BinPlan { runs: 0, ..p }.stages().count(), 0);
+        for (i, k) in BinKernel::ALL.into_iter().enumerate() {
+            assert_eq!(k as usize, i);
+        }
+        let large = BinPlan {
+            runs: 65535 * 256 + 1,
+            ..p
+        };
+        assert_eq!(
+            large.stages().next(),
+            Some((Count, Direct([65535, 2, 1]), ComputeWrite))
+        );
+        assert_eq!(
+            large.stages().nth(2),
+            Some((Scatter, Direct([65535, 2, 1]), Compute))
+        );
+        assert!(p.stages().eq([
+            (Count, Direct([256, 1, 1]), ComputeWrite),
+            (Scan, Direct([1, 1, 1]), Commands),
+            (Scatter, Direct([256, 1, 1]), Compute),
+            (Rows, Indirect(32), Compute),
+            (Jump, Indirect(0), Draw)
+        ]));
+        let p = BinPlan {
+            rectangles: 65536,
+            split: 65536,
+            ..p
+        };
+        assert!(p.stages().skip(4).eq([
+            (Split, Direct([64, 65535, 2]), Compute),
+            (Rect, Direct([65535, 4, 2]), Independent),
+            (Jump, Indirect(0), Draw)
+        ]));
     }
 }

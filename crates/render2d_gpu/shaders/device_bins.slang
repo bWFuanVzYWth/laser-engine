@@ -1,23 +1,29 @@
 // grid 以 uint2 为单位。0..5 是两条计算和一条绘制命令，其后是两列任务号、
 // 各区间局部秩、每组前缀、密集区间的子行目录。所有前缀都按原始区间顺序。
-groupshared uint2 ranks[256];
+groupshared uint2 ranks[512];
 func inclusive(uint2 value, uint lane) -> uint2 {
     ranks[lane] = value;
     GroupMemoryBarrierWithGroupSync();
+    // 每轮只读上一页，交替写入另一页。八轮后回到第一页。
+    var page = 0u;
     for (uint i = 1; i < 256; i *= 2) {
-        let left = ranks[lane >= i ? lane - i : lane];
+        let left = ranks[page + (lane >= i ? lane - i : lane)];
         if (lane >= i)
             value += left;
-        GroupMemoryBarrierWithGroupSync();
-        ranks[lane] = value;
+        page ^= 256u;
+        ranks[page + lane] = value;
         GroupMemoryBarrierWithGroupSync();
     }
     return value;
 }
 [shader("compute")][numthreads(256, 1, 1)] func bin_count(uint3 group : SV_GroupID,
                                                           uint lane : SV_GroupIndex) {
-    let id = group.x * 256u + lane;
+    let block = group.x + 65535u * group.y;
+    let id = block * 256u + lane;
     let n = view.dirtyCount;
+    // 最后一行可能补齐整个空组，必须在同步前整组退出。
+    if (block * 256u >= n)
+        return;
     var flag = uint2(0);
     if (id < n) {
         let item = view.instances[id];
@@ -30,7 +36,7 @@ func inclusive(uint2 value, uint lane) -> uint2 {
     if (id < n)
         view.grid[6u + 2u * n + id] = ((sum - flag) << 1u) | flag;
     if (lane == 255u)
-        view.grid[6u + 3u * n + group.x] = sum;
+        view.grid[6u + 3u * n + block] = sum;
 }[shader("compute")][numthreads(256, 1, 1)] func bin_scan(uint lane : SV_GroupIndex) {
     let n = view.dirtyCount;
     let groups = (n + 255u) / 256u;
@@ -60,11 +66,12 @@ func inclusive(uint2 value, uint lane) -> uint2 {
 [shader("compute")][numthreads(256, 1, 1)] func bin_scatter(uint3 group : SV_GroupID,
                                                             uint lane : SV_GroupIndex) {
     let n = view.dirtyCount;
-    let id = group.x * 256u + lane;
+    let block = group.x + 65535u * group.y;
+    let id = block * 256u + lane;
     if (id >= n)
         return;
     let entry = view.grid[6u + 2u * n + id];
-    let offset = view.grid[6u + n * 3u + group.x] + (entry >> 1u);
+    let offset = view.grid[6u + n * 3u + block] + (entry >> 1u);
     if ((entry.x & 1u) != 0u)
         view.grid[6u + offset.x] = uint2(id, 0);
     if ((entry.y & 1u) != 0u)

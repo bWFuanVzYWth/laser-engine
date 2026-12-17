@@ -25,18 +25,16 @@ func root(float4 p, float target, uint degree) -> float {
     var t = -p.x / (p.w - p.x);
 #ifdef GLYPH_GRID
     // 小字形先尝试六次区间内 Newton 步，再保留完整的 24 次二分机会。
-    // 残差单位是目标轴上的像素距离，不是曲线参数。
+    // 仅浮点残差为零或区间不可再分时提前结束。
     let warmup = 6;
-    let tolerance = 1.e-7;
 #else
     let warmup = 0;
-    let tolerance = 0.0;
 #endif
     for (int i = 0; i < warmup + 48; ++i) {
         let q = lerp(p.xyz, p.yzw, t);
         let s = lerp(q.xy, q.yz, t);
         let value = lerp(s.x, s.y, t);
-        if (abs(value) <= tolerance)
+        if (value == 0.0)
             return t;
         if (value < 0.0)
             lo = t;

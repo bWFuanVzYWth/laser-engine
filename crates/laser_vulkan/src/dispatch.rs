@@ -3217,6 +3217,15 @@ impl RayDispatch {
 impl RayDispatch {
     /// 复制本帧二维实例；在上一帧完成后复用映射区。仅支持自有设备的测光显示目标。
     pub fn set_overlay(&mut self, frame: &render2d_gpu::Frame2d) -> Result<()> {
+        self.set_overlay_with_options(frame, render2d_gpu::Options::RECOMMENDED)
+    }
+
+    /// 指定二维规划选项。选项变化时规划器使旧设备快照失效。
+    pub fn set_overlay_with_options(
+        &mut self,
+        frame: &render2d_gpu::Frame2d,
+        options: render2d_gpu::Options,
+    ) -> Result<()> {
         let e = self.film.extent;
         if self.meter.is_none()
             || !self.gpu.owns_device()
@@ -3231,7 +3240,9 @@ impl RayDispatch {
         if self.overlay.is_none() {
             self.overlay = Some(crate::overlay::Overlay::new(&self.gpu)?);
         }
-        self.overlay.as_mut().unwrap().update(&self.gpu, frame)
+        let overlay = self.overlay.as_mut().unwrap();
+        overlay.options = options;
+        overlay.update(&self.gpu, frame)
     }
 }
 

@@ -304,6 +304,32 @@ pub(crate) fn axis_mode() -> render2d_gpu::AxisMode {
         Ok("cell") => Cell,
         Ok("rows") => Rows,
         Ok("packed") => Packed,
+        Err(_) if !explicit_options() => Packed,
         _ => Off,
+    }
+}
+
+fn explicit_options() -> bool {
+    [
+        "LASER_STAMP",
+        "LASER_AREA",
+        "LASER_GLYPH",
+        "LASER_EDGE_ROWS",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
+/// 只在样例和基准中解释环境变量，允许单独消融。
+pub(crate) fn options() -> render2d_gpu::Options {
+    if !explicit_options() && std::env::var_os("LASER_AXIS").is_none() {
+        return render2d_gpu::Options::RECOMMENDED;
+    }
+    let on = |key: &str| std::env::var(key).as_deref() == Ok("1");
+    render2d_gpu::Options {
+        glyph_enabled: on("LASER_GLYPH"),
+        stamp_enabled: on("LASER_STAMP"),
+        area_enabled: on("LASER_AREA"),
+        edge_rows: on("LASER_EDGE_ROWS"),
     }
 }

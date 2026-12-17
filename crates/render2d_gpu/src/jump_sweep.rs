@@ -32,6 +32,7 @@ struct States<'a> {
     keys: Vec<u32>,
     leaves: Vec<u32>,
     colors: &'a [[f32; 4]],
+    parity: &'a [bool],
 }
 impl<'a> States<'a> {
     fn new(colors: &'a [[f32; 4]]) -> Result<Self, Error> {
@@ -43,6 +44,7 @@ impl<'a> States<'a> {
         Ok(Self {
             arena: vec![Node::default()],
             colors,
+            parity: &[],
             keys,
             leaves: vec![0; colors.len()],
         })
@@ -57,7 +59,11 @@ impl<'a> States<'a> {
         let mut n = self.arena[root as usize];
         let diff = n.key ^ key;
         if root == 0 || (diff == 0 && n.bit == 0) {
-            let w = n.slots[0] as i32 + winding;
+            let mut w = n.slots[0] as i32 + winding;
+            // 奇偶层的前缀状态在模二加法下封闭。活动序和编辑差分仍使用有向绕数。
+            if self.parity.get(layer) == Some(&true) {
+                w &= 1;
+            }
             if w == 0 {
                 return Ok(0);
             }
@@ -149,6 +155,10 @@ pub struct JumpStats {
     pub scan_bands: usize,
     /// 相邻边次序证书的求解次数。
     pub certificates: usize,
+    /// 同层连续边原位续接次数。
+    pub continuations: usize,
+    /// 同层反向边相邻插入或移除次数。
+    pub paired_events: usize,
     /// 相邻逆序交换次数，含同一高度的复合事件。
     pub swaps: usize,
     /// 重新计算的前缀数量，含横边穿越。
@@ -165,10 +175,19 @@ pub struct JumpStats {
 pub(super) fn sweep<'a>(
     edges: &'a [Edge],
     colors: &[[f32; 4]],
+    parity: &[bool],
     stats: &mut JumpStats,
 ) -> Result<Vec<Span<'a>>, Error> {
     stats.edges = edges.len();
-    scan(edges.len(), |i| &edges[i], colors, stats, 0, i64::MAX)
+    scan(
+        edges.len(),
+        |i| &edges[i],
+        colors,
+        parity,
+        stats,
+        0,
+        i64::MAX,
+    )
 }
 
 // 完整扫描直接借用原数组，水平带只借用按原序筛出的边。
@@ -176,6 +195,7 @@ pub(super) fn scan<'a>(
     count: usize,
     edge: impl Fn(usize) -> &'a Edge,
     colors: &[[f32; 4]],
+    parity: &[bool],
     stats: &mut JumpStats,
     lo: i64,
     hi: i64,
@@ -185,6 +205,7 @@ pub(super) fn scan<'a>(
     let swap_limit = square.saturating_mul(20);
     let update_limit = square.saturating_mul(4);
     let mut states = States::new(colors)?;
+    states.parity = parity;
     let mut prefix = vec![Prefix::default(); count];
     let mut active = Order::default();
     let mut spans = Vec::with_capacity(count);
@@ -318,6 +339,92 @@ pub(super) fn scan<'a>(
             let (_, id) = events.pop_first().unwrap();
             next[id] = NONE;
             cross.push(id);
+        }
+        // 孤立顶点只改变一个局部区间。检查相邻次序后，直接保留区间右侧的旧根。
+        if cross.is_empty() && start.len() + end.len() == 2 {
+            match (end.as_slice(), start.as_slice()) {
+                ([i], [j])
+                    if edge(*i).layer == edge(*j).layer && edge(*i).winding == edge(*j).winding =>
+                {
+                    let (i, j) = (*i, *j);
+                    let r = active.rank(|a| before(a, i, t - 1));
+                    if active.get(r) == Some(i)
+                        && (r == 0 || before(active.get(r - 1).unwrap(), j, t))
+                        && active.get(r + 1).is_none_or(|a| before(j, a, t))
+                    {
+                        cancel(i, &mut next, &mut events);
+                        close(i, prefix[i], t, &mut spans)?;
+                        prefix[j] = Prefix {
+                            from: t,
+                            ..prefix[i]
+                        };
+                        active.replace(r, j);
+                        for k in r.saturating_sub(1)..=r {
+                            renew_at(&active, k, t, &mut next, &mut events, stats)?;
+                        }
+                        stats.continuations += 1;
+                        continue;
+                    }
+                }
+                ([], [a, b])
+                    if edge(*a).layer == edge(*b).layer
+                        && edge(*a).winding == -edge(*b).winding =>
+                {
+                    let (i, j) = if before(*a, *b, t) {
+                        (*a, *b)
+                    } else {
+                        (*b, *a)
+                    };
+                    let r = active.rank(|a| before(a, i, t));
+                    if active.get(r).is_none_or(|a| before(j, a, t)) {
+                        let root = if r == 0 {
+                            0
+                        } else {
+                            prefix[active.get(r - 1).unwrap()].root
+                        };
+                        let mid = states.update(root, edge(i).layer, edge(i).winding)?;
+                        save(&mut spans, &mut prefix[i], i, t, root, mid, &states, stats)?;
+                        save(&mut spans, &mut prefix[j], j, t, mid, root, &states, stats)?;
+                        active.insert(r, i);
+                        active.insert(r + 1, j);
+                        for k in r.saturating_sub(1)..=r + 1 {
+                            renew_at(&active, k, t, &mut next, &mut events, stats)?;
+                        }
+                        stats.paired_events += 1;
+                        continue;
+                    }
+                }
+                ([a, b], [])
+                    if edge(*a).layer == edge(*b).layer
+                        && edge(*a).winding == -edge(*b).winding =>
+                {
+                    let (i, j) = if before(*a, *b, t - 1) {
+                        (*a, *b)
+                    } else {
+                        (*b, *a)
+                    };
+                    let r = active.rank(|a| before(a, i, t - 1));
+                    if active.get(r) == Some(i)
+                        && active.get(r + 1) == Some(j)
+                        && (r == 0
+                            || active
+                                .get(r + 2)
+                                .is_none_or(|a| before(active.get(r - 1).unwrap(), a, t)))
+                    {
+                        for id in [i, j] {
+                            cancel(id, &mut next, &mut events);
+                            close(id, prefix[id], t, &mut spans)?;
+                            active.remove(r);
+                        }
+                        if r > 0 {
+                            renew_at(&active, r - 1, t, &mut next, &mut events, stats)?;
+                        }
+                        stats.paired_events += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         // 孤立交换只改变中间一个前缀。交换后第二条边的根与交换前完全相同，
         // 先验证两侧邻接，复合交点仍由下方的通用逻辑处理。
@@ -541,6 +648,47 @@ mod tests {
         }
     }
     #[test]
+    fn nested_contours_reuse_only_unchanged_prefixes() {
+        let wall = |x, y, z, w| Edge {
+            curve: Curve::line([x, y], [x, z]),
+            layer: 0,
+            winding: w,
+            start: tick(y),
+            end: tick(z),
+        };
+        let edges = [
+            wall(0., 0., 6., 1),
+            wall(6., 0., 6., -1),
+            wall(2., 1., 3., 1),
+            wall(2., 3., 5., 1),
+            wall(4., 1., 5., -1),
+        ];
+        for odd in [false, true] {
+            let mut stats = JumpStats::default();
+            let spans = sweep(&edges, &[[0.5; 4]], &[odd], &mut stats).unwrap();
+            assert_eq!(stats.continuations, 1);
+            assert!(stats.paired_events >= 2);
+            for y in [0.5, 1.5, 3., 4.5, 5.5] {
+                for x in [-1., 1., 3., 5., 7.] {
+                    let got: f64 = spans
+                        .iter()
+                        .filter(|s| s.lo <= tick(y) && tick(y) < s.hi && s.curve().x(y) > x)
+                        .map(|s| s.jump[0])
+                        .sum();
+                    let hole = odd && x == 3. && (1.0..5.).contains(&y);
+                    assert_eq!(
+                        got,
+                        if (0.0..6.).contains(&x) && !hole {
+                            0.5
+                        } else {
+                            0.
+                        }
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn sparse_survives_capacity_boundaries() {
         for n in [16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024] {
             let mut edges = Vec::new();
@@ -550,7 +698,7 @@ mod tests {
                 edges.push(line(x + 2., x + 3., i, 1));
             }
             let mut stats = JumpStats::default();
-            sweep(&edges, &vec![[0.01; 4]; n], &mut stats).unwrap();
+            sweep(&edges, &vec![[0.01; 4]; n], &[], &mut stats).unwrap();
             assert_eq!(stats.swaps, 0);
             assert_eq!(stats.updates, 2 * n);
             assert_eq!(stats.certificates, 2 * n - 1);
@@ -568,7 +716,7 @@ mod tests {
                 edges.push(line((i + n + 1) as f64, (i + n + 1) as f64, i, 1));
             }
             let mut s = JumpStats::default();
-            sweep(&edges, &vec![[0.01; 4]; n], &mut s).unwrap();
+            sweep(&edges, &vec![[0.01; 4]; n], &[], &mut s).unwrap();
             assert_eq!(s.swaps, n * (n - 1) / 2);
             assert!(s.updates <= 4 * n);
         }
@@ -599,7 +747,7 @@ mod tests {
                 }
                 colors.push([sample() as f32 / 40., 0., 0., 0.25]);
             }
-            let spans = sweep(&edges, &colors, &mut JumpStats::default()).unwrap();
+            let spans = sweep(&edges, &colors, &[], &mut JumpStats::default()).unwrap();
             for j in 0..73 {
                 let t = tick(0.03125 + j as f64 * 0.1367);
                 let y = y_at(t);

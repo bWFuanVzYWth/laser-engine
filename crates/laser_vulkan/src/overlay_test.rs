@@ -2001,7 +2001,7 @@ fn overlay_jump_local() -> TestResult<()> {
         Default::default(),
     )?;
     let mut overlay = Overlay::new(&gpu)?;
-    overlay.options = Options::default();
+    overlay.options = Options::RECOMMENDED;
     let mut frame = Frame2d::default();
     frame.set_axis_mode(render2d_gpu::AxisMode::Packed);
     let layout = text.layout(
@@ -2017,62 +2017,92 @@ fn overlay_jump_local() -> TestResult<()> {
     for filter in [ReconstructionFilter::Box, ReconstructionFilter::Mitchell] {
         frame.set_filter(filter);
         for separate_clip in [false, true] {
-            let mut list = DrawList::new();
-            let screen = Rect::new(0., 0., 528., 272.);
-            let mut c = list.canvas(screen);
-            let line = text.resolve(&layout).unwrap();
-            for i in 0..128 {
-                c.text(
-                    &line,
-                    Point::new(
-                        8.25 + (i % 16) as f32 * 32. + i as f32 / 256.,
-                        4.5 + (i / 16) as f32 * 32.,
-                    ),
-                    Color::WHITE,
+            for phase in [None, Some(0.0), Some(0.375)] {
+                let mut list = DrawList::new();
+                let screen = Rect::new(0., 0., 528., 272.);
+                let mut c = list.canvas(screen);
+                let line = text.resolve(&layout).unwrap();
+                for i in 0..128 {
+                    c.text(
+                        &line,
+                        Point::new(
+                            8.25 + (i % 16) as f32 * 32. + i as f32 / 256.,
+                            4.5 + (i / 16) as f32 * 32.,
+                        ),
+                        Color::WHITE,
+                    );
+                }
+                let rect = Rect::new(14.125, 9.5, 5., 27.);
+                let clip = if separate_clip {
+                    Rect::new(15.25, 10., 20., 13.)
+                } else {
+                    screen
+                };
+                list.canvas(clip)
+                    .fill_rect(rect, Color::linear(0.1, 0.5, 0.9, 0.65));
+                if let Some(dx) = phase {
+                    use render2d::OutlineSegment::{Cubic, Line};
+                    let x = 14. + dx;
+                    list.canvas(clip).fill_path_with_rule(
+                        &[
+                            Cubic([[x, 10.], [x + 6., 9.], [x - 3., 20.], [x + 4., 21.]]),
+                            Line([[x + 4., 21.], [x, 21.]]),
+                            Line([[x, 21.], [x, 10.]]),
+                            Line([[x + 1., 15.], [x + 2., 15.]]),
+                            Line([[x + 2., 15.], [x + 1., 17.]]),
+                            Line([[x + 1., 17.], [x + 1., 15.]]),
+                        ],
+                        render2d::FillRule::EvenOdd,
+                        Color::linear(1.4, 0.1, 0.3, 0.75),
+                    );
+                }
+                frame.prepare(&list, &mut text, [528, 272], 1.)?;
+                let stats = frame.jump_stats().unwrap();
+                assert!(stats.direct_refs > 0 && (1..=6).contains(&stats.local_tiles));
+                let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
+                if filter == ReconstructionFilter::Mitchell {
+                    assert!(overlay.work.axis.images > 0);
+                    assert_eq!(overlay.work.batches[2].count, stats.local_tiles as u32);
+                }
+                // 添加透明四边形，使相同像素通过完整事件扫描生成。
+                list.canvas(screen).parallelogram(
+                    Point::new(1., 1.),
+                    Point::new(2., 0.),
+                    Point::new(0., 2.),
+                    Color::TRANSPARENT,
                 );
+                frame.prepare(&list, &mut text, [528, 272], 1.)?;
+                let full = frame.jump_stats().unwrap();
+                assert!(full.direct_refs == 0 && full.edges > 10 * stats.edges);
+                let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
+                let mut peak = 0f32;
+                let mut squares = 0f64;
+                let mut at = 0;
+                let mut channel = 0;
+                assert_eq!(actual.len(), reference.len());
+                for (x, y) in actual
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(reference.as_chunks::<2>().0)
+                {
+                    let err = (half::f16::from_le_bytes(*x).to_f32()
+                        - half::f16::from_le_bytes(*y).to_f32())
+                    .abs();
+                    assert!(err.is_finite());
+                    if err > peak {
+                        peak = err;
+                        at = channel;
+                    }
+                    squares += f64::from(err).powi(2);
+                    channel += 1;
+                }
+                eprintln!(
+                    "local {filter:?} separate_clip={separate_clip} phase={phase:?} peak={peak} sample={at} rms={}",
+                    (squares / channel as f64).sqrt()
+                );
+                assert!(peak < 0.0015);
             }
-            let rect = Rect::new(14.125, 9.5, 5., 27.);
-            let clip = if separate_clip {
-                Rect::new(15.25, 10., 20., 13.)
-            } else {
-                screen
-            };
-            list.canvas(clip)
-                .fill_rect(rect, Color::linear(0.1, 0.5, 0.9, 0.65));
-            frame.prepare(&list, &mut text, [528, 272], 1.)?;
-            let stats = frame.jump_stats().unwrap();
-            assert!(stats.direct_refs > 0 && (1..=6).contains(&stats.local_tiles));
-            let actual = render_linear(&mut gpu, &mut overlay, &frame)?;
-            if filter == ReconstructionFilter::Mitchell {
-                assert!(overlay.work.axis.images > 0);
-                assert_eq!(overlay.work.batches[2].count, stats.local_tiles as u32);
-            }
-            // 添加透明四边形，使相同像素通过完整事件扫描生成。
-            list.canvas(screen).parallelogram(
-                Point::new(1., 1.),
-                Point::new(2., 0.),
-                Point::new(0., 2.),
-                Color::TRANSPARENT,
-            );
-            frame.prepare(&list, &mut text, [528, 272], 1.)?;
-            let full = frame.jump_stats().unwrap();
-            assert!(full.direct_refs == 0 && full.edges > 10 * stats.edges);
-            let reference = render_linear(&mut gpu, &mut overlay, &frame)?;
-            let mut peak = 0f32;
-            for (x, y) in actual
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(reference.as_chunks::<2>().0)
-            {
-                let err = (half::f16::from_le_bytes(*x).to_f32()
-                    - half::f16::from_le_bytes(*y).to_f32())
-                .abs();
-                assert!(err.is_finite());
-                peak = peak.max(err);
-            }
-            eprintln!("local {filter:?} separate_clip={separate_clip} peak={peak}");
-            assert!(peak < 0.0015);
         }
     }
     Ok(())

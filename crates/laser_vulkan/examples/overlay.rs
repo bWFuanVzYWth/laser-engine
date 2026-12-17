@@ -28,6 +28,7 @@ struct App {
     motion: String,
     tick: usize,
     frame: Frame2d,
+    options: render2d_gpu::Options,
     index: usize,
     remaining: Option<usize>,
     result: Result<()>,
@@ -122,7 +123,7 @@ impl App {
                 }
                 self.frame
                     .prepare(self.sequence.frame(self.tick), &mut self.text, SIZE, 1.)?;
-                gpu.set_overlay(&self.frame)?;
+                gpu.set_overlay_with_options(&self.frame, self.options)?;
                 let input = fixture::frame(3, 1.);
                 if matches!(
                     gpu.submit(bytemuck::cast_slice(&input))?,
@@ -232,6 +233,7 @@ fn main() -> Result<()> {
         motion,
         tick: 0,
         frame,
+        options: overlay::options(),
         index,
         remaining,
         result: Ok(()),
