@@ -31,10 +31,10 @@ struct States<'a> {
     arena: Vec<Node>,
     keys: Vec<u32>,
     leaves: Vec<u32>,
-    colors: &'a [Rgba],
+    colors: &'a [[f32; 4]],
 }
 impl<'a> States<'a> {
-    fn new(colors: &'a [Rgba]) -> Result<Self, Error> {
+    fn new(colors: &'a [[f32; 4]]) -> Result<Self, Error> {
         if colors.len() > u32::MAX as usize {
             return Err(Error::Capacity);
         }
@@ -70,7 +70,7 @@ impl<'a> States<'a> {
                 key,
                 bit: 0,
                 slots: [w as u32, 0],
-                color: self.colors[layer],
+                color: self.colors[layer].map(f64::from),
             })?;
             self.leaves[layer] = leaf;
             return Ok(leaf);
@@ -137,6 +137,8 @@ pub struct JumpStats {
     pub paths: bool,
     /// 设备直接排列的块数，位于实例前缀。
     pub rect_tiles: usize,
+    /// 单独积分的高密度块数，位于矩形前缀起点。
+    pub split_tiles: usize,
     /// 设备排列块中的矩形引用数。
     pub rect_refs: usize,
     /// 从扫描中完全移出的图层数。
@@ -160,7 +162,7 @@ pub struct JumpStats {
 }
 pub(super) fn sweep<'a>(
     edges: &'a [Edge],
-    colors: &[Rgba],
+    colors: &[[f32; 4]],
     stats: &mut JumpStats,
 ) -> Result<Vec<Span<'a>>, Error> {
     stats.edges = edges.len();
@@ -486,9 +488,13 @@ mod tests {
     }
     #[test]
     fn compressed_roots_match_full_reduction_and_survive_edits() {
-        fn reduce(colors: &[Rgba], winding: &[i32]) -> Rgba {
+        fn reduce(colors: &[[f32; 4]], winding: &[i32]) -> Rgba {
             if colors.len() == 1 {
-                return if winding[0] == 0 { [0.; 4] } else { colors[0] };
+                return if winding[0] == 0 {
+                    [0.; 4]
+                } else {
+                    colors[0].map(f64::from)
+                };
             }
             let m = colors.len() / 2;
             let back = reduce(&colors[..m], &winding[..m]);
@@ -497,7 +503,7 @@ mod tests {
         }
         for n in [1, 2, 3, 5, 13, 32, 33, 127, 257] {
             let colors: Vec<_> = (0..n)
-                .map(|i| [i as f64 * 0.013, 0.03, -0.7, 0.17])
+                .map(|i| [i as f32 * 0.013, 0.03, -0.7, 0.17])
                 .collect();
             let mut tree = States::new(&colors).unwrap();
             let mut winding = vec![0; n];
@@ -574,7 +580,7 @@ mod tests {
                         end: tick(z),
                     });
                 }
-                colors.push([sample() / 40., 0., 0., 0.25]);
+                colors.push([sample() as f32 / 40., 0., 0., 0.25]);
             }
             let spans = sweep(&edges, &colors, &mut JumpStats::default()).unwrap();
             for j in 0..73 {
@@ -589,7 +595,7 @@ mod tests {
                             && pair[0].curve.x(y) <= x
                             && pair[1].curve.x(y) > x
                         {
-                            rgb = c[0] + (1. - c[3]) * rgb;
+                            rgb = f64::from(c[0]) + (1. - f64::from(c[3])) * rgb;
                         }
                     }
                     let got: f64 = spans

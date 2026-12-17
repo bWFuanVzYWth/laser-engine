@@ -70,8 +70,44 @@ func inclusive(uint2 value, uint lane) -> uint2 {
     if ((entry.y & 1u) != 0u)
         view.grid[6u + n + offset.y] = uint2(id, 0);
 }
-// 各子行按序保留非空的 32 边掩码。每轮读取 128 条记录，组内共享纵向范围。
+
+// bin_rows 的两种任务分别暂存跳变边的纵向区间和矩形边界。
 groupshared float2 intervals[128];
+groupshared float4 rectangles[128];
+// 每个输出块的四组各占 16 个子区。每 32 个图层产生至多一条有序掩码记录。
+// 记录用原始字地址指向第一条矩形，与积分核共享同一份局部坐标。
+func binRectangles(Instance item, uint lane, uint root, uint count, uint base) {
+    let batch = lane / 16u;
+    let part = lane % 16u;
+    let offset = uint2(batch % 2u, batch / 2u) * 8u;
+    let xy = uint2(part % 4u, part / 4u) * 11u;
+    let p = item.rect.xy + float2(offset) + float2(xy) * 0.25 - 1.5;
+    let lo = clamp(p, 0., float2(view.extent) - 0.25) - item.rect.xy;
+    let hi = clamp(p + 2.5, 0., float2(view.extent) - 0.25) - item.rect.xy + 0.25;
+    let slot = base + lane * (1u + (count + 31u) / 32u);
+    var used = 0u;
+    for (uint start = 0u; start < count; start += 128u) {
+        let i = start + lane;
+        if (i < count)
+            rectangles[lane] = jumpColor(root + 1u + 8u * i);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 64u) {
+            for (uint j = 0u; j < 128u && start + j < count; j += 32u) {
+                var mask = 0u;
+                for (uint k = 0u; k < min(32u, count - start - j); ++k) {
+                    let r = rectangles[j + k];
+                    if (all(r.xy < hi) && all(r.zw > lo))
+                        mask |= 1u << k;
+                }
+                if (mask != 0u)
+                    view.grid[slot + 1u + used++] = uint2(mask, root + 1u + 8u * (start + j));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane < 64u)
+        view.grid[slot] = uint2(used, 0u);
+}
 [shader("compute")][numthreads(128, 1, 1)] func bin_rows(uint3 group : SV_GroupID,
                                                          uint lane : SV_GroupIndex) {
     let work = group.x + 65535u * group.y;
@@ -83,8 +119,13 @@ groupshared float2 intervals[128];
     let lines = (tag & 0x40000000u) != 0u;
     let count = tag & 0x3fffffffu;
     let n = view.dirtyCount;
-    let start = 6u + 3u * n + (n + 255u) / 256u + asuint(item.rect.w) - 1u +
-                lane * (1u + (count + 31u) / 32u);
+    let baseSlot = 6u + 3u * n + (n + 255u) / 256u + asuint(item.rect.w) - 1u;
+    if (item.params.x == 5.) {
+        binRectangles(item, lane, table, count, baseSlot);
+        return;
+    }
+    // 跳变子行按序保留非空的 32 边掩码，每轮共享 128 个纵向范围。
+    let start = baseSlot + lane * (1u + (count + 31u) / 32u);
     let y = float(lane) * 0.25 - 1.5;
     var used = 0u;
     var total = 0u;

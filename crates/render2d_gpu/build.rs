@@ -30,6 +30,11 @@ fn main() -> shader_build::Result<()> {
     for (entry, file, defines) in [
         ("jump_main", "jump.spv", &["-DJUMP=1"] as &[&str]),
         (
+            "split_main",
+            "bin_split.spv",
+            &["-DJUMP=1", "-DDEVICE_BINS=1", "-DRECT_BINS=1"],
+        ),
+        (
             "rect_main",
             "bin_rect.spv",
             &["-DJUMP=1", "-DDEVICE_BINS=1", "-DRECT_BINS=1"],

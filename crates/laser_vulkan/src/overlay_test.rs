@@ -2197,7 +2197,7 @@ fn overlay_rect_bins() -> TestResult<()> {
     let mut frame = Frame2d::default();
     frame.set_device_bins(true);
     let extent = [193, 97];
-    for scene in 0..4 {
+    for scene in 0..6 {
         let mut list = DrawList::new();
         let screen = Rect::new(0., 0., 130., 66.);
         if scene == 1 {
@@ -2232,6 +2232,26 @@ fn overlay_rect_bins() -> TestResult<()> {
                 );
             }
         }
+        if scene == 4 {
+            // 跨 32 位掩码与 128 线程分组，交替使用相交和分离矩形。
+            // 右边落在子格内部，漏切会污染相邻样本。
+            for i in 0..257 {
+                let dx = (i % 2) as f32 * 0.0625;
+                let dy = (i % 3) as f32 * 0.03125;
+                c.fill_rect(
+                    Rect::new(36.125 + dx, 20.5 + dy, 1.46, 2.015625),
+                    Color::linear((i % 5) as f32 / 5., 0.75, 0.1, 0.02),
+                );
+            }
+        }
+        if scene == 5 {
+            // 穿过四象限的共享支撑域，并覆盖视口右下角的残块。
+            for i in 0..256 {
+                let color = Color::linear(0.3, (i % 7) as f32 / 7., 0.1, 0.03);
+                c.fill_rect(Rect::new(58.1, 36.1, 2.8, 2.8), color);
+                c.fill_rect(Rect::new(127.5, 63.5, 2., 2.), color);
+            }
+        }
         if scene == 3 {
             c.fill_rect(screen, Color::linear(60000., 0., 0., 0.125));
         }
@@ -2242,7 +2262,8 @@ fn overlay_rect_bins() -> TestResult<()> {
         frame.prepare(&list, &mut text, extent, 1.5)?;
         let stats = frame.jump_stats().unwrap();
         assert_eq!(stats.rect_tiles > 0, scene != 3, "{stats:?}");
-        if scene == 0 {
+        assert_eq!(stats.split_tiles > 0, scene >= 4, "{stats:?}");
+        if scene == 0 || scene == 4 {
             assert_eq!(stats.edges, 0, "{stats:?}");
         }
         if scene == 2 {

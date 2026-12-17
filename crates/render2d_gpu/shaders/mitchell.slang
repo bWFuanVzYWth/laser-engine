@@ -459,23 +459,41 @@ func groupState(Instance item, uint2 corner) -> uint {
 #ifdef RECT_BINS
     // 分两轮共用 176 个掩码，与滤波样本合计不超过 16 KiB。
     let root = asuint(item.params.y);
-    for (uint h = 0; h < 2u; h++) {
-        if (h != 0u)
-            GroupMemoryBarrierWithGroupSync();
-        rectMasks(root, group.y, corner, item.rect.xy, lane, h);
-        for (uint i = lane; i < 44u * 22u; i += 128u) {
-            let part = i / 121u;
-            let xy =
-                uint2((part % 4u) * 11u + i % 11u, (part / 4u) * 11u + (i % 121u) / 11u + h * 22u);
-            let origin =
-                clamp(float2(corner) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
-            let mask =
-                axisMasks[part * 22u + xy.x % 11u] & axisMasks[part * 22u + 11u + xy.y % 11u];
-            let table = rectList(root, group.y, part + h * 8u);
-            samples[xy.y * 44u + xy.x] =
-                packColor(rectIntegral(root, table.x, mask, origin - item.rect.xy, item.color));
+    let slot = asuint(item.rect.w);
+    let dense = slot != 0u;
+    let n = view.dirtyCount;
+    let base = 6u + 3u * n + (n + 255u) / 256u + slot - 1u;
+    if (tile < view.gridCount) {
+        let stride = 1u + (view.outlines[root] + 31u) / 32u;
+        let first = base + 64u * stride + 4u * (offset.y * 76u + offset.x);
+        for (uint i = lane; i < 44u * 44u; i += 128u)
+            samples[i] = view.grid[first + (i / 44u) * 76u + i % 44u];
+    } else
+        for (uint h = 0; h < 2u; h++) {
+            if (!dense && h != 0u)
+                GroupMemoryBarrierWithGroupSync();
+            if (!dense)
+                rectMasks(root, corner, item.rect.xy, lane, h);
+            for (uint i = lane; i < 44u * 22u; i += 128u) {
+                let part = i / 121u;
+                let xy = uint2((part % 4u) * 11u + i % 11u,
+                               (part / 4u) * 11u + (i % 121u) / 11u + h * 22u);
+                let origin =
+                    clamp(float2(corner) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
+                let dstSample = xy.y * 44u + xy.x;
+                if (dense) {
+                    let index = group.y * 16u + part + h * 8u;
+                    let addr = base + index * (1u + (view.outlines[root] + 31u) / 32u);
+                    samples[dstSample] =
+                        packColor(deepRect(addr, origin - item.rect.xy, item.color));
+                } else {
+                    let mask = axisMasks[part * 22u + xy.x % 11u] &
+                               axisMasks[part * 22u + 11u + xy.y % 11u];
+                    samples[dstSample] =
+                        packColor(rectIntegral(root, mask, origin - item.rect.xy, item.color));
+                }
+            }
         }
-    }
 #elif defined(EDGE_ROWS)
     var indexed = false;
 #ifdef SPATIAL

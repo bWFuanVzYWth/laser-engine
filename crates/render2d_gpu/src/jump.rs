@@ -8,7 +8,7 @@ use crate::{
 #[derive(Default)]
 struct Input {
     edges: Vec<Edge>,
-    colors: Vec<Rgba>,
+    colors: Vec<[f32; 4]>,
     clip: [f64; 4],
 }
 fn collinear(a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> bool {
@@ -139,7 +139,8 @@ impl Input {
         if kind == 3. {
             for i in (a.to_bits() as usize..b.to_bits() as usize).step_by(10) {
                 let read = |j: usize| f32::from_bits(words[i + j]) as f64;
-                self.colors.push(std::array::from_fn(|j| read(6 + j)));
+                self.colors
+                    .push(std::array::from_fn(|j| f32::from_bits(words[i + 6 + j])));
                 self.path(
                     words,
                     words[i] as usize,
@@ -152,7 +153,7 @@ impl Input {
         if item.color[3] == 0. {
             return;
         }
-        self.colors.push(item.color.map(f64::from));
+        self.colors.push(item.color);
         let rect = item.rect.map(|v| v as f64 * scale);
         let [x, y, w, h] = rect;
         if kind == 1. {
@@ -396,7 +397,36 @@ impl Frame2d {
         if selected.as_ref().is_some_and(Vec::is_empty) {
             return self.schedule_geometry(extent, scale);
         }
+        // 仅让小矩形本身支付稠密目录的成本。其他图层继续沿原边生成路径处理。
+        let threshold = usize::try_from(
+            (extent[0].div_ceil(16) as u64 * extent[1].div_ceil(16) as u64).div_ceil(8),
+        )
+        .unwrap_or(usize::MAX);
+        let pending = selected.is_none()
+            && self.rect_bins
+            && self.device_bins
+            && !self.cache_enabled
+            && self.filter == crate::ReconstructionFilter::Mitchell
+            && self.instances.len() >= threshold
+            && self
+                .instances
+                .iter()
+                .filter(|it| {
+                    it.params[..3] == [0.; 3]
+                        && it.rect[2] * scale <= 16.
+                        && it.rect[3] * scale <= 16.
+                })
+                .nth(threshold - 1)
+                .is_some();
+        let mut fills = if pending {
+            Vec::with_capacity(self.instances.len())
+        } else {
+            Vec::new()
+        };
         let mut input = Input::default();
+        if pending {
+            input.colors.reserve(self.instances.len());
+        }
         for batch in &self.batches {
             let [l, t, r, b] = batch.bounds.map(f64::from);
             input.clip = [
@@ -412,7 +442,29 @@ impl Frame2d {
                 if selected.as_ref().is_some_and(|mask| !mask[i as usize]) {
                     continue;
                 }
-                input.item(self.instances[i as usize], &self.words, scale as f64);
+                let it = self.instances[i as usize];
+                if pending && it.params[..3] == [0.; 3] && it.color[3] != 0. {
+                    let layer = input.colors.len();
+                    input.colors.push(it.color);
+                    let [x, y, w, h] = it.rect.map(|u| f64::from(u) * f64::from(scale));
+                    let [l, t, r, b] = input.clip;
+                    let lo = tick(y.max(t));
+                    let hi = tick((y + h).min(b));
+                    if w > 0. && lo < hi {
+                        let q = crate::jump_curve::SCALE;
+                        fills.push(crate::jump_rect::Fill {
+                            layer,
+                            bounds: [
+                                x.clamp(l, r),
+                                lo as f64 / q,
+                                (x + w).clamp(l, r),
+                                hi as f64 / q,
+                            ],
+                        });
+                    }
+                } else {
+                    input.item(it, &self.words, scale as f64);
+                }
             }
         }
         if selected.is_some() {
@@ -429,12 +481,14 @@ impl Frame2d {
         self.tiles.data.clear();
         self.tiles.count = 0;
         self.tiles.stride = 1;
-        let rects = if self.rect_bins
-            && self.device_bins
-            && !self.cache_enabled
-            && self.filter == crate::ReconstructionFilter::Mitchell
-        {
-            crate::jump_rect::Rectangles::extract(self, &mut input.edges, &input.colors, extent)?
+        let rects = if !fills.is_empty() {
+            crate::jump_rect::Rectangles::extract(
+                self,
+                &mut input.edges,
+                &input.colors,
+                extent,
+                &fills,
+            )?
         } else {
             Default::default()
         };

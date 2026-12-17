@@ -135,6 +135,7 @@ impl Planner {
                     data: &[],
                     // 设备分桶的矩形前缀长度。余下可见区间使用间接重建。
                     dirty_start: frame.jump_stats.rect_tiles as u32,
+                    grid_count: frame.jump_stats.split_tiles as u32,
                     dirty_count: frame.tile_count(),
                     ..Default::default()
                 },

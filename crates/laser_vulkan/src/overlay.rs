@@ -292,6 +292,7 @@ impl Overlay {
                         c"bin_scan",
                         c"bin_scatter",
                         c"bin_rows",
+                        c"split_main",
                         c"rect_main",
                         c"jump_main",
                     ])
@@ -460,7 +461,7 @@ impl Overlay {
             let groups = dirty.div_ceil(256);
             // 前两步生成局部秩、全局前缀和间接参数。散射后两列任务由设备消费。
             for (i, k) in self.bins.as_ref().unwrap().iter().enumerate() {
-                if i == 4 && self.push.dirty_start == 0 {
+                if (i == 4 && self.push.grid_count == 0) || (i == 5 && self.push.dirty_start == 0) {
                     continue;
                 }
                 unsafe {
@@ -477,14 +478,18 @@ impl Overlay {
                         1 => d.cmd_dispatch(cmd, 1, 1, 1),
                         3 => d.cmd_dispatch_indirect(cmd, commands, 32),
                         4 => {
+                            let count = self.push.grid_count;
+                            d.cmd_dispatch(cmd, 64, count.min(65535), count.div_ceil(65535))
+                        }
+                        5 => {
                             let count = self.push.dirty_start;
                             d.cmd_dispatch(cmd, count.min(65535), 4, count.div_ceil(65535))
                         }
-                        5 => d.cmd_dispatch_indirect(cmd, commands, 0),
+                        6 => d.cmd_dispatch_indirect(cmd, commands, 0),
                         _ => unreachable!(),
                     }
                     // 两个重建核的输出范围互斥，最后统一发布。
-                    if i == 4 {
+                    if i == 5 {
                         continue;
                     }
                     let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
@@ -496,7 +501,7 @@ impl Overlay {
                         stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
                         access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
                     }
-                    if i == 5 {
+                    if i == 6 {
                         stage = vk::PipelineStageFlags::VERTEX_SHADER
                             | vk::PipelineStageFlags::FRAGMENT_SHADER;
                     }

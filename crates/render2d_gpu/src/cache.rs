@@ -17,9 +17,9 @@ pub(super) enum Previous {
 pub struct TilePlan<'a> {
     /// 上传到块缓冲的完整字节。
     pub data: &'a [u8],
-    /// 本次需要预求交的工作组数。
+    /// 本次需要预求交的工作组数。设备分桶时为独立积分的矩形块数。
     pub grid_count: u32,
-    /// 脏槽表在块缓冲中的字偏移。零表示连续调度。
+    /// 脏槽表在块缓冲中的字偏移。零表示连续调度。设备分桶时为矩形前缀长度。
     pub dirty_start: u32,
     /// 本次需要重建的槽位数，绘制仍使用全部非空块。
     pub dirty_count: u32,

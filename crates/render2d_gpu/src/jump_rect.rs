@@ -1,24 +1,18 @@
-//! 仅当每个 Mitchell 支撑子区都能用一字图层掩码描述时，整块交给设备排列。
+//! 按完整 Mitchell 支撑域分配矩形块。浅层限制候选数，深层限制子格切分次数。
 //! 依据裁剪后的真实边判定，保留张成相邻扫描块所需的所有边。
 use crate::{
     Error, Frame2d, Instance,
     jump_curve::{Curve, Edge, SCALE},
-    jump_sweep::Rgba,
 };
 
-fn rectangle(layer: &[Edge]) -> Option<[f64; 4]> {
-    let [a, b] = layer else { return None };
-    if a.start != b.start || a.end != b.end || a.winding != -b.winding {
-        return None;
-    }
-    let x = a.curve.wall()?;
-    let z = b.curve.wall()?;
-    Some([
-        x.min(z),
-        a.start as f64 / SCALE,
-        x.max(z),
-        a.end as f64 / SCALE,
-    ])
+const MAX_TILE_REFS: usize = 4096;
+const SPLIT_REFS: usize = 256;
+const CUT_BUDGET: usize = 32768;
+
+// 简单填充在分流前只保留裁剪后的四条边界。高度仍用事件刻度。
+pub(super) struct Fill {
+    pub layer: usize,
+    pub bounds: [f64; 4],
 }
 
 fn bounds(layer: &[Edge]) -> [f64; 4] {
@@ -53,6 +47,8 @@ struct Tile {
 #[derive(Default)]
 pub(super) struct Rectangles {
     owned: Vec<bool>,
+    // 设备区间目录在常规跳变子行目录之前，单位 uint2。
+    pub(super) pairs: usize,
 }
 impl Rectangles {
     pub(super) fn owns(&self, id: usize) -> bool {
@@ -61,54 +57,87 @@ impl Rectangles {
     pub(super) fn extract(
         f: &mut Frame2d,
         edges: &mut Vec<Edge>,
-        colors: &[Rgba],
+        colors: &[[f32; 4]],
         extent: [u32; 2],
+        fills: &[Fill],
+    ) -> Result<Self, Error> {
+        // classify 只写候选与分流标志，失败时整帧失效。未命中必须恢复原始边序。
+        let mut transfer = vec![false; fills.len()];
+        let result = Self::classify(f, edges, colors, extent, fills, &mut transfer)?;
+        // 等位事件以输入边号破平局，回退的矩形必须插回原层序。
+        let missing = transfer.iter().filter(|&&m| !m).count();
+        f.jump_stats.rect_layers = fills.len() - missing;
+        if missing != 0 {
+            let mut merged = Vec::with_capacity(edges.len() + 2 * missing);
+            let mut previous = 0;
+            for (fill, moved) in fills.iter().zip(transfer) {
+                if moved {
+                    continue;
+                }
+                let layer = fill.layer;
+                let start = previous;
+                while previous < edges.len() && edges[previous].layer < layer {
+                    previous += 1;
+                }
+                merged.extend_from_slice(&edges[start..previous]);
+                let [l, t, r, b] = fill.bounds;
+                for (wall, winding) in [(l, -1), (r, 1)] {
+                    merged.push(Edge {
+                        curve: Curve::line([wall, t], [wall, b]),
+                        layer,
+                        winding,
+                        start: (t * SCALE) as i64,
+                        end: (b * SCALE) as i64,
+                    });
+                }
+            }
+            merged.extend_from_slice(&edges[previous..]);
+            *edges = merged;
+        }
+        Ok(result)
+    }
+    fn classify(
+        f: &mut Frame2d,
+        edges: &[Edge],
+        colors: &[[f32; 4]],
+        extent: [u32; 2],
+        fills: &[Fill],
+        transfer: &mut [bool],
     ) -> Result<Self, Error> {
         let [cols, rows] = extent.map(|x| x.div_ceil(16) as usize);
         let Some(n) = cols.checked_mul(rows) else {
             return Ok(Self::default());
         };
-        // 不为稀疏输入或大量全屏叠加展开稠密的图层×块表。
         if n == 0
-            || edges.len() > u32::MAX as usize
-            || n > edges.len() * 4
+            || fills.len() > u32::MAX as usize
             || n > crate::MAX_BUFFER_BYTES / 2048
+            || n > fills.len() * 8
         {
             return Ok(Self::default());
         }
-        // 16 像素矩形含两侧滤波支撑至多触及 3×3 块。稠密目录的开销
-        // 必须由候选矩形本身承担，不能因无关曲线多就触发分配和全场景分桶。
-        if edges
-            .chunk_by(|a, b| a.layer == b.layer)
-            .filter(|g| rectangle(g).is_some_and(|[l, t, r, b]| r - l <= 16. && b - t <= 16.))
-            .nth(n.div_ceil(9) - 1)
-            .is_none()
-        {
-            return Ok(Self::default());
-        }
-        // 只对候选图层做线性工作，预算不足时尚未发布任何实例。
-        let mut budget = edges.len() * 4;
+        // 每个待展开填充对应两条竖壁。预算耗尽时还没有写出任何设备块。
+        let mut budget = (edges.len() + 2 * fills.len()) * 4;
         let mut tiles: Vec<Tile> = (0..n).map(|_| Tile::default()).collect();
         let mut background = [0.; 4];
-        let mut transfer = vec![false; colors.len()];
-        // 分区前最多暂存 512 个候选，超出的整个块继续参加原扫描。
-        let mut start = 0;
-        for (index, layer) in edges.chunk_by(|a, b| a.layer == b.layer).enumerate() {
-            let first = start;
-            start += layer.len();
-            let id = layer[0].layer;
-            let rect = rectangle(layer);
-            let [l, t, r, b] = rect.unwrap_or_else(|| bounds(layer));
-            let sdr = colors[id].iter().all(|x| (0.0..=1.).contains(x));
-            if index == 0
-                && rect.is_some()
-                && sdr
+        // 先封锁曲线等其他图层可能影响的块。再按原顺序追加小矩形。
+        let others = edges
+            .chunk_by(|a, b| a.layer == b.layer)
+            .map(|g| (None, bounds(g)));
+        let rects = fills.iter().enumerate().map(|(i, r)| (Some(i), r.bounds));
+        for (id, [l, t, r, b]) in others.chain(rects) {
+            let allowed = id.is_some_and(|i| {
+                colors[fills[i].layer]
+                    .iter()
+                    .all(|x| (0.0..=1.).contains(x))
+            });
+            if allowed
+                && id.is_some_and(|i| fills[i].layer == 0)
                 && l == 0.
                 && t == 0.
                 && r == extent[0] as f64
                 && b == extent[1] as f64
             {
-                background = colors[id].map(|c| c as f32);
+                background = colors[0];
                 continue;
             }
             let left = ((l - 1.5) / 16.) as usize;
@@ -119,26 +148,39 @@ impl Rectangles {
                 continue;
             }
             let Some(next) = budget.checked_sub((right - left) * (bottom - top)) else {
+                transfer.fill(false);
                 return Ok(Self::default());
             };
             budget = next;
-            let allowed = rect.is_some() && sdr && r - l <= 16. && b - t <= 16.;
-            transfer[id] = allowed;
+            let allowed = allowed && r - l <= 16. && b - t <= 16.;
+            if let Some(i) = id {
+                transfer[i] = allowed;
+            }
             for y in top..bottom {
                 for tile in &mut tiles[y * cols + left..y * cols + right] {
-                    if !allowed || tile.refs.len() == 512 {
+                    if !allowed || tile.refs.len() == MAX_TILE_REFS {
                         tile.blocked = true;
                     }
                     if tile.blocked {
-                        transfer[id] = false;
+                        if let Some(i) = id {
+                            transfer[i] = false;
+                        }
                     } else {
-                        tile.refs.push(first as u32);
+                        tile.refs.push(id.unwrap() as u32);
                     }
                 }
             }
         }
-        // 每次只保留一块的子区索引。各子区按原画序追加，引用块内唯一的坐标与颜色。
-        let mut bins = [[0u16; 32]; 64];
+        let mut heaviest = 0;
+        let mut pairs = 0;
+        let reserve = tiles
+            .iter()
+            .filter(|t| !t.blocked && !t.refs.is_empty())
+            .map(|t| 1 + 8 * t.refs.len())
+            .sum::<usize>();
+        if crate::check_len::<u32>(f.words.len() + reserve).is_ok() {
+            f.words.reserve(reserve);
+        }
         let mut owned = vec![false; n];
         for (i, tile) in tiles.into_iter().enumerate() {
             if tile.refs.is_empty() {
@@ -147,77 +189,78 @@ impl Rectangles {
             let x = ((i % cols) * 16) as f64;
             let y = ((i / cols) * 16) as f64;
             let dense = tile.refs.len() > 32;
-            let mut counts = [0u8; 64];
+
+            let table = f.words.len();
+            if !tile.blocked {
+                crate::check_len::<u32>(table + 1 + 8 * tile.refs.len())?;
+                f.words.push(tile.refs.len() as u32);
+                for &id in &tile.refs {
+                    let fill = &fills[id as usize];
+                    let [l, t, r, b] = fill.bounds;
+                    f.words
+                        .extend([l - x, t - y, r - x, b - y].map(|v| (v as f32).to_bits()));
+                    f.words.extend(colors[fill.layer].map(f32::to_bits));
+                }
+            }
+            // 任一条件成立即有局部工作上界。其余情况撤销候选，保留整层参与扫描。
             if tile.blocked
-                || (dense && !partition(&tile.refs, edges, x, y, extent, &mut bins, &mut counts))
+                || (dense
+                    && !regular_cuts(&f.words[table + 1..])
+                    && !simple_cuts(&f.words[table + 1..])
+                    && !shallow_regions(&tile.refs, fills, x, y, extent))
             {
-                // 任何扫描块依赖此层，就保留整层。GPU 只写拥有完整支撑域的块。
+                f.words.truncate(table);
                 for j in tile.refs {
-                    transfer[edges[j as usize].layer] = false;
+                    transfer[j as usize] = false;
                 }
                 continue;
             }
             owned[i] = true;
-            let extra = if dense {
-                64 + counts
-                    .iter()
-                    .map(|&n| usize::from(n).div_ceil(2))
-                    .sum::<usize>()
+            let split = tile.refs.len() >= SPLIT_REFS;
+            let slot = if dense {
+                let start = pairs + 1;
+                pairs += 64 * (1 + tile.refs.len().div_ceil(32));
+                if split {
+                    pairs += 76 * 76;
+                }
+                crate::check_len::<[u32; 2]>(pairs)?;
+                start as u32
             } else {
                 0
             };
-            let table = f.words.len();
             crate::check_len::<Instance>(f.instances.len() + 1)?;
-            crate::check_len::<u32>(table + 1 + 8 * tile.refs.len() + extra)?;
-            f.words.push(tile.refs.len() as u32);
-            for &first in &tile.refs {
-                let j = first as usize;
-                let [l, t, r, b] = rectangle(&edges[j..j + 2]).unwrap();
-                f.words
-                    .extend([l - x, t - y, r - x, b - y].map(|v| (v as f32).to_bits()));
-                f.words
-                    .extend(colors[edges[j].layer].map(|v| (v as f32).to_bits()));
-            }
-            if dense {
-                // 相对目录起点至多 64 + 64×16 字。高 16 位为长度，尾项补零。
-                let base = f.words.len();
-                f.words.resize(base + 64, 0);
-                for (k, &len) in counts.iter().enumerate() {
-                    f.words[base + k] = ((len as u32) << 16) | (f.words.len() - base) as u32;
-                    for pair in bins[k][..len as usize].chunks(2) {
-                        f.words.push(
-                            u32::from(pair[0]) | (u32::from(*pair.get(1).unwrap_or(&0)) << 16),
-                        );
-                    }
-                }
-            }
             f.instances.push(Instance {
-                rect: [x as f32, y as f32, 16., 0.],
+                rect: [x as f32, y as f32, 16., f32::from_bits(slot)],
                 color: background,
                 params: [5., f32::from_bits(table as u32), 0., 0.],
             });
             f.tiles.data.extend([x as u32, y as u32, 0, 0]);
+            // 只交换互斥的输出块和对应块头。热点块优先，块内仍按原画序。
+            if split {
+                let dst = f.jump_stats.split_tiles;
+                let last = f.instances.len() - 1;
+                f.instances.swap(dst, last);
+                f.tiles.data.as_chunks_mut::<4>().0.swap(dst, last);
+                if tile.refs.len() >= 2 * SPLIT_REFS {
+                    f.instances.swap(heaviest, dst);
+                    f.tiles.data.as_chunks_mut::<4>().0.swap(heaviest, dst);
+                    heaviest += 1;
+                }
+                f.jump_stats.split_tiles += 1;
+            }
             f.jump_stats.rect_refs += tile.refs.len();
         }
         f.jump_stats.rect_tiles = f.instances.len();
-        f.jump_stats.rect_layers = transfer.iter().filter(|&&v| v).count();
-        edges.retain(|e| !transfer[e.layer]);
-        Ok(Self { owned })
+
+        Ok(Self { owned, pairs })
     }
 }
 
 // 每个 8×8 工作组的 44×44 子格分成 4×4 份。相邻工作组的支撑域有重叠。
-fn partition(
-    refs: &[u32],
-    edges: &[Edge],
-    x: f64,
-    y: f64,
-    extent: [u32; 2],
-    bins: &mut [[u16; 32]; 64],
-    counts: &mut [u8; 64],
-) -> bool {
-    for (index, &id) in refs.iter().enumerate() {
-        let [l, t, r, b] = rectangle(&edges[id as usize..id as usize + 2]).unwrap();
+fn shallow_regions(refs: &[u32], fills: &[Fill], x: f64, y: f64, extent: [u32; 2]) -> bool {
+    let mut counts = [0u8; 64];
+    for &id in refs {
+        let [l, t, r, b] = fills[id as usize].bounds;
         let hits = |lo: f64, hi: f64, base: f64, limit: u32| {
             let mut mask = 0u32;
             for (k, off) in [-1.5, 1.25, 4., 6.75, 6.5, 9.25, 12., 14.75]
@@ -245,7 +288,7 @@ fn partition(
                 if *n == 32 {
                     return false;
                 }
-                bins[slot as usize][*n as usize] = index as u16;
+
                 *n += 1;
             }
         }
@@ -253,57 +296,177 @@ fn partition(
     true
 }
 
+// 每条边按最近的四分之一像素格壁分类。每个轴的一个开子格只可能
+// 接触两道格壁、每壁两种边。同类值唯一时最多四个切点，冲突交回精确计数。
+// 局部坐标乘四位于 [-70,134]，加偏置后 FP32 的间距为 1，低八位即槽号。
+// 零是格壁，忽略它不会漏掉内部切点。
+fn regular_cuts(packed: &[u32]) -> bool {
+    if packed.len() / 8 > CUT_BUDGET / 25 {
+        return false;
+    }
+    let mut slots = [[0u32; 256]; 4];
+    for rect in packed.as_chunks::<8>().0 {
+        let mut conflict = false;
+        for k in 0..4 {
+            let key = rect[k];
+            let id = (f32::from_bits(key) * 4. + (8_388_608. + 128.)).to_bits() as u8;
+            let old = &mut slots[k][id as usize];
+            conflict |= (*old != 0) & (*old != key);
+            *old = key;
+        }
+        if conflict {
+            return false;
+        }
+    }
+    true
+}
+
+// 对深叠加只接受每轴每个子格内切点种类有界的块。按传给设备的局部 FP32 去重。
+fn simple_cuts(packed: &[u32]) -> bool {
+    let mut cuts = [[0u32; 8]; 152];
+    let mut counts = [0u8; 152];
+    let mut parts = [1usize; 2];
+    for rect in packed.as_chunks::<8>().0 {
+        for i in 0..4 {
+            let axis = i % 2;
+            let key = rect[i];
+            let q = f32::from_bits(key) * 4.;
+            // 乘四是精确的二进制缩放。格壁端点不切开子格，零可作空槽。
+            if q <= -6. || q >= 70. || q == q.trunc() {
+                continue;
+            }
+            let index = axis * 76 + (q.floor() as i32 + 6) as usize;
+            let v = &mut cuts[index];
+            if v[0] == key || v[1] == key {
+                continue;
+            }
+            let n = counts[index] as usize;
+            if n > 2 && v[2..n].contains(&key) {
+                continue;
+            }
+            if n == 8 {
+                return false;
+            }
+            v[n] = key;
+            counts[index] += 1;
+            parts[axis] = parts[axis].max(n + 2);
+        }
+    }
+    parts[0] * parts[1] * (packed.len() / 8) <= CUT_BUDGET
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn rect(edges: &mut Vec<Edge>, layer: usize, x: f64, y: f64) {
-        for (wall, winding) in [(x, -1), (x + 1., 1)] {
-            edges.push(Edge {
-                curve: Curve::line([wall, y], [wall, y + 1.]),
-                layer,
-                winding,
-                start: (y * SCALE) as i64,
-                end: ((y + 1.) * SCALE) as i64,
-            });
+    fn rect(layer: usize, x: f64, y: f64) -> Fill {
+        Fill {
+            layer,
+            bounds: [x, y, x + 1., y + 1.],
         }
     }
     #[test]
     fn saturated_region_keeps_shared_edges_for_the_scan() {
         let mut f = Frame2d::default();
         let mut edges = Vec::new();
-        // 第一层跨两个块。恰好填满的掩码仍可执行，再多一层则整块交回扫描。
-        rect(&mut edges, 0, 17.25, 3.);
+        let mut fills = vec![rect(0, 17.25, 3.)];
+        // 第一层跨两个块。第二块既超过一字掩码，也有过多不同切点。
         for i in 1..=32 {
-            rect(&mut edges, i, 18., 3.);
+            fills.push(rect(i, 18. + i as f64 / 256., 3.));
         }
-        rect(&mut edges, 33, 6., 3.);
-        let result = Rectangles::extract(&mut f, &mut edges, &[[0.2; 4]; 34], [32, 16]).unwrap();
+        fills.push(rect(33, 6., 3.));
+        let result =
+            Rectangles::extract(&mut f, &mut edges, &[[0.2; 4]; 34], [32, 16], &fills).unwrap();
         assert!(result.owns(0));
         assert!(!result.owns(1));
         assert_eq!(edges.len(), 66);
         assert!(edges.iter().all(|e| e.layer <= 32));
         assert_eq!(f.jump_stats.rect_layers, 1);
         assert_eq!(f.jump_stats.rect_refs, 2);
+        assert_eq!(f.words.len(), 17);
     }
     #[test]
     fn exact_mask_and_budget_fallback() {
-        for n in [32, 33] {
+        for n in [32, 33, 255, 256, 257, 4096, 4097] {
             let mut f = Frame2d::default();
             let mut edges = Vec::new();
-            for i in 0..n {
-                rect(&mut edges, i, 7., 7.);
-            }
+            let fills: Vec<_> = (0..n).map(|i| rect(i, 7., 7.)).collect();
             let result =
-                Rectangles::extract(&mut f, &mut edges, &vec![[0.2; 4]; n], [16, 16]).unwrap();
-            assert_eq!(result.owns(0), n == 32);
-            assert_eq!(edges.is_empty(), n == 32);
+                Rectangles::extract(&mut f, &mut edges, &vec![[0.2; 4]; n], [16, 16], &fills)
+                    .unwrap();
+            assert_eq!(result.owns(0), n <= 4096);
+            assert_eq!(
+                f.jump_stats.split_tiles,
+                usize::from((256..=4096).contains(&n))
+            );
+            assert_eq!(edges.is_empty(), n <= 4096);
+            assert_eq!(result.pairs > 0, (33..=4096).contains(&n));
         }
         let mut f = Frame2d::default();
         let mut edges = Vec::new();
-        rect(&mut edges, 0, 1., 2.);
-        let result = Rectangles::extract(&mut f, &mut edges, &[[0.2; 4]], [4096, 4096]).unwrap();
+        let result = Rectangles::extract(
+            &mut f,
+            &mut edges,
+            &[[0.2; 4]],
+            [4096, 4096],
+            &[rect(0, 1., 2.)],
+        )
+        .unwrap();
         assert!(!result.owns(0));
         assert_eq!(edges.len(), 2);
         assert!(f.instances.is_empty() && f.words.is_empty());
+    }
+    #[test]
+    fn regular_certificate_implies_exact_cut_budget() {
+        for i in -6..70 {
+            let x = i as f32 * 0.25;
+            let mut records = vec![[0u32; 8]; CUT_BUDGET / 25];
+            for (j, r) in records.iter_mut().enumerate() {
+                let l = if j % 2 == 0 { x.next_up() } else { x + 0.1875 };
+                let h = if j % 2 == 0 {
+                    x + 0.0625
+                } else {
+                    (x + 0.25).next_down()
+                };
+                r[..4].copy_from_slice(&[l, l, h, h].map(f32::to_bits));
+            }
+            assert!(regular_cuts(bytemuck::cast_slice(&records)));
+            assert!(simple_cuts(bytemuck::cast_slice(&records)));
+            records.push(records[0]);
+            assert!(!regular_cuts(bytemuck::cast_slice(&records)));
+        }
+        let mut records = vec![[0u32; 8]; 64];
+        records[0][0] = 0.02f32.to_bits();
+        records[1][0] = 0.03f32.to_bits();
+        assert!(!regular_cuts(bytemuck::cast_slice(&records)));
+    }
+    #[test]
+    fn deep_cut_budget_counts_distinct_interior_coordinates() {
+        for (n, allowed) in [(2048, true), (2049, false)] {
+            let mut records = vec![[0u32; 8]; n];
+            for (k, r) in records.iter_mut().enumerate() {
+                let v = ((1 + k % 3) as f32 / 16.).to_bits();
+                r[..4].copy_from_slice(&[v, v, 1f32.to_bits(), 1f32.to_bits()]);
+            }
+            assert_eq!(simple_cuts(bytemuck::cast_slice(&records)), allowed);
+        }
+    }
+    #[test]
+    fn rejected_fills_recover_layer_order() {
+        let mut f = Frame2d::default();
+        let mut edges = vec![Edge {
+            layer: 1,
+            curve: Curve::line([1., 0.], [2., 3.]),
+            start: 0,
+            end: 3 * SCALE as i64,
+            winding: 1,
+        }];
+        let fills = [rect(0, 2., 2.), rect(2, 3., 3.)];
+        let result =
+            Rectangles::extract(&mut f, &mut edges, &[[0.2; 4]; 3], [16, 16], &fills).unwrap();
+        assert!(!result.owns(0));
+        assert_eq!(
+            edges.iter().map(|e| e.layer).collect::<Vec<_>>(),
+            [0, 0, 1, 2, 2]
+        );
     }
 }

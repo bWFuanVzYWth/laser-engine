@@ -151,7 +151,7 @@ pub(super) fn build(
         (1.5, 4)
     };
     let device = f.device_bins && !local && !f.cache_enabled && q == 4;
-    let mut pairs = 0usize;
+    let mut pairs = rects.pairs;
     fold(spans, SCALE as i64 / q);
     f.jump_stats.reduced = spans.len();
     let height = if q == 1 { 16 } else { 76 };

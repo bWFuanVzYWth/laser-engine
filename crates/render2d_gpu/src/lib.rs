@@ -20,12 +20,13 @@ fn check_len<T>(count: usize) -> Result<(), Error> {
 }
 
 mod axis;
-/// 设备分桶的局部计数、全局归并、槽序生成、子行索引、矩形排列与跳变重建。
-pub const DEVICE_BINS: [&[u8]; 6] = [
+/// 设备分桶的局部计数、全局归并、槽序生成、子行索引、密集子区积分、矩形排列与跳变重建。
+pub const DEVICE_BINS: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_count.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_scan.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_scatter.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_rows.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/bin_split.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_rect.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/bin_jump.spv")),
 ];
