@@ -26,6 +26,37 @@ func convolve(uint start, uint stride) -> float4 {
     return sum;
 }
 
+func finishMitchell(uint lane, uint x, uint y, uint dst) {
+    // 水平过冲可能超过半精度上限。原地复用 samples 的前 704 个槽，
+    // 避免 FP16 无穷在垂直负瓣与正瓣相加时变为 NaN。
+    float4 rows[3];
+    [unroll] for (uint k = 0; k < 3; ++k) {
+        let i = lane + 128u * k;
+        if (i < 44u * 8u)
+            rows[k] = convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint k = 0; k < 3; ++k) {
+        let i = lane + 128u * k;
+        if (i < 44u * 8u) {
+            samples[2u * i] = asuint(rows[k].xy);
+            samples[2u * i + 1u] = asuint(rows[k].zw);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 64u) {
+        var sum = float4(0.);
+        [unroll] for (uint k = 0; k < 8; ++k) {
+            let a = 2u * ((y * 4u + 7u - k) * 8u + x);
+            let b = 2u * ((y * 4u + 8u + k) * 8u + x);
+            let left = asfloat(uint4(samples[a], samples[a + 1u]));
+            let right = asfloat(uint4(samples[b], samples[b + 1u]));
+            sum += (left + right) * (weights[k] / 18432.);
+        }
+        view.filtered[dst] = packColor(sum);
+    }
+}
+
 // 每个绘制实例使用一个 16 位块号。块号从 1 开始，面积数据的字偏移可以为零。
 func areaBlock(uint id) -> uint {
     let pair = view.tiles[view.areaLookup + id / 2u];
@@ -534,32 +565,5 @@ func groupState(Instance item, uint2 corner) -> uint {
             view.filtered[dst] = packColor(convolve((same.x ? y : x) * 4u, 1u));
         return;
     }
-    // 水平过冲可能超过半精度上限。原地复用 samples 的前 704 个槽，
-    // 避免 FP16 无穷在垂直负瓣与正瓣相加时变为 NaN。
-    float4 rows[3];
-    [unroll] for (uint k = 0; k < 3; ++k) {
-        let i = lane + 128u * k;
-        if (i < 44u * 8u)
-            rows[k] = convolve((i / 8u) * 44u + (i % 8u) * 4u, 1u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    [unroll] for (uint k = 0; k < 3; ++k) {
-        let i = lane + 128u * k;
-        if (i < 44u * 8u) {
-            samples[2u * i] = asuint(rows[k].xy);
-            samples[2u * i + 1u] = asuint(rows[k].zw);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (lane < 64u) {
-        var sum = float4(0.);
-        [unroll] for (uint k = 0; k < 8; ++k) {
-            let a = 2u * ((y * 4u + 7u - k) * 8u + x);
-            let b = 2u * ((y * 4u + 8u + k) * 8u + x);
-            let left = asfloat(uint4(samples[a], samples[a + 1u]));
-            let right = asfloat(uint4(samples[b], samples[b + 1u]));
-            sum += (left + right) * (weights[k] / 18432.);
-        }
-        view.filtered[dst] = packColor(sum);
-    }
+    finishMitchell(lane, x, y, dst);
 }

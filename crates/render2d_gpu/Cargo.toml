@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 reference = []
 
 [dependencies]
+laser_gpu = { path = "../laser_gpu" }
 kurbo = "0.13"
 linesweeper = "0.5"
 getrandom = "0.4"

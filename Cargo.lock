@@ -1655,6 +1655,7 @@ dependencies = [
 name = "laser_compute"
 version = "0.1.0"
 dependencies = [
+ "laser_gpu",
  "pollster 1.0.3",
  "thiserror 2.0.21",
  "wgpu",
@@ -1688,6 +1689,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "laser_gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "laser_vulkan"
 version = "0.1.0"
 dependencies = [
@@ -1700,6 +1708,7 @@ dependencies = [
  "drt",
  "half",
  "laser_compute",
+ "laser_gpu",
  "light_tree",
  "pipeline_build",
  "png",
@@ -2995,6 +3004,7 @@ dependencies = [
  "bytemuck",
  "getrandom 0.4.3",
  "kurbo",
+ "laser_gpu",
  "linesweeper",
  "render2d",
  "shader_build",

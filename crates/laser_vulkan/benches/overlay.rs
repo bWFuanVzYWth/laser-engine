@@ -322,23 +322,41 @@ fn main() -> Result<()> {
         for &filter in filters {
             overlay.set_filter(filter);
             let mut rows = Vec::with_capacity(frames);
-            for n in 0..warm + frames {
+            let device_tree = count("LASER_GPU_TREE", 0)? != 0;
+            if device_tree && (filter != ReconstructionFilter::Mitchell || fractal.is_none()) {
+                return Err("LASER_GPU_TREE requires Mitchell and a tree".into());
+            }
+            let mut attempts = 0;
+            let mut hits = 0;
+            let mut peak = 0;
+            let mut prepare = |gpu: &mut laser_vulkan::RayDispatch, n: usize| -> Result<_> {
+                let begin = Instant::now();
+                if device_tree {
+                    attempts += 1;
+                    let tree = fractal.as_mut().unwrap().gpu_tree(n)?;
+                    let prepared = Instant::now();
+                    if let Some(max) = gpu.try_square_tree(&tree)? {
+                        hits += 1;
+                        peak = peak.max(max);
+                        return Ok((begin, prepared));
+                    }
+                }
                 let list = if let Some(scene) = &mut fractal {
                     scene.frame(n, filter, &mut text)
                 } else {
                     sequence.as_ref().unwrap().frame(n)
                 };
-                let start = Instant::now();
+                let start = if device_tree { begin } else { Instant::now() };
                 overlay.prepare(list, &mut text, size, scale)?;
                 let prepared = Instant::now();
                 gpu.set_overlay_with_options(&overlay, options)?;
+                Ok((start, prepared))
+            };
+            for n in 0..warm + frames {
+                let (start, prepared) = prepare(&mut gpu, n)?;
                 let uploaded = Instant::now();
                 if n == 0 {
-                    eprintln!(
-                        "{name} {filter:?} first prepare {:?} index {:?}",
-                        prepared - start,
-                        overlay.spatial_stats()
-                    );
+                    eprintln!("{name} {filter:?} first prepare {:?}", prepared - start);
                 }
                 gpu.submit(bytemuck::cast_slice(&input))?;
                 gpu.wait_for_frame()?;
@@ -360,13 +378,7 @@ fn main() -> Result<()> {
             if std::env::var("LASER_PIPELINED").as_deref() == Ok("1") && frames > 0 {
                 let start = Instant::now();
                 for n in warm..warm + frames {
-                    let list = if let Some(scene) = &mut fractal {
-                        scene.frame(n, filter, &mut text)
-                    } else {
-                        sequence.as_ref().unwrap().frame(n)
-                    };
-                    overlay.prepare(list, &mut text, size, scale)?;
-                    gpu.set_overlay_with_options(&overlay, options)?;
+                    prepare(&mut gpu, n)?;
                     gpu.submit(bytemuck::cast_slice(&input))?;
                 }
                 gpu.wait_for_frame()?;
@@ -375,63 +387,67 @@ fn main() -> Result<()> {
                     frames as f64 / start.elapsed().as_secs_f64()
                 );
             }
-            describe_tiles(name, filter, &overlay, fractal.as_ref());
-            let (_, jobs, bytes) = overlay.grid_dispatch();
-            eprintln!(
-                "{name} {filter:?} grid jobs={jobs} bytes={bytes} rasters={}",
-                overlay.raster_count()
-            );
-            if filter == ReconstructionFilter::Mitchell
-                && (std::env::var("LASER_AREA").as_deref() == Ok("1")
-                    || std::env::var("LASER_STAMP").as_deref() == Ok("1")
-                    || std::env::var("LASER_GLYPH").as_deref() == Ok("1"))
-            {
-                let mut order = Vec::new();
-                let full = render2d_gpu::TilePlan {
-                    data: overlay.tile_data(),
-                    dirty_count: overlay.tile_count(),
-                    ..Default::default()
-                };
-                let isolated = overlay.split_paths(&full, &mut order);
-                if std::env::var("LASER_GLYPH").as_deref() == Ok("1") {
-                    let single = overlay.plan_glyphs(isolated, &mut order.clone());
+            if device_tree {
+                eprintln!("device tree accepted={hits}/{attempts} peak={peak}");
+            } else {
+                describe_tiles(name, filter, &overlay, fractal.as_ref());
+                let (_, jobs, bytes) = overlay.grid_dispatch();
+                eprintln!(
+                    "{name} {filter:?} grid jobs={jobs} bytes={bytes} rasters={}",
+                    overlay.raster_count()
+                );
+                if filter == ReconstructionFilter::Mitchell
+                    && (std::env::var("LASER_AREA").as_deref() == Ok("1")
+                        || std::env::var("LASER_STAMP").as_deref() == Ok("1")
+                        || std::env::var("LASER_GLYPH").as_deref() == Ok("1"))
+                {
+                    let mut order = Vec::new();
+                    let full = render2d_gpu::TilePlan {
+                        data: overlay.tile_data(),
+                        dirty_count: overlay.tile_count(),
+                        ..Default::default()
+                    };
+                    let isolated = overlay.split_paths(&full, &mut order);
+                    if std::env::var("LASER_GLYPH").as_deref() == Ok("1") {
+                        let single = overlay.plan_glyphs(isolated, &mut order.clone());
+                        eprintln!(
+                            "{name} full glyph candidate jobs={} bytes={} hits={} grid_bytes={}",
+                            single.count,
+                            single.bytes,
+                            single.hits,
+                            u64::from(single.base) * 4
+                        );
+                    }
+                    let plan = overlay.plan_areas(
+                        &mut order,
+                        std::env::var("LASER_STAMP").as_deref() == Ok("1"),
+                    );
+                    let stamps = overlay.plan_stamps(
+                        &full,
+                        isolated,
+                        &plan,
+                        &mut order,
+                        &mut Default::default(),
+                    );
                     eprintln!(
-                        "{name} full glyph candidate jobs={} bytes={} hits={} grid_bytes={}",
-                        single.count,
-                        single.bytes,
-                        single.hits,
-                        u64::from(single.base) * 4
+                        "{name} full stamp candidate jobs={} bytes={} hits={}/{isolated}/{}",
+                        stamps.count,
+                        stamps.bytes,
+                        stamps.hits,
+                        overlay.tile_count()
+                    );
+                    eprintln!(
+                        "{name} full area candidate jobs={} bytes={}",
+                        plan.count, plan.bytes
                     );
                 }
-                let plan = overlay.plan_areas(
-                    &mut order,
-                    std::env::var("LASER_STAMP").as_deref() == Ok("1"),
-                );
-                let stamps = overlay.plan_stamps(
-                    &full,
-                    isolated,
-                    &plan,
-                    &mut order,
-                    &mut Default::default(),
-                );
-                eprintln!(
-                    "{name} full stamp candidate jobs={} bytes={} hits={}/{isolated}/{}",
-                    stamps.count,
-                    stamps.bytes,
-                    stamps.hits,
-                    overlay.tile_count()
-                );
-                eprintln!(
-                    "{name} full area candidate jobs={} bytes={}",
-                    plan.count, plan.bytes
-                );
-            }
-            if filter == ReconstructionFilter::Mitchell
-                && overlay::axis_mode() != render2d_gpu::AxisMode::Off
-            {
-                let mut planner = render2d_gpu::Planner::default();
-                let plan = planner.plan(&overlay, options)?;
-                describe_axis(&overlay, &plan);
+                if filter == ReconstructionFilter::Mitchell
+                    && overlay::axis_mode() != render2d_gpu::AxisMode::Off
+                {
+                    let mut planner = render2d_gpu::Planner::default();
+                    let plan = planner.plan(&overlay, options)?;
+                    describe_axis(&overlay, &plan);
+                }
             }
             let display = gpu.read_display()?;
             if let Some(dir) = std::env::var_os("LASER_UI_PROBES") {

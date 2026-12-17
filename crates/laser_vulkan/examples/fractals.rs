@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "fractals [--scene tree|fern|dragon] [--level N] [--size 1440x900]
   [--paused] [--collapsed] [--clean] [--filter mitchell|box] [--frames N]
   [--bench N | --snapshot FILE.png]
+LASER_GPU_TREE=1 enables experimental GPU generation for --clean --scene tree --filter mitchell.
 Keys: 1/2/3 scene, Space play, Tab settings, H hide UI, +/- level, F filter,
       R reset, 0 fit, Esc exit. Wheel zoom, drag to pan. Tree 1..15, fern 8..20, dragon 1..16.";
 
@@ -122,6 +123,8 @@ struct Studio {
     cursor: Point,
     pending: bool,
     visible: usize,
+    gpu_tree: bool,
+    tree_peak: Option<u32>,
 }
 #[inline(never)]
 fn init_gpu(window: Option<Window>, size: [u32; 2]) -> Result<Box<RayDispatch>> {
@@ -163,6 +166,8 @@ impl Studio {
             cursor: Point::new(-1., -1.),
             pending: false,
             visible: 0,
+            gpu_tree: std::env::var("LASER_GPU_TREE").as_deref() == Ok("1"),
+            tree_peak: None,
         })
     }
     fn hit(&self) -> Option<Hit<Action>> {
@@ -184,6 +189,34 @@ impl Studio {
                 .rem_euclid(std::f32::consts::TAU);
         }
         let (extent, scale, screen) = layout(gpu);
+        self.tree_peak = None;
+        if self.gpu_tree
+            && self.state.clean
+            && self.state.kind == Kind::Tree
+            && self.state.filter == ReconstructionFilter::Mitchell
+        {
+            let tree = art::tree_params(screen, &self.state, scale);
+            self.timing(gpu)?;
+            let prepared = Instant::now();
+            self.tree_peak = gpu.try_square_tree(&tree)?;
+            if self.tree_peak.is_some() {
+                self.visible = (2usize << tree.depth) - 1;
+                self.stats.build = (prepared - now).as_secs_f32() * 1000.;
+                self.stats.prepare = prepared.elapsed().as_secs_f32() * 1000.;
+                self.candidate.clear();
+                ui::desk::Panel {
+                    draw: &mut self.list,
+                    text: &mut self.text,
+                    hits: &mut self.candidate,
+                    clip: screen,
+                    scale,
+                    hot: None,
+                    accent: tree.palette[0],
+                }
+                .hit(screen, Action::Pan);
+                return self.submit(gpu);
+            }
+        }
         let hot = self.capture.or_else(|| self.hit()).map(|h| h.action);
         self.visible = controls::draw(
             &mut self.list,
@@ -203,6 +236,9 @@ impl Studio {
         // 在 CPU 完成下一帧准备后读取上一帧时间戳，保留原有的 CPU/GPU 重叠。
         self.timing(gpu)?;
         gpu.set_overlay(&self.frame)?;
+        self.submit(gpu)
+    }
+    fn submit(&mut self, gpu: &mut RayDispatch) -> Result<bool> {
         let submitted = matches!(
             gpu.submit(bytemuck::cast_slice(&fixture::frame(0, 0.)))?,
             FrameStatus::Submitted
@@ -419,13 +455,23 @@ fn main() -> Result<()> {
             studio.timing(&gpu)?;
             let ms = start.elapsed().as_secs_f32() * 1000.;
             if i >= warm {
+                let (path, instances, tiles, outlines) = if studio.tree_peak.is_some() {
+                    ("gpu_tree", 0, 0, 0)
+                } else {
+                    (
+                        "jump",
+                        studio.frame.instances().len(),
+                        studio.frame.tile_data().len(),
+                        studio.frame.outlines().len(),
+                    )
+                };
                 println!(
-                    "{},jump,{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
+                    "{},{path},{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
                     i - warm,
                     studio.visible,
-                    studio.frame.instances().len(),
-                    studio.frame.tile_data().len(),
-                    studio.frame.outlines().len(),
+                    instances,
+                    tiles,
+                    outlines,
                     studio.stats.build,
                     studio.stats.prepare,
                     studio.stats.gpu,
@@ -463,6 +509,44 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "需要支持光追的 Vulkan 设备"]
+    fn tree_matches_scan_and_rejects_overflow() -> Result<()> {
+        let mut gpu = init_gpu(None, [1440, 900])?;
+        let mut s = Box::new(Studio::new(State::default())?);
+        s.state.clean = true;
+        s.state.playing = false;
+        s.state.set_level(12);
+        for phase in [0., 0.75f32.asin(), 1.5, 4.7] {
+            s.state.phase = phase;
+            s.gpu_tree = false;
+            assert!(s.render(&mut gpu, None)?);
+            let reference = gpu.read_display()?;
+            s.gpu_tree = true;
+            assert!(s.render(&mut gpu, None)?);
+            assert!(s.tree_peak.is_some());
+            assert_eq!(s.hits[0].action, Action::Pan);
+            let result = gpu.read_display()?;
+            let max = reference
+                .iter()
+                .zip(result)
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(max <= 2, "phase {phase}, max difference {max}");
+        }
+        s.state.set_level(15);
+        s.state.zoom = 0.35;
+        s.state.phase = 0.;
+        assert!(s.render(&mut gpu, None)?);
+        assert!(s.tree_peak.is_none());
+        let fallback = gpu.read_display()?;
+        s.gpu_tree = false;
+        assert!(s.render(&mut gpu, None)?);
+        assert_eq!(fallback, gpu.read_display()?);
+        Ok(())
+    }
 
     #[test]
     fn tail_expires_after_full_window() {

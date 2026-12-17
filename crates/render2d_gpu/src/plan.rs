@@ -145,6 +145,7 @@ impl Planner {
             return Ok(FramePlan {
                 bins: Some(BinPlan {
                     runs: frame.tile_count(),
+                    scratch_bytes: frame.device_bin_bytes(),
                     rectangles: frame.jump_stats.rect_tiles as u32,
                     split: frame.jump_stats.split_tiles as u32,
                 }),
@@ -305,6 +306,7 @@ impl Planner {
 #[derive(Clone, Copy, Debug)]
 pub struct BinPlan {
     runs: u32,
+    scratch_bytes: u64,
     pub rectangles: u32,
     pub split: u32,
 }
@@ -319,20 +321,36 @@ pub enum BinKernel {
     Rect,
     Jump,
 }
-/// 直接工作组数量或设备命令区中的字节偏移。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Launch {
-    Direct([u32; 3]),
-    Indirect(u32),
+use laser_gpu::{BufferView, Count, Source, Storage, Stream};
+pub use laser_gpu::{Launch, Publish};
+
+/// 设备生成的同序可见表和密集任务表。计数与间接命令共享头部，均只在 Scan 发布后读取。
+pub struct BinStreams<'a, B> {
+    pub visible: Stream<'a, [u32; 2], B>,
+    pub dense: Stream<'a, [u32; 2], B>,
+    pub draw: BufferView<'a, [u32; 4], B>,
+    header: BufferView<'a, u32, B>,
 }
-/// 阶段结束后的可见性要求。Independent 仅允许后继写入互斥范围。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Publish {
-    Compute,
-    ComputeWrite,
-    Commands,
-    Draw,
-    Independent,
+impl<'a, B: Storage> BinStreams<'a, B> {
+    /// 只有密集子区构造读取第二列。两列容量相同，直接阶段只使用容量。
+    pub fn count_for(&self, kernel: BinKernel) -> &Count<'a, B> {
+        if kernel == BinKernel::Rows {
+            self.dense.count()
+        } else {
+            self.visible.count()
+        }
+    }
+
+    /// 将计划中的间接偏移解析为同一头部内的一条完整命令。
+    pub fn resolve(&self, launch: Launch) -> Option<Launch<BufferView<'a, [u32; 3], B>>> {
+        Some(match launch {
+            Launch::Direct(groups) => Launch::Direct(groups),
+            Launch::Indirect(offset @ (0 | 32)) => {
+                Launch::Indirect(BufferView::new(self.header.storage(), offset as u64, 1)?)
+            }
+            _ => return None,
+        })
+    }
 }
 impl BinKernel {
     pub const ALL: [Self; 7] = [
@@ -358,6 +376,33 @@ impl BinKernel {
     }
 }
 impl BinPlan {
+    /// 检查完整临时区和两列索引的容量，绑定命令及计数。槽号和计数均为 u32。
+    pub fn bind<'a, B: Storage>(self, grid: &'a B) -> Option<BinStreams<'a, B>> {
+        let n = self.runs;
+        if self.split > self.rectangles || self.rectangles > n {
+            return None;
+        }
+        let pairs = 6 + 3 * u64::from(n) + u64::from(n.div_ceil(256));
+        if grid.byte_len() < self.scratch_bytes.max(8 * pairs) {
+            return None;
+        }
+        let list = |offset, slot| {
+            Stream::new(
+                Source::Device(BufferView::new(grid, offset, n)?),
+                Count::Indirect {
+                    value: BufferView::new(grid, slot, 1)?,
+                    upper_bound: n,
+                },
+            )
+        };
+        Some(BinStreams {
+            visible: list(48, 12)?,
+            dense: list(48 + 8 * u64::from(n), 44)?,
+            draw: BufferView::new(grid, 16, 1)?,
+            header: BufferView::new(grid, 0, 12)?,
+        })
+    }
+
     /// 省略空的直接派发。间接参数由 Scan 在本帧覆盖写入，偏移单位为字节。
     pub fn stages(self) -> impl Iterator<Item = (BinKernel, Launch, Publish)> {
         use BinKernel::*;
@@ -399,12 +444,61 @@ impl BinPlan {
 mod tests {
     use super::*;
     #[test]
+    fn bin_streams_bind_only_the_current_layout() {
+        struct Bytes(u64);
+        impl Storage for Bytes {
+            fn byte_len(&self) -> u64 {
+                self.0
+            }
+        }
+        let p = BinPlan {
+            runs: 257,
+            scratch_bytes: (6 + 3 * 257 + 2) * 8,
+            rectangles: 128,
+            split: 10,
+        };
+        let b = Bytes((6 + 3 * 257 + 2) * 8);
+        assert!(p.bind(&Bytes(b.0 - 1)).is_none());
+        assert!(
+            BinPlan {
+                scratch_bytes: b.0 + 8,
+                ..p
+            }
+            .bind(&b)
+            .is_none()
+        );
+        assert!(BinPlan { split: 129, ..p }.bind(&b).is_none());
+        let bindings = p.bind(&b).unwrap();
+        for (stream, offset, slot) in [
+            (&bindings.visible, 48, 12),
+            (&bindings.dense, 48 + 8 * 257, 44),
+        ] {
+            let Source::Device(view) = stream.source() else {
+                panic!()
+            };
+            assert_eq!((view.offset(), view.len()), (offset, 257));
+            let Count::Indirect { value, upper_bound } = stream.count() else {
+                panic!()
+            };
+            assert_eq!((value.offset(), *upper_bound), (slot, 257));
+        }
+        assert_eq!(bindings.draw.offset(), 16);
+        assert!(bindings.resolve(Launch::Indirect(16)).is_none());
+        for addr in [0, 32] {
+            let Some(Launch::Indirect(v)) = bindings.resolve(Launch::Indirect(addr)) else {
+                panic!()
+            };
+            assert_eq!((v.offset(), v.bytes()), (addr as u64, 12));
+        }
+    }
+    #[test]
     fn bin_plan_publishes_indirect_and_skips_empty_prefixes() {
         use BinKernel::*;
         use Launch::*;
         use Publish::*;
         let p = BinPlan {
             runs: 65536,
+            scratch_bytes: 0,
             rectangles: 0,
             split: 0,
         };

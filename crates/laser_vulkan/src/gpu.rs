@@ -601,6 +601,12 @@ pub struct Buffer {
     pub size: u64,
 }
 
+impl laser_gpu::Storage for Buffer {
+    fn byte_len(&self) -> u64 {
+        self.size
+    }
+}
+
 impl Buffer {
     /// 创建设备本地缓冲区，或 CPU 直接访问的临时缓冲区。
     pub fn new(gpu: &Gpu, size: u64, usage: vk::BufferUsageFlags, host: bool) -> Result<Self> {
@@ -697,6 +703,11 @@ impl Buffer {
             self.device.unmap_memory(self.memory);
             Ok(bytes)
         }
+    }
+
+    #[cfg(feature = "overlay")]
+    pub(crate) fn belongs_to(&self, gpu: &Gpu) -> bool {
+        self.device.handle() == gpu.device.handle()
     }
 
     /// 取得供着色器或加速结构使用的设备地址。

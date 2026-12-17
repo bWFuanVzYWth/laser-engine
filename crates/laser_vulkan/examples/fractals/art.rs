@@ -199,6 +199,37 @@ pub(super) fn gradient(palette: usize, t: f32, alpha: u8) -> Color {
     Color::srgb8(channel(0), channel(1), channel(2), alpha)
 }
 
+pub(super) fn tree_params(
+    view: Rect,
+    state: &super::State,
+    scale: f32,
+) -> laser_vulkan::SquareTree {
+    let p = state.params();
+    let (zoom, pan, n, wave) = (state.zoom, state.pan, p.level, state.phase.sin());
+    let mut bounds = Bounds { lo: O, hi: O };
+    let (sin, cos) = (p.angle + wave * 4.).to_radians().sin_cos();
+    let split = V(cos * cos, sin * cos);
+    tree(O, X, split, n.min(11), &mut |o, u, _| {
+        bounds.add(o);
+        bounds.add(o + u);
+        bounds.add(o + u.normal());
+        bounds.add(o + u + u.normal());
+    });
+    let (o, s) = bounds.fit(view, zoom, pan);
+    let colors: [_; 16] =
+        std::array::from_fn(|i| gradient(p.palette, (i as f32 / n.min(13) as f32).powf(0.8), 241));
+    laser_vulkan::SquareTree {
+        origin: [o.0, o.1],
+        side: s,
+        split: [split.0, split.1],
+        scale,
+        depth: n,
+        fill: p.width,
+        palette: colors,
+        background: Color::srgb8(12, 16, 23, 255),
+    }
+}
+
 /// 返回实际进入绘制列表的图元数。估计取景只用低阶前缀，绘制不做小图元剔除。
 pub(super) fn draw(list: &mut DrawList, view: Rect, state: &super::State, scale: f32) -> usize {
     let (kind, p, phase, zoom, pan) = (
@@ -215,18 +246,11 @@ pub(super) fn draw(list: &mut DrawList, view: Rect, state: &super::State, scale:
     let n = p.level;
     match kind {
         Kind::Tree => {
-            let (sin, cos) = (p.angle + wave * 4.).to_radians().sin_cos();
-            let split = V(cos * cos, sin * cos);
-            tree(O, X, split, n.min(11), &mut |o, u, _| {
-                bounds.add(o);
-                bounds.add(o + u);
-                bounds.add(o + u.normal());
-                bounds.add(o + u + u.normal());
-            });
-            let (o, s) = bounds.fit(view, zoom, pan);
-            let colors: [_; 16] = std::array::from_fn(|i| {
-                gradient(p.palette, (i as f32 / n.min(13) as f32).powf(0.8), 241)
-            });
+            let t = tree_params(view, state, scale);
+            let o = V(t.origin[0], t.origin[1]);
+            let s = t.side;
+            let split = V(t.split[0], t.split[1]);
+            let colors = t.palette;
             tree(o, X * s, split, n, &mut |o, u, left| {
                 let v = u.normal();
                 let inset = (1. - p.width) * 0.5;

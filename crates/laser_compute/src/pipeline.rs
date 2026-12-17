@@ -1,4 +1,11 @@
 use crate::{Context, Error, Image};
+/// wgpu 缓冲区的所有者。类型化视图只借用此对象。
+pub struct DeviceBuffer(pub wgpu::Buffer);
+impl laser_gpu::Storage for DeviceBuffer {
+    fn byte_len(&self) -> u64 {
+        self.0.size()
+    }
+}
 /// Slang 构建产物及其入口名。
 #[derive(Clone, Copy)]
 pub struct Shader<'a> {
@@ -157,9 +164,35 @@ pub struct Dispatch {
 impl Dispatch {
     /// 在当前计算 pass 追加一次派发，资源顺序由 wgpu 跟踪。
     pub fn record(&self, pass: &mut wgpu::ComputePass<'_>) {
+        self.record_launch(pass, laser_gpu::Launch::Direct(self.groups))
+            .expect("direct dispatch");
+    }
+    /// 覆盖默认工作组数。间接视图必须恰含一条命令，生产者与本次派发按编码顺序同步。
+    pub fn record_launch(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        launch: laser_gpu::Launch<laser_gpu::BufferView<'_, [u32; 3], DeviceBuffer>>,
+    ) -> Result<(), Error> {
+        use laser_gpu::Launch;
+        if let Launch::Indirect(args) = launch
+            && (args.len() != 1
+                || !args
+                    .storage()
+                    .0
+                    .usage()
+                    .contains(wgpu::BufferUsages::INDIRECT))
+        {
+            return Err(Error::InvalidArgument("invalid indirect dispatch binding"));
+        }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(self.groups[0], self.groups[1], self.groups[2]);
+        match launch {
+            Launch::Direct([x, y, z]) => pass.dispatch_workgroups(x, y, z),
+            Launch::Indirect(args) => {
+                pass.dispatch_workgroups_indirect(&args.storage().0, args.offset())
+            }
+        }
+        Ok(())
     }
 }
 /// 已准备的后处理视图，持有输出和所有派发，输入纹理可在相邻帧间更新。
@@ -186,5 +219,76 @@ impl ImagePasses {
         for dispatch in &self.passes {
             dispatch.record(&mut pass);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a Vulkan adapter"]
+    fn device_produces_indirect_dispatch() -> Result<(), Error> {
+        let (ctx, _) = pollster::block_on(Context::headless(wgpu::Features::empty()))?;
+        let commands = ctx.indirect(2)?;
+        let out = ctx.storage(16)?;
+        let build = |buf: &wgpu::Buffer, body: &str| -> Result<Dispatch, Error> {
+            let bindings = Bindings::new(&ctx, &[Binding::WritableBuffer(buf)])?;
+            let code=format!("@group(0) @binding(0) var<storage, read_write> data:array<u32>;
+                @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3<u32>) {{ {body} }}");
+            let module = ctx
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: None,
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                });
+            let layout = ctx
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: None,
+                    bind_group_layouts: &[Some(&bindings.layout)],
+                    immediate_size: 0,
+                });
+            let pipeline = ComputePipeline(ctx.device.create_compute_pipeline(
+                &wgpu::ComputePipelineDescriptor {
+                    label: None,
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            ));
+            Ok(pipeline.bind(&bindings, [1; 3]))
+        };
+        let producer = build(
+            &commands.view().storage().0,
+            "data[3]=3u;data[4]=1u;data[5]=1u;",
+        )?;
+        let consumer = build(&out, "data[id.x]=id.x+1u;")?;
+        let mut encoder = ctx.encoder();
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            producer.record(&mut pass);
+            assert!(
+                consumer
+                    .record_launch(&mut pass, laser_gpu::Launch::Indirect(commands.view()))
+                    .is_err()
+            );
+            consumer.record_launch(
+                &mut pass,
+                laser_gpu::Launch::Indirect(commands.view().slice(1..2).unwrap()),
+            )?;
+        }
+        ctx.submit_and_wait(encoder)?;
+        let values: Vec<_> = ctx
+            .download(&out)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        assert_eq!(values, [1, 2, 3, 0]);
+        Ok(())
     }
 }

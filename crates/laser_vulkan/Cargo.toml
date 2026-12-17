@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+laser_gpu = { path = "../laser_gpu" }
 color = { path = "../color" }
 render2d_gpu = { path = "../render2d_gpu", optional = true }
 circular_bloom = { default-features = false, path = "../circular_bloom", optional = true }

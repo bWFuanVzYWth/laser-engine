@@ -2,7 +2,9 @@
 mod image;
 mod pipeline;
 pub use image::Image;
-pub use pipeline::{Binding, Bindings, ComputePipeline, Dispatch, ImagePasses, Shader};
+pub use pipeline::{
+    Binding, Bindings, ComputePipeline, DeviceBuffer, Dispatch, ImagePasses, Shader,
+};
 use wgpu::util::DeviceExt;
 pub use wgpu::{self, CommandEncoder, TextureFormat as ImageFormat};
 
@@ -97,6 +99,23 @@ impl Context {
                 })
         })
     }
+    /// 分配可由计算管线写入的间接命令表。每条命令为三个 u32，独立于其他着色器绑定。
+    pub fn indirect(&self, count: u32) -> Result<laser_gpu::Buffer<[u32; 3], DeviceBuffer>, Error> {
+        if count == 0 {
+            return Err(Error::InvalidArgument("empty indirect command table"));
+        }
+        let raw = self.checked(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(count) * 12,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            })
+        })?;
+        laser_gpu::Buffer::new(DeviceBuffer(raw), count)
+            .map_err(|_| Error::InvalidArgument("short indirect buffer"))
+    }
+
     /// 分配计算工作缓冲。
     pub fn storage(&self, size: u64) -> Result<wgpu::Buffer, Error> {
         self.checked(|| {

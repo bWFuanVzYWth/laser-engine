@@ -255,6 +255,7 @@ fn render_clear(
     }
     submitted.recycle(gpu);
     overlay.submitted();
+    overlay.completed();
     overlay.detach();
     status?;
     Ok(readback.read()?)

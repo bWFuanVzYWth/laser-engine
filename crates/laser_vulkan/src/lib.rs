@@ -16,6 +16,8 @@ mod instances;
 mod micromap;
 #[cfg(feature = "overlay")]
 mod overlay;
+#[cfg(all(feature = "display-tests", feature = "overlay"))]
+pub use overlay::SquareTree;
 mod shader_tables;
 #[cfg(feature = "atmosphere")]
 mod sky;

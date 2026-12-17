@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+laser_gpu = { path = "../laser_gpu" }
 wgpu = { workspace = true, features = ["spirv", "vulkan"] }
 pollster.workspace = true
 thiserror.workspace = true

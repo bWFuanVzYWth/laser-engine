@@ -24,6 +24,7 @@ pub(super) struct Scene {
     screen: Rect,
     stats: Stats,
     visible: usize,
+    built: bool,
 }
 impl Scene {
     pub(super) fn new(name: &str, motion: &str) -> Result<Self> {
@@ -79,6 +80,7 @@ impl Scene {
             screen: Rect::new(0., 0., size[0] as f32 / scale, size[1] as f32 / scale),
             stats: Stats::new(),
             visible: 0,
+            built: false,
         })
     }
     // 将 f32 逻辑输入提升到 f64 检查乘积，避免一次 f32 舍入掩盖 mad 减去格原点后的残差。
@@ -118,13 +120,25 @@ impl Scene {
     pub(super) fn size(&self) -> [u32; 2] {
         self.size
     }
+    pub(super) fn gpu_tree(&mut self, n: usize) -> Result<laser_vulkan::SquareTree> {
+        if self.state.kind != Kind::Tree || !self.state.clean {
+            return Err("LASER_GPU_TREE requires tree and LASER_CLEAN=1".into());
+        }
+        self.state.phase = if self.orbit {
+            (n % 480) as f32 * (std::f32::consts::TAU / 480.)
+        } else {
+            0.
+        };
+        Ok(art::tree_params(self.screen, &self.state, self.scale))
+    }
     pub(super) fn frame(
         &mut self,
         n: usize,
         filter: render2d_gpu::ReconstructionFilter,
         text: &mut TextSystem,
     ) -> &DrawList {
-        if n == 0 || self.orbit {
+        if !self.built || n == 0 || self.orbit {
+            self.built = true;
             self.state.filter = filter;
             self.state.phase = if self.orbit {
                 (n % 480) as f32 * (std::f32::consts::TAU / 480.)

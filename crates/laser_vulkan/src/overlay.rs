@@ -4,18 +4,10 @@ use crate::gpu::{Buffer, color_range};
 use crate::{Result, gpu::Gpu};
 use ash::vk;
 use render2d_gpu::{
-    BinKernel, BinPlan, Frame2d, Kernel, Launch, Options, Planner, Publish, ReconstructionFilter,
-    Work,
+    BinKernel, BinPlan, Frame2d, Kernel, Options, Planner, ReconstructionFilter, Work,
 };
 
-#[derive(Default, PartialEq)]
-enum CacheState {
-    #[default]
-    Empty,
-    Prepared,
-    Recorded,
-    Submitted,
-}
+use laser_gpu::{Launch, Publication as CacheState, Publish, Stage};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -93,6 +85,10 @@ pub(crate) struct Overlay {
     grid: Option<Buffer>,
     filtered: Option<Buffer>,
     count: u32,
+    #[cfg(feature = "display-tests")]
+    squares: Option<Squares>,
+    #[cfg(feature = "display-tests")]
+    square_active: bool,
 }
 impl Overlay {
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
@@ -171,7 +167,7 @@ impl Overlay {
                 .min(render2d_gpu::MAX_BUFFER_BYTES as u32)
                 & !3,
             work: Work::default(),
-            state: CacheState::Empty,
+            state: CacheState::default(),
             buffer: None,
             curves: None,
             copied: 0,
@@ -184,6 +180,10 @@ impl Overlay {
             options: Options::default(),
             grid: None,
             filtered: None,
+            #[cfg(feature = "display-tests")]
+            squares: None,
+            #[cfg(feature = "display-tests")]
+            square_active: false,
             count: 0,
         })
     }
@@ -192,21 +192,26 @@ impl Overlay {
     }
     pub(crate) fn discard(&mut self) {
         self.count = 0;
-        self.state = CacheState::Empty;
+        self.state.discard();
     }
     #[cfg(test)]
     pub(crate) fn work(&self) -> (u32, u32) {
         (self.push.dirty_count, self.push.grid_count)
     }
     pub(crate) fn submitted(&mut self) {
-        if self.state == CacheState::Recorded {
-            self.state = CacheState::Submitted;
-        }
+        self.state.submitted();
+    }
+    pub(crate) fn completed(&mut self) {
+        self.state.completed();
     }
     pub(crate) fn update(&mut self, gpu: &Gpu, frame: &Frame2d) -> Result<()> {
+        #[cfg(feature = "display-tests")]
+        {
+            self.square_active = false;
+        }
         self.count = 0;
         // 调用前已等待上一帧栅栏。未提交、重复准备和失败均不能复用待写槽。
-        if std::mem::take(&mut self.state) != CacheState::Submitted || !frame.cache_enabled() {
+        if !self.state.take_completed() || !frame.cache_enabled() {
             self.planner.invalidate();
         }
         if frame.tile_count() == 0 {
@@ -280,7 +285,7 @@ impl Overlay {
             self.push.grid_count = 0;
             self.push.dirty_count = 0;
             self.count = frame.tile_count();
-            self.state = CacheState::Prepared;
+            self.state.prepared();
             return Ok(());
         }
         if self.bin_plan.is_some() && self.bins.is_none() {
@@ -354,9 +359,10 @@ impl Overlay {
         } else {
             0
         };
-        let instances = frame.instances();
+        let instances = laser_gpu::Stream::<_, Buffer>::host(frame.instance_records())
+            .ok_or(crate::Error::InvalidInput("overlay instance count"))?;
         let outlines = frame.outlines();
-        let base = upload(gpu, self.limit, &mut self.buffer, instances, 0, &[])?;
+        let base = bind_instances(gpu, self.limit, &mut self.buffer, &instances)?;
         let prefix = if self.outline_id == frame.outline_id() {
             self.copied
         } else {
@@ -407,7 +413,7 @@ impl Overlay {
             transform: frame.extent().map(|s| 2. / s as f32),
         };
         if cached {
-            self.state = CacheState::Prepared;
+            self.state.prepared();
         }
         self.count = frame.tile_count();
         Ok(())
@@ -419,9 +425,7 @@ impl Overlay {
         image: vk::Image,
     ) -> Result<()> {
         if self.count == 0 {
-            if self.state == CacheState::Recorded {
-                self.state = CacheState::Empty;
-            }
+            self.state.skip_recording();
             return Ok(());
         }
         let target = &mut self.target;
@@ -451,124 +455,85 @@ impl Overlay {
             target.framebuffer = unsafe { target.device.create_framebuffer(&info, None)? };
         }
         let dirty = self.push.dirty_count;
+        #[cfg(feature = "display-tests")]
+        let dirty = if self.square_active { 0 } else { dirty };
+        let mut draw = None;
+        #[cfg(feature = "display-tests")]
+        if self.square_active {
+            let n = self.push.dirty_count;
+            self.squares.as_ref().unwrap().run(
+                cmd,
+                3,
+                self.push,
+                [n.min(65535), n.div_ceil(65535), 1],
+                Publish::Draw,
+            );
+        }
         if let Some(plan) = self.bin_plan {
-            let d = &target.device;
-            let commands = self.grid.as_ref().unwrap().raw;
+            let streams = plan
+                .bind(self.grid.as_ref().unwrap())
+                .ok_or(crate::Error::InvalidInput("invalid bin storage"))?;
+            draw = Some(streams.draw);
             for (kernel, launch, publish) in plan.stages() {
+                let launch = streams
+                    .resolve(launch)
+                    .ok_or(crate::Error::InvalidInput("invalid bin command"))?;
                 let k = &self.bins.as_ref().unwrap()[kernel as usize];
-                unsafe {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
-                    d.cmd_push_constants(
-                        cmd,
-                        k.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        bytemuck::bytes_of(&self.push),
-                    );
-                    match launch {
-                        Launch::Direct([x, y, z]) => d.cmd_dispatch(cmd, x, y, z),
-                        Launch::Indirect(offset) => {
-                            d.cmd_dispatch_indirect(cmd, commands, u64::from(offset))
-                        }
-                    }
-                    let mut stage = vk::PipelineStageFlags::COMPUTE_SHADER;
-                    let mut access = vk::AccessFlags::SHADER_READ;
-                    match publish {
-                        Publish::Independent => continue,
-                        Publish::Compute => {}
-                        Publish::ComputeWrite => access |= vk::AccessFlags::SHADER_WRITE,
-                        Publish::Commands => {
-                            stage |= vk::PipelineStageFlags::DRAW_INDIRECT;
-                            access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
-                        }
-                        Publish::Draw => {
-                            stage = vk::PipelineStageFlags::VERTEX_SHADER
-                                | vk::PipelineStageFlags::FRAGMENT_SHADER
-                        }
-                    }
-                    d.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        stage,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(access)],
-                        &[],
-                        &[],
-                    );
-                }
+                let step = Stage {
+                    kernel: k,
+                    inputs: (&self.push, streams.count_for(kernel)),
+                    outputs: (self.push.grid, self.push.filtered),
+                    launch,
+                    publish: publish.portable(),
+                };
+                crate::compute::record(cmd, step, |(params, count), (grid, filtered)| Push {
+                    dirty_count: count.upper_bound(),
+                    grid,
+                    filtered,
+                    ..*params
+                });
             }
         } else if dirty != 0 {
-            let d = &target.device;
-            unsafe {
-                for stage in self.work.stages {
-                    let jobs = stage.count;
-                    if jobs == 0 {
-                        continue;
-                    }
-                    let grid = self.pipelines[stage.kernel as usize].as_ref().unwrap();
-                    let push = Push {
-                        grid_start: stage.start,
-                        grid_count: jobs,
-                        ..self.push
-                    };
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, grid.pipeline);
-                    d.cmd_push_constants(
-                        cmd,
-                        grid.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        bytemuck::bytes_of(&push),
-                    );
-                    d.cmd_dispatch(cmd, jobs.min(65535), jobs.div_ceil(65535), 1);
-                    d.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                        &[],
-                        &[],
-                    );
+            for stage in self.work.stages {
+                let jobs = stage.count;
+                if jobs == 0 {
+                    continue;
                 }
-                // 各批写入互斥的物理槽，共用后续片元读取屏障。
-                for batch in self.work.batches {
-                    let count = batch.count;
-                    let index = batch.kernel as usize;
-                    if count == 0 {
-                        continue;
-                    }
-                    let filter = self.pipelines[index].as_ref().unwrap();
-                    let push = Push {
-                        dirty_count: count,
-                        dirty_start: self.push.dirty_start + batch.start,
-                        ..self.push
-                    };
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, filter.pipeline);
-                    d.cmd_push_constants(
-                        cmd,
-                        filter.layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        bytemuck::bytes_of(&push),
-                    );
-                    d.cmd_dispatch(cmd, count.min(65535), 4, count.div_ceil(65535));
-                }
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
-                    &[],
-                    &[],
-                );
+                let step = Stage {
+                    kernel: self.pipelines[stage.kernel as usize].as_ref().unwrap(),
+                    inputs: (&self.push, stage.start, jobs),
+                    outputs: self.push.grid,
+                    launch: Launch::Direct([jobs.min(65535), jobs.div_ceil(65535), 1]),
+                    publish: Publish::Compute,
+                };
+                crate::compute::record(cmd, step, |(params, grid_start, grid_count), grid| Push {
+                    grid_start,
+                    grid_count,
+                    grid,
+                    ..*params
+                });
             }
+            // 各批写入互斥的物理槽，共用后续片元读取屏障。
+            for batch in self.work.batches {
+                let count = batch.count;
+                if count == 0 {
+                    continue;
+                }
+                let step = Stage {
+                    kernel: self.pipelines[batch.kernel as usize].as_ref().unwrap(),
+                    inputs: (&self.push, batch.start, count),
+                    outputs: self.push.filtered,
+                    launch: Launch::Direct([count.min(65535), 4, count.div_ceil(65535)]),
+                    publish: Publish::Independent,
+                };
+                crate::compute::record(cmd, step, |(params, start, dirty_count), filtered| Push {
+                    dirty_start: params.dirty_start + start,
+                    dirty_count,
+                    filtered,
+                    ..*params
+                });
+            }
+            crate::compute::publish(&target.device, cmd, Publish::Fragment);
         }
         let begin = vk::RenderPassBeginInfo::default()
             .render_pass(target.pass)
@@ -613,17 +578,15 @@ impl Overlay {
                     extent,
                 }],
             );
-            if self.bin_plan.is_some() {
-                d.cmd_draw_indirect(cmd, self.grid.as_ref().unwrap().raw, 16, 1, 16);
+            if let Some(args) = draw {
+                d.cmd_draw_indirect(cmd, args.storage().raw, args.offset(), 1, 16);
             } else {
                 d.cmd_draw(cmd, 6, self.count, 0, 0);
             }
             d.cmd_end_render_pass(cmd);
         }
         self.count = 0;
-        if self.state == CacheState::Prepared {
-            self.state = CacheState::Recorded;
-        }
+        self.state.recorded();
         Ok(())
     }
 }
@@ -713,6 +676,38 @@ fn capacity(bytes: u64, limit: u32) -> u64 {
         rounded
     }
 }
+// Host 记录只在这里上传一次。设备流直接绑定已有分配，所有者须保持到帧完成。
+fn bind_instances<T: bytemuck::Pod>(
+    gpu: &Gpu,
+    limit: u32,
+    slot: &mut Option<Upload>,
+    stream: &laser_gpu::Stream<'_, T, Buffer>,
+) -> Result<u64> {
+    // 原始实例对应已准备的固定块头，只有后续设备任务表可以使用动态数量。
+    let laser_gpu::Count::Known(n) = *stream.count() else {
+        return Err(crate::Error::InvalidInput("expected fixed instance input"));
+    };
+    let n = n as usize;
+    match stream.source() {
+        laser_gpu::Source::Host(data) => {
+            upload(gpu, limit, slot, bytemuck::cast_slice(&data[..n]), 0, &[])
+        }
+        laser_gpu::Source::Device(view) => {
+            let b = view.storage();
+            if !b.belongs_to(gpu)
+                || !view.offset().is_multiple_of(16)
+                || !b
+                    .usage
+                    .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                || view.bytes() > limit as u64
+            {
+                return Err(crate::Error::InvalidInput("invalid instance binding"));
+            }
+            Ok(b.address() + view.offset())
+        }
+    }
+}
+
 fn upload(
     gpu: &Gpu,
     limit: u32,
@@ -761,3 +756,11 @@ fn upload(
 #[cfg(all(test, feature = "standalone"))]
 #[path = "overlay_test.rs"]
 mod tests;
+
+#[cfg(feature = "display-tests")]
+#[path = "square.rs"]
+mod square;
+#[cfg(feature = "display-tests")]
+pub use square::SquareTree;
+#[cfg(feature = "display-tests")]
+use square::Squares;

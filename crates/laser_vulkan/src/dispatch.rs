@@ -1396,8 +1396,8 @@ impl RayDispatch {
             this.bind_scene(scene, transforms.len() != 0);
             if let Some(old) = std::mem::replace(&mut this.prefix, prefix) {
                 this.gpu.after_frame(move |s| {
-                    s.put(old.instances);
-                    s.put(old.hits);
+                    s.put(old.instances.into_inner());
+                    s.put(old.hits.into_inner());
                 });
             }
             this.prefix_ids = templates.iter().map(|id| **id).collect();
@@ -1700,6 +1700,10 @@ impl RayDispatch {
                 self.fence_wait += start.elapsed();
             }
             self.in_flight = false;
+            #[cfg(feature = "overlay")]
+            if let Some(overlay) = &mut self.overlay {
+                overlay.completed();
+            }
             self.previous.recycle(&self.gpu);
         }
         Ok(())
@@ -3215,6 +3219,25 @@ impl RayDispatch {
 
 #[cfg(feature = "overlay")]
 impl RayDispatch {
+    /// 离屏与示例用的整屏方形树实验。返回 None 表示本帧必须从原输入重建，不能提交部分结果。
+    #[cfg(feature = "display-tests")]
+    pub fn try_square_tree(&mut self, tree: &crate::SquareTree) -> Result<Option<u32>> {
+        let e = self.film.extent;
+        if self.meter.is_none() || !self.gpu.owns_device() || e.width == 0 || e.height == 0 {
+            return Err(Error::InvalidInput(
+                "square tree requires an owned metered display",
+            ));
+        }
+        self.complete_frame()?;
+        if self.overlay.is_none() {
+            self.overlay = Some(crate::overlay::Overlay::new(&self.gpu)?);
+        }
+        self.overlay
+            .as_mut()
+            .unwrap()
+            .try_tree(&self.gpu, [e.width, e.height], tree)
+    }
+
     /// 复制本帧二维实例；在上一帧完成后复用映射区。仅支持自有设备的测光显示目标。
     pub fn set_overlay(&mut self, frame: &render2d_gpu::Frame2d) -> Result<()> {
         self.set_overlay_with_options(frame, render2d_gpu::Options::RECOMMENDED)

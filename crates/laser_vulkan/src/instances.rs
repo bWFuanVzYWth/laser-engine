@@ -4,6 +4,8 @@ use crate::{
     gpu::{Buffer, Gpu},
 };
 use ash::vk;
+use laser_gpu::{Launch, Publish, Stage};
+type Records<T> = laser_gpu::Buffer<T, Buffer>;
 
 /// 表索引由本次发布的模板表解释。GPU 槽号只在本次发布内有效。
 #[repr(C)]
@@ -48,16 +50,15 @@ impl InstanceTransforms<'_> {
 }
 /// 同一覆盖内的静态实例记录常驻设备，动态帧只复制前缀并追加姿态。
 pub(crate) struct Prefix {
-    pub instances: Buffer,
-    pub hits: Buffer,
+    pub instances: Records<[u32; 16]>,
+    pub hits: Records<[u32; 2]>,
     pub count: u32,
 }
 pub(crate) struct InstanceBuffers {
     source: crate::submission::Input,
-
     table: u64,
-    pub instances: Buffer,
-    pub hits: Buffer,
+    pub instances: Records<[u32; 16]>,
+    pub hits: Records<[u32; 2]>,
     count: u32,
     base: u32,
     translations: u32,
@@ -82,16 +83,19 @@ impl Expansion {
     ) -> Result<InstanceBuffers> {
         let usage =
             vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::STORAGE_BUFFER;
-        let mut stream =
-            |bytes: &[u8]| gpu.input(if bytes.is_empty() { &[0; 4] } else { bytes }, 16);
-        let ranges: [&[u8]; 3] = [
-            bytemuck::cast_slice(transforms.translations),
-            bytemuck::cast_slice(transforms.similarities),
-            bytemuck::cast_slice(transforms.affines),
-        ];
-        let source = stream(&ranges.concat())?;
-
-        let count = base + transforms.len() as u32;
+        let count = u32::try_from(transforms.len())
+            .ok()
+            .and_then(|n| base.checked_add(n))
+            .filter(|&n| n <= 1 << 24 && n > base)
+            .ok_or(crate::Error::InvalidInput("invalid expansion range"))?;
+        let source = gpu.input_parts(
+            &[
+                bytemuck::cast_slice(transforms.translations),
+                bytemuck::cast_slice(transforms.similarities),
+                bytemuck::cast_slice(transforms.affines),
+            ],
+            16,
+        )?;
         let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let instances = gpu.scene_buffer(
             64 * u64::from(count),
@@ -100,10 +104,11 @@ impl Expansion {
         let hits = gpu.scene_buffer(8 * u64::from(count), usage)?;
         Ok(InstanceBuffers {
             source,
-
             table,
-            instances,
-            hits,
+            instances: Records::new(instances, count)
+                .map_err(|_| crate::Error::InvalidInput("instance capacity"))?,
+            hits: Records::new(hits, count)
+                .map_err(|_| crate::Error::InvalidInput("hit capacity"))?,
             count,
             base,
             translations: transforms.translations.len() as u32,
@@ -114,64 +119,74 @@ impl Expansion {
     pub(crate) fn record(
         &self,
         cmd: vk::CommandBuffer,
-        buffers: &InstanceBuffers,
+        buffers: &mut InstanceBuffers,
         prefix: Option<&Prefix>,
     ) {
-        let base = prefix.map_or(0, |p| p.count);
+        let base = buffers.base;
         let count = buffers.count;
-        unsafe {
-            let device = &self.0.device;
-            if let Some(prefix) = prefix {
-                for (src, dst, stride) in [
-                    (&prefix.instances, &buffers.instances, 64),
-                    (&prefix.hits, &buffers.hits, 8),
-                ] {
-                    device.cmd_copy_buffer(
-                        cmd,
-                        src.raw,
-                        dst.raw,
-                        &[vk::BufferCopy::default().size(u64::from(base) * stride)],
-                    );
-                }
-            }
-            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.0.pipeline);
-            for first in (base..count).step_by(65535 * 64) {
-                let params = [
-                    buffers.source.address(),
+        debug_assert_eq!(prefix.map_or(0, |p| p.count), base);
+        if let Some(prefix) = prefix {
+            copy_prefix(&self.0.device, cmd, &prefix.instances, &buffers.instances);
+            copy_prefix(&self.0.device, cmd, &prefix.hits, &buffers.hits);
+        }
+        for (first, groups) in laser_gpu::batches::<64>(base..count) {
+            let step = Stage {
+                kernel: &self.0,
+                inputs: (
+                    &buffers.source,
                     buffers.table,
-                    buffers.instances.address(),
-                    buffers.hits.address(),
-                    u64::from(count) | (u64::from(first) << 32),
-                    u64::from(buffers.base) | (u64::from(buffers.translations) << 32),
-                    u64::from(buffers.similarities),
-                ];
-                device.cmd_push_constants(
-                    cmd,
-                    self.0.layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::cast_slice(&params),
-                );
-                device.cmd_dispatch(cmd, (count - first).div_ceil(64).min(65535), 1, 1);
-            }
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::TRANSFER_READ
-                        | vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR,
-                );
-            device.cmd_pipeline_barrier(
+                    [
+                        u64::from(count) | (u64::from(first) << 32),
+                        u64::from(base) | (u64::from(buffers.translations) << 32),
+                        u64::from(buffers.similarities),
+                    ],
+                ),
+                outputs: (&mut buffers.instances, &mut buffers.hits),
+                launch: Launch::Direct(groups),
+                publish: Publish::Independent,
+            };
+            crate::compute::record(
                 cmd,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR
-                    | vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR
-                    | vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
+                step,
+                |(source, table, [range, translations, similarities]), (instances, hits)| {
+                    [
+                        source.address(),
+                        table,
+                        instances.view().storage().address(),
+                        hits.view().storage().address(),
+                        range,
+                        translations,
+                        similarities,
+                    ]
+                },
             );
         }
+        crate::compute::publish(
+            &self.0.device,
+            cmd,
+            Publish::Extension(crate::compute::Consumer::Acceleration),
+        );
+    }
+}
+
+// 静态记录与动态输出共享元素类型，按逻辑前缀复制，不包含池内余量。
+fn copy_prefix<T: bytemuck::Pod>(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    src: &Records<T>,
+    dst: &Records<T>,
+) {
+    let src = src.view();
+    let dst = dst
+        .view()
+        .slice(0..src.len())
+        .expect("validated instance prefix");
+    unsafe {
+        device.cmd_copy_buffer(
+            cmd,
+            src.storage().raw,
+            dst.storage().raw,
+            &[vk::BufferCopy::default().size(src.bytes())],
+        );
     }
 }

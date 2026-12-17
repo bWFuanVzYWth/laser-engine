@@ -665,7 +665,7 @@ impl RtScene {
             .map(|g| g.table_entry())
             .collect::<Vec<_>>();
         let table = address_table(gpu, &table)?;
-        let buffers = expand.prepare(
+        let mut buffers = expand.prepare(
             gpu,
             table.address(),
             crate::InstanceTransforms {
@@ -674,7 +674,7 @@ impl RtScene {
             },
             0,
         )?;
-        gpu.record(|_, cmd| expand.record(cmd, &buffers, None))?;
+        gpu.record(|_, cmd| expand.record(cmd, &mut buffers, None))?;
         gpu.after_frame(move |s| s.put(table));
         Ok(Some(crate::instances::Prefix {
             instances: buffers.instances,
@@ -715,8 +715,13 @@ impl RtScene {
             };
             // 静态覆盖可直接作为 TLAS 的输入，命中表随前缀共享。
             return Ok(Self {
-                tlas: Self::build_tlas(gpu, prefix.instances.address(), prefix.count, |_| {})?,
-                storage: prefix.hits.raw,
+                tlas: Self::build_tlas(
+                    gpu,
+                    prefix.instances.view().storage().address(),
+                    prefix.count,
+                    |_| {},
+                )?,
+                storage: prefix.hits.view().storage().raw,
                 _storage: None,
                 geometry_ids: Vec::new(),
 
@@ -740,14 +745,14 @@ impl RtScene {
             .as_ref()
             .or_else(|| catalog.map(|c| &c.table))
             .ok_or(Error::InvalidInput("missing template catalog"))?;
-        let buffers = expand.prepare(gpu, table.address(), transforms, base as u32)?;
+        let mut buffers = expand.prepare(gpu, table.address(), transforms, base as u32)?;
         let tlas = Self::build_tlas(
             gpu,
-            buffers.instances.address(),
+            buffers.instances.view().storage().address(),
             (base + transforms.len()) as u32,
-            |cmd| expand.record(cmd, &buffers, prefix),
+            |cmd| expand.record(cmd, &mut buffers, prefix),
         )?;
-        gpu.after_frame(move |s| s.put(buffers.instances));
+        gpu.after_frame(move |s| s.put(buffers.instances.into_inner()));
         if let Some(extended) = extended {
             gpu.retire(extended);
         }
@@ -756,8 +761,8 @@ impl RtScene {
 
             _blas: Vec::new(),
 
-            storage: buffers.hits.raw,
-            _storage: Some(buffers.hits),
+            storage: buffers.hits.view().storage().raw,
+            _storage: Some(buffers.hits.into_inner()),
             geometry_ids: extra.map(|(id, _)| id).into_iter().collect(),
             vertices: Buffer::upload(
                 gpu,

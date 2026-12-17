@@ -42,6 +42,96 @@ impl ComputePipeline {
         }
     }
 }
+/// 后端把通用的阶段依赖翻译为队列屏障。光追加速结构只在 Vulkan 扩展中出现。
+pub(crate) enum Consumer {
+    Acceleration,
+}
+
+/// 绑定一次计算。调用方保证输入输出属于本设备，命令与资源寿命覆盖提交。
+pub(crate) fn record<I, O, P: bytemuck::Pod>(
+    cmd: vk::CommandBuffer,
+    step: laser_gpu::Stage<
+        &ComputePipeline,
+        I,
+        O,
+        laser_gpu::BufferView<'_, [u32; 3], crate::gpu::Buffer>,
+        Consumer,
+    >,
+    encode: fn(I, O) -> P,
+) {
+    let k = step.kernel;
+    let params = encode(step.inputs, step.outputs);
+    let d = &k.device;
+    unsafe {
+        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, k.pipeline);
+        d.cmd_push_constants(
+            cmd,
+            k.layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            bytemuck::bytes_of(&params),
+        );
+        match step.launch {
+            laser_gpu::Launch::Direct([x, y, z]) => d.cmd_dispatch(cmd, x, y, z),
+            laser_gpu::Launch::Indirect(args) => {
+                debug_assert!(
+                    args.len() == 1
+                        && args
+                            .storage()
+                            .usage
+                            .contains(vk::BufferUsageFlags::INDIRECT_BUFFER)
+                );
+                d.cmd_dispatch_indirect(cmd, args.storage().raw, args.offset());
+            }
+        }
+    }
+    publish(d, cmd, step.publish);
+}
+
+/// 将之前尚未发布的计算写入一起提供给后继。前缀复制与展开后的实例共享同一屏障。
+pub(crate) fn publish(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    dependency: laser_gpu::Publish<Consumer>,
+) {
+    use ash::vk::{AccessFlags as A, PipelineStageFlags as S};
+    use laser_gpu::Publish::*;
+    let mut src = S::COMPUTE_SHADER;
+    let mut writes = A::SHADER_WRITE;
+    let (dst, reads) = match dependency {
+        Independent => return,
+        Compute => (S::COMPUTE_SHADER, A::SHADER_READ),
+        ComputeWrite => (S::COMPUTE_SHADER, A::SHADER_READ | A::SHADER_WRITE),
+        Commands => (
+            S::COMPUTE_SHADER | S::DRAW_INDIRECT,
+            A::SHADER_READ | A::INDIRECT_COMMAND_READ,
+        ),
+        Fragment => (S::FRAGMENT_SHADER, A::SHADER_READ),
+        Draw => (S::VERTEX_SHADER | S::FRAGMENT_SHADER, A::SHADER_READ),
+        Extension(Consumer::Acceleration) => {
+            src |= S::TRANSFER;
+            writes |= A::TRANSFER_WRITE;
+            (
+                S::ACCELERATION_STRUCTURE_BUILD_KHR | S::RAY_TRACING_SHADER_KHR | S::TRANSFER,
+                A::SHADER_READ | A::TRANSFER_READ | A::ACCELERATION_STRUCTURE_READ_KHR,
+            )
+        }
+    };
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cmd,
+            src,
+            dst,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(writes)
+                .dst_access_mask(reads)],
+            &[],
+            &[],
+        );
+    }
+}
+
 impl Drop for ComputePipeline {
     fn drop(&mut self) {
         unsafe {

@@ -366,10 +366,19 @@ impl Gpu {
     }
 
     pub(crate) fn input(&mut self, bytes: &[u8], alignment: u64) -> Result<Input> {
+        self.input_parts(&[bytes], alignment)
+    }
+
+    /// 多段紧凑输入直接写入同一上传页。仅首地址对齐，段间无填充。
+    pub(crate) fn input_parts(&mut self, parts: &[&[u8]], alignment: u64) -> Result<Input> {
         if self.pending.failed {
             return Err(Error::InvalidInput("failed frame preparation"));
         }
-        let bytes_needed = bytes.len() as u64;
+        let len = parts
+            .iter()
+            .try_fold(0usize, |n, b| n.checked_add(b.len()))
+            .ok_or(Error::InvalidInput("input size overflow"))?;
+        let bytes_needed = len as u64;
         loop {
             let cursor = self.pending.page;
             // 已写入的前缀属于当前命令。只调整空闲后缀，失败时仍可按 checkpoint 回卷。
@@ -417,16 +426,20 @@ impl Gpu {
             let page = &mut self.pending.pages[self.pending.page];
             let address = (page.address + page.used as u64).next_multiple_of(alignment);
             let offset = address - page.address;
-            if offset + bytes.len() as u64 <= page.buffer.size {
+            if offset + bytes_needed <= page.buffer.size {
                 // 该页独占且为 HOST_COHERENT，fence 完成后才会再次从页首写入。
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        page.mapped.as_ptr().add(offset as usize),
-                        bytes.len(),
-                    );
+                let mut end = offset as usize;
+                for bytes in parts {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            page.mapped.as_ptr().add(end),
+                            bytes.len(),
+                        );
+                    }
+                    end += bytes.len();
                 }
-                page.used = offset as usize + bytes.len();
+                page.used = end;
                 return Ok(Input {
                     raw: page.buffer.raw,
                     offset,

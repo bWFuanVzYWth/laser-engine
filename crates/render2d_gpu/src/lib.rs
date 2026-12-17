@@ -116,7 +116,8 @@ pub const AXIS_VERTICAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_
 pub const AXIS_CELL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/axis_cell.spv"));
 mod plan;
 pub use plan::{
-    BinKernel, BinPlan, Dispatch, FramePlan, Kernel, Launch, Options, Planner, Publish, Work,
+    BinKernel, BinPlan, BinStreams, Dispatch, FramePlan, Kernel, Launch, Options, Planner, Publish,
+    Work,
 };
 mod cache;
 pub use cache::{TileCache, TilePlan};
@@ -175,9 +176,10 @@ pub const GLYPH_GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glyph_gr
 /// Mitchell 子区域与单调曲线的交点预计算。
 pub const GRID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.spv"));
 
+/// 由本帧规划器生成的只读实例记录。内部字段与当前帧的目录一同解释。
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Instance {
+pub struct Instance {
     // 平行四边形用 rect.zw 与 params.yz 存两条边。设备区间用 rect.z 存宽，rect.w 位存子行槽号。
     rect: [f32; 4],
     color: [f32; 4],
@@ -676,6 +678,11 @@ impl Frame2d {
     pub fn instances(&self) -> &[u8] {
         bytemuck::cast_slice(&self.instances)
     }
+    /// 本帧的只读设备实例记录。字段由当前着色器布局解释，不能跨帧保存内部索引。
+    pub fn instance_records(&self) -> &[Instance] {
+        &self.instances
+    }
+
     /// 后端只可跨帧复用此长度的字形前缀。后续路径字节每帧重写。
     pub fn persistent_bytes(&self) -> usize {
         self.transient.unwrap_or(self.words.len()) * size_of::<u32>()
