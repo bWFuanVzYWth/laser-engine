@@ -65,6 +65,9 @@ impl Default for State {
     }
 }
 impl State {
+    pub(super) fn device_tree(&self, filter: ReconstructionFilter) -> bool {
+        self.clean && self.kind == Kind::Tree && filter == ReconstructionFilter::Mitchell
+    }
     // 交互和离屏使用相同的点形态与宽度，切换图案不改变压力输入。
     pub(super) fn configure_fern(&mut self) -> Result<(), &'static str> {
         self.mark = match std::env::var("LASER_FERN_MARK").as_deref() {

@@ -4,7 +4,14 @@ fn main() -> shader_build::Result<()> {
         if std::env::var_os("CARGO_FEATURE_OVERLAY").is_some() {
             println!("cargo:rerun-if-changed=examples/fractals/tree.slang");
             println!("cargo:rerun-if-changed=../render2d_gpu/shaders");
-            for entry in ["produce", "bounds", "collect", "resolve"] {
+            for entry in [
+                "produce",
+                "bounds",
+                "collect",
+                "resolve",
+                "resolve_dense",
+                "collect_dense",
+            ] {
                 shader_build::compile_entry(
                     &out,
                     "examples/fractals/tree.slang",

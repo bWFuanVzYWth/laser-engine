@@ -91,6 +91,17 @@ pub(crate) struct Overlay {
     square_active: bool,
 }
 impl Overlay {
+    pub(crate) fn buffer_limit(gpu: &Gpu) -> u32 {
+        unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }
+            .limits
+            .max_storage_buffer_range
+            .min(render2d_gpu::MAX_BUFFER_BYTES as u32)
+            & !3
+    }
+    #[cfg(feature = "display-tests")]
+    pub(crate) fn limit(&self) -> u32 {
+        self.limit
+    }
     pub(crate) fn new(gpu: &Gpu) -> Result<Self> {
         let attachment = [vk::AttachmentDescription::default()
             .format(vk::Format::R16G16B16A16_SFLOAT)
@@ -161,11 +172,7 @@ impl Overlay {
         Ok(Self {
             target,
             planner: Planner::default(),
-            limit: unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }
-                .limits
-                .max_storage_buffer_range
-                .min(render2d_gpu::MAX_BUFFER_BYTES as u32)
-                & !3,
+            limit: Self::buffer_limit(gpu),
             work: Work::default(),
             state: CacheState::default(),
             buffer: None,
@@ -463,7 +470,7 @@ impl Overlay {
             let n = self.push.dirty_count;
             self.squares.as_ref().unwrap().run(
                 cmd,
-                3,
+                if self.push.grid_count == 0 { 3 } else { 4 },
                 self.push,
                 [n.min(65535), n.div_ceil(65535), 1],
                 Publish::Draw,
@@ -652,7 +659,7 @@ impl Target {
     }
 }
 
-// 映射随分配一起释放。前帧完成后才允许 CPU 独占改写，着色器只读。
+// 映射随分配一起释放。上传页由 CPU 独占改写，设备反馈页在屏障和栅栏完成后才可读。
 struct Upload {
     buffer: Buffer,
     mapped: std::ptr::NonNull<u8>,
@@ -759,7 +766,7 @@ mod tests;
 
 #[cfg(feature = "display-tests")]
 #[path = "square.rs"]
-mod square;
+pub(crate) mod square;
 #[cfg(feature = "display-tests")]
 pub use square::SquareTree;
 #[cfg(feature = "display-tests")]

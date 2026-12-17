@@ -7,8 +7,8 @@
     let b = nodes()[2 * i].box;
     let c = nodes()[2 * i + 1].box;
     nodes()[i].box = float4(min(a.xy, min(b.xy, c.xy)), max(a.zw, max(b.zw, c.zw)));
-} func touches(float4 b, float2 lo) -> bool {
-    return all(b.xy < lo + 11.) && all(b.zw > lo);
+} func touches(float4 b, float2 lo, float width) -> bool {
+    return all(b.xy < lo + width) && all(b.zw > lo);
 }
 func corner(uint job) -> uint2 {
     let tiles = (view.extent.x + 15u) / 16u;
@@ -17,16 +17,22 @@ func corner(uint job) -> uint2 {
 }
 groupshared uint maxima[128];
 // 每块最多 64 个 16 位堆号，越界只报告本次优化不可用，不提交截断的列表。
-[shader("compute")][numthreads(128, 1, 1)] func collect(uint id : SV_DispatchThreadID,
-                                                        uint lane : SV_GroupIndex) {
+func collectBins(uint id, uint lane, bool dense) {
     var count = 0u;
     if (id < view.dirtyCount) {
-        let origin = corner(id);
-        if ((id & 3u) == 0) {
+        let width = dense ? float(view.gridStart) : 11.;
+        var origin = corner(id);
+        if ((id & 3u) == 0 && (!dense || id < view.filteredCount * 4u)) {
             view.tiles[id] = origin.x;
             view.tiles[id + 1] = origin.y;
         }
-        let lo = float2(origin) - 1.5;
+        var lo = float2(origin) - 1.5;
+        if (dense) {
+            let pitch = view.gridCount;
+            let bin = uint2(id % pitch, id / pitch) * view.gridStart;
+            // 视口延拓可能使末桶的所有子格都落到最后一个有效格。
+            lo = min(float2(bin) - 1.5, float2(view.extent) - 0.25);
+        }
         var i = 1u;
         var pair = 0u;
         let dst = ((uint *)view.grid) + id * 33u;
@@ -37,17 +43,17 @@ groupshared uint maxima[128];
                 break;
             }
             let n = nodes()[i];
-            if (touches(n.box, lo)) {
+            if (touches(n.box, lo, width)) {
                 let o = n.geometry.xy;
                 let u = n.geometry.zw;
                 let v = float2(u.y, -u.x);
-                let r = (lo - o) + 5.5;
+                let r = (lo - o) + width * 0.5;
                 let a = float2(dot(r, u), dot(r, v));
-                let h = (abs(u.x) + abs(u.y)) * 5.5;
+                let h = (abs(u.x) + abs(u.y)) * (width * 0.5);
                 if (all(a > -h) && all(a < dot(u, u) + h) &&
                     touches(float4(min(min(o, o + u), min(o + v, o + u + v)),
                                    max(max(o, o + u), max(o + v, o + u + v))),
-                            lo)) {
+                            lo, width)) {
                     if (++count > 64u)
                         break;
                     if (count % 2u == 1u)
@@ -80,6 +86,13 @@ groupshared uint maxima[128];
         ((uint *)view.filtered)[id / 128u] = maxima[0];
 }
 
+[shader("compute")][numthreads(128, 1, 1)] func collect(uint id : SV_DispatchThreadID,
+                                                        uint lane : SV_GroupIndex) {
+    collectBins(id, lane, false);
+}[shader("compute")][numthreads(128, 1, 1)] func
+    collect_dense(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    collectBins(id, lane, true);
+}
 groupshared float4 geom[64];
 groupshared float4 colors[64];
 func popId(inout uint2 mask) -> uint {
@@ -222,6 +235,14 @@ func squareCell(float2 p, uint n) -> float4 {
     }
     return sum * 16.;
 }
+func loadCandidates(uint *list, uint n, uint lane) {
+    if (lane < n) {
+        let i = (list[1 + lane / 2u] >> ((lane % 2u) * 16u)) & 65535u;
+        geom[lane] = nodes()[i].geometry;
+        colors[lane] = params().palette[firstbithigh(i)];
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
 [shader("compute")][numthreads(128, 1, 1)] func resolve(uint3 group : SV_GroupID,
                                                         uint lane : SV_GroupIndex) {
     let job = group.x + group.y * 65535u;
@@ -238,17 +259,46 @@ func squareCell(float2 p, uint n) -> float4 {
             view.filtered[dst] = packColor(params().background);
         return;
     }
-    if (lane < n) {
-        let i = (list[1 + lane / 2u] >> ((lane % 2u) * 16u)) & 65535u;
-        geom[lane] = nodes()[i].geometry;
-        colors[lane] = params().palette[firstbithigh(i)];
-    }
-    GroupMemoryBarrierWithGroupSync();
+    loadCandidates(list, n, lane);
     for (uint i = lane; i < 44 * 44; i += 128) {
         let p = clamp(float2(origin) + float2(i % 44, i / 44) * 0.25 - 1.5, 0.,
                       float2(view.extent) - 0.25);
         samples[i] = packColor(squareCell(p, n));
     }
     GroupMemoryBarrierWithGroupSync();
+    finishMitchell(lane, x, y, dst);
+}
+
+    // 8×8 输出仍只做一次重建。以支撑域左上角为起点，邻块共用格线对齐的候选表。
+    [shader("compute")][numthreads(128, 1, 1)] func
+    resolve_dense(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    let job = group.x + group.y * 65535u;
+    if (job >= view.dirtyCount)
+        return;
+    let origin = corner(job);
+    let width = view.gridStart;
+    let side = width * 4u;
+    let pitch = view.gridCount;
+    let first = origin.y / width * pitch + origin.x / width;
+    let bins = (44u + side - 1u) / side;
+    for (uint j = 0; j < bins * bins; ++j) {
+        let x = j % bins;
+        let y = j / bins;
+        let list = ((uint *)view.grid) + (first + y * pitch + x) * 33u;
+        let n = list[0];
+        loadCandidates(list, n, lane);
+        for (uint k = lane; k < side * side; k += 128u) {
+            let xy = uint2(x, y) * side + uint2(k % side, k / side);
+            if (all(xy < 44u)) {
+                let p =
+                    clamp(float2(origin) + float2(xy) * 0.25 - 1.5, 0., float2(view.extent) - 0.25);
+                samples[xy.y * 44u + xy.x] = packColor(squareCell(p, n));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    let x = lane % 8u;
+    let y = lane / 8u;
+    let dst = (job / 4u) * 256u + ((origin.y % 16u) + y) * 16u + (origin.x % 16u) + x;
     finishMitchell(lane, x, y, dst);
 }

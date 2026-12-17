@@ -3219,7 +3219,7 @@ impl RayDispatch {
 
 #[cfg(feature = "overlay")]
 impl RayDispatch {
-    /// 离屏与示例用的整屏方形树实验。返回 None 表示本帧必须从原输入重建，不能提交部分结果。
+    /// 离屏与示例用的整屏方形树。返回 None 表示本帧必须从原输入重建，不能提交部分结果。
     #[cfg(feature = "display-tests")]
     pub fn try_square_tree(&mut self, tree: &crate::SquareTree) -> Result<Option<u32>> {
         let e = self.film.extent;
@@ -3228,6 +3228,13 @@ impl RayDispatch {
                 "square tree requires an owned metered display",
             ));
         }
+        let limit = self.overlay.as_ref().map_or_else(
+            || crate::overlay::Overlay::buffer_limit(&self.gpu),
+            |o| o.limit(),
+        );
+        let Some(plan) = tree.plan([e.width, e.height], limit) else {
+            return Ok(None);
+        };
         self.complete_frame()?;
         if self.overlay.is_none() {
             self.overlay = Some(crate::overlay::Overlay::new(&self.gpu)?);
@@ -3235,7 +3242,7 @@ impl RayDispatch {
         self.overlay
             .as_mut()
             .unwrap()
-            .try_tree(&self.gpu, [e.width, e.height], tree)
+            .try_tree(&self.gpu, plan, tree)
     }
 
     /// 复制本帧二维实例；在上一帧完成后复用映射区。仅支持自有设备的测光显示目标。

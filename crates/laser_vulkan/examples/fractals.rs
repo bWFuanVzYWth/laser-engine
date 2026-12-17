@@ -30,7 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "fractals [--scene tree|fern|dragon] [--level N] [--size 1440x900]
   [--paused] [--collapsed] [--clean] [--filter mitchell|box] [--frames N]
   [--bench N | --snapshot FILE.png]
-LASER_GPU_TREE=1 enables experimental GPU generation for --clean --scene tree --filter mitchell.
+GPU generation is automatic with --clean --scene tree --filter mitchell.
 Keys: 1/2/3 scene, Space play, Tab settings, H hide UI, +/- level, F filter,
       R reset, 0 fit, Esc exit. Wheel zoom, drag to pan. Tree 1..15, fern 8..20, dragon 1..16.";
 
@@ -75,6 +75,8 @@ impl Options {
                 "--paused" => state.playing = false,
                 "--collapsed" => state.expanded = false,
                 "--clean" => state.clean = true,
+                // 兼容已有的 Nsight 启动参数。路径由输入决定。
+                "--gpu-tree" => {}
                 "--filter" => {
                     state.filter = match next()?.as_str() {
                         "box" => ReconstructionFilter::Box,
@@ -123,8 +125,8 @@ struct Studio {
     cursor: Point,
     pending: bool,
     visible: usize,
-    gpu_tree: bool,
     tree_peak: Option<u32>,
+    last_path: Option<&'static str>,
 }
 #[inline(never)]
 fn init_gpu(window: Option<Window>, size: [u32; 2]) -> Result<Box<RayDispatch>> {
@@ -166,7 +168,7 @@ impl Studio {
             cursor: Point::new(-1., -1.),
             pending: false,
             visible: 0,
-            gpu_tree: std::env::var("LASER_GPU_TREE").as_deref() == Ok("1"),
+            last_path: None,
             tree_peak: None,
         })
     }
@@ -188,13 +190,8 @@ impl Studio {
                 + fixed_step.unwrap_or(dt.min(0.1)) * self.state.speed * 0.8)
                 .rem_euclid(std::f32::consts::TAU);
         }
-        let (extent, scale, screen) = layout(gpu);
-        self.tree_peak = None;
-        if self.gpu_tree
-            && self.state.clean
-            && self.state.kind == Kind::Tree
-            && self.state.filter == ReconstructionFilter::Mitchell
-        {
+        if self.state.device_tree(self.state.filter) {
+            let (_, scale, screen) = layout(gpu);
             let tree = art::tree_params(screen, &self.state, scale);
             self.timing(gpu)?;
             let prepared = Instant::now();
@@ -217,6 +214,11 @@ impl Studio {
                 return self.submit(gpu);
             }
         }
+        self.render_scan(gpu, now)
+    }
+    fn render_scan(&mut self, gpu: &mut RayDispatch, now: Instant) -> Result<bool> {
+        self.tree_peak = None;
+        let (extent, scale, screen) = layout(gpu);
         let hot = self.capture.or_else(|| self.hit()).map(|h| h.action);
         self.visible = controls::draw(
             &mut self.list,
@@ -238,12 +240,33 @@ impl Studio {
         gpu.set_overlay(&self.frame)?;
         self.submit(gpu)
     }
+    fn path_label(&self) -> &'static str {
+        if self.tree_peak.is_some() {
+            "GPU Tree"
+        } else if self.state.kind != Kind::Tree {
+            "Jump"
+        } else if !self.state.clean {
+            "Jump / hide UI with H"
+        } else if self.state.filter != ReconstructionFilter::Mitchell {
+            "Jump / select Mitchell with F"
+        } else {
+            "Jump / tree limits"
+        }
+    }
     fn submit(&mut self, gpu: &mut RayDispatch) -> Result<bool> {
         let submitted = matches!(
             gpu.submit(bytemuck::cast_slice(&fixture::frame(0, 0.)))?,
             FrameStatus::Submitted
         );
         if submitted {
+            let path = self.path_label();
+            if self.last_path != Some(path) {
+                if let Some(window) = gpu.window() {
+                    window.set_title(&format!("Fractal study   /   {path}   /   Laser Engine"));
+                }
+                eprintln!("fractals path={path}");
+                self.last_path = Some(path);
+            }
             self.pending = true;
             std::mem::swap(&mut self.hits, &mut self.candidate);
         }
@@ -400,6 +423,10 @@ impl App {
                 {
                     *left -= 1;
                     if *left == 0 {
+                        eprintln!(
+                            "window last {} frames: {:.1} FPS, p95 {:.2} ms, prepare {:.2} ms",
+                            s.stats.len, s.stats.fps, s.stats.p95, s.stats.prepare
+                        );
                         el.exit();
                     }
                 }
@@ -512,18 +539,25 @@ mod tests {
 
     #[test]
     #[ignore = "需要支持光追的 Vulkan 设备"]
-    fn tree_matches_scan_and_rejects_overflow() -> Result<()> {
+    fn tree_layouts_match_scan_and_plan_extreme_density() -> Result<()> {
         let mut gpu = init_gpu(None, [1440, 900])?;
         let mut s = Box::new(Studio::new(State::default())?);
         s.state.clean = true;
         s.state.playing = false;
-        s.state.set_level(12);
-        for phase in [0., 0.75f32.asin(), 1.5, 4.7] {
+        for (level, phase, zoom) in [
+            (12, 0., 1.),
+            (12, 0.75f32.asin(), 1.),
+            (12, 1.5, 1.),
+            (12, 4.7, 1.),
+            (15, 0., 1.),
+            (15, 4.7, 1.),
+            (15, 0., 0.6),
+        ] {
+            s.state.zoom = zoom;
+            s.state.set_level(level);
             s.state.phase = phase;
-            s.gpu_tree = false;
-            assert!(s.render(&mut gpu, None)?);
+            assert!(s.render_scan(&mut gpu, Instant::now())?);
             let reference = gpu.read_display()?;
-            s.gpu_tree = true;
             assert!(s.render(&mut gpu, None)?);
             assert!(s.tree_peak.is_some());
             assert_eq!(s.hits[0].action, Action::Pan);
@@ -542,8 +576,7 @@ mod tests {
         assert!(s.render(&mut gpu, None)?);
         assert!(s.tree_peak.is_none());
         let fallback = gpu.read_display()?;
-        s.gpu_tree = false;
-        assert!(s.render(&mut gpu, None)?);
+        assert!(s.render_scan(&mut gpu, Instant::now())?);
         assert_eq!(fallback, gpu.read_display()?);
         Ok(())
     }

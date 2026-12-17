@@ -322,10 +322,9 @@ fn main() -> Result<()> {
         for &filter in filters {
             overlay.set_filter(filter);
             let mut rows = Vec::with_capacity(frames);
-            let device_tree = count("LASER_GPU_TREE", 0)? != 0;
-            if device_tree && (filter != ReconstructionFilter::Mitchell || fractal.is_none()) {
-                return Err("LASER_GPU_TREE requires Mitchell and a tree".into());
-            }
+            let device_tree = fractal
+                .as_ref()
+                .is_some_and(|scene| scene.device_tree(filter));
             let mut attempts = 0;
             let mut hits = 0;
             let mut peak = 0;
@@ -333,7 +332,7 @@ fn main() -> Result<()> {
                 let begin = Instant::now();
                 if device_tree {
                     attempts += 1;
-                    let tree = fractal.as_mut().unwrap().gpu_tree(n)?;
+                    let tree = fractal.as_mut().unwrap().gpu_tree(n);
                     let prepared = Instant::now();
                     if let Some(max) = gpu.try_square_tree(&tree)? {
                         hits += 1;

@@ -120,16 +120,19 @@ impl Scene {
     pub(super) fn size(&self) -> [u32; 2] {
         self.size
     }
-    pub(super) fn gpu_tree(&mut self, n: usize) -> Result<laser_vulkan::SquareTree> {
-        if self.state.kind != Kind::Tree || !self.state.clean {
-            return Err("LASER_GPU_TREE requires tree and LASER_CLEAN=1".into());
-        }
+    pub(super) fn device_tree(&self, filter: render2d_gpu::ReconstructionFilter) -> bool {
+        self.state.device_tree(filter)
+    }
+    fn animate(&mut self, n: usize) {
         self.state.phase = if self.orbit {
             (n % 480) as f32 * (std::f32::consts::TAU / 480.)
         } else {
             0.
         };
-        Ok(art::tree_params(self.screen, &self.state, self.scale))
+    }
+    pub(super) fn gpu_tree(&mut self, n: usize) -> laser_vulkan::SquareTree {
+        self.animate(n);
+        art::tree_params(self.screen, &self.state, self.scale)
     }
     pub(super) fn frame(
         &mut self,
@@ -140,11 +143,7 @@ impl Scene {
         if !self.built || n == 0 || self.orbit {
             self.built = true;
             self.state.filter = filter;
-            self.state.phase = if self.orbit {
-                (n % 480) as f32 * (std::f32::consts::TAU / 480.)
-            } else {
-                0.
-            };
+            self.animate(n);
             self.visible = controls::draw(
                 &mut self.list,
                 text,
