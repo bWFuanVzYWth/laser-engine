@@ -582,7 +582,7 @@ mod tests {
             .build(&f.instances, &f.batches, 1., f.extent, f.filter)
             .unwrap();
         let mut scratch = StampScratch::default();
-        f.jump_stats.paths = true;
+        f.runs.paths = true;
         for budget in [0, 256, 4096] {
             f.grid_budget = Some(1024 + budget);
             let plan = crate::TilePlan {

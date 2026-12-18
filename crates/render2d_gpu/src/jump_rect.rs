@@ -297,7 +297,7 @@ impl Rectangles {
             f.tiles.data.extend([x as u32, y as u32, 0, 0]);
             // 只交换互斥的输出块和对应块头。热点块优先，块内仍按原画序。
             if split {
-                let dst = f.jump_stats.split_tiles;
+                let dst = f.runs.split as usize;
                 let last = f.instances.len() - 1;
                 f.instances.swap(dst, last);
                 f.tiles.data.as_chunks_mut::<4>().0.swap(dst, last);
@@ -306,12 +306,12 @@ impl Rectangles {
                     f.tiles.data.as_chunks_mut::<4>().0.swap(heaviest, dst);
                     heaviest += 1;
                 }
-                f.jump_stats.split_tiles += 1;
+                f.runs.split += 1;
             }
             f.jump_stats.rect_refs += tile.refs.len();
         }
         f.words.truncate(cursor);
-        f.jump_stats.rect_tiles = f.instances.len();
+        f.runs.rectangles = f.instances.len() as u32;
 
         Ok(Self { owned, pairs })
     }
@@ -526,10 +526,7 @@ mod tests {
                 Rectangles::extract(&mut f, &mut edges, &vec![[0.2; 4]; n], [16, 16], &fills)
                     .unwrap();
             assert_eq!(result.owns(0), n <= 4096);
-            assert_eq!(
-                f.jump_stats.split_tiles,
-                usize::from((256..=4096).contains(&n))
-            );
+            assert_eq!(f.runs.split, u32::from((256..=4096).contains(&n)));
             assert_eq!(edges.is_empty(), n <= 4096);
             assert_eq!(result.pairs > 0, (33..=4096).contains(&n));
         }

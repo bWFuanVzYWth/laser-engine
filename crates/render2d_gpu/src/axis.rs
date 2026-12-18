@@ -65,7 +65,7 @@ impl Axes {
         tail: &mut Vec<u32>,
     ) -> Option<(Work, u64)> {
         let n = f.instances.len();
-        let mixed = f.jump_stats.local_tiles != 0;
+        let mixed = f.runs.local != 0;
         if !(128..=65535).contains(&n)
             || f.scale != 1.
             || f.filter != ReconstructionFilter::Mitchell

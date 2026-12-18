@@ -3010,6 +3010,7 @@ dependencies = [
  "render2d",
  "shader_build",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]

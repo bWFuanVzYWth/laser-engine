@@ -232,7 +232,26 @@ impl Input {
 impl Frame2d {
     /// 最近成功准备的事件统计。尚未准备或准备失败时返回空。
     pub fn jump_stats(&self) -> Option<crate::JumpStats> {
-        (!self.extent.contains(&0)).then_some(self.jump_stats)
+        (!self.extent.contains(&0)).then_some(crate::JumpStats {
+            local_tiles: self.runs.local as usize,
+            paths: self.runs.paths,
+            rect_tiles: self.runs.rectangles as usize,
+            split_tiles: self.runs.split as usize,
+            direct_refs: self.jump_stats.direct_refs,
+            rect_refs: self.jump_stats.rect_refs,
+            rect_layers: self.jump_stats.rect_layers,
+            edges: self.jump_stats.edges,
+            scan_bands: self.jump_stats.scan_bands,
+            certificates: self.jump_stats.certificates,
+            continuations: self.jump_stats.continuations,
+            paired_events: self.jump_stats.paired_events,
+            swaps: self.jump_stats.swaps,
+            updates: self.jump_stats.updates,
+            spans: self.jump_stats.spans,
+            reduced: self.jump_stats.reduced,
+            references: self.jump_stats.references,
+            nodes: self.jump_stats.nodes,
+        })
     }
     // 单一公共裁剪下，所有相交图元都必须是先画的填充包含后画的图元。
     // 先限制总引用再分块，防止仅为验证就展开 N 张全屏覆盖表。
@@ -377,7 +396,7 @@ impl Frame2d {
             }
         }
         self.jump_stats.direct_refs = refs;
-        self.jump_stats.paths = reuse;
+        self.runs.paths = reuse;
         if reuse {
             self.schedule_geometry(extent, scale)?;
         }
@@ -413,9 +432,9 @@ impl Frame2d {
         if refs == 0 || self.instances.len() + slots.len() + 1 > 1 << 20 {
             return None;
         }
-        self.jump_stats.local_tiles = slots.len();
+        self.runs.local = slots.len() as u32;
         self.jump_stats.direct_refs = refs;
-        self.jump_stats.paths = self.filter == crate::ReconstructionFilter::Mitchell;
+        self.runs.paths = self.filter == crate::ReconstructionFilter::Mitchell;
         if slots.is_empty() {
             return Some(Vec::new());
         }
@@ -563,7 +582,7 @@ impl Frame2d {
                 &mut self.jump_stats,
             )?;
             crate::jump_bins::build(self, extent, &mut spans, true, &Default::default())?;
-            if self.jump_stats.paths {
+            if self.runs.paths {
                 self.schedule_geometry(extent, scale)?;
             }
             return Ok(());

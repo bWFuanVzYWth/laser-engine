@@ -146,8 +146,8 @@ impl Planner {
                 bins: Some(BinPlan {
                     runs: frame.tile_count(),
                     scratch_bytes: frame.device_bin_bytes(),
-                    rectangles: frame.jump_stats.rect_tiles as u32,
-                    split: frame.jump_stats.split_tiles as u32,
+                    rectangles: frame.runs.rectangles,
+                    split: frame.runs.split,
                 }),
                 tiles: TilePlan {
                     dirty_count: frame.tile_count(),
@@ -382,8 +382,8 @@ impl BinPlan {
         if self.split > self.rectangles || self.rectangles > n {
             return None;
         }
-        let pairs = 6 + 3 * u64::from(n) + u64::from(n.div_ceil(256));
-        if grid.byte_len() < self.scratch_bytes.max(8 * pairs) {
+        let bytes = crate::layout::bin_bytes(n);
+        if grid.byte_len() < self.scratch_bytes.max(bytes) {
             return None;
         }
         let list = |offset, slot| {
@@ -412,8 +412,8 @@ impl BinPlan {
             if self.runs == 0 {
                 return None;
             }
-            let groups = self.runs.div_ceil(256);
-            let blocks = Direct([groups.min(65535), groups.div_ceil(65535), 1]);
+            let (x, y) = crate::layout::grid(crate::layout::bin_groups(self.runs));
+            let blocks = Direct([x, y, 1]);
             let (launch, publish) = match kernel {
                 Count => (blocks, ComputeWrite),
                 Scan => (Direct([1, 1, 1]), Commands),
@@ -421,16 +421,18 @@ impl BinPlan {
                 Rows => (Indirect(32), Compute),
                 Split if self.split == 0 => return None,
                 Split => (
-                    Direct([64, self.split.min(65535), self.split.div_ceil(65535)]),
+                    {
+                        let (y, z) = crate::layout::grid(self.split);
+                        Direct([64, y, z])
+                    },
                     Compute,
                 ),
                 Rect if self.rectangles == 0 => return None,
                 Rect => (
-                    Direct([
-                        self.rectangles.min(65535),
-                        4,
-                        self.rectangles.div_ceil(65535),
-                    ]),
+                    {
+                        let (x, z) = crate::layout::grid(self.rectangles);
+                        Direct([x, 4, z])
+                    },
                     Independent,
                 ),
                 Jump => (Indirect(0), Draw),

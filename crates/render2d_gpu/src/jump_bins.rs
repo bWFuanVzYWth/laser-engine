@@ -2,7 +2,7 @@
 use crate::{
     Batch, Error, Frame2d, Instance, ReconstructionFilter,
     jump_curve::{Curve, Edge, SCALE},
-    jump_sweep::{Geometry, JumpStats, Rgba, Span, scan},
+    jump_sweep::{Counters, Geometry, Rgba, Span, scan},
 };
 // 一条完全位于单个积分格内的直线，对同行的所有格只贡献两个矩。
 // 以左右格壁上整高的等效跳变表示，保持 ∫dy 和 ∫x dy，共用原积分器。
@@ -212,7 +212,7 @@ pub(super) fn bands(
                 let range = (lo / STEP) as usize
                     ..((hi / STEP) as usize).min(extent[1].div_ceil(16) as usize);
                 let timer = start.map(|_| std::time::Instant::now());
-                let mut st = JumpStats::default();
+                let mut st = Counters::default();
                 let mut spans = scan(
                     group.len(),
                     |i| group[i],
@@ -358,7 +358,7 @@ struct Output<'a> {
     words: &'a mut Vec<u32>,
     instances: &'a mut Vec<Instance>,
     tiles: &'a mut crate::tiles::Tiles,
-    jump_stats: &'a mut JumpStats,
+    jump_stats: &'a mut Counters,
     filter: ReconstructionFilter,
     device: bool,
 }
@@ -618,12 +618,12 @@ fn finish(f: &mut Frame2d, extent: [u32; 2], pairs: usize) -> Result<(), Error> 
     let n = f.instances.len() as u32;
     if device && n > 0 {
         // 六对间接参数，每槽一对局部秩和两列互斥输出，每组一对前缀。
-        let size = 2 * (6 + 3 * n as usize + n.div_ceil(256) as usize + pairs);
+        let size = crate::layout::bin_bytes(n) as usize / 4 + 2 * pairs;
         crate::check_len::<u32>(size)?;
         f.device_words = size as u32;
     }
     f.tiles.count = n;
-    let stride = if n <= 1 << 20 { 1 } else { 2 };
+    let stride = crate::layout::stride(n as usize, 1);
     f.tiles.stride = stride;
     let bounds = [0., 0., extent[0] as f32, extent[1] as f32];
     for (i, h) in f.tiles.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {

@@ -148,11 +148,7 @@ impl Tiles {
         self.count = offsets.iter().filter(|&&n| n != 0).count() as u32;
         // 紧凑块头 [左, 上, 开始, 结束] 后为裁剪框。引用低 20 位实例、高 12 位批次。
         // 超出任一范围则整帧切换为 [实例, 裁剪地址]，着色器分支在帧内一致。
-        let stride = if instances.len() <= 1 << 20 && batches.len() <= 1 << 12 {
-            1usize
-        } else {
-            2
-        };
+        let stride = crate::layout::stride(instances.len(), batches.len()) as usize;
         self.stride = stride as u32;
         let clips = self.count as usize * 4;
         let mut cursor = clips + 4 * batches.len();
@@ -186,10 +182,10 @@ impl Tiles {
             |tile, index, clip| {
                 let dst = offsets[tile] as usize;
                 if stride == 1 {
-                    self.data[dst] = index | (clip << 20);
+                    self.data[dst] = crate::layout::packed(index, clip);
                 } else {
                     self.data[dst] = index;
-                    self.data[dst + 1] = clips as u32 + 4 * clip;
+                    self.data[dst + 1] = crate::layout::clip_address(clips as u32, clip);
                 }
                 offsets[tile] += stride as u32;
             },

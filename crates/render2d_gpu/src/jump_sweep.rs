@@ -172,11 +172,29 @@ pub struct JumpStats {
     /// 持久归约树节点总数。
     pub nodes: usize,
 }
+// 帧中只保存扫描计数，面向外部的快照按需合并任务布局。
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Counters {
+    pub direct_refs: usize,
+    pub rect_refs: usize,
+    pub rect_layers: usize,
+    pub edges: usize,
+    pub scan_bands: usize,
+    pub certificates: usize,
+    pub continuations: usize,
+    pub paired_events: usize,
+    pub swaps: usize,
+    pub updates: usize,
+    pub spans: usize,
+    pub reduced: usize,
+    pub references: usize,
+    pub nodes: usize,
+}
 pub(super) fn sweep<'a>(
     edges: &'a [Edge],
     colors: &[[f32; 4]],
     parity: &[bool],
-    stats: &mut JumpStats,
+    stats: &mut Counters,
 ) -> Result<Vec<Span<'a>>, Error> {
     stats.edges = edges.len();
     scan(
@@ -196,7 +214,7 @@ pub(super) fn scan<'a>(
     edge: impl Fn(usize) -> &'a Edge,
     colors: &[[f32; 4]],
     parity: &[bool],
-    stats: &mut JumpStats,
+    stats: &mut Counters,
     lo: i64,
     hi: i64,
 ) -> Result<Vec<Span<'a>>, Error> {
@@ -265,7 +283,7 @@ pub(super) fn scan<'a>(
                     t: i64,
                     next: &mut [i64],
                     events: &mut BTreeSet<(i64, usize)>,
-                    stats: &mut JumpStats|
+                    stats: &mut Counters|
      -> Result<(), Error> {
         let Some(i) = active.get(r) else {
             return Ok(());
@@ -289,7 +307,7 @@ pub(super) fn scan<'a>(
                 root: u32,
                 new: u32,
                 states: &States<'_>,
-                stats: &mut JumpStats|
+                stats: &mut Counters|
      -> Result<(), Error> {
         let jump = std::array::from_fn(|k| {
             states.arena[root as usize].color[k] - states.arena[new as usize].color[k]
@@ -664,7 +682,7 @@ mod tests {
             wall(4., 1., 5., -1),
         ];
         for odd in [false, true] {
-            let mut stats = JumpStats::default();
+            let mut stats = Counters::default();
             let spans = sweep(&edges, &[[0.5; 4]], &[odd], &mut stats).unwrap();
             assert_eq!(stats.continuations, 1);
             assert!(stats.paired_events >= 2);
@@ -697,7 +715,7 @@ mod tests {
                 edges.push(line(x, x + 1., i, -1));
                 edges.push(line(x + 2., x + 3., i, 1));
             }
-            let mut stats = JumpStats::default();
+            let mut stats = Counters::default();
             sweep(&edges, &vec![[0.01; 4]; n], &[], &mut stats).unwrap();
             assert_eq!(stats.swaps, 0);
             assert_eq!(stats.updates, 2 * n);
@@ -715,7 +733,7 @@ mod tests {
                 edges.push(line(i as f64, (n - i) as f64, i, -1));
                 edges.push(line((i + n + 1) as f64, (i + n + 1) as f64, i, 1));
             }
-            let mut s = JumpStats::default();
+            let mut s = Counters::default();
             sweep(&edges, &vec![[0.01; 4]; n], &[], &mut s).unwrap();
             assert_eq!(s.swaps, n * (n - 1) / 2);
             assert!(s.updates <= 4 * n);
@@ -747,7 +765,7 @@ mod tests {
                 }
                 colors.push([sample() as f32 / 40., 0., 0., 0.25]);
             }
-            let spans = sweep(&edges, &colors, &[], &mut JumpStats::default()).unwrap();
+            let spans = sweep(&edges, &colors, &[], &mut Counters::default()).unwrap();
             for j in 0..73 {
                 let t = tick(0.03125 + j as f64 * 0.1367);
                 let y = y_at(t);

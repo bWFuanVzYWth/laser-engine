@@ -28,3 +28,17 @@
 可以先假设事件顺序和交点分类正确，证明前缀归约等于按绘制序合成、孤立交换只需更新中间根、格壁替代保持两个积分矩。另行检查谓词漏判或事件合并时索引、终止与失败发布是否仍安全。前一组结论不能证明浮点谓词正确，后一组结论也不能证明像素准确。
 
 详见[二维渲染契约](render2d/contracts.md)。
+
+## 生产内核与组合前提
+
+从工作区运行 `cargo test --locked -p laser_gpu -p render2d_gpu --test formal -- --ignored`。设置 `VERUS` 或将固定版本加入 PATH。[测试入口](../tools/verification.rs)拒绝版本漂移、正向部分验证或把求解超时当反例。反例通过独立配置运行。下面各行只覆盖列出的核，Rust 包装、调用前提与设备实现单独审查。
+
+|契约|同源验证与推论|剩余交接义务|
+|---|---|---|
+|STORAGE-03/04|[范围核](../crates/laser_gpu/src/ranges.rs)判定数学字节区间可表示且有界，任意合法子范围保持包含。流准入约束数量上界及间接槽长度|Storage 在借用期间诚实稳定，Pod 步长和设备绑定对齐正确，设备实际数量不超过上界|
+|WORK-01/02|[批次](../crates/laser_gpu/verify/kernel.rs)按正剩余量计算组数，满批恰接下一首项，末批补齐小于一组|依赖 Rust step_by 的迭代语义与常量宽度检查，消费端先排除补齐线程再加基址|
+|CACHE、FRAME|[发布](../crates/laser_gpu/src/publication.rs)验证各方法的前后状态及提交、放弃、完成和消费序列|完成信号必须由队列所有者对应到实际提交。放弃使内容失效，不能充当资源释放信号|
+|STORAGE-01/05|[二维布局](../crates/render2d_gpu/src/layout.rs)验证短引用往返、宽引用裁剪地址、分桶字节数、组数和跨行派发映射|块头和裁剪总字数、ID 与批次范围由构造方保证。Slang 和 WGSL 消费端未机械精化|
+|DRIVE、WORK|[压紧](../crates/render2d_gpu/verify/layout.rs)验证两列各自的布尔独占前缀、分块拼接、严格保序和槽上界。矩形前缀全保留推出间接任务减法不下溢|Count 对矩形前缀必须全部置位。共享内存扫描、屏障和硬件执行仅有差分证据|
+
+在支持验证层的 Vulkan RT 设备运行 `cargo test --locked -p laser_vulkan --features display-tests,overlay --lib -- overlay_device_bins overlay_rect_bins --ignored --test-threads=1`。这会比较实际着色器与非设备分桶结果，覆盖跨 65535 组和密集分拆。该对照只检验所测图像，不能推导任意执行无竞争。

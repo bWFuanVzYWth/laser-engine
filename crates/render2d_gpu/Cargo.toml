@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 reference = []
 
 [dependencies]
+vstd.workspace = true
 laser_gpu = { path = "../laser_gpu" }
 kurbo = "0.13"
 linesweeper = "0.5"
@@ -18,3 +19,6 @@ bytemuck.workspace = true
 thiserror.workspace = true
 [build-dependencies]
 shader_build = { path = "../shader_build" }
+
+[lints.rust]
+unexpected_cfgs = {level="warn", check-cfg=['cfg(verus_keep_ghost)']}

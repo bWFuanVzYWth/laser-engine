@@ -59,7 +59,7 @@ pub(super) fn refs<'a>(
         .chunks_exact(stride as usize)
         .map(move |p| {
             if stride == 1 {
-                [p[0] & 0xfffff, 4 * (count + (p[0] >> 20))]
+                crate::layout::unpack(p[0], count)
             } else {
                 [p[0], p[1]]
             }
@@ -132,10 +132,10 @@ impl Frame2d {
         order.clear();
         let n = plan.dirty_count as usize;
         // 事件模式已在准备时逐块验证分离性，且不跨帧重排或复用物理槽。
-        if self.jump_stats.paths && self.jump_stats.local_tiles == 0 {
+        if self.runs.paths && self.runs.local == 0 {
             return plan.dirty_count;
         }
-        if !self.jump_stats.paths
+        if !self.runs.paths
             || n == 0
             || self.scale != 1.
             || plan.data.len() / 4 + n > u32::MAX as usize

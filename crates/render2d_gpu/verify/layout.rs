@@ -1,0 +1,142 @@
+#![allow(dead_code)]
+#[path = "../src/layout.rs"]
+mod layout;
+use vstd::prelude::*;
+verus! {
+
+// 长短引用都表示同一实例及同一裁剪框。头、裁剪、引用的容量在分配时一并约束。
+fn references(id: u32, clip: u32, tiles: u32, instances: u32, clips: u32)
+    requires
+        id < instances,
+        clip < clips,
+        4 * (tiles + clips) <= 536870911,
+{
+    let base = 4 * tiles;
+    let wide = layout::clip_address(base, clip);
+    assert(base <= wide && wide + 4 <= 4 * (tiles + clips));
+    if layout::stride(instances as usize, clips as usize) == 1 {
+        let r = layout::unpack(layout::packed(id, clip), tiles);
+        assert(r[0] == id && r[1] == wide);
+    }
+}
+
+// 每个 id 只有一个组及组内下标。二维降维多发的空组在第一次屏障前整组退出。
+fn dispatch(n: u32, id: u32)
+    requires
+        id < n,
+        n <= 536870911,
+{
+    let (x, y) = layout::grid(n);
+    assert(x <= 65535 && y <= 65535);
+    let col = id % 65535;
+    let row = id / 65535;
+    assert(col < x && row < y && col + 65535 * row == id);
+}
+
+fn regions(n: u32, id: u32)
+    requires
+        id < n,
+        n <= 536870911,
+{
+    let size = layout::bin_bytes(n);
+    let blocks = layout::bin_groups(n);
+    let slot = id / 256;
+    assert(slot < blocks);
+    assert(6 <= 6 + id < 6 + n <= 6 + n + id < 6 + 2 * n <= 6 + 2 * n + id < 6 + 3 * n <= 6 + 3 * n
+        + slot);
+    assert(8 * (6 + 3 * n + slot + 1) <= size);
+    assert(6 + 3 * n + slot <= u32::MAX);
+}
+
+// 任一列的独占前缀。每个带标志的输入占一个连续、唯一、保持原序的输出槽。
+spec fn rank(flags: Seq<bool>, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        rank(flags, n - 1) + if flags[n - 1] {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+proof fn bounds(f: Seq<bool>, a: int, b: int)
+    requires
+        0 <= a <= b <= f.len(),
+    ensures
+        rank(f, a) <= rank(f, b) <= rank(f, a) + b - a,
+    decreases b - a,
+{
+    if a < b {
+        bounds(f, a, b - 1);
+    }
+}
+
+proof fn scatter(f: Seq<bool>, i: int, j: int)
+    requires
+        0 <= i < j <= f.len(),
+        f[i],
+    ensures
+        0 <= rank(f, i) < rank(f, j) <= rank(f, f.len() as int) <= f.len(),
+{
+    bounds(f, 0, i);
+    bounds(f, i + 1, j);
+    bounds(f, j, f.len() as int);
+    bounds(f, 0, f.len() as int);
+}
+
+// 分块 Scan 的 carry 加块内独占秩等于全局秩，不要求块长恰为 256。
+proof fn compose(f: Seq<bool>, start: int, n: int)
+    requires
+        0 <= start <= n <= f.len(),
+    ensures
+        rank(f, start) + rank(f.subrange(start, n), n - start) == rank(f, n),
+    decreases n - start,
+{
+    if n > start {
+        compose(f, start, n - 1);
+        let sub = f.subrange(start, n);
+        assert(sub[n - start - 1] == f[n - 1]);
+        assert(sub.drop_last() =~= f.subrange(start, n - 1));
+        bounds_prefix(sub, n - start - 1);
+    }
+}
+
+proof fn bounds_prefix(f: Seq<bool>, n: int)
+    requires
+        0 <= n < f.len(),
+    ensures
+        rank(f.drop_last(), n) == rank(f, n),
+    decreases n,
+{
+    if n > 0 {
+        bounds_prefix(f, n - 1);
+        assert(f.drop_last()[n - 1] == f[n - 1]);
+    }
+}
+
+proof fn visible_prefix(f: Seq<bool>, r: int)
+    requires
+        0 <= r <= f.len(),
+        forall|i: int| 0 <= i < r ==> f[i],
+    ensures
+        rank(f, r) == r,
+        0 <= rank(f, f.len() as int) - r <= f.len() - r,
+    decreases r,
+{
+    if r > 0 {
+        visible_prefix(f, r - 1);
+    }
+    bounds(f, r, f.len() as int);
+}
+
+#[cfg(reject_prefix)]
+proof fn missing() {
+    let f = seq![false];
+    assert(rank(f, 1) >= 1);
+}
+
+} // verus!

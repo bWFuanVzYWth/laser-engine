@@ -20,6 +20,7 @@ fn check_len<T>(count: usize) -> Result<(), Error> {
 }
 
 mod axis;
+mod layout;
 /// 设备分桶的局部计数、全局归并、槽序生成、子行索引、密集子区积分、矩形排列与跳变重建。
 pub const DEVICE_BINS: [&[u8]; 7] = {
     let mut codes: [&[u8]; 7] = [&[]; 7];
@@ -223,7 +224,8 @@ pub enum Error {
 /// 独占临时数组，重新准备时复用容量。跨帧只追加新字形，达到保留上限后整代回收。
 #[derive(Default)]
 pub struct Frame2d {
-    jump_stats: JumpStats,
+    runs: layout::RunLayout,
+    jump_stats: jump_sweep::Counters,
     profile: Option<JumpProfile>,
     device_bins: bool,
     rect_bins: bool,
@@ -407,6 +409,7 @@ impl Frame2d {
         self.expand(list.ops(), list, text, extent, scale)?;
         self.compile_geometry(list, scale, false)?;
         self.jump_stats = Default::default();
+        self.runs = Default::default();
         self.direct = self.direct_jumps(extent, scale)?;
         if let Some(p) = &mut self.profile {
             p.geometry = elapsed(timer);
