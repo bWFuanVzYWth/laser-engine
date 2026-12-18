@@ -34,6 +34,16 @@ pub struct ScheduledVisual {
 }
 
 impl ScheduledVisual {
+    pub(crate) fn matches(self, visual: VisualId, view: ViewId, space: SpaceEpoch) -> bool {
+        let key = |id: VisualId, v: ViewId, s: SpaceEpoch| crate::publication::Key {
+            owner: id.owner,
+            sequence: id.sequence,
+            view: v.get(),
+            space: s.get(),
+        };
+        key(self.visual, self.view, self.space).accepts(key(visual, view, space))
+    }
+
     /// 声明 host 已提交并排定此视觉；调用者负责声明与实际提交一致。
     ///
     /// 发布时校验视觉、view 与空间代次，不能仅凭相同构建序号替换另一 UI。
@@ -908,19 +918,19 @@ impl Candidate<'_, '_> {
         scheduled: ScheduledVisual,
         cancels: &mut CancelBuffer,
     ) -> Result<(), PublishError> {
-        if scheduled.visual != self.visual_id()
-            || scheduled.view != self.ui.view
-            || scheduled.space != self.storage.snapshot.space
-        {
+        if !scheduled.matches(self.visual_id(), self.ui.view, self.storage.snapshot.space) {
             return Err(PublishError::WrongVisual);
         }
         if self.ui.initialized && self.ui.snapshot.space != self.storage.snapshot.space {
             self.ui
                 .invalidate_interaction(crate::CancelScope::View, cancels);
         }
-        std::mem::swap(&mut self.ui.snapshot, &mut self.storage.snapshot);
-        self.ui.valid = true;
-        self.ui.initialized = true;
+        crate::publication::publish(
+            &mut self.ui.snapshot,
+            &mut self.storage.snapshot,
+            &mut self.ui.valid,
+            &mut self.ui.initialized,
+        );
         self.ui.reconcile(cancels);
         Ok(())
     }

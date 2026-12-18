@@ -3783,6 +3783,7 @@ dependencies = [
  "render2d",
  "smallvec",
  "thiserror 2.0.21",
+ "vstd",
 ]
 
 [[package]]

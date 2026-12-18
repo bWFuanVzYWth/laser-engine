@@ -6,6 +6,7 @@ authors = ["linlin"]
 license = "GPL-3.0-only"
 
 [dependencies]
+vstd.workspace = true
 getrandom = "0.4"
 input = { path = "../input" }
 render2d = { path = "../render2d", features = ["text"] }
@@ -19,3 +20,6 @@ criterion.workspace = true
 name = "ui"
 harness = false
 
+
+[lints.rust]
+unexpected_cfgs = {level="warn", check-cfg=['cfg(verus_keep_ghost)']}

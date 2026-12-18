@@ -146,10 +146,7 @@ impl<I> ViewFrame<'_, I> {
     ) -> Result<(), PublishError> {
         match self.0 {
             State::Reuse(ui, _, visual, space) => {
-                if scheduled.visual != visual
-                    || scheduled.view != ui.view
-                    || scheduled.space != space
-                {
+                if !scheduled.matches(visual, ui.view, space) {
                     return Err(PublishError::WrongVisual);
                 }
             }
@@ -157,9 +154,7 @@ impl<I> ViewFrame<'_, I> {
                 let before = cancels.len();
                 let same_space = !c.ui.initialized || c.ui.snapshot.space == scheduled.space;
                 c.publish(scheduled, cancels)?;
-                if same_space && cancels.len() == before {
-                    *slot = next;
-                }
+                crate::publication::remember(slot, next, same_space, before, cancels.len());
             }
         }
         Ok(())
