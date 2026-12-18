@@ -245,4 +245,90 @@ proof fn attain(f: Family, metric: Metric) -> (path: Seq<Tick>)
     }
 }
 
+// 当前活跃票据使抽象家族中对应的一个成员处于待构建状态。
+// 完成、取消在此成员上的投影必须等于 advance，其余成员由独占借用隔离。
+use crate::resource::{ResourcePhase, Ticket, Slot};
+
+fn resolve<R>(
+    phase: &mut ResourcePhase<R>,
+    ticket: Ticket,
+    value: R,
+    success: bool,
+    Ghost(f): Ghost<Family>,
+)
+    requires
+        valid(f),
+        f.tickets.contains(ticket.handle.index as int),
+        old(phase).active() == Some(ticket.key()),
+    ensures
+        ({
+            let k = ticket.handle.index as int;
+            let next = advance(
+                f,
+                if success {
+                    Event::Complete(k)
+                } else {
+                    Event::Fail(k)
+                },
+            );
+            &&& !next.tickets.contains(k)
+            &&& next.ready.contains(k) == (*final(phase) is Ready || *final(phase) is Replacement)
+            &&& final(phase).active().is_none()
+            &&& final(phase).shown() == old(phase).shown()
+            &&& forall|j: int|
+                j != k ==> (next.ready.contains(j) == #[trigger] f.ready.contains(j)
+                    && next.tickets.contains(j) == #[trigger] f.tickets.contains(j))
+        }),
+{
+    if success {
+        let result = phase.complete(ticket, value);
+        assert(result.is_ok());
+    } else {
+        let accepted = phase.stop(ticket, false);
+        assert(accepted);
+    }
+}
+
+fn late<R>(phase: &mut ResourcePhase<R>, ticket: Ticket, value: R)
+    requires
+        old(phase).active() != Some(ticket.key()),
+    ensures
+        *final(phase) == *old(phase),
+{
+    let out = phase.complete(ticket, value);
+    assert(out == Result::<(), R>::Err(value));
+    let accepted = phase.stop(ticket, false);
+    assert(!accepted);
+}
+
+fn reused_slot<N>(slot: &mut Slot<N>, ticket: Ticket)
+    requires
+        old(slot).generation > ticket.handle.generation.get(),
+    ensures
+        *final(slot) == *old(slot),
+{
+    let found = slot.lookup_mut(ticket.handle);
+    assert(found.is_none());
+}
+
+fn publish_order(base: u64, count: u64, i: u64, j: u64)
+    requires
+        base + count <= u64::MAX,
+        i < j < count,
+{
+    let a = crate::resource::version(base, i);
+    let b = crate::resource::version(base, j);
+    assert(base < a < b <= base + count);
+}
+
+#[cfg(reject_ticket)]
+fn duplicate<R>(phase: &mut ResourcePhase<R>, ticket: Ticket, value: R)
+    requires
+        old(phase).active() == Some(ticket.key()),
+{
+    let accepted = phase.stop(ticket, false);
+    let second = phase.complete(ticket, value);
+    assert(second.is_ok());
+}
+
 } // verus!

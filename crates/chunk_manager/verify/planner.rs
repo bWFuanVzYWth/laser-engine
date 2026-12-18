@@ -8,6 +8,8 @@ mod family;
 mod planner_policy;
 #[path = "../src/priority.rs"]
 mod priority;
+#[path = "../src/resource.rs"]
+mod resource;
 #[path = "../src/retirement.rs"]
 mod retirement;
 use vstd::prelude::*;

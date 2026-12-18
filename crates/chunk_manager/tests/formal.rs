@@ -15,10 +15,13 @@ fn verifies_planner_and_rejects_false_contracts() {
         "reject_exit",
         "--cfg",
         "reject_policy",
+        "--cfg",
+        "reject_ticket",
     ]);
     let text = check(&args, true);
     assert!(
-        text.contains("3 errors")
+        text.contains("4 errors")
+            && text.contains("assert(second.is_ok())")
             && text.contains("assert(distance == 0)")
             && text.contains("assert(demand is Release)")
             && text.contains("assert(remaining(apply(s, e)) == remaining(s))"),

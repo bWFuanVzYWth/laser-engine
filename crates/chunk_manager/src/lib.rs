@@ -83,7 +83,9 @@
 //! 与生产共用的验证代码覆盖子资源准入、清退决策、家族交换的子节点条件和距离内核。
 //! 运行 `cargo test -p chunk_manager --test formal -- --ignored`，可用 `VERUS` 指定验证器。
 //! Release 测试逐项对照全排序，枚举两层完整 cut 的最短路径和一个家族的全部异步资源组合。
-//! 从实际槽池、锁和空间就绪索引到上述模型的端到端精化仍待证明。
+//! 生产 Slot 按代次借用；ResourcePhase 的完成、取消、替换保持当前资源至发布，并拒绝旧票。
+//! 在活跃票据与家族成员对应的前提下，完成和取消投影到 family 的同一转换；批内代号严格递增。
+//! 全局槽池与请求计数、锁和空间就绪索引到上述模型的端到端精化仍待证明。
 //!
 //! # 使用示例
 //!
@@ -123,6 +125,7 @@ mod planner;
 mod planner_policy;
 mod priority;
 mod queue;
+mod resource;
 mod retirement;
 mod state;
 

@@ -9,30 +9,8 @@ pub use publication::PatchPublication;
 use crate::{Bounds, Chunk, Config, Target, index::Index, planner::Schedule};
 use std::num::NonZeroU64;
 
-/// 带槽代号的区块句柄；槽复用不会使旧句柄重新有效。
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Handle {
-    pub(crate) index: usize,
-    pub(crate) generation: NonZeroU64,
-}
-
-impl Handle {
-    /// 返回所属状态内的槽索引，可用于长度为配置容量的临时位图。
-    ///
-    /// 槽可复用；跨批缓存须同时保存完整句柄并校验代号，或在每批清空位图。
-    /// 索引不延长节点有效期，也不能在另一份状态中解释。
-    pub const fn slot(self) -> usize {
-        self.index
-    }
-}
-
-/// 一次构建请求的代号；相机移动不使它失效。
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Ticket {
-    handle: Handle,
-    generation: u64,
-}
-
+pub(crate) use crate::resource::ResourcePhase;
+pub use crate::resource::{Handle, Ticket};
 /// 交给宿主异步构建的请求，不持有资源。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Build {
@@ -127,29 +105,7 @@ pub struct Rejected<R> {
 }
 
 pub(crate) use crate::planner_policy::Topology;
-use crate::planner_policy::{Phase, child_ready};
-
-pub(crate) enum ResourcePhase<R> {
-    Empty,
-    Requested(Ticket),
-    Ready(R),
-    Visible(R),
-    Refreshing { current: R, ticket: Ticket },
-    Replacement { current: R, next: R },
-}
-
-impl<R> ResourcePhase<R> {
-    pub(crate) fn phase(&self) -> Phase {
-        match self {
-            ResourcePhase::Empty => Phase::Empty,
-            ResourcePhase::Requested(_) => Phase::Requested,
-            ResourcePhase::Ready(_) => Phase::Ready,
-            ResourcePhase::Visible(_) => Phase::Visible,
-            ResourcePhase::Refreshing { .. } => Phase::Refreshing,
-            ResourcePhase::Replacement { .. } => Phase::Replacement,
-        }
-    }
-}
+use crate::planner_policy::child_ready;
 
 pub(crate) struct Node<R> {
     pub(crate) chunk: Chunk,
@@ -179,12 +135,7 @@ impl<R> Node<R> {
     }
 }
 
-struct Slot<R> {
-    generation: u64,
-    occupied_index: usize,
-    node: Option<Node<R>>,
-}
-
+use crate::resource::Slot;
 // 每级独立保留槽位与坐标索引。全局槽号不随扩容移动，队列与宿主句柄可直接寻址。
 struct LevelPool {
     free: Vec<usize>,
@@ -246,7 +197,7 @@ struct Retired<R> {
 /// 析构直接销毁剩余资源，不等待外部任务或 GPU；宿主销毁状态前须结束这些访问。
 pub struct State<R> {
     config: Config,
-    slots: Vec<Slot<R>>,
+    slots: Vec<Slot<Node<R>>>,
     occupied: Vec<Handle>,
     pools: Vec<LevelPool>,
     pub(crate) free_lods: u32,
@@ -505,7 +456,7 @@ impl<R> State<R> {
     /// 宿主在途构建或 [`crate::Plan`] 缓冲。计入当前空间索引的有效页与缓存，目录分配器开销除外。
     pub fn reserved_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.slots.capacity() * std::mem::size_of::<Slot<R>>()
+            + self.slots.capacity() * std::mem::size_of::<Slot<Node<R>>>()
             + self.pools.capacity() * std::mem::size_of::<LevelPool>()
             + self.occupied.capacity() * std::mem::size_of::<Handle>()
             + self.presented_leaves.capacity() * size_of::<Handle>()
@@ -739,9 +690,7 @@ impl<R> State<R> {
 
     pub(crate) fn node(&self, handle: Handle) -> Option<&Node<R>> {
         let slot = self.slots.get(handle.index)?;
-        (slot.generation == handle.generation.get())
-            .then_some(slot.node.as_ref())
-            .flatten()
+        slot.lookup(handle)
     }
 
     pub(crate) fn visit_handle(&self, index: usize) -> Option<Handle> {
@@ -758,10 +707,7 @@ impl<R> State<R> {
             .slots
             .get_mut(handle.index)
             .ok_or(StateError::StaleHandle)?;
-        if slot.generation != handle.generation.get() {
-            return Err(StateError::StaleHandle);
-        }
-        slot.node.as_mut().ok_or(StateError::StaleHandle)
+        slot.lookup_mut(handle).ok_or(StateError::StaleHandle)
     }
 
     fn next_generation(&mut self) -> Result<u64, StateError> {

@@ -93,28 +93,21 @@ impl<R> State<R> {
     /// 只有确知真实为空的输入才允许完成空几何；这些源语义由宿主建立，State不解释R。
     /// 未发布资源允许立即进入释放队列；接缝/GPU准备中的访问须在发布或撤销前结束。
     pub fn complete(&mut self, ticket: Ticket, resource: R) -> Result<(), Rejected<R>> {
-        if !self.node(ticket.handle).is_some_and(
-            |node| matches!(node.phase, ResourcePhase::Requested(current) | ResourcePhase::Refreshing { ticket: current, .. } if current == ticket),
-        ) {
+        let Ok(node) = self.node_mut(ticket.handle) else {
             return Err(Rejected {
                 error: StateError::StaleTicket,
                 resource,
             });
-        }
-        let node = self.slots[ticket.handle.index]
-            .node
-            .as_mut()
-            .expect("已验证节点");
-        node.phase = match std::mem::replace(&mut node.phase, ResourcePhase::Empty) {
-            ResourcePhase::Requested(_) => ResourcePhase::Ready(resource),
-            ResourcePhase::Refreshing { current, .. } => ResourcePhase::Replacement {
-                current,
-                next: resource,
-            },
-            _ => unreachable!("已验证请求"),
         };
+        node.phase
+            .complete(ticket, resource)
+            .map_err(|resource| Rejected {
+                error: StateError::StaleTicket,
+                resource,
+            })?;
+        let replacing = matches!(node.phase, ResourcePhase::Replacement { .. });
         self.pending_requests -= 1;
-        if matches!(node.phase, ResourcePhase::Replacement { .. }) {
+        if replacing {
             // 替换发布后才可合并家族，届时解锁会唤醒父节点。
             self.wake_one(ticket.handle);
         } else {
@@ -129,16 +122,9 @@ impl<R> State<R> {
         let node = self
             .node_mut(ticket.handle)
             .map_err(|_| StateError::StaleTicket)?;
-        if !matches!(node.phase, ResourcePhase::Refreshing { ticket: active, .. } if active == ticket)
-        {
+        if !node.phase.stop(ticket, true) {
             return Err(StateError::StaleTicket);
         }
-        let ResourcePhase::Refreshing { current, .. } =
-            std::mem::replace(&mut node.phase, ResourcePhase::Empty)
-        else {
-            unreachable!()
-        };
-        node.phase = ResourcePhase::Visible(current);
         let clean = !node.invalidated;
         self.pending_requests -= 1;
         self.wake(ticket.handle);
@@ -158,18 +144,12 @@ impl<R> State<R> {
         let node = self
             .node_mut(ticket.handle)
             .map_err(|_| StateError::StaleTicket)?;
-        if !matches!(node.phase, ResourcePhase::Requested(current) | ResourcePhase::Refreshing { ticket: current, .. } if current == ticket)
-        {
+        if !node.phase.stop(ticket, false) {
             return Err(StateError::StaleTicket);
         }
-        node.phase = match std::mem::replace(&mut node.phase, ResourcePhase::Empty) {
-            ResourcePhase::Requested(_) => ResourcePhase::Empty,
-            ResourcePhase::Refreshing { current, .. } => {
-                node.invalidated = true;
-                ResourcePhase::Visible(current)
-            }
-            _ => unreachable!("已验证请求"),
-        };
+        if matches!(node.phase, ResourcePhase::Visible(_)) {
+            node.invalidated = true;
+        }
         self.pending_requests -= 1;
         self.wake_cleanup(ticket.handle, outside);
         Ok(())

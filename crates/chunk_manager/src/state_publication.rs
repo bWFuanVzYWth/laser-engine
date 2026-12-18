@@ -30,7 +30,7 @@ impl<R> PatchPublication<'_, '_, R> {
                 .state
                 .pending(patch.token)
                 .expect("独占发布阶段保持家族锁和唯一token");
-            let generation = self.generation + index as u64 + 1;
+            let generation = crate::resource::version(self.generation, index as u64);
             self.state.generation = generation;
             if matches!(pending.kind, Kind::Replace) {
                 self.state.transfer_replacement(patch.token, &mut transfer);
@@ -460,13 +460,7 @@ impl<R> State<R> {
                     .node
                     .as_mut()
                     .expect("已锁定节点");
-                let ResourcePhase::Replacement { current, next } =
-                    std::mem::replace(&mut node.phase, ResourcePhase::Empty)
-                else {
-                    unreachable!("已验证替换资源")
-                };
-                node.phase = ResourcePhase::Visible(next);
-
+                let current = node.phase.publish_replacement();
                 self.push_retired(current, last_use);
             }
             Kind::Activate => {
