@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+#[path = "../src/slots.rs"]
+mod slots;
+
 #[path = "../src/layout.rs"]
 mod layout;
 use vstd::prelude::*;
@@ -137,6 +140,136 @@ proof fn visible_prefix(f: Seq<bool>, r: int)
 proof fn missing() {
     let f = seq![false];
     assert(rank(f, 1) >= 1);
+}
+
+// 跳过完全相同的帧之后，扫描表、模式变更或整帧配置变更均禁止走局部槽回收。
+fn invalidation(
+    layout: bool,
+    previous: bool,
+    whole: bool,
+    config: bool,
+    direct: bool,
+    can_recolor: bool,
+    force: bool,
+)
+    requires
+        !direct ==> whole,
+{
+    let candidate = slots::compatible(layout, previous, whole, config);
+    let recolor = direct && candidate && whole && can_recolor;
+    let full = slots::rebuild(force, previous, whole, recolor);
+    assert(!direct || previous != whole || (whole && !config) ==> full);
+    assert(!full && (previous || whole) ==> layout && direct && can_recolor && config);
+}
+
+#[cfg(reject_stamp)]
+fn reject_stamp() {
+    let hit = slots::compatible(true, true, true, false);
+    assert(hit);
+}
+
+// 归并从全零位图开始，每个旧槽至多被取一次。证明每追加一个选择都守恒，
+// 从而在逻辑块数达到物理容量时得到 fill 的两个前提。
+proof fn append_hole(s: Seq<u32>, x: u32, k: int)
+    requires
+        0 <= k <= s.len(),
+    ensures
+        slots::holes(s.push(x), k) == slots::holes(s, k) + if x == u32::MAX {
+            1int
+        } else {
+            0int
+        },
+    decreases s.len() - k,
+{
+    if k < s.len() {
+        append_hole(s, x, k + 1);
+        assert(s.push(x)[k] == s[k]);
+    } else {
+        reveal_with_fuel(slots::holes, 2);
+        assert(s.push(x)[k] == x);
+    }
+}
+
+proof fn mark(u: Seq<u8>, i: int, k: int)
+    requires
+        0 <= k <= u.len(),
+        0 <= i < u.len(),
+        u[i] == 0,
+    ensures
+        slots::available(u.update(i, 1), k) == slots::available(u, k) - if k <= i {
+            1int
+        } else {
+            0int
+        },
+    decreases u.len() - k,
+{
+    if k < u.len() {
+        mark(u, i, k + 1);
+        assert(u.update(i, 1)[k] == if k == i {
+            1u8
+        } else {
+            u[k]
+        });
+    }
+}
+
+proof fn empty(u: Seq<u8>, k: int)
+    requires
+        0 <= k <= u.len(),
+        forall|j: int| 0 <= j < u.len() ==> u[j] == 0,
+    ensures
+        slots::available(u, k) == u.len() - k,
+    decreases u.len() - k,
+{
+    if k < u.len() {
+        empty(u, k + 1);
+    }
+}
+
+proof fn retain(s: Seq<u32>, u: Seq<u8>, x: u32)
+    requires
+        slots::reserved(s, u),
+        s.len() < u.len(),
+        slots::available(u, 0) == slots::holes(s, 0) + u.len() - s.len(),
+        x == u32::MAX || (x < u.len() && u[x as int] == 0),
+    ensures
+        ({
+            let next = if x == u32::MAX {
+                u
+            } else {
+                u.update(x as int, 1)
+            };
+            slots::reserved(s.push(x), next) && slots::available(next, 0) == slots::holes(
+                s.push(x),
+                0,
+            ) + u.len() - s.push(x).len()
+        }),
+{
+    append_hole(s, x, 0);
+    if x != u32::MAX {
+        mark(u, x as int, 0);
+    }
+    let t = s.push(x);
+    let next = if x == u32::MAX {
+        u
+    } else {
+        u.update(x as int, 1)
+    };
+    assert(t[s.len() as int] == x);
+    assert forall|j: int| 0 <= j < t.len() && #[trigger] t[j] != u32::MAX implies t[j] < next.len()
+        && next[t[j] as int] != 0 by {
+        if j < s.len() {
+            assert(t[j] == s[j]);
+        }
+    }
+    assert forall|i: int, j: int| 0 <= i < j < t.len() && #[trigger] t[i] != u32::MAX implies t[i]
+        != #[trigger] t[j] by {
+        assert(t[i] == s[i]);
+        assert(u[s[i] as int] != 0);
+        if j < s.len() {
+            assert(t[j] == s[j]);
+        }
+    }
 }
 
 } // verus!

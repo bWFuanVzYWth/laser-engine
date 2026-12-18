@@ -126,6 +126,7 @@ mod glyph;
 mod grid;
 mod raster;
 pub use raster::{AreaPlan, StampPlan, StampScratch};
+mod slots;
 mod spatial;
 mod tiles;
 mod topology;

@@ -248,17 +248,7 @@ impl TileCache {
         }
         std::mem::swap(&mut self.slots, &mut self.dirty);
         self.dirty.clear();
-        let mut free = 0;
-        for slot in &mut self.slots {
-            if *slot == u32::MAX {
-                while self.used[free] != 0 {
-                    free += 1;
-                }
-                *slot = free as u32;
-                self.dirty.push(*slot);
-                free += 1;
-            }
-        }
+        crate::slots::fill(&mut self.slots, &self.used, &mut self.dirty);
     }
     /// 生成前景更新计划。缓存关闭、滤波器不支持或预算不足时返回 None 走全量路径。
     /// 会覆盖旧快照。若设备未完成对应更新，调用方必须丢弃本对象。
@@ -367,9 +357,12 @@ impl TileCache {
         let previous_budget = std::mem::replace(&mut self.grid_budget, f.grid_budget);
         let modes = [stamps, glyphs];
         let previous_modes = std::mem::replace(&mut self.reconstruction_modes, modes);
-        let same_inputs = same_layout
-            && previous == whole
-            && (!whole || (previous_budget == f.grid_budget && previous_modes == modes));
+        let same_inputs = crate::slots::compatible(
+            same_layout,
+            previous,
+            whole,
+            previous_budget == f.grid_budget && previous_modes == modes,
+        );
         if same_inputs && bytemuck::cast_slice::<_, u8>(&self.instances) == f.instances() {
             *resident = last;
             return Some(TilePlan::default());
@@ -385,7 +378,7 @@ impl TileCache {
         if recolor {
             *resident = last;
         }
-        let rebuild = rebuild || ((previous || whole) && !recolor);
+        let rebuild = crate::slots::rebuild(rebuild, previous, whole, recolor);
         if same_layout && !rebuild {
             self.tiles.truncate(prefix);
             self.used.clear();

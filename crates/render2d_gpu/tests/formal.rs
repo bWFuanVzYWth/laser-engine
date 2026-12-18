@@ -12,7 +12,13 @@ fn layout_and_compaction() {
         "verify/layout.rs",
     ];
     verification::check(&args, false);
-    args.extend(["--cfg", "reject_prefix"]);
-    let text = verification::check(&args, true);
-    assert!(text.contains("assert(rank"), "{text}");
+    for (case, claim) in [
+        ("reject_prefix", "assert(rank"),
+        ("reject_stamp", "assert(hit)"),
+    ] {
+        args.extend(["--cfg", case]);
+        let text = verification::check(&args, true);
+        assert!(text.contains(claim), "{text}");
+        args.truncate(args.len() - 2);
+    }
 }
