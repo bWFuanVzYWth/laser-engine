@@ -4,7 +4,7 @@ use vstd::prelude::*;
 verus! {
 
 /// 矩形占实例前缀，其中 split 个密集块先单独积分。局部扫描只存在于混合路径。
-#[derive(Default,Clone,Copy,Debug)]
+#[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct RunLayout {
     pub rectangles: u32,
     pub split: u32,
@@ -65,15 +65,38 @@ pub(crate) fn unpack(word: u32, tiles: u32) -> (r: [u32; 2])
     [word & 0xfffff, clip_address(4 * tiles, word >> 20)]
 }
 
+// 间接命令与计数共用 12 个字：dispatch/长度、draw、dispatch/长度。
+pub(crate) const JUMP: u32 = 0;
+
+pub(crate) const DRAW: u64 = 16;
+
+pub(crate) const ROWS: u32 = 32;
+
+pub(crate) const VISIBLE_COUNT: u64 = 12;
+
+pub(crate) const DENSE_COUNT: u64 = 44;
+
+pub(crate) const HEADER: u64 = 48;
+
+#[inline(always)]
+pub(crate) fn dense_start(n: u32) -> (offset: u64)
+    ensures
+        offset == 48 + 8 * n,
+{
+    HEADER + 8 * (n as u64)
+}
+
 // 6 对头部，两列输出，局部秩，最后是每组一对前缀。额外子行工作区紧随其后。
 #[inline(always)]
 pub(crate) fn bin_bytes(n: u32) -> (bytes: u64)
     ensures
         bytes == 8 * (6 + 3 * n + (n + 255) / 256),
 {
-    8 * (6 + 3 * (n as u64) + (n as u64 + 255) / 256)
+    8 * (6 + 3 * (n as u64) + bin_groups(n) as u64)
 }
 
+// 固定版本 Verus 尚不支持 div_ceil。先扩展再向上取整，避免引入外部算术假设。
+#[allow(clippy::manual_div_ceil)]
 #[inline(always)]
 pub(crate) fn bin_groups(n: u32) -> (groups: u32)
     ensures
@@ -82,6 +105,7 @@ pub(crate) fn bin_groups(n: u32) -> (groups: u32)
     ((n as u64 + 255) / 256) as u32
 }
 
+#[allow(clippy::manual_div_ceil)]
 #[inline(always)]
 pub(crate) fn grid(n: u32) -> (d: (u32, u32))
     ensures

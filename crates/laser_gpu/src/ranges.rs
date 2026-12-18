@@ -46,7 +46,7 @@ pub(crate) fn accepts(stride: usize, capacity: usize, bound: u32, slot: Option<u
     ensures
         ok == (stride > 0 && bound <= capacity && (slot.is_none() || slot == Some(1u32))),
 {
-    stride != 0 && bound as usize <= capacity && !matches!(slot,Some(n) if n!=1)
+    stride != 0 && bound as usize <= capacity && !matches!(slot, Some(n) if n != 1)
 }
 
 #[inline(always)]

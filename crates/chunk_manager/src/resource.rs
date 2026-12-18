@@ -120,12 +120,12 @@ impl<R> ResourcePhase<R> {
         if !self.accepts(t) {
             return Err(value);
         }
-        *self =
-        match self.take() {
+        let next = match self.take() {
             Self::Requested(_) => Self::Ready(value),
             Self::Refreshing { current, .. } => Self::Replacement { current, next: value },
             _ => unreachable!(),
         };
+        *self = next;
         Ok(())
     }
 
@@ -142,15 +142,15 @@ impl<R> ResourcePhase<R> {
                 None => Self::Empty,
             },
     {
-        if !self.accepts(t) || (only_refresh && !matches!(self,Self::Refreshing{..})) {
+        if !self.accepts(t) || (only_refresh && !matches!(self, Self::Refreshing { .. })) {
             return false;
         }
-        *self =
-        match self.take() {
+        let next = match self.take() {
             Self::Requested(_) => Self::Empty,
             Self::Refreshing { current, .. } => Self::Visible(current),
             _ => unreachable!(),
         };
+        *self = next;
         true
     }
 

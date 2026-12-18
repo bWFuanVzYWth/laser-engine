@@ -36,6 +36,15 @@ fn dispatch(n: u32, id: u32)
     assert(col < x && row < y && col + 65535 * row == id);
 }
 
+fn header(n: u32) {
+    let dense = layout::dense_start(n);
+    let size = layout::bin_bytes(n);
+    assert(layout::JUMP == 0 && layout::JUMP + 12 == layout::VISIBLE_COUNT);
+    assert(layout::VISIBLE_COUNT + 4 == layout::DRAW && layout::DRAW + 16 == layout::ROWS);
+    assert(layout::ROWS + 12 == layout::DENSE_COUNT && layout::DENSE_COUNT + 4 == layout::HEADER);
+    assert(layout::HEADER + 8 * n == dense && dense + 8 * n <= size);
+}
+
 fn regions(n: u32, id: u32)
     requires
         id < n,
@@ -89,6 +98,24 @@ proof fn scatter(f: Seq<bool>, i: int, j: int)
     bounds(f, i + 1, j);
     bounds(f, j, f.len() as int);
     bounds(f, 0, f.len() as int);
+}
+
+// 反向覆盖：每一个将被消费的槽都有来源，严格单调再保证唯一性。
+proof fn written(f: Seq<bool>, n: int, k: int)
+    requires
+        0 <= n <= f.len(),
+        0 <= k < rank(f, n),
+    ensures
+        exists|i: int| 0 <= i < n && f[i] && rank(f, i) == k,
+    decreases n,
+{
+    if n > 0 {
+        if k < rank(f, n - 1) {
+            written(f, n - 1, k);
+        } else {
+            assert(f[n - 1] && rank(f, n - 1) == k);
+        }
+    }
 }
 
 // 分块 Scan 的 carry 加块内独占秩等于全局秩，不要求块长恰为 256。

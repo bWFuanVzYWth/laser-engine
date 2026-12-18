@@ -1,8 +1,8 @@
 //! 逻辑调度只读取已准备的帧和上次已完成的设备快照。派发起点的单位见 Dispatch。
-use crate::cache::Previous;
 use crate::{
     AreaPlan, Error, Frame2d, ReconstructionFilter, StampPlan, StampScratch, TileCache, TilePlan,
 };
+use crate::{cache::Previous, layout};
 
 /// 本次允许的执行路径。逐边模式与同帧复用互斥。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -345,7 +345,7 @@ impl<'a, B: Storage> BinStreams<'a, B> {
     pub fn resolve(&self, launch: Launch) -> Option<Launch<BufferView<'a, [u32; 3], B>>> {
         Some(match launch {
             Launch::Direct(groups) => Launch::Direct(groups),
-            Launch::Indirect(offset @ (0 | 32)) => {
+            Launch::Indirect(offset @ (layout::JUMP | layout::ROWS)) => {
                 Launch::Indirect(BufferView::new(self.header.storage(), offset as u64, 1)?)
             }
             _ => return None,
@@ -382,7 +382,7 @@ impl BinPlan {
         if self.split > self.rectangles || self.rectangles > n {
             return None;
         }
-        let bytes = crate::layout::bin_bytes(n);
+        let bytes = layout::bin_bytes(n);
         if grid.byte_len() < self.scratch_bytes.max(bytes) {
             return None;
         }
@@ -396,10 +396,10 @@ impl BinPlan {
             )
         };
         Some(BinStreams {
-            visible: list(48, 12)?,
-            dense: list(48 + 8 * u64::from(n), 44)?,
-            draw: BufferView::new(grid, 16, 1)?,
-            header: BufferView::new(grid, 0, 12)?,
+            visible: list(layout::HEADER, layout::VISIBLE_COUNT)?,
+            dense: list(layout::dense_start(n), layout::DENSE_COUNT)?,
+            draw: BufferView::new(grid, layout::DRAW, 1)?,
+            header: BufferView::new(grid, 0, (layout::HEADER / 4) as u32)?,
         })
     }
 
@@ -412,30 +412,24 @@ impl BinPlan {
             if self.runs == 0 {
                 return None;
             }
-            let (x, y) = crate::layout::grid(crate::layout::bin_groups(self.runs));
+            let (x, y) = layout::grid(layout::bin_groups(self.runs));
             let blocks = Direct([x, y, 1]);
             let (launch, publish) = match kernel {
                 Count => (blocks, ComputeWrite),
                 Scan => (Direct([1, 1, 1]), Commands),
                 Scatter => (blocks, Compute),
-                Rows => (Indirect(32), Compute),
+                Rows => (Indirect(layout::ROWS), Compute),
                 Split if self.split == 0 => return None,
-                Split => (
-                    {
-                        let (y, z) = crate::layout::grid(self.split);
-                        Direct([64, y, z])
-                    },
-                    Compute,
-                ),
+                Split => {
+                    let (y, z) = layout::grid(self.split);
+                    (Direct([64, y, z]), Compute)
+                }
                 Rect if self.rectangles == 0 => return None,
-                Rect => (
-                    {
-                        let (x, z) = crate::layout::grid(self.rectangles);
-                        Direct([x, 4, z])
-                    },
-                    Independent,
-                ),
-                Jump => (Indirect(0), Draw),
+                Rect => {
+                    let (x, z) = layout::grid(self.rectangles);
+                    (Direct([x, 4, z]), Independent)
+                }
+                Jump => (Indirect(layout::JUMP), Draw),
             };
             Some((kernel, launch, publish))
         })

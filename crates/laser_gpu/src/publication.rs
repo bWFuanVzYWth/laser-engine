@@ -31,7 +31,7 @@ impl Publication {
         ensures
             final(self).phase() == State::Prepared,
     {
-        assert!(!matches!(self.0,State::Submitted));
+        assert!(!matches!(self.0, State::Submitted));
         self.0 = State::Prepared;
     }
 
@@ -52,7 +52,7 @@ impl Publication {
                 old(self).phase()
             },
     {
-        if matches!(self.0,State::Recorded) {
+        if matches!(self.0, State::Recorded) {
             self.discard();
         }
     }
@@ -66,7 +66,7 @@ impl Publication {
                 old(self).phase()
             },
     {
-        if matches!(self.0,State::Prepared) {
+        if matches!(self.0, State::Prepared) {
             self.0 = State::Recorded;
         }
     }
@@ -80,7 +80,7 @@ impl Publication {
                 old(self).phase()
             },
     {
-        if matches!(self.0,State::Recorded) {
+        if matches!(self.0, State::Recorded) {
             self.0 = State::Submitted;
         }
     }
@@ -94,7 +94,7 @@ impl Publication {
                 old(self).phase()
             },
     {
-        if matches!(self.0,State::Submitted) {
+        if matches!(self.0, State::Submitted) {
             self.0 = State::Complete;
         }
     }
@@ -109,7 +109,7 @@ impl Publication {
                 State::Empty
             },
     {
-        if matches!(self.0,State::Submitted) {
+        if matches!(self.0, State::Submitted) {
             return false;
         }
         let ready = matches!(self.0, State::Complete);

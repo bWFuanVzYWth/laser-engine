@@ -66,3 +66,26 @@ pub(super) fn version() {
         "{version}"
     );
 }
+
+/// 无外部适配的同源内核。单独打开每个假命题，避免一个失败掩盖其他反例。
+#[allow(dead_code)]
+pub(super) fn suite(source: &str, cases: &[(&str, &str)]) {
+    version();
+    let base = [
+        "--edition=2024",
+        "--no-cheating",
+        "--crate-type",
+        "lib",
+        source,
+    ];
+    check(&base, false);
+    for &(cfg, claim) in cases {
+        let mut args = base.to_vec();
+        args.extend(["--cfg", cfg]);
+        let text = check(&args, true);
+        assert!(
+            text.contains("assertion failed") && text.contains(claim),
+            "{cfg}: {text}"
+        );
+    }
+}
