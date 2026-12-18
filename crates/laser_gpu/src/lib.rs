@@ -1,4 +1,7 @@
 //! 与后端无关的线性资源、计算任务和提交状态。调用方确定顺序，不构建运行时依赖图。
+mod publication;
+pub use publication::Publication;
+mod ranges;
 mod stream;
 pub use stream::{Buffer, BufferView, Count, Source, Storage, Stream};
 
@@ -56,65 +59,7 @@ pub fn batches<const WIDTH: u32>(
     let end = range.end;
     range
         .step_by((WIDTH * 65535) as usize)
-        .map(move |first| (first, [(end - first).div_ceil(WIDTH).min(65535), 1, 1]))
-}
-
-/// 单个可重用槽的发布状态。仅在对应提交成功完成后允许复用。
-/// 管理者独占槽，须在重写前等待上一提交，失败或放弃时丢弃候选。
-#[derive(Default, Debug, PartialEq, Eq)]
-enum State {
-    #[default]
-    Empty,
-    Prepared,
-    Recorded,
-    Submitted,
-    Complete,
-}
-/// 缓存槽的唯一发布凭据。外部无法直接构造已完成状态。
-#[derive(Default, Debug)]
-pub struct Publication(State);
-impl Publication {
-    /// 准备成功后标记候选。上一提交尚未完成时不得重写同一槽。
-    pub fn prepared(&mut self) {
-        assert_ne!(self.0, State::Submitted);
-        self.0 = State::Prepared;
-    }
-    /// 撤销尚未发布的结果。资源所有者仍须等待任何已提交的访问完成。
-    pub fn discard(&mut self) {
-        self.0 = State::Empty;
-    }
-    /// 跳过录制时撤销尚未提交的命令。
-    pub fn skip_recording(&mut self) {
-        if self.0 == State::Recorded {
-            self.discard();
-        }
-    }
-
-    /// 将已准备结果纳入命令。重复录制尚未提交的同一候选不改变其状态。
-    pub fn recorded(&mut self) {
-        if self.0 == State::Prepared {
-            self.0 = State::Recorded;
-        }
-    }
-    /// 仅在队列提交成功后调用。
-    pub fn submitted(&mut self) {
-        if self.0 == State::Recorded {
-            self.0 = State::Submitted;
-        }
-    }
-    /// 队列所有者确认该槽对应的完成信号后调用。
-    pub fn completed(&mut self) {
-        if self.0 == State::Submitted {
-            self.0 = State::Complete;
-        }
-    }
-    /// 消费上一结果并清空槽。准备中途退出不会重新发布旧内容。
-    pub fn take_completed(&mut self) -> bool {
-        if self.0 == State::Submitted {
-            return false;
-        }
-        std::mem::take(&mut self.0) == State::Complete
-    }
+        .map(move |first| (first, [ranges::groups(end - first, WIDTH), 1, 1]))
 }
 
 #[cfg(test)]

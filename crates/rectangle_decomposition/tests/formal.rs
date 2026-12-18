@@ -1,10 +1,6 @@
-//! 运行固定版本 Verus 的正式证明与上游反例。VERUS 可指定可执行文件，否则从 PATH 查找。
-use std::{
-    env,
-    process::{Command, Output},
-};
-
-const VERSION: &str = "0.2026.10.26.d17fbd0";
+#[path = "../../../tools/verification.rs"]
+mod verification;
+use verification::{check, version};
 const TARGETS: &[(&str, &[&str])] = &[
     (
         "std_checks",
@@ -186,68 +182,10 @@ const TARGETS: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn run(args: &[&str]) -> (Output, String) {
-    let output = Command::new(env::var_os("VERUS").unwrap_or_else(|| "verus".into()))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(args)
-        .output()
-        .expect("install Verus or set VERUS");
-    let diagnostic = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    (output, diagnostic)
-}
-
-fn check(args: &[&str], negative: bool) {
-    let (output, text) = run(args);
-    let summary = text
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("verification results:: ")
-                .and_then(|line| line.split_once(" verified, "))
-        })
-        .and_then(|(ok, rest)| {
-            Some((
-                ok.parse::<usize>().ok()?,
-                rest.split_whitespace().next()?.parse::<usize>().ok()?,
-            ))
-        });
-    let valid = if negative {
-        output.status.code() == Some(1)
-            && summary.is_some_and(|(_, errors)| errors > 0)
-            && ["assertion failed", "precondition not satisfied"]
-                .iter()
-                .any(|m| text.contains(m))
-            && ![
-                "resource limit",
-                "rlimit exceeded",
-                "timed out",
-                "error[E",
-                "internal compiler error",
-                "panicked",
-            ]
-            .iter()
-            .any(|m| text.contains(m))
-    } else {
-        output.status.success() && summary.is_some_and(|(ok, errors)| ok > 0 && errors == 0)
-    };
-    assert!(valid, "{args:?}\n{text}");
-}
-
 #[test]
 #[ignore = "requires pinned Verus and its Rust toolchain"]
 fn verifies_kernel_and_rejects_counterexamples() {
-    let (output, text) = run(&["--version"]);
-    assert!(
-        output.status.success()
-            && text.lines().any(|line| line
-                .trim()
-                .strip_prefix("Version:")
-                .is_some_and(|v| v.trim() == VERSION)),
-        "{text}"
-    );
+    version();
     let dir = tempfile::tempdir().unwrap();
     let artifact = |file: &str| dir.path().join(file).to_str().unwrap().to_owned();
     let vir = artifact("verus_std_ext.vir");

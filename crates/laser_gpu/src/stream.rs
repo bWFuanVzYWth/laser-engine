@@ -1,3 +1,4 @@
+use crate::ranges;
 use bytemuck::Pod;
 use std::{marker::PhantomData, ops::Range};
 
@@ -57,11 +58,10 @@ impl<T, B> Clone for BufferView<'_, T, B> {
 impl<'a, T: Pod, B: Storage> BufferView<'a, T, B> {
     /// offset 为字节偏移，len 为元素数。后端另行检查绑定对齐和设备归属。
     pub fn new(raw: &'a B, offset: u64, len: u32) -> Option<Self> {
-        if size_of::<T>() == 0 || !offset.is_multiple_of(align_of::<T>() as u64) {
+        if !offset.is_multiple_of(align_of::<T>() as u64) {
             return None;
         }
-        let size = (len as u64).checked_mul(size_of::<T>() as u64)?;
-        (offset.checked_add(size)? <= raw.byte_len()).then_some(Self {
+        ranges::fits_bytes(offset, len, size_of::<T>() as u64, raw.byte_len()).then_some(Self {
             raw,
             offset,
             len,
@@ -70,13 +70,16 @@ impl<'a, T: Pod, B: Storage> BufferView<'a, T, B> {
     }
     /// 子范围的两端均按元素计。
     pub fn slice(self, range: Range<u32>) -> Option<Self> {
-        if range.end > self.len {
-            return None;
-        }
-        let len = range.end.checked_sub(range.start)?;
+        let (offset, len) = ranges::subrange(
+            self.offset,
+            self.len,
+            size_of::<T>() as u64,
+            range.start,
+            range.end,
+        )?;
         Some(Self {
+            offset,
             len,
-            offset: self.offset + range.start as u64 * size_of::<T>() as u64,
             ..self
         })
     }
@@ -143,10 +146,11 @@ impl<'a, T: Pod, B: Storage> Stream<'a, T, B> {
             Source::Device(v) => v.len() as usize,
             Source::Host(s) => s.len(),
         };
-        if size_of::<T>() == 0
-            || count.upper_bound() as usize > len
-            || matches!(&count, Count::Indirect { value, .. } if value.len() != 1)
-        {
+        let slot = match &count {
+            Count::Known(_) => None,
+            Count::Indirect { value, .. } => Some(value.len()),
+        };
+        if !ranges::accepts(size_of::<T>(), len, count.upper_bound(), slot) {
             return None;
         }
         Some(Self { source, count })

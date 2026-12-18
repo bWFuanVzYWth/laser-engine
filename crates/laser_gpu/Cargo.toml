@@ -6,3 +6,7 @@ license = "GPL-3.0-only"
 
 [dependencies]
 bytemuck.workspace = true
+vstd.workspace = true
+
+[lints.rust]
+unexpected_cfgs = {level="warn", check-cfg=['cfg(verus_keep_ghost)']}
