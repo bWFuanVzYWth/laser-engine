@@ -276,19 +276,19 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
                                                   params.camera_right.xyz, params.camera_up.xyz);
     var eye = read_end(trace(params.camera_origin.xyz, direction, 1e20), -direction, 1.);
     if (eye.material == MISS)
-        return params.neutral_xyz.xyz * params.light_emission.w;
+        return float3(0.);
     let wave = spectral.material;
     let area = length(cross(params.light_u.xyz, params.light_v.xyz));
     let limit = min(params.iteration.frame.y, vcm::MAX_BOUNCES) + 2u;
     let light_base = light_path * params.iteration.cache.y;
     let light_info = workspace.Load(vcm_address(light_base) + 44u);
     let light_count = light_info == MISS ? 0u : light_info >> 16u;
-    var L : Radiance = {};
+    float radiance = 0.;
     // 首次相机命中处的零前缀去掉了 t=1 的相机连接策略。
     var prefix : vcm::Prefix = {};
     [loop] for (uint t = 2u; eye.material != MISS && eye.beta > 0.; ++t) {
         if (eye.material == LIGHT) {
-            L.hero += vcm_hit(eye, prefix, wave, rcp(area));
+            radiance += vcm_hit(eye, prefix, wave, rcp(area));
             break;
         }
         if (t >= limit)
@@ -304,18 +304,18 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
             if (!merge_near_boundary(surface, eye.point.position, disk.radius))
                 surface.end = surface.first;
             let lamp = light_endpoint(rng.sample_2d(LIGHT_UV, t));
-            L.hero += vcm_direct(eye, prefix, lamp, wave, area, surface, disk);
-            L.hero += vcm_merge(eye, prefix, remaining, wave, surface, disk);
+            radiance += vcm_direct(eye, prefix, lamp, wave, area, surface, disk);
+            radiance += vcm_merge(eye, prefix, remaining, wave, surface, disk);
             if (light_count > 0u && remaining > 1u) {
                 // 只抽有效槽，完整路径长度通过顶点的真实深度检查。
                 let slot = connection_rng.sample_index(SPLIT, t, light_count);
-                L.hero += float(light_count) * vcm_connect(eye, prefix, light_base + slot,
-                                                           remaining - 1u, wave, surface, disk);
+                radiance += float(light_count) * vcm_connect(eye, prefix, light_base + slot,
+                                                             remaining - 1u, wave, surface, disk);
             }
         }
         let previous = eye;
         float pdf;
-        advance_eye_sampled(eye, L, wave, rng, t, pdf);
+        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, t, pdf);
         if (eye.material != MISS && eye.beta > 0.) {
             // 相机子路径反向构造时，下一条边提供此前合并顶点的光侧入射方向。
             let eta_squared = previous.material < LIGHT
@@ -324,14 +324,13 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
             prefix = vcm_prefix(prefix, previous, eye, wave, pdf, eta_squared);
         }
     }
-    return spectral.observer * L.hero + params.neutral_xyz.xyz * L.neutral;
+    return spectral.observer * radiance;
 }
 
 [shader("raygeneration")] func raygen_main() {
     let pixel = DispatchRaysIndex().xy;
-    let xyz =
-        params.light_emission.z * vcm_camera(pixel, DispatchRaysDimensions().xy, pass_wavelength(),
-                                             RadiusField(params.iteration));
+    let xyz = vcm_camera(pixel, DispatchRaysDimensions().xy, pass_wavelength(),
+                         RadiusField(params.iteration));
     let rgb = float3(dot(xyz, float3(3.24097, -1.53738, -0.49861)),
                      dot(xyz, float3(-0.96924, 1.87597, 0.04156)),
                      dot(xyz, float3(0.05563, -0.20398, 1.05697)));

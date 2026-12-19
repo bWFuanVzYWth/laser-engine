@@ -1,37 +1,33 @@
-# 三棱镜色散
+# 光谱焦散
 
-打开渐进窗口，按 R 重置累积，Esc 退出。
-
-```powershell
-cargo run --release -p dispersion_prism
-```
-
-离屏渲染可保存 PNG 或线性 EXR。
+默认打开 640×640 的水面焦散场景，按 R 重置累积，Esc 退出。
 
 ```powershell
-cargo run --release -p dispersion_prism -- --headless --frames 4096 --output target/prism-overview.png
+cargo run --locked --release -p spectral_caustics
 ```
 
-默认从斜上方同时观察光源狭缝、棱镜和磨砂屏，窗口变窄时等比放宽取景。
-在 1024×640 窗口中，每次显示更新累积 4 spp。启动时按窗口面积选择 1 至 4 spp，
-也可以用 `--spp-per-frame` 手动指定。离屏默认每帧 1 spp，`--frames` 统计提交次数。
-60° 的 N-SF11 棱镜把白光狭缝的准直光投到约 500 mm 外的屏上。
-按照 d 线最小偏向布置，Cauchy 模型给出的 F、C 线角分离约为 4°。
-`--view screen` 正面观察谱带特写。`--view direct` 用较宽的出光锥，从棱镜后方直接观察白条的谱像。
-`--dispersion 0` 将折射率固定为 d 线数值，便于用相同种子对照。
+两个场景都支持单向光谱 PT 和 VCM。默认使用 PT，每个相机样本独立选择 hero 波长。PT 默认使用固定折射率，VCM 默认启用色散。用 `--dispersion 0` 或 `--dispersion 1` 显式设置，便于同种子对照。
 
-默认使用单向光谱 PT，每个相机样本独立选择 hero 波长。屏幕散射混合狭缝方向引导与余弦提案，
-折射和可见性由实际求交决定。直达背景和磨砂屏的均匀环境项以线性颜色累积。
+| 场景 | `--scene` | d 线折射率 | Abbe 数 |
+|---|---|---:|---:|
+| 水面焦散 | `water-caustic` | 1.8 | 55.8 |
+| Cornell Box 玻璃兔与龙 | `cornell-glass` | 1.52 | 64.2 |
+
+## 离屏渲染
+
+```powershell
+cargo run --locked --release -p spectral_caustics -- --scene cornell-glass --headless --frames 512 --output target/cornell-glass.png
+```
+
+`--output` 支持显示编码的 PNG 和线性 HDR EXR。`--frames` 统计提交次数。PT 窗口模式按初始面积选择每帧 1 至 4 spp，离屏默认每帧 1 spp，可用 `--spp-per-frame` 调整。VCM 每轮固定 1 spp。
 
 以固定时间比较时使用 `--headless --budget-ms 2000 --seed 20261`。计时从 GPU 预热并清空计数
 后开始，包含逐帧提交和等待，图像读回在计时结束后执行。
 
-[SCHOTT N-SF11 光学数据](https://us.shop.schott.com/advanced-optics/en/Optical-Glass/N-SF11/c/glass-N-SF11)
-
 ## 离线 VCM
 
 ```powershell
-cargo run --release -p dispersion_prism -- --scene water-caustic --technique vcm --headless --frames 512 --output target/water-vcm.exr
+cargo run --locked --release -p spectral_caustics -- --scene water-caustic --technique vcm --headless --frames 512 --output target/water-vcm.exr
 ```
 
 每轮的光路与所有相机路径共用一个 hero 波长。光侧只缓存连续散射顶点，发射时为每个槽写入
@@ -56,18 +52,18 @@ VCM 的缓存布局、索引、边界处理和 MIS 位于 [VCM crate](../../crat
 ## 玻璃兔与龙
 
 ```powershell
-cargo run --release -p dispersion_prism -- --scene cornell-glass
+cargo run --locked --release -p spectral_caustics -- --scene cornell-glass
 ```
 
 复用 `cornell_box_glass` 的几何、相机、墙面光谱和余弦面积灯。波长在 400–700 nm 内采样。
-默认折射率固定为 1.52，`--dispersion 1` 启用按 Abbe 数 64.2 拟合的色散。
 
 ## Water Caustic
 
 ```powershell
-cargo run --release -p dispersion_prism -- --scene water-caustic
+cargo run --locked --release -p spectral_caustics -- --scene water-caustic
 ```
 
 移植自 Benedikt Bitterli 的 CC0 场景，保留波浪水面、相机侧界面、针孔相机和单个小面积灯。
-两片界面的默认折射率为 1.8。水面保留顶点法线，几何法线用于介质侧判断和射线偏移。
+两片界面沿用原场景的 d 线折射率，色散采用示例指定的 Abbe 数拟合。
+水面保留顶点法线，几何法线用于介质侧判断和射线偏移。
 灯和房间以引擎的光谱重建转换。[来源与再生成方式](assets/water_caustic/README.md)

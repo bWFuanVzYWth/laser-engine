@@ -1,4 +1,3 @@
-mod prism_scene;
 mod renderer;
 mod water_scene;
 
@@ -19,37 +18,26 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Scene {
-    #[default]
-    Prism,
-    CornellGlass,
     WaterCaustic,
+    CornellGlass,
 }
 
-#[derive(Clone, Copy, Default, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum Technique {
-    #[default]
     Pt,
     Vcm,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
-enum View {
-    #[default]
-    Overview,
-    Direct,
-    Screen,
-}
-
 #[derive(Parser)]
 #[command(
-    about = "渐进式光谱路径追踪",
+    about = "光谱焦散 | PT 与 VCM",
     after_help = "窗口按 R 重置累积，Esc 退出。"
 )]
 struct Options {
-    /// 选择三棱镜、玻璃兔与龙或 Water Caustic。
-    #[arg(long, value_enum, default_value = "prism")]
+    /// 选择水面焦散或 Cornell Box 玻璃兔与龙。
+    #[arg(long, value_enum, default_value_t = Scene::WaterCaustic)]
     scene: Scene,
     /// 离屏渲染
     #[arg(long)]
@@ -66,13 +54,13 @@ struct Options {
     /// 每帧的每像素样本数，窗口按初始尺寸选择，离屏默认 1
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16))]
     spp_per_frame: Option<u32>,
-    /// 图像宽度，全景默认 1024，其余视图默认 640
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    width: Option<u32>,
+    /// 图像宽度
+    #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
+    width: u32,
     /// 图像高度
     #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     height: u32,
-    /// 最大反弹数。VCM 的安全上限为 256，可设得更低。其他模式在 Water Caustic 默认 9，其余场景默认 12。
+    /// 最大反弹数。VCM 默认及上限为 256。PT 在水面焦散默认 9，在 Cornell Box 默认 12。
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: Option<u32>,
     /// 保存显示图像（.png）或线性 HDR（.exr）
@@ -81,11 +69,11 @@ struct Options {
     /// 32 位十进制采样种子
     #[arg(long, default_value_t = 0xC6C9_DC26)]
     seed: u32,
-    /// 色散倍率，三棱镜默认 1，其余场景默认 0。设为 0 固定使用 d 线折射率。
+    /// 色散倍率。VCM 默认 1。PT 默认 0。设为 0 固定使用 d 线折射率。
     #[arg(long)]
     dispersion: Option<f32>,
     /// 输运模式，默认 PT。VCM 使用 RTNN 光子合并。
-    #[arg(long, value_enum, default_value = "pt")]
+    #[arg(long, value_enum, default_value_t = Technique::Pt)]
     technique: Technique,
     /// VCM 每轮发射的光路数，默认 524288。
     #[arg(long, value_parser = clap::value_parser!(u32).range(256..=4_194_304))]
@@ -99,9 +87,6 @@ struct Options {
     /// VCM 首轮投影收集半径（默认 1 像素），随累积渐进收缩。
     #[arg(long)]
     vcm_radius_pixels: Option<f32>,
-    /// 三棱镜视图，overview 为全景，screen 为屏幕特写，direct 透过棱镜看灯条。
-    #[arg(long)]
-    view: Option<View>,
 }
 
 enum State {
@@ -122,19 +107,13 @@ struct App {
 impl Options {
     fn title(&self) -> &'static str {
         match self.scene {
-            Scene::Prism => "三棱镜色散 | 光谱路径追踪",
             Scene::CornellGlass => "Cornell Box | 玻璃兔与龙",
             Scene::WaterCaustic => "Water Caustic | 水面焦散",
         }
     }
 
     fn extent(&self) -> PhysicalSize<u32> {
-        let overview =
-            self.scene == Scene::Prism && self.view.unwrap_or_default() == View::Overview;
-        PhysicalSize::new(
-            self.width.unwrap_or(if overview { 1024 } else { 640 }),
-            self.height,
-        )
+        PhysicalSize::new(self.width, self.height)
     }
 
     fn finish(&self, renderer: &mut Renderer) -> Result<()> {
@@ -246,9 +225,6 @@ impl ApplicationHandler for App {
 
 fn main() -> Result<()> {
     let options = Options::parse();
-    if options.scene != Scene::Prism && options.view.is_some() {
-        return Err("--view requires --scene prism".into());
-    }
     if options
         .dispersion
         .is_some_and(|value| !(0.0..=4.0).contains(&value))
@@ -257,7 +233,6 @@ fn main() -> Result<()> {
     }
     if options.headless {
         match options.scene {
-            Scene::Prism => println!("renderer_kind dispersion_prism"),
             Scene::CornellGlass => println!("renderer_kind cornell_glass_streaming"),
             Scene::WaterCaustic => println!("renderer_kind water_caustic"),
         }

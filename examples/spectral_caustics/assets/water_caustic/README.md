@@ -8,5 +8,5 @@
 直接使用内嵌网格。解压原始包后可用 Python 标准库重新生成。
 
 ```powershell
-python examples/dispersion_prism/assets/water_caustic/prepare.py water-caustic/scene-v4.pbrt
+python examples/spectral_caustics/assets/water_caustic/prepare.py water-caustic/scene-v4.pbrt
 ```

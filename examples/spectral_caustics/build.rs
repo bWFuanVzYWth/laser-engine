@@ -31,16 +31,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "-I",
         vcm::SHADER_SOURCE_DIR,
     ]);
-    compile(&out, "shaders/dispersion_prism.slang", "prism_", &options)?;
+    let source = "shaders/spectral_caustics.slang";
+    for (name, stage) in [
+        ("raygen_main", "raygeneration"),
+        ("miss_main", "miss"),
+        ("closest_hit_main", "closesthit"),
+    ] {
+        let output = format!("{name}.spv");
+        shader_build::compile_entry(&out, source, name, stage, "spirv_1_5", &options, &output)?;
+        validate(&out, &output)?;
+    }
     for (define, output) in [
         ("-DVCM_EMIT=1", "vcm_emit.spv"),
         ("-DVCM_GATHER=1", "vcm_gather.spv"),
     ] {
         let mut variant_options = options.clone();
-        variant_options.extend(define.split_ascii_whitespace());
+        variant_options.push(define);
         shader_build::compile_entry(
             &out,
-            "shaders/dispersion_prism.slang",
+            source,
             "raygen_main",
             "raygeneration",
             "spirv_1_5",
@@ -48,24 +57,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
         )?;
         validate(&out, output)?;
-    }
-    Ok(())
-}
-
-fn compile(
-    out: &std::path::Path,
-    source: &str,
-    prefix: &str,
-    options: &[&str],
-) -> shader_build::Result<()> {
-    for (name, stage) in [
-        ("raygen_main", "raygeneration"),
-        ("miss_main", "miss"),
-        ("closest_hit_main", "closesthit"),
-    ] {
-        let output = format!("{prefix}{name}.spv");
-        shader_build::compile_entry(out, source, name, stage, "spirv_1_5", options, &output)?;
-        validate(out, &output)?;
     }
     Ok(())
 }

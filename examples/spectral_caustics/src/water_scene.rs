@@ -1,35 +1,36 @@
 //! Bitterli 的 Water Caustic，几何与光源来自 PBRT v4 场景。
 
-use crate::{Result, prism_scene};
+use crate::{
+    Result,
+    renderer::{Camera, Lamp},
+};
 use color::rgb_spectrum;
 
 const MESH: &[u8] = include_bytes!("../assets/water_caustic/water.mesh");
 pub(super) const IOR: f32 = 1.8;
-// 原始场景只有固定 IOR。手动启用色散时，为这个示例介质指定一条 Cauchy 曲线。
+// 原始场景只有固定 IOR。启用色散时用示例指定的 Abbe 数拟合 Cauchy 曲线。
 pub(super) const ABBE: f32 = 55.8;
 
-pub(super) const LAMP: prism_scene::Lamp = prism_scene::Lamp {
+pub(super) const LAMP: Lamp = Lamp {
     corner: [-0.0025, 1.98, -0.028],
     u: [-0.005, 0., 0.],
     v: [0., 0., -0.004],
-    emission: [0., 1., 1., 0.],
 };
 
 pub(super) struct Geometry {
-    pub triangles: Vec<prism_scene::Triangle>,
+    pub triangles: Vec<[[f32; 4]; 3]>,
     // 每 nm 一对反射率和 XYZ/发射，随后按 PrimitiveIndex 存储三个角点法线。
     pub storage: Vec<[f32; 4]>,
 }
 
 /// 将上游世界到相机矩阵还原为针孔相机，保留 19.5° 的正方形画幅。
-pub(super) fn camera() -> prism_scene::Camera {
+pub(super) fn camera() -> Camera {
     let half_fov = (19.5_f32.to_radians() * 0.5).tan();
-    prism_scene::Camera {
+    Camera {
         origin: [0., 0.990944, 6.83879],
         forward: [0., 0., -1.],
         right: [half_fov, 0., 0.],
         up: [0., half_fov, 0.],
-        fit_aspect: 0.,
     }
 }
 

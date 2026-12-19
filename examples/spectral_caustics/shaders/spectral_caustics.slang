@@ -1,4 +1,4 @@
-module dispersion_prism;
+module spectral_caustics;
 import offline_pt;
 import ray_geometry;
 import vcm;
@@ -16,19 +16,26 @@ import math_frame;
 [[vk::binding(1, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> accumulation;
 [[vk::binding(3, 0)]] StructuredBuffer<float4> vertices;
 
-// 棱镜存储 CIE 配色函数。其他场景交替存储反射率和配色函数，水面场景追加角点法线。
+// 每个波长交替存储反射率和配色函数，水面场景追加角点法线。
 [[vk::binding(4, 0)]] StructuredBuffer<float4> spectra;
 
-#include "prism_params.inc.slang"
+struct Params {
+    vcm::Iteration iteration;
+    float4 camera_origin, camera_forward, camera_right, camera_up;
+    float4 light_corner, light_u, light_v;
+    float2 optics; // d 线 IOR 和 Abbe 数
+    float dispersion_scale;
+    uint boundary_base;
+    float4 cornell_emission;
+};
+[[vk::binding(5, 0)]] ConstantBuffer<Params> params;
 
-[[vk::constant_id(0)]] const bool DIRECT_LIGHTING = false;
-[[vk::constant_id(1)]] const uint SPP_PER_FRAME = 1u;
-[[vk::constant_id(2)]] const bool CORNELL_GLASS = false;
-[[vk::constant_id(3)]] const bool WATER_CAUSTIC = false;
+[[vk::constant_id(0)]] const uint SPP_PER_FRAME = 1u;
+[[vk::constant_id(1)]] const bool CORNELL_GLASS = false;
+static const bool WATER_CAUSTIC = !CORNELL_GLASS;
 
 static const uint VISIBLE_ROWS = 471u;
 static const uint MISS = 0xffffffffu;
-static const uint SCREEN = 1u;
 static const uint LIGHT = 3u;
 static const uint GLASS = 4u;
 static const uint BSDF_UV = 0u;
@@ -98,66 +105,31 @@ struct Wavelength {
     float glass_ior;
     float4 albedo;
     float emission;
-    float guide_slope;
-    float3 slit_projection;
 };
 
+func spectral_offset(float nm) -> float {
+    return CORNELL_GLASS ? nm - 400. : clamp(nm - 360., 0., 470.);
+}
+
 func xyz_observer(float nm) -> float3 {
-    if (CORNELL_GLASS) {
-        let x = nm - 400.;
-        let i = min(uint(x), 299u);
-        return lerp(spectra[2u * i + 1u].xyz, spectra[2u * i + 3u].xyz, x - float(i));
-    }
-    let x = clamp(nm - 360., 0., 470.);
-    let i = min(uint(x), 469u);
-    if (WATER_CAUSTIC)
-        return lerp(spectra[2u * i + 1u].xyz, spectra[2u * i + 3u].xyz, x - float(i));
-    return lerp(spectra[i].xyz, spectra[i + 1u].xyz, x - float(i));
+    let x = spectral_offset(nm);
+    let i = min(uint(x), CORNELL_GLASS ? 299u : 469u);
+    return lerp(spectra[2u * i + 1u].xyz, spectra[2u * i + 3u].xyz, x - float(i));
 }
 
 func wavelength_material(float nm) -> Wavelength {
-    if (WATER_CAUSTIC) {
-        let x = clamp(nm - 360., 0., 470.);
-        let i = 2u * min(uint(x), 469u);
-        let t = x - float(i / 2u);
-        let albedo = lerp(spectra[i], spectra[i + 2u], t);
-        let emission = lerp(spectra[i + 1u].w, spectra[i + 3u].w, t);
-        let glass = openpbr::cauchy_ior(params.optics.x, params.optics.y, params.transport.x, nm);
-        return {glass, albedo, emission, 0., float3(0.)};
-    }
-    let glass = openpbr::cauchy_ior(params.optics.x, params.optics.y, params.transport.x, nm);
+    let glass = openpbr::cauchy_ior(params.optics.x, params.optics.y, params.dispersion_scale, nm);
+    let x = spectral_offset(nm);
+    let i = min(uint(x), CORNELL_GLASS ? 299u : 469u);
+    let t = x - float(i);
+    let albedo = lerp(spectra[2u * i], spectra[2u * i + 2u], t);
     if (CORNELL_GLASS) {
-        let x = nm - 400.;
-        let i = min(uint(x), 299u);
-        let albedo = lerp(spectra[2u * i], spectra[2u * i + 2u], x - float(i));
         let band = min(uint(x * 0.01), 2u);
         let emission = lerp(params.cornell_emission[band], params.cornell_emission[band + 1u],
                             x * 0.01 - float(band));
-        return {glass, albedo, emission, 0., float3(0.)};
+        return {glass, albedo, emission};
     }
-    let direction = normalize(cross(params.light_u.xyz, params.light_v.xyz));
-    let entrance_normal = float3(-0.8660254, 0., 0.5);
-    let exit_normal = float3(0.8660254, 0., 0.5);
-    let inside = openpbr::kernel::dielectric_refract(glass, direction, entrance_normal);
-    let outside = openpbr::kernel::dielectric_refract(glass, inside.wo, exit_normal);
-    if (inside.valid == 0u || outside.valid == 0u || dot(outside.wo, exit_normal) < 0.08)
-        return {glass, float4(0.), params.light_emission.x, 2., float3(0.)};
-
-    // 三段方向固定时，狭缝的横向落点是屏幕 XZ 的仿射函数。把投影依次经入射面和出射面移回屏幕侧。
-    let slit_axis = normalize(params.light_v.xz);
-    let entrance = params.optics.zw;
-    let exit = entrance * float2(-1., 1.);
-    let lamp_center = params.light_corner.xz + 0.5 * (params.light_u.xz + params.light_v.xz);
-    let a = dot(slit_axis, inside.wo.xz) / dot(entrance_normal, inside.wo);
-    let projection = slit_axis - a * entrance_normal.xz;
-    let b = dot(projection, outside.wo.xz) / dot(exit_normal, outside.wo);
-    let offset = a * dot(entrance_normal.xz, entrance) + b * dot(exit_normal.xz, exit) -
-                 dot(slit_axis, lamp_center);
-    let screen_normal = -slit_axis.yx;
-    let tangent = float2(-screen_normal.y, screen_normal.x);
-    let slope = dot(tangent, outside.wo.xz) / dot(screen_normal, outside.wo.xz);
-    return {glass, float4(0.), params.light_emission.x, slope,
-            float3(projection - b * exit_normal.xz, offset)};
+    return {glass, albedo, lerp(spectra[2u * i + 1u].w, spectra[2u * i + 3u].w, t)};
 }
 
 // 仅保存当前顶点和相邻边的几何因子，路径状态大小与深度无关。
@@ -219,82 +191,24 @@ func cosine_pdf(float3 n, float3 direction) -> float {
     return max(0., dot(n, direction)) * math::FRAC_1_PI;
 }
 
-func cone_pdf(float3 axis, float3 direction, float sine_squared) -> float {
-    let cosine = dot(axis, direction);
-    return cosine >= sqrt(1. - sine_squared) ? cosine * math::FRAC_1_PI / sine_squared : 0.;
-}
-
-func sample_cone(float3 axis, float2 uv, float sine_squared) -> float3 {
-    let r = sqrt(uv.x * sine_squared);
+func sample_emission(float3 axis, float2 uv) -> float3 {
+    let r = sqrt(uv.x);
     let phi = 2. * math::PI * uv.y;
     let direction = float3(r * cos(phi), r * sin(phi), sqrt(1. - r * r));
     return normalize(
         openpbr::kernel::to_world(openpbr::kernel::frame_from_normal(axis), direction));
 }
 
-static const float NARROW_SLOPE = 0.0048;
-static const float WIDE_SLOPE = 0.023;
-static const float VERTICAL_SLOPE = 0.015;
-static const float NARROW_WEIGHT = 0.78;
-static const float WIDE_WEIGHT = 0.17;
-
-func horizontal(float3 axis) -> float3 {
-    return float3(-axis.z, 0., axis.x);
-}
-
-func guide_slope(End end, float3 n, Wavelength wave) -> Optional<float> {
-    if (CORNELL_GLASS || WATER_CAUSTIC || end.material != SCREEN || n.x >= 0. ||
-        abs(wave.guide_slope) >= 0.5)
-        return none;
-    let offset = dot(wave.slit_projection, float3(end.point.position.xz, 1.));
-    // 主谱带以外保持余弦提案。约 790 mm 的有效传播距离只用于一次瞄准修正，
-    // 辐亮度仍由实际求交与折射计算。
-    if (abs(offset) > 36. || abs(end.point.position.y) > 62.)
-        return none;
-    return wave.guide_slope + offset / 790.;
-}
-
-func aperture_pdf(float3 n, float c, float center, float nominal, float3 direction,
-                  float sampled_width) -> float {
-    if (c <= 0.)
-        return 0.;
-    let x = dot(horizontal(n), direction);
-    let y = abs(direction.y);
-    let narrow = sampled_width == NARROW_SLOPE ||
-                 (abs(x - c * center) <= c * NARROW_SLOPE && y <= c * VERTICAL_SLOPE);
-    let wide = sampled_width == WIDE_SLOPE ||
-               (abs(x - c * nominal) <= c * WIDE_SLOPE && y <= c * WIDE_SLOPE);
-    let density = (narrow ? NARROW_WEIGHT / (NARROW_SLOPE * VERTICAL_SLOPE) : 0.) +
-                  (wide ? WIDE_WEIGHT / (WIDE_SLOPE * WIDE_SLOPE) : 0.);
-    return density * rcp(4. * c * c * c);
-}
-
-func sample_aperture(float3 n, float center, float2 aperture, float2 uv) -> float3 {
-    let slope = (2. * uv - 1.) * aperture + float2(center, 0.);
-    return normalize(n + horizontal(n) * slope.x + float3(0., slope.y, 0.));
-}
-
 func diffuse_pdf(End end, float3 incoming, float3 outgoing, Wavelength wave) -> float {
-    let n = normal(end, incoming);
-    let c = dot(n, outgoing);
-    let cosine = max(0., c) * math::FRAC_1_PI;
-    let slope = guide_slope(end, n, wave);
-    if (!slope.hasValue)
-        return cosine;
-    return cosine * (1. - NARROW_WEIGHT - WIDE_WEIGHT) +
-           aperture_pdf(n, c, slope.value, wave.guide_slope, outgoing, 0.);
+    return cosine_pdf(normal(end, incoming), outgoing);
 }
 
 func emission_pdf(float3 axis, float3 direction) -> float {
-    return cone_pdf(axis, direction, params.light_emission.y);
+    return cosine_pdf(axis, direction);
 }
 
 func reflectance(uint material, Wavelength wave) -> float {
-    if (CORNELL_GLASS || WATER_CAUSTIC)
-        return wave.albedo[material];
-    if (material == SCREEN)
-        return 0.84;
-    return material == 2u ? 0.08 : 0.17;
+    return wave.albedo[material];
 }
 
 func make_ray(End end, float3 direction) -> Payload {
@@ -347,25 +261,9 @@ func advance_sampled<let mode : openpbr::TransportMode>(End end, Wavelength wave
     } else {
         let n = normal(end, end.incoming);
         let uv = sampler.sample_2d(BSDF_UV, depth);
-        let slope = guide_slope(end, n, wave);
-        let event = slope.hasValue ? sampler.sample_1d(BSDF_EVENT, depth) : 1.;
-        let width = event < NARROW_WEIGHT                 ? NARROW_SLOPE
-                    : event < NARROW_WEIGHT + WIDE_WEIGHT ? WIDE_SLOPE
-                                                          : 0.;
-        direction = width == NARROW_SLOPE
-                        ? sample_aperture(n, slope.value, float2(NARROW_SLOPE, VERTICAL_SLOPE), uv)
-                    : width == WIDE_SLOPE
-                        ? sample_aperture(n, wave.guide_slope, float2(WIDE_SLOPE), uv)
-                        : brdf::lambertian_sample(n, uv);
-        // 已在导向域内生成的方向保留对应 PDF，避免浮点误差误判采样边界。
-        let c = dot(n, direction);
-        let cosine_component = max(0., c) * math::FRAC_1_PI;
-        pdf = slope.hasValue
-                  ? cosine_component * (1. - NARROW_WEIGHT - WIDE_WEIGHT) +
-                        aperture_pdf(n, c, slope.value, wave.guide_slope, direction, width)
-                  : cosine_component;
-        let cosine = cosine_pdf(n, direction);
-        beta = pdf > 0. ? end.beta * reflectance(end.material, wave) * (cosine / pdf) : 0.;
+        direction = brdf::lambertian_sample(n, uv);
+        pdf = cosine_pdf(n, direction);
+        beta = pdf > 0. ? end.beta * reflectance(end.material, wave) : 0.;
         scatter_pdf = pdf;
     }
 #if defined(VCM_EMIT) || defined(VCM_GATHER)
@@ -405,10 +303,9 @@ func power_weight(float sum) -> float {
 
 func start_light(offline_pt::PathSampler sampler, float light_area, Wavelength wave) -> End {
     let source = light_endpoint(sampler.sample_2d(LIGHT_UV, 1u));
-    let sine_squared = params.light_emission.y;
-    let direction = sample_cone(source.normal, sampler.sample_2d(BSDF_UV, 1u), sine_squared);
+    let direction = sample_emission(source.normal, sampler.sample_2d(BSDF_UV, 1u));
     let origin = pt::offset_origin(pt::surface_point(source), direction);
-    let beta = wave.emission * light_area * math::PI * sine_squared;
+    let beta = wave.emission * light_area * math::PI;
     var end = read_end(trace(origin, direction, 1e20), -direction, beta);
 #if defined(VCM_EMIT)
     // 光侧使用不含 eta² 响应因子的 Importance 模式，按初始发射通量归一化。
@@ -417,8 +314,8 @@ func start_light(offline_pt::PathSampler sampler, float light_area, Wavelength w
     if (end.material == MISS)
         return end;
     let edge = end.point.position - source.position;
-    end.pdf = cosine_pdf(source.normal, direction) / sine_squared *
-              pt::surface_density_jacobian(edge, end.point.normal);
+    end.pdf =
+        cosine_pdf(source.normal, direction) * pt::surface_density_jacobian(edge, end.point.normal);
     if (!(end.pdf > 0.)) {
         end.material = MISS;
         return end;
@@ -435,7 +332,7 @@ func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_
         let ratio = eye.can_move_connection ? rcp(light_area) / eye.pdf : 0.;
         result = eye.beta * wave.emission * power_weight(ratio * ratio);
     }
-    if (!DIRECT_LIGHTING || t >= limit || eye.material >= GLASS)
+    if (t >= limit || eye.material >= GLASS)
         return result;
 
     let lamp = light_endpoint(sampler.sample_2d(LIGHT_UV, t));
@@ -450,50 +347,16 @@ func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_
     if (!(eye_cosine > 0. && lamp_pdf > 0.) || !visible(eye.point, lamp))
         return result;
     let geometry = lamp_cos / distance2;
-    let eye_pdf = diffuse_pdf(eye, eye.incoming, d, wave);
-    let ratio = (eye_pdf * geometry) / rcp(light_area);
+    let ratio = (eye_cosine * geometry) / rcp(light_area);
     return result + eye.beta * reflectance(eye.material, wave) * wave.emission *
                         (eye_cosine * light_area * geometry) * power_weight(ratio * ratio);
-}
-
-struct Radiance {
-    float hero;
-    float neutral;
-    bool spectral_path;
-};
-
-func environment(inout Radiance L, float value) {
-    if (L.spectral_path)
-        L.hero += value;
-    else
-        L.neutral += value;
-}
-
-func advance_eye_sampled(inout End eye, inout Radiance L, Wavelength wave,
-                         offline_pt::PathSampler rng, uint depth, out float scatter_pdf) {
-    if (CORNELL_GLASS || WATER_CAUSTIC) {
-        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, scatter_pdf);
-        return;
-    }
-    let ambient = params.light_emission.w;
-    let control = eye.material == SCREEN;
-    if (control) {
-        // Lambert 屏对均匀环境的积分为反照率乘环境；后续散射只估计相对该常量的残差。
-        environment(L, eye.beta * reflectance(SCREEN, wave) * ambient);
-    }
-    // 色散界面改变方向或权重；屏的引导方向同样随波长改变。
-    L.spectral_path |=
-        params.transport.x != 0. && (eye.material >= GLASS || eye.material == SCREEN);
-    eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, depth, scatter_pdf);
-    if ((eye.material == MISS) != control)
-        environment(L, eye.beta * (control ? -ambient : ambient));
 }
 
 #if defined(VCM_EMIT) || defined(VCM_GATHER)
 #include "vcm_wavelength.inc.slang"
 
 func vcm_surface_row(uint primitive) -> uint4 {
-    return asuint(spectra[asuint(params.transport.y) + primitive]);
+    return asuint(spectra[params.boundary_base + primitive]);
 }
 
 func vcm_boundary_row(uint index) -> float4 {
@@ -530,24 +393,23 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
                                             params.camera_up.xyz);
     var eye = read_end(trace(params.camera_origin.xyz, ray, 1e20), -ray, 1.);
     if (eye.material == MISS)
-        return params.neutral_xyz.xyz * params.light_emission.w;
+        return float3(0.);
     let u = rng.sample_1d(BSDF_EVENT, 0u);
     let nm = CORNELL_GLASS ? mad(u, 300., 400.) : color::spectrum::sample_visible_wavelength(u);
     let wave = wavelength_material(nm);
     let limit = params.iteration.frame.y + 2u;
     let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
-    var L : Radiance = {};
+    float radiance = 0.;
     [loop] for (uint t = 2u; eye.material != MISS; ++t) {
-        L.hero += eye_contribution(eye, t, limit, wave, light_area, rng);
+        radiance += eye_contribution(eye, t, limit, wave, light_area, rng);
         if (t >= limit)
             break;
         float pdf;
-        advance_eye_sampled(eye, L, wave, rng, t, pdf);
+        eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, t, pdf);
     }
     if (CORNELL_GLASS)
-        return xyz_observer(nm) * (L.hero * (300. / 106.856895));
-    return xyz_observer(nm) * (L.hero / (106.856895 * color::spectrum::visible_sample_pdf(u))) +
-           params.neutral_xyz.xyz * L.neutral;
+        return xyz_observer(nm) * (radiance * (300. / 106.856895));
+    return xyz_observer(nm) * (radiance / (106.856895 * color::spectrum::visible_sample_pdf(u)));
 }
 
 [shader("raygeneration")] func raygen_main() {
@@ -564,7 +426,7 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
             xyz += sample_xyz(pixel, size, uint2(low, high));
         }
     }
-    xyz *= params.light_emission.z / float(SPP_PER_FRAME);
+    xyz /= float(SPP_PER_FRAME);
     let rgb = float3(dot(xyz, float3(3.24097, -1.53738, -0.49861)),
                      dot(xyz, float3(-0.96924, 1.87597, 0.04156)),
                      dot(xyz, float3(0.05563, -0.20398, 1.05697)));

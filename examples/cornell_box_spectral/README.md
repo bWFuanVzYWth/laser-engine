@@ -22,5 +22,5 @@ cargo run --release -p cornell_box_spectral --bin cornell_box_glass
 cargo run --release -p cornell_box_spectral --bin cornell_box_glass -- --headless --frames 2048 --output target/cornell-glass.png
 ```
 
-使用 `--geometric-normals` 可与 `dispersion_prism --scene cornell-glass` 采用相同的玻璃边界。
-四波长 PT 本身的采样与路径终止策略各自保留。 [Cornell PT 与 BDPT 对比](../dispersion_prism/README.md#玻璃兔与龙)
+使用 `--geometric-normals` 可与 `spectral_caustics --scene cornell-glass` 采用相同的玻璃边界。
+四波长 PT 本身的采样与路径终止策略各自保留。 [Cornell 玻璃场景的 PT 与 VCM](../spectral_caustics/README.md#玻璃兔与龙)

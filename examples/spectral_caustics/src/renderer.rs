@@ -1,4 +1,4 @@
-use crate::{Options, Result, Scene, Technique, View, prism_scene, water_scene};
+use crate::{Options, Result, Scene, Technique, water_scene};
 use cornell_box_scene as cornell;
 use laser_vulkan::{RayProgram, TriangleScene};
 use laser_window::winit::{dpi::PhysicalSize, window::Window};
@@ -8,11 +8,23 @@ use std::{borrow::Cow, path::Path};
 // 颗粒观感更接近普通路径追踪。选择该档位意味着接受较高的等时 RMSE。
 const DEFAULT_RADIUS_PIXELS: f32 = 1.;
 
+pub(super) struct Camera {
+    pub origin: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+}
+
+pub(super) struct Lamp {
+    pub corner: [f32; 3],
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     iteration: vcm::Iteration,
-    light_emission: [f32; 4],
     camera_origin: [f32; 4],
     camera_forward: [f32; 4],
     camera_right: [f32; 4],
@@ -20,9 +32,9 @@ struct Params {
     light_corner: [f32; 4],
     light_u: [f32; 4],
     light_v: [f32; 4],
-    transport: [f32; 4],
-    optics: [f32; 4],
-    neutral_xyz: [f32; 4],
+    optics: [f32; 2],
+    dispersion: f32,
+    boundary_base: u32,
     cornell_emission: [f32; 4],
 }
 
@@ -30,12 +42,13 @@ pub(super) struct Renderer {
     pub backend: laser_vulkan::RayDispatch,
     pub samples: offline_pt::SampleCount,
     iteration: vcm::Iteration,
-    transport: [f32; 4],
     radius_pixels: Option<f32>,
-    optics: [f32; 4],
+    optics: [f32; 2],
+    dispersion: f32,
+    boundary_base: u32,
     spp_per_frame: u32,
-    camera: prism_scene::Camera,
-    lamp: prism_scene::Lamp,
+    camera: Camera,
+    lamp: Lamp,
 }
 
 impl Renderer {
@@ -88,20 +101,18 @@ impl Renderer {
             Scene::CornellGlass => (
                 cornell::glass::geometry(false).triangles,
                 Cow::Borrowed(bytemuck::cast_slice(&cornell::spectra::SAMPLES)),
-                prism_scene::Camera {
+                Camera {
                     origin: cornell::CAMERA_ORIGIN,
                     forward: cornell::CAMERA_FORWARD,
                     right: cornell::CAMERA_RIGHT,
                     up: cornell::CAMERA_UP,
-                    fit_aspect: 0.,
                 },
-                prism_scene::Lamp {
+                Lamp {
                     corner: cornell::LIGHT_CORNER,
                     u: cornell::LIGHT_EDGE_U,
                     v: cornell::LIGHT_EDGE_V,
-                    emission: [0., 1., 1., 0.],
                 },
-                [cornell::glass::IOR, 64.2, 0., 0.],
+                [cornell::glass::IOR, 64.2],
             ),
             Scene::WaterCaustic => {
                 let water = water_scene::geometry()?;
@@ -110,22 +121,7 @@ impl Renderer {
                     Cow::Owned(water.storage),
                     water_scene::camera(),
                     water_scene::LAMP,
-                    [water_scene::IOR, water_scene::ABBE, 0., 0.],
-                )
-            }
-            Scene::Prism => {
-                let prism = prism_scene::Scene::new(options.view.unwrap_or_default());
-                (
-                    prism.triangles,
-                    Cow::Borrowed(&prism_scene::OBSERVER[..]),
-                    prism.camera,
-                    prism.lamp,
-                    [
-                        prism_scene::IOR_D,
-                        prism_scene::ABBE,
-                        prism_scene::ENTRY[0],
-                        prism_scene::ENTRY[2],
-                    ],
+                    [water_scene::IOR, water_scene::ABBE],
                 )
             }
         };
@@ -150,26 +146,16 @@ impl Renderer {
                 )
             })
             .transpose()?;
-        // 窄出光锥完全落入玻璃入射面，只有直视视图的宽光束需要面积灯 NEE。
-        let specialization = [
-            u32::from(
-                use_vcm
-                    || options.scene != Scene::Prism
-                    || options.view.unwrap_or_default() == View::Direct,
-            ),
-            spp_per_frame,
-            u32::from(cornell_glass),
-            u32::from(options.scene == Scene::WaterCaustic),
-        ];
+        let specialization = [spp_per_frame, u32::from(cornell_glass)];
         let program = RayProgram {
             callables: &[],
             raygen: if use_vcm {
                 include_bytes!(concat!(env!("OUT_DIR"), "/vcm_emit.spv"))
             } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/prism_raygen_main.spv"))
+                include_bytes!(concat!(env!("OUT_DIR"), "/raygen_main.spv"))
             },
-            miss: include_bytes!(concat!(env!("OUT_DIR"), "/prism_miss_main.spv")),
-            closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/prism_closest_hit_main.spv")),
+            miss: include_bytes!(concat!(env!("OUT_DIR"), "/miss_main.spv")),
+            closest_hit: include_bytes!(concat!(env!("OUT_DIR"), "/closest_hit_main.spv")),
             specialization: &specialization,
             debug_info: true,
         };
@@ -215,14 +201,8 @@ impl Renderer {
             spp_per_frame,
             camera,
             lamp,
-            transport: [
-                options
-                    .dispersion
-                    .unwrap_or(f32::from(options.scene == Scene::Prism)),
-                f32::from_bits(boundary_base),
-                0.,
-                0.,
-            ],
+            dispersion: options.dispersion.unwrap_or(f32::from(use_vcm)),
+            boundary_base,
             optics,
         })
     }
@@ -241,7 +221,6 @@ impl Renderer {
         if self.backend.is_minimized() {
             return Ok(false);
         }
-        let (width, height) = self.backend.extent();
         let next = self
             .samples
             .advance(self.spp_per_frame)
@@ -250,8 +229,9 @@ impl Renderer {
         self.iteration.frame[0] = low;
         self.iteration.frame[2] = high;
         let v4 = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
-        let (right, up) = self.camera.axes(width as f32 / height as f32);
+        let Camera { right, up, .. } = self.camera;
         if let Some(pixels) = self.radius_pixels {
+            let (_, height) = self.backend.extent();
             let length = |axis: [f32; 3]| axis.iter().map(|x| x * x).sum::<f32>().sqrt();
             let pixel_scale = 2. * length(right).min(length(up)) / height as f32;
             self.iteration.set_pixel_radius(
@@ -262,7 +242,6 @@ impl Renderer {
         }
         let params = Params {
             iteration: self.iteration,
-            light_emission: self.lamp.emission,
             camera_origin: v4(self.camera.origin),
             camera_forward: v4(self.camera.forward),
             camera_right: v4(right),
@@ -270,9 +249,9 @@ impl Renderer {
             light_corner: v4(self.lamp.corner),
             light_u: v4(self.lamp.u),
             light_v: v4(self.lamp.v),
-            transport: self.transport,
+            dispersion: self.dispersion,
+            boundary_base: self.boundary_base,
             optics: self.optics,
-            neutral_xyz: prism_scene::NEUTRAL_XYZ,
             cornell_emission: cornell::spectra::EMISSION,
         };
         match self.backend.submit(bytemuck::bytes_of(&params))? {
