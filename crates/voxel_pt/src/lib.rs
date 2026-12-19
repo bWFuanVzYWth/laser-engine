@@ -70,6 +70,7 @@ pub fn initialize_tables(dispatch: &mut laser_vulkan::RayDispatch) -> laser_vulk
 pub struct Params {
     pub camera: voxel_surface::Camera,
     pub sun: [f32; 3],
+    /// 实时为帧号，逐像素渐进时为从零开始的样本号。与历史重置策略分开。
     pub frame: u32,
     pub materials: u64,
     /// 每条主路径最多追踪 1..=256 条射线，相机射线计为第一条。阴影等辅助查询不计入。
@@ -80,6 +81,7 @@ pub struct Params {
     pub has_materials: u32,
     pub roulette_start: u32,
     pub seed: u32,
+    /// 0 按像素渐进，1 按帧做屏幕分层，其他正值用于对照旧版分组序列。
     pub sample_group: u32,
     pub history_frames: u32,
     pub alias_offset: u32,

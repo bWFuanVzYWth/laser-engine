@@ -8,11 +8,32 @@ struct Product {
 
 /// 每次反弹使用四个分别编号的采样域，stream 取 0 到 3，具体用途由调用方分配。
 public struct PathSampler {
-    private sampling::CyclesPure sequence;
+    private sampling::Sobol sequence;
 
-    /// 从像素、低高两个 32 位样本编号、种子和样本组大小初始化。
-    public __init(uint2 pixel, uint2 index, uint seed, uint group_size) {
-        sequence = sampling::CyclesPure(pixel, index.x, seed ^ index.y, group_size);
+    /// 默认按像素逐样本渐进。index 为低字在前的 64 位样本号，正组长可重放旧分组。
+    public __init(uint2 pixel, uint2 index, uint seed, uint group_size = 0u) {
+        sequence = sampling::Sobol::for_pixel(pixel, index, seed, group_size);
+    }
+
+    /// 一轮发射沿完整路径编号分层，迭代号只选择扰乱。与相机的时间维分开。
+    public static func light_path(uint path, uint2 iteration, uint seed) -> PathSampler {
+        return PathSampler(sampling::Sobol::light_path(path, iteration, seed));
+    }
+
+    private __init(sampling::Sobol sequence) {
+        this.sequence = sequence;
+    }
+
+    /// xy 是像素内偏移，z 是本条相机路径的波长样本。VCM 只取 xy。
+    public func camera_sample() -> float3 {
+        return sequence.sample_3d();
+    }
+
+    /// VCM 相机、探测与发射必须使用相同迭代号和种子。与相机 xy 共用索引，
+    /// 只把 z 的扰乱键换成全帧共享的键，保证连接两端的波长相同。
+    public static func shared_wavelength(uint2 iteration, uint seed) -> float {
+        let global = sampling::Sobol::progressive(0u, iteration, seed ^ 0x25b84ef1u);
+        return global.sample_3d().z;
     }
 
     /// 取得指定反弹和采样域的原始位，stream 与 sample_1d 相同。

@@ -45,9 +45,9 @@ struct PhotonWave {
 };
 
 func photon_wave() -> PhotonWave {
-    let key = wavelength_sample(sampling::CyclesPure(
-        uint2(0u), params.iteration.frame.x,
-        params.iteration.frame.w ^ 0x25b84ef1u ^ params.iteration.frame.z, 64u));
+    // 探测、发射和成像共用同一个波长，不受相机分组与路径编号影响。
+    let frame = params.iteration.frame;
+    WavelengthSample key = {offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w)};
     return {key, spectral::wavelengths(key.u)};
 }
 
@@ -334,17 +334,17 @@ struct PhotonLaunch {
     bool sun;
 };
 
-func photon_launch(uint2 pixel, uint2 frame, uint seed, offline_pt::PathSampler rng,
-                   PhotonWave wave, EmissionGuide guide) -> PhotonLaunch {
-    let choice = offline_pt::PathSampler(pixel, frame, seed ^ 0xa2b4ef16u, 64u);
-    let lamp_rng = offline_pt::PathSampler(pixel, frame, seed ^ 0xc1b94193u, 64u);
+func photon_launch(uint path, uint2 frame, uint seed, offline_pt::PathSampler rng, PhotonWave wave,
+                   EmissionGuide guide) -> PhotonLaunch {
+    let choice = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xa2b4ef16u);
+    let lamp_rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xc1b94193u);
     let sun_fraction = photon_sun_fraction();
     let emit_sun = rng.sample_1d(2u, 0u) < sun_fraction;
     RayDesc ray = {};
     PhotonLamp lamp = {};
     float beta = 0., trace_pdf = 0., first_pdf = 0.;
     if (emit_sun) {
-        let solar = sampling::CyclesPure(pixel, frame.x, seed ^ frame.y ^ 0xd9813c7bu, 64u);
+        let solar = sampling::Sobol::light_path(path, frame, seed ^ 0xd9813c7bu);
         let direction = lighting::sun_direction(params.sun, solar, 0u);
         if (photon_in_sun(direction)) {
             let plane = photon_sun_plane(direction);

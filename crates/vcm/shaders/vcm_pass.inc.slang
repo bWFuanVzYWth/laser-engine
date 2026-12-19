@@ -71,8 +71,8 @@ func cache_light_vertex(uint slot, uint info, End light, vcm::Prefix prefix, uin
 }
 
 func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusField radius) {
-    let rng = offline_pt::PathSampler(uint2(path & 1023u, path >> 10u), params.iteration.frame.xz,
-                                      params.iteration.frame.w ^ 0xe825a4d7u, 64u);
+    let rng = offline_pt::PathSampler::light_path(path, params.iteration.frame.xz,
+                                                  params.iteration.frame.w ^ 0xe825a4d7u);
     var light = start_light(rng, light_area, wave);
     var prefix : vcm::Prefix = {};
     if (light.material != MISS)
@@ -268,10 +268,10 @@ func vcm_merge(End eye, vcm::Prefix prefix, uint max_depth, Wavelength wave, Mer
 func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField radius) -> float3 {
     let index = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
-    let rng = offline_pt::PathSampler(pixel, index, seed, 64u);
-    let connection_rng = offline_pt::PathSampler(pixel, index, seed ^ 0xa511e9b3u, 64u);
+    let rng = offline_pt::PathSampler(pixel, index, seed);
+    let connection_rng = offline_pt::PathSampler(pixel, index, seed ^ 0xa511e9b3u);
     let light_path = connection_rng.sample_index(SPLIT, 1u, params.iteration.cache.x);
-    let direction = offline_pt::pinhole_direction(pixel, size, rng.sample_2d(BSDF_UV, 0u),
+    let direction = offline_pt::pinhole_direction(pixel, size, rng.camera_sample().xy,
                                                   params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);
     var eye = read_end(trace(params.camera_origin.xyz, direction, 1e20), -direction, 1.);

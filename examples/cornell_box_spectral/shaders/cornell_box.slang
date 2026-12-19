@@ -9,9 +9,7 @@ import math_delta;
 import math_frame;
 import math_fresnel;
 
-static const uint CYCLES_SPP = 64u;
 static const uint ROULETTE_START = 5u;
-static const uint CAMERA_JITTER = 0u;
 static const uint LIGHT_UV = 1u;
 static const uint BSDF_UV = 2u;
 static const uint ROULETTE = 3u;
@@ -312,11 +310,11 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler, WavelengthSam
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
     let index = params.frame.xz;
-    let sampler = offline_pt::PathSampler(pixel, index, params.frame.w, CYCLES_SPP);
-    let jitter = sampler.sample_2d(CAMERA_JITTER, 0u);
-    let direction = offline_pt::pinhole_direction(pixel, size, jitter, params.camera_forward.xyz,
+    let sampler = offline_pt::PathSampler(pixel, index, params.frame.w);
+    let camera = sampler.camera_sample();
+    let direction = offline_pt::pinhole_direction(pixel, size, camera.xy, params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);
-    let wavelengths = sample_wavelengths(sampler.sample_1d(CAMERA_JITTER, 1u));
+    let wavelengths = sample_wavelengths(camera.z);
     let spectrum = trace_path(direction, sampler, wavelengths);
     let radiance = spectral_to_rgb(wavelengths, spectrum);
     offline_pt::accumulate(accumulation, pixel, index, radiance);

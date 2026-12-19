@@ -7,7 +7,7 @@ uint chain_domain(uint bounce) {
 }
 
 pt::LightDirection sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint point, float3 view,
-                                float ior, bool fold, sampling::CyclesPure rng, uint bounce) {
+                                float ior, bool fold, sampling::Sobol rng, uint bounce) {
     let domain = chain_domain(bounce);
     let disk = lighting::sun_direction(params.sun, rng, domain);
     let normal = dot(point.normal, view) < 0. ? -point.normal : point.normal;
@@ -18,7 +18,7 @@ pt::LightDirection sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint po
 // 只消费终点太阳盘，因此无需计算中间发光或沿途天空，也不需要保存顶点数组。
 SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoint point,
                                     float3 direction, SpectralPacket beta, PathState path,
-                                    sampling::CyclesPure rng, uint bounce) {
+                                    sampling::Sobol rng, uint bounce) {
     var ray = RayDesc(pt::offset_origin(point, direction), 0., direction, lighting::FAR_DISTANCE);
     var ior = path.medium_ior;
     var extinction = path.extinction;

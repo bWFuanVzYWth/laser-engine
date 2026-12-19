@@ -387,14 +387,14 @@ func vcm_reverse_pdf(End previous, float3 outgoing, Wavelength wave, bool delta)
 #include "vcm_pass.inc.slang"
 #else
 func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
-    let rng = offline_pt::PathSampler(pixel, index, params.iteration.frame.w, 64u);
-    let ray = offline_pt::pinhole_direction(pixel, size, rng.sample_2d(BSDF_UV, 0u),
-                                            params.camera_forward.xyz, params.camera_right.xyz,
-                                            params.camera_up.xyz);
+    let rng = offline_pt::PathSampler(pixel, index, params.iteration.frame.w);
+    let camera = rng.camera_sample();
+    let ray = offline_pt::pinhole_direction(pixel, size, camera.xy, params.camera_forward.xyz,
+                                            params.camera_right.xyz, params.camera_up.xyz);
     var eye = read_end(trace(params.camera_origin.xyz, ray, 1e20), -ray, 1.);
     if (eye.material == MISS)
         return float3(0.);
-    let u = rng.sample_1d(BSDF_EVENT, 0u);
+    let u = camera.z;
     let nm = CORNELL_GLASS ? mad(u, 300., 400.) : color::spectrum::sample_visible_wavelength(u);
     let wave = wavelength_material(nm);
     let limit = params.iteration.frame.y + 2u;

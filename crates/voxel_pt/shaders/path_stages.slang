@@ -1,13 +1,13 @@
 // 由 path_trace.slang 引入。阶段函数的返回值限定跨阶段保留的数据。
-func path_sampler(uint frame) -> sampling::CyclesPure {
-    return sampling::CyclesPure(DispatchRaysIndex().xy, frame, 0xc6c9dc26u ^ params.seed,
-                                params.sample_group);
+func path_sampler(uint frame) -> sampling::Sobol {
+    return sampling::Sobol::for_pixel(DispatchRaysIndex().xy, uint2(frame, 0u),
+                                      0xc6c9dc26u ^ params.seed, params.sample_group);
 }
-func path_sampler() -> sampling::CyclesPure {
+func path_sampler() -> sampling::Sobol {
     return path_sampler(params.frame);
 }
 // PT 与 Fog 使用相同维度和同一样本编号；分支、阴影与反弹不推进波长样本。
-func wavelength_sample(sampling::CyclesPure sampler) -> WavelengthSample {
+func wavelength_sample(sampling::Sobol sampler) -> WavelengthSample {
     return {sampler.sample_1d(0x40000001u)};
 }
 

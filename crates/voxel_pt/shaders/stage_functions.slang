@@ -14,7 +14,7 @@ bool accepts_direct(MaterialHit hit, float3 geometric, pt::LightDirection light)
 
 func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPacket nm,
                     pt::LightDirection lamp, pt::LightDirection sun, pt::LightDirection chain,
-                    sampling::CyclesPure rng, uint bounce, inout SpectralPacket posterior)
+                    sampling::Sobol rng, uint bounce, inout SpectralPacket posterior)
     -> VertexResult {
     VertexResult result = {};
     let frame = openpbr::kernel::frame_from_normal(hit.normal_or_extinction);

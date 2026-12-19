@@ -199,3 +199,49 @@ fn complete_nets_have_low_discrepancy_and_low_frequency_power() -> Result<(), Bo
     assert!(means[1] < 0.25);
     Ok(())
 }
+
+#[test]
+fn sequence_identity_and_strata() -> Result<(), Box<dyn Error>> {
+    const COUNT: usize = 1 << 19;
+    let rows = dispatch::<4>("sequence.slang", [COUNT as u32 / 64, 1], COUNT + 192)?;
+    let (controls, rest) = rows.split_at(64);
+    let (replay, rest) = rest.split_at(64);
+    let (shared, points) = rest.split_at(64);
+
+    // Blender 0dc747e6a92 的第三维以 1、3 开头。检查所有基向量即可覆盖线性变换。
+    let mut columns = [1u32; 32];
+    columns[1] = 3;
+    for i in 2..32 {
+        columns[i] = columns[i - 1] ^ columns[i - 2] ^ (columns[i - 2] << 2);
+    }
+    for (i, &[column, frame, legacy, _]) in controls.iter().enumerate() {
+        assert_eq!(column, columns[i % 32]);
+        assert_eq!(frame, legacy);
+    }
+    assert!(controls.iter().zip(points).any(|(a, b)| a[3] != b[3]));
+    // 旧组长 64 时这两个区间整组重放。浮点输出允许个别重合。
+    assert!(replay.iter().any(|p| p[..2] != p[2..]));
+
+    // 检查原始位的幂次前缀。联合三维只对 4×4×4 检查等量，不推广到任意长宽比。
+    for net in [&points[..64], shared] {
+        let mut bins = [0; 64];
+        let mut paths = [0; 64];
+        for &[x, y, z, w] in net {
+            bins[((x >> 30) * 16 + (y >> 30) * 4 + (z >> 30)) as usize] += 1;
+            paths[(w >> 26) as usize] += 1;
+        }
+        assert_eq!(bins, [1; 64]);
+        assert_eq!(paths, [1; 64]);
+    }
+    for bits in 1..=COUNT.ilog2() {
+        let n = 1 << bits;
+        let mut seen = vec![0u8; n];
+        for point in &points[..n] {
+            for (axis, word) in point.iter().enumerate() {
+                seen[(word >> (32 - bits)) as usize] |= 1 << axis;
+            }
+        }
+        assert!(seen.iter().all(|&mask| mask == 15), "prefix {n}");
+    }
+    Ok(())
+}

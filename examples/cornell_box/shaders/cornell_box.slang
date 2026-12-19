@@ -3,7 +3,6 @@ import offline_pt;
 import pt;
 import brdf;
 
-static const uint CYCLES_SPP = 64u;
 static const uint ROULETTE_START = 5u;
 static const uint CAMERA_JITTER = 0u;
 static const uint LIGHT_UV = 1u;
@@ -195,7 +194,7 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler) -> float3 {
     let pixel = DispatchRaysIndex().xy;
     let size = DispatchRaysDimensions().xy;
     let index = params.frame.xz;
-    let sampler = offline_pt::PathSampler(pixel, index, params.frame.w, CYCLES_SPP);
+    let sampler = offline_pt::PathSampler(pixel, index, params.frame.w);
     let jitter = sampler.sample_2d(CAMERA_JITTER, 0u);
     let direction = offline_pt::pinhole_direction(pixel, size, jitter, params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);

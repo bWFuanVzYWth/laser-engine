@@ -173,7 +173,7 @@ impl Params {
             previous_camera: camera,
             sun,
             frame,
-            sample_group: 256,
+            sample_group: 1,
             max_path_rays: 16,
             seamless_glass: 1,
             roulette_start: 2,

@@ -6,7 +6,7 @@ func surface_emission(MaterialHit hit, PathState path) -> SpectralPacket {
     return path.throughput * spectral::emission(hit.color * hit.intensity, path.wavelengths) *
            weight;
 }
-func stage_dielectric(bool primary_split, MaterialHit hit, sampling::CyclesPure rng, uint bounce,
+func stage_dielectric(bool primary_split, MaterialHit hit, sampling::Sobol rng, uint bounce,
                       inout PathState path, inout RayDesc ray) {
     let normal =
         dot(ray.Direction, hit.endpoint.normal) < 0. ? hit.endpoint.normal : -hit.endpoint.normal;
@@ -29,7 +29,7 @@ func stage_dielectric(bool primary_split, MaterialHit hit, sampling::CyclesPure 
     ray.Direction = outgoing;
     ray.TMin = 0.;
 }
-func stage_surface(bool primary_split, MaterialHit hit, sampling::CyclesPure rng, uint bounce,
+func stage_surface(bool primary_split, MaterialHit hit, sampling::Sobol rng, uint bounce,
                    inout PathState path, inout RayDesc ray, inout SpectralPacket radiance) -> bool {
     let view = -ray.Direction;
     // 不透明 delta 导体无连续 NEE；在创建 BSDF 前即可作同一支持域判定。

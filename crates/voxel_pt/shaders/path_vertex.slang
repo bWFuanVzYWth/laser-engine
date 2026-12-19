@@ -1,6 +1,6 @@
 // 仅成功构造下一条射线时返回 true。原点、波长与雾投影在两条首面路径中一致。
-func trace_vertex(sampling::CyclesPure sampler, uint bounce, float initial_ior,
-                  inout PathState path, inout RayDesc ray, inout SpectralPacket radiance) -> bool {
+func trace_vertex(sampling::Sobol sampler, uint bounce, float initial_ior, inout PathState path,
+                  inout RayDesc ray, inout SpectralPacket radiance) -> bool {
 #if PRIMARY_SPLIT
     let primary_split = bounce == 0;
 #else

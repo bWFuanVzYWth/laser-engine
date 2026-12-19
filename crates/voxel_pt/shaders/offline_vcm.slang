@@ -59,7 +59,7 @@ void photon_pigment(inout MaterialHit hit, float3 view, offline_pt::PathSampler 
     if (index >= params.probe_count)
         return;
     let frame = params.iteration.frame;
-    let rng = offline_pt::PathSampler(pixel, frame.xz, frame.w ^ 0x574fe31bu, 64u);
+    let rng = offline_pt::PathSampler::light_path(index, frame.xz, frame.w ^ 0x574fe31bu);
     let ndc = rng.sample_2d(0u, 0u) * 2. - 1.;
     let camera = params.camera;
     var ray =
@@ -110,11 +110,10 @@ func vcm_store(uint slot, uint info, MaterialHit hit, float3 view, float beta, v
 
 func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
     var slots = vcm::LightSlots(params.iteration, path);
-    let pixel = uint2(path & 1023u, path >> 10u);
     let frame = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
-    let rng = offline_pt::PathSampler(pixel, frame, seed ^ 0xe825a4d7u, 64u);
-    let launch = photon_launch(pixel, frame, seed, rng, wave, emission_guide(path));
+    let rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xe825a4d7u);
+    let launch = photon_launch(path, frame, seed, rng, wave, emission_guide(path));
     let emit_sun = launch.sun;
     let lamp = launch.lamp;
     let trace_pdf = launch.trace_pdf;
@@ -232,7 +231,7 @@ func vcm_direct(PreparedSurface eye, vcm::Prefix prefix, PhotonLamp lamp, Photon
            (lamp.density * (1. + competitors));
 }
 
-func vcm_sun(PreparedSurface eye, sampling::CyclesPure rng, PhotonMedium medium, PhotonWave wave,
+func vcm_sun(PreparedSurface eye, sampling::Sobol rng, PhotonMedium medium, PhotonWave wave,
              uint depth, vcm::Prefix prefix, float full_eta, float sun_fraction,
              EmissionGuide guide) -> float {
     if (!(sun_fraction > 0.) || medium.extinction > 0.)
@@ -363,9 +362,9 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
     let connections =
         offline_pt::PathSampler(pixel, frame, seed ^ 0xa511e9b3u, params.sample_group);
     let lamps = offline_pt::PathSampler(pixel, frame, seed ^ 0x9b6c1eb5u, params.sample_group);
-    let solar =
-        sampling::CyclesPure(pixel, frame.x, seed ^ frame.y ^ 0x761b13a1u, params.sample_group);
-    var ray = camera_ray(params.camera, rng.sample_2d(0u, 0u));
+    let solar = sampling::Sobol::for_pixel(pixel, frame, seed ^ 0x761b13a1u, params.sample_group);
+    let jitter = params.sample_group == 0u ? rng.camera_sample().xy : rng.sample_2d(0u, 0u);
+    var ray = camera_ray(params.camera, jitter);
     var medium =
         photon_medium(params.camera.origin.w > 0. ? dielectric::water() : dielectric::AIR, wave);
     let roulette_scale = rcp(medium.ior * medium.ior);
