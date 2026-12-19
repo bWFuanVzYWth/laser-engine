@@ -89,10 +89,10 @@ public func gap_reflection(float cosine) -> float {
 /// direction 为单位入射方向，normal 朝向入射侧。eta 为目标与当前 IOR 之比，0 标记平行夹层。
 /// 返回是否透射。weight 已含辐亮度模式的折射修正，pdf 是所选离散事件的质量。
 public func scatter(float3 direction, float3 normal, float eta, float u, bool equal_branch_mass,
-                    bool sqrt_proposal, out float3 outgoing, out float weight, out float pdf)
-    -> bool {
+                    bool sqrt_proposal, out float3 outgoing, out float weight, out float pdf,
+                    float gap_ior = 1.5) -> bool {
     let gap = eta == 0.;
-    let n = gap ? 1. / 1.5 : eta;
+    let n = gap ? 1. / gap_ior : eta;
     let c = abs(dot(direction, normal));
     float ct;
     let r = reflectance(n, c, gap, ct);

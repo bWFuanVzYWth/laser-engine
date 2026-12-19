@@ -170,16 +170,8 @@ impl AabbQuery {
             .geometries(geometry)
     }
 
-    pub(crate) fn new(gpu: &mut Gpu, offset: u64, count: u32) -> Result<Self> {
-        if count == 0
-            || !offset.is_multiple_of(8)
-            || offset
-                .checked_add(u64::from(count) * AABB_QUERY_STRIDE)
-                .is_none()
-        {
-            return Err(Error::InvalidInput("invalid AABB query table"));
-        }
-        let mut allocate = |ty, geometry, count| -> Result<_> {
+    pub(crate) fn sizes(gpu: &Gpu, count: u32) -> [u64; 3] {
+        let measure = |ty, geometry, count| {
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             let geometries = [geometry];
             unsafe {
@@ -190,21 +182,42 @@ impl AabbQuery {
                     &mut sizes,
                 );
             }
-            Ok((
-                allocate_acceleration_structure(gpu, ty, sizes.acceleration_structure_size)?,
-                sizes.build_scratch_size,
-            ))
+            sizes
         };
-        let (blas, blas_scratch) = allocate(
+        let blas = measure(
             vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             Self::aabbs(0),
             count,
-        )?;
-        let (tlas, tlas_scratch) = allocate(
+        );
+        let tlas = measure(
             vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             Self::instance_geometry(0),
             1,
+        );
+        [
+            blas.acceleration_structure_size,
+            tlas.acceleration_structure_size,
+            blas.build_scratch_size.max(tlas.build_scratch_size) + gpu.scratch_alignment - 1,
+        ]
+    }
+
+    pub(crate) fn new(gpu: &mut Gpu, offset: u64, count: u32) -> Result<Self> {
+        if count == 0
+            || !offset.is_multiple_of(8)
+            || offset
+                .checked_add(u64::from(count) * AABB_QUERY_STRIDE)
+                .is_none()
+        {
+            return Err(Error::InvalidInput("invalid AABB query table"));
+        }
+        let [bottom, top, scratch_bytes] = Self::sizes(gpu, count);
+        let blas = allocate_acceleration_structure(
+            gpu,
+            vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            bottom,
         )?;
+        let tlas =
+            allocate_acceleration_structure(gpu, vk::AccelerationStructureTypeKHR::TOP_LEVEL, top)?;
         let record = vk::AccelerationStructureInstanceKHR {
             transform: vk::TransformMatrixKHR {
                 matrix: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
@@ -227,7 +240,7 @@ impl AabbQuery {
         )?;
         let scratch = Buffer::new(
             gpu,
-            blas_scratch.max(tlas_scratch) + gpu.scratch_alignment - 1,
+            scratch_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             false,
         )?;

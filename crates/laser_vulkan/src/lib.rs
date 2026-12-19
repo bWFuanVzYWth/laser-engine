@@ -36,7 +36,7 @@ mod reconstruction;
 mod reorder;
 
 pub use borrowed::submit_empty_on_borrowed_queue;
-pub use dispatch::{FrameStatus, RayDispatch};
+pub use dispatch::{FrameStatus, QueryLimits, RayDispatch};
 pub use error::{Error, Result};
 
 /// 在 HDR 图像与 RGBA8 图像间执行的二维计算着色器（绑定 1 和 2）。
@@ -271,6 +271,8 @@ pub struct BorrowedDevice {
     pub opacity_micromap: bool,
     /// 宿主已启用 EXT 重排特性，且驱动报告 REORDER 提示、本会话选择 SER。
     pub shader_reorder: bool,
+    /// 宿主已启用 VK_KHR_ray_query 及 rayQuery 特性，允许临时切换到内联查询管线。
+    pub ray_query: bool,
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};

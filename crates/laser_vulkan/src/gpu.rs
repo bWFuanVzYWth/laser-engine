@@ -74,6 +74,7 @@ pub struct Gpu {
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub rt_properties: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'static>,
     pub scratch_alignment: u64,
+    pub ray_query: bool,
     pub micromap_limits: Option<[u32; 2]>,
     #[cfg(feature = "standalone")]
     pub shader_reorder: bool,
@@ -422,6 +423,7 @@ impl Gpu {
                 accel: khr::acceleration_structure::Device::new(&instance, &device),
                 swapchain_api: khr::swapchain::Device::new(&instance, &device),
                 shader_reorder,
+                ray_query: require_ray_query,
                 micromap_limits: enable_micromap.then(|| Self::opacity_limits(&instance, physical)),
                 _surface_owner: surface_owner,
                 window,
@@ -522,6 +524,7 @@ impl Gpu {
             memory: instance.get_physical_device_memory_properties(physical),
             #[cfg(feature = "standalone")]
             shader_reorder: host.shader_reorder,
+            ray_query: host.ray_query,
             micromap_limits: host
                 .opacity_micromap
                 .then(|| Self::opacity_limits(&instance, physical)),

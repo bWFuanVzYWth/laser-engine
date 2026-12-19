@@ -1,6 +1,7 @@
 import light_tree;
 import emitter_alias;
 import math_delta;
+import dispersion;
 import closure_reflection;
 
 [[vk::binding(10, 0)]] RWByteAddressBuffer photons;
@@ -42,13 +43,25 @@ func emission_guide(uint path) -> EmissionGuide {
 struct PhotonWave {
     WavelengthSample key;
     SpectralPacket nm;
+    float glass_ior, water_ior;
+
+    // 目标介质仍以 d 线 IOR 标识。先识别水的吸收谱，再用本轮的 IOR 折射。
+    func ior(float nd) -> float {
+        return nd == dielectric::WATER_IOR ? water_ior : (nd == 1.5 ? glass_ior : nd);
+    }
 };
 
 func photon_wave() -> PhotonWave {
     // 探测、发射和成像共用同一个波长，不受相机分组与路径编号影响。
     let frame = params.iteration.frame;
     WavelengthSample key = {offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w)};
-    return {key, spectral::wavelengths(key.u)};
+    let nm = spectral::wavelengths(key.u);
+    let wavelength = packet_lane(nm, 0);
+    // 缺少材质实测数据，沿用 spectral_caustics 两个场景的 Abbe 数。
+    const uint FIXED_IOR = 1u << 2;
+    let scale = (params.vcm_diagnostics & FIXED_IOR) == 0u ? 1. : 0.;
+    return {key, nm, openpbr::cauchy_ior(1.5, 64.2, scale, wavelength),
+            openpbr::cauchy_ior(dielectric::WATER_IOR, 55.8, scale, wavelength)};
 }
 
 struct PhotonMedium {
@@ -57,7 +70,7 @@ struct PhotonMedium {
 
 func photon_medium(float4 medium, PhotonWave wave) -> PhotonMedium {
     let sigma = medium_extinction(medium.xyz, medium.w);
-    return {medium.w, packet_lane(spectral::evaluate_coefficient(sigma, wave.nm), 0)};
+    return {wave.ior(medium.w), packet_lane(spectral::evaluate_coefficient(sigma, wave.nm), 0)};
 }
 
 struct PhotonLamp {
@@ -260,12 +273,12 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
     PhotonScatter result = {};
     let importance = mode == openpbr::TransportMode.Importance;
     let g = hit.endpoint.normal;
-    if (hit.status == PathStatus.Dielectric &&
-        dielectric::ratio(medium.ior, hit.ior, hit.thin) == 0.) {
+    if (hit.status == PathStatus.Dielectric && hit.thin != 0. && medium.ior == wave.glass_ior &&
+        hit.ior == 1.5) {
         float3 outgoing;
         float weight, pdf;
         let transmitted = dielectric::scatter(-view, g, 0., rng.sample_1d(1u, depth), false, true,
-                                              outgoing, weight, pdf);
+                                              outgoing, weight, pdf, wave.glass_ior);
         if (transmitted)
             medium = photon_medium(float4(hit.normal_or_extinction, hit.ior), wave);
         // 两侧等折射率，正反方向余弦相同，概率质量相同，eta 因子相消。
@@ -273,7 +286,7 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
     } else if (hit.status == PathStatus.Dielectric) {
         let frame = openpbr::kernel::frame_from_normal(dot(g, view) > 0. ? g : -g);
         let wi = openpbr::kernel::to_local(frame, view);
-        let fresnel = openpbr::closure::dielectric_fresnel(hit.ior / medium.ior);
+        let fresnel = openpbr::closure::dielectric_fresnel(wave.ior(hit.ior) / medium.ior);
         let proposal = openpbr::kernel::refractive_delta_sample<false, mode>(
             wi, rng.sample_1d(1u, depth), fresnel, openpbr::kernel::LOBE_ALL);
         if (!(proposal.pdf > 0.))

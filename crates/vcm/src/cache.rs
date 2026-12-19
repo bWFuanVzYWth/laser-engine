@@ -49,6 +49,9 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// 每槽顶点、连接和 AABB 在同一工作区的总字节数，供宿主按设备限制规划容量。
+    pub const SLOT_BYTES: u64 = VERTEX_BYTES + CONNECTION_BYTES + BOUNDS_BYTES;
+
     /// 检查场景位置范围以及所有缓存地址是否可由 shader 表示。
     pub fn new(
         light_paths: u32,

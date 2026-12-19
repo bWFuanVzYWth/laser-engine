@@ -102,7 +102,7 @@ pub struct Params {
 #[cfg(feature = "vcm")]
 pub fn vcm_program() -> (
     laser_vulkan::RayProgram<'static>,
-    [&'static [u8]; 1],
+    &'static [&'static [u8]; 1],
     &'static [u8],
     &'static [u8],
 ) {
@@ -122,7 +122,7 @@ pub fn vcm_program() -> (
             specialization: &[],
             debug_info: cfg!(shader_debug_info),
         },
-        [stage!("gather")],
+        &const { [stage!("gather")] },
         stage!("any_hit"),
         stage!("probe"),
     )

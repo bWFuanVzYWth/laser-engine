@@ -25,6 +25,96 @@ struct Alternate {
     reconstruction: Option<crate::reconstruction::Reconstruction>,
 }
 
+// 查询期间只保留原管线独占的资源。场景、film、测光与图集归会话所有。
+struct SuspendedTrace {
+    pipeline: RtPipeline,
+    params: Buffer,
+    history: Option<Buffer>,
+    single_pass: bool,
+    pre_trace_enabled: bool,
+}
+
+/// 当前设备的单缓冲、光追派发和加速结构容量。显存预算是快照，不保证后续分配成功。
+pub struct QueryLimits<'a> {
+    gpu: &'a Gpu,
+    pub storage_bytes: u64,
+    pub primitives: u64,
+    pub invocations: u32,
+    max_allocation: u64,
+    available: u64,
+}
+
+impl<'a> QueryLimits<'a> {
+    fn new(gpu: &'a Gpu) -> Result<Self> {
+        if !gpu.ray_query {
+            return Err(Error::InvalidInput("ray query unavailable"));
+        }
+        let mut accel = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut memory = vk::PhysicalDeviceMaintenance3Properties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut accel)
+            .push_next(&mut memory);
+        unsafe {
+            gpu.instance
+                .get_physical_device_properties2(gpu.physical, &mut properties);
+        }
+        let limits = properties.properties.limits;
+        let budget_supported = unsafe {
+            gpu.instance
+                .enumerate_device_extension_properties(gpu.physical)?
+        }
+        .iter()
+        .any(|ext| ext.extension_name_as_c_str().ok() == Some(ash::ext::memory_budget::NAME));
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        if budget_supported {
+            unsafe {
+                gpu.instance.get_physical_device_memory_properties2(
+                    gpu.physical,
+                    &mut vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget),
+                );
+            }
+        }
+        let available = gpu
+            .memory
+            .memory_heaps_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|(i, h)| {
+                if budget_supported {
+                    budget.heap_budget[i].saturating_sub(budget.heap_usage[i])
+                } else {
+                    h.size
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        Ok(Self {
+            gpu,
+            storage_bytes: u64::from(limits.max_storage_buffer_range)
+                .min(memory.max_memory_allocation_size),
+            max_allocation: memory.max_memory_allocation_size,
+            primitives: accel.max_primitive_count,
+            invocations: gpu.rt_properties.max_ray_dispatch_invocation_count,
+            available,
+        })
+    }
+
+    /// 仅询问驱动构建尺寸，计入 BLAS、TLAS、共享 scratch 和实例记录，不创建资源。
+    pub fn fits(&self, count: u32, workspace_bytes: u64) -> bool {
+        if count == 0 || u64::from(count) > self.primitives || workspace_bytes > self.storage_bytes
+        {
+            return false;
+        }
+        let sizes = crate::raytracing::AabbQuery::sizes(self.gpu, count);
+        sizes.iter().all(|&n| n <= self.max_allocation)
+            && sizes
+                .into_iter()
+                .fold(workspace_bytes + 64, u64::saturating_add)
+                <= self.available
+    }
+}
+
 struct Film {
     color: Image,
     format: vk::Format,
@@ -530,6 +620,7 @@ pub struct RayDispatch {
     spectrum_tables: Option<crate::spectrum_tables::SpectrumTables>,
     shader_history: Option<Buffer>,
     aabb_query: Option<crate::raytracing::AabbQuery>,
+    suspended: Option<Box<SuspendedTrace>>,
     swapchain: Option<Swapchain>,
     bindings_dirty: bool,
     #[cfg(feature = "frame-timing")]
@@ -663,9 +754,11 @@ impl RayDispatch {
             requested,
             debug,
             query,
-            |enabled| match omm {
-                Some((program, hit)) if enabled.opacity_micromap => (program, Some(hit)),
-                _ => (program, any_hit),
+            |enabled, _| {
+                Ok(match omm {
+                    Some((program, hit)) if enabled.opacity_micromap => (program, Some(hit)),
+                    _ => (program, any_hit),
+                })
             },
         )
     }
@@ -696,8 +789,41 @@ impl RayDispatch {
             requested,
             shader_debug_info,
             false,
-            select,
+            |features, _| Ok(select(features)),
         )
+    }
+
+    /// 在离屏设备选定之后、分配工作区之前，用同一设备的限制决定查询程序和派发规模。
+    #[cfg(feature = "standalone")]
+    pub fn new_instanced_query<'a, 'shader>(
+        size: PhysicalSize<u32>,
+        validate: bool,
+        scene: TriangleScene<'_>,
+        uniform_bytes: usize,
+        output: crate::RayOutput<'a>,
+        shader_debug_info: bool,
+        select: impl FnOnce(
+            QueryLimits<'_>,
+        ) -> Result<(RayProgramVariants<'shader>, Option<&'shader [u8]>)>,
+    ) -> Result<Self> {
+        Self::new_instanced_configured(
+            None,
+            size,
+            validate,
+            scene,
+            &[],
+            uniform_bytes,
+            output,
+            crate::RayFeatures::default(),
+            shader_debug_info,
+            true,
+            |_, gpu| select(QueryLimits::new(gpu)?),
+        )
+    }
+
+    /// 获取当前设备的查询预算。只在新建查询管线时采集，不能跨帧假设剩余显存不变。
+    pub fn query_limits(&self) -> Result<QueryLimits<'_>> {
+        QueryLimits::new(&self.gpu)
     }
 
     #[cfg(feature = "standalone")]
@@ -712,7 +838,7 @@ impl RayDispatch {
         requested: crate::RayFeatures,
         shader_debug_info: bool,
         ray_query: bool,
-        select: impl FnOnce(crate::RayFeatures) -> (P, Option<&'hit [u8]>),
+        select: impl FnOnce(crate::RayFeatures, &Gpu) -> Result<(P, Option<&'hit [u8]>)>,
     ) -> Result<Self> {
         let output = output.into();
         let debug = shader_debug_info
@@ -726,10 +852,13 @@ impl RayDispatch {
         } else {
             Gpu::new(window, validate, debug, requested)?
         };
-        let (program, any_hit) = select(crate::RayFeatures {
-            opacity_micromap: gpu.micromap_limits.is_some(),
-            shader_reorder: gpu.shader_reorder,
-        });
+        let (program, any_hit) = select(
+            crate::RayFeatures {
+                opacity_micromap: gpu.micromap_limits.is_some(),
+                shader_reorder: gpu.shader_reorder,
+            },
+            &gpu,
+        )?;
         let program = program.into();
         if program.aabb_query.is_some() && !ray_query {
             return Err(Error::InvalidInput(
@@ -750,6 +879,7 @@ impl RayDispatch {
 
     /// 在宿主设备上创建离屏光追管线与私有命令池。
     /// # Safety
+    /// ray_query 为真时，设备须已启用 VK_KHR_ray_query 和 rayQuery。
     /// 句柄必须来自启用 BDA、AS 和 RT pipeline 的同一设备，宿主须保持其存活并串行提交同一队列。
     pub unsafe fn new_borrowed<'a, 'shader>(
         host: crate::BorrowedDevice,
@@ -762,9 +892,9 @@ impl RayDispatch {
         output: impl Into<crate::RayOutput<'a>>,
     ) -> Result<Self> {
         let program = program.into();
-        if program.aabb_query.is_some() {
+        if program.aabb_query.is_some() && !host.ray_query {
             return Err(Error::InvalidInput(
-                "AABB queries require an owned ray query device",
+                "AABB queries require rayQuery on the host device",
             ));
         }
         let gpu = unsafe { Gpu::borrow(host) }?;
@@ -920,6 +1050,7 @@ impl RayDispatch {
             spectrum_tables: None,
             shader_history: None,
             aabb_query,
+            suspended: None,
             swapchain,
             previous: Default::default(),
             bindings_dirty: true,
@@ -1598,18 +1729,27 @@ impl RayDispatch {
     /// 分配由本会话独占的跨帧读写区。地址有效至下一次成功分配或会话销毁。
     /// 调用者按自己的分辨率分配并初始化；每次光追提交前同步上一帧的读写。
     pub fn allocate_shader_history(&mut self, bytes: u64) -> Result<u64> {
+        self.complete_frame()?;
+        let next =
+            Self::shader_workspace(&self.gpu, &self.pipeline, self.aabb_query.as_ref(), bytes)?;
+        let address = next.address();
+        self.shader_history = Some(next);
+        Ok(address)
+    }
+
+    fn shader_workspace(
+        gpu: &Gpu,
+        pipeline: &RtPipeline,
+        query: Option<&crate::raytracing::AabbQuery>,
+        bytes: u64,
+    ) -> Result<Buffer> {
         if bytes == 0 {
             return Err(Error::InvalidInput("empty shader history"));
         }
-        self.complete_frame()?;
-        if !self.pipeline.following.is_empty() {
-            let limit = unsafe {
-                self.gpu
-                    .instance
-                    .get_physical_device_properties(self.gpu.physical)
-            }
-            .limits
-            .max_storage_buffer_range;
+        if !pipeline.following.is_empty() {
+            let limit = unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }
+                .limits
+                .max_storage_buffer_range;
             if bytes > u64::from(limit) {
                 return Err(Error::InvalidInput(
                     "ray pass workspace exceeds maxStorageBufferRange",
@@ -1618,7 +1758,7 @@ impl RayDispatch {
         }
         let mut usage =
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
-        if let Some(query) = &self.aabb_query {
+        if let Some(query) = query {
             if bytes < query.workspace_end() {
                 return Err(Error::InvalidInput(
                     "shader history does not contain the AABB table",
@@ -1626,21 +1766,95 @@ impl RayDispatch {
             }
             usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
         }
-        let next = Buffer::new(&self.gpu, bytes, usage, false)?;
-        let address = next.address();
-        if !self.pipeline.following.is_empty() {
+        let next = Buffer::new(gpu, bytes, usage, false)?;
+        if !pipeline.following.is_empty() {
             let info = [vk::DescriptorBufferInfo::default()
                 .buffer(next.raw)
                 .range(bytes)];
             let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.pipeline.set)
+                .dst_set(pipeline.set)
                 .dst_binding(10)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info);
-            unsafe { self.gpu.device.update_descriptor_sets(&[write], &[]) };
+            unsafe { gpu.device.update_descriptor_sets(&[write], &[]) };
         }
-        self.shader_history = Some(next);
-        Ok(address)
+        Ok(next)
+    }
+
+    /// 在原生测光 HDR 上临时使用带 AABB 查询的多阶段程序。要求相同场景布局和同序的 SBT 键。
+    /// 等待在途帧，成功后由调用方重启累积。失败保留原程序、参数与工作区。不可嵌套。
+    pub fn begin_query_pipeline(
+        &mut self,
+        program: RayProgramVariants<'_>,
+        any_hit: Option<&[u8]>,
+        transform: drt::DisplayTransform,
+        uniform_bytes: usize,
+        workspace_bytes: u64,
+    ) -> Result<()> {
+        let Some((offset, capacity)) = program.aabb_query else {
+            return Err(Error::InvalidInput("missing query table"));
+        };
+        if !self.gpu.ray_query
+            || self.aabb_query.is_some()
+            || self.meter.is_none()
+            || self.film.format != vk::Format::R32G32B32A32_SFLOAT
+            || self.swapchain.is_some()
+            || self.opaque != any_hit.is_none()
+            || program.hit_constants.len().max(1) != self.pipeline.hit_count as usize
+            || program.guides.is_some()
+            || uniform_bytes == 0
+        {
+            return Err(Error::InvalidInput("incompatible query pipeline"));
+        }
+        self.complete_frame()?;
+        self.prepare(|this| {
+            let params = Buffer::resident(
+                &this.gpu,
+                uniform_bytes as u64,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?;
+            let pipeline = RtPipeline::new(
+                &mut this.gpu,
+                &program,
+                any_hit,
+                Some(metered_display(transform, false)),
+                true,
+                false,
+            )?;
+            let query = crate::raytracing::AabbQuery::new(&mut this.gpu, offset, capacity)?;
+            query.bind(&this.gpu, pipeline.set);
+            let history =
+                Self::shader_workspace(&this.gpu, &pipeline, Some(&query), workspace_bytes)?;
+            this.suspended = Some(Box::new(SuspendedTrace {
+                pipeline: std::mem::replace(&mut this.pipeline, pipeline),
+                params: std::mem::replace(&mut this.params, params),
+                history: this.shader_history.replace(history),
+                single_pass: std::mem::replace(&mut this.single_pass, false),
+                pre_trace_enabled: std::mem::replace(&mut this.pre_trace_enabled, true),
+            }));
+            this.aabb_query = Some(query);
+            this.bindings_dirty = true;
+            Ok(())
+        })
+    }
+
+    /// 等待查询帧完成后恢复原程序。失败时保留查询模式。尺寸改变后调用方须重配分辨率相关工作区。
+    pub fn end_query_pipeline(&mut self) -> Result<()> {
+        self.complete_frame()?;
+        let saved = self
+            .suspended
+            .take()
+            .ok_or(Error::InvalidInput("no suspended pipeline"))?;
+        self.gpu.retire((
+            std::mem::replace(&mut self.pipeline, saved.pipeline),
+            std::mem::replace(&mut self.params, saved.params),
+            std::mem::replace(&mut self.shader_history, saved.history),
+            self.aabb_query.take(),
+        ));
+        self.single_pass = saved.single_pass;
+        self.pre_trace_enabled = saved.pre_trace_enabled;
+        self.bindings_dirty = true;
+        Ok(())
     }
 
     /// 返回每轮重建使用的专用 BLAS、TLAS、实例和 scratch 缓冲大小。
@@ -1750,7 +1964,7 @@ impl RayDispatch {
     /// 失败保留当前模式。切回多路径前须按当前尺寸重新准备工作区。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn set_native_pipeline(&mut self, native: bool) -> Result<()> {
-        if self.alternate.is_none() {
+        if self.suspended.is_some() || self.alternate.is_none() {
             return Err(Error::InvalidInput("missing native pipeline"));
         }
         let format = if native {
