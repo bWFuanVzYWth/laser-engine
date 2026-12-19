@@ -2,6 +2,10 @@ module offline_pt;
 import sampling;
 
 namespace offline_pt {
+struct Product {
+    uint lo, hi;
+};
+
 /// 每次反弹使用四个分别编号的采样域，stream 取 0 到 3，具体用途由调用方分配。
 public struct PathSampler {
     private sampling::CyclesPure sequence;
@@ -9,6 +13,22 @@ public struct PathSampler {
     /// 从像素、低高两个 32 位样本编号、种子和样本组大小初始化。
     public __init(uint2 pixel, uint2 index, uint seed, uint group_size) {
         sequence = sampling::CyclesPure(pixel, index.x, seed ^ index.y, group_size);
+    }
+
+    /// 取得指定反弹和采样域的原始位，stream 与 sample_1d 相同。
+    public func sample_bits(uint stream, uint bounce) -> uint {
+        return sequence.sample_bits((bounce << 2) | stream);
+    }
+
+    /// count 必须为正。取 32 位乘积的高半，等价于 floor(bits * count / 2^32)。
+    /// count 为 2 的幂时直接对应样本高位，否则任意两槽的原像数至多相差一。
+    public func sample_index(uint stream, uint bounce, uint count) -> uint {
+        let bits = sample_bits(stream, bounce);
+        let product = spirv_asm {
+        result:
+            $$Product = OpUMulExtended $bits $count;
+        };
+        return product.hi;
     }
 
     /// 取得指定反弹和采样域的一维样本。

@@ -51,11 +51,15 @@ public struct CyclesPure {
             seed ^= cycles_hash(block);
         index = cycles_morton(pixel, cycles_scene_seed(seed)) * count + sample_index % count;
     }
-    /// 返回指定采样域的一维样本。
-    public func sample_1d(uint domain) -> float {
+    /// 返回扰乱后的一维原始位。离散决策直接取高位，避免经过浮点缩放。
+    public func sample_bits(uint domain) -> uint {
         let seed = cycles_hash(domain);
         let i = sobol_bits::owen_reversed(reversebits(index), seed ^ 0xbff95bfeu);
-        return float(sobol_bits::owen_reversed(i, seed ^ 0x635c77bdu)) * CYCLES_SCALE;
+        return sobol_bits::owen_reversed(i, seed ^ 0x635c77bdu);
+    }
+    /// 返回指定采样域的一维样本，保留 Cycles 的连续样本序列。
+    public func sample_1d(uint domain) -> float {
+        return float(sample_bits(domain)) * CYCLES_SCALE;
     }
     /// 返回指定采样域的一对 Sobol 分量。
     public func sample_2d(uint domain) -> float2 {

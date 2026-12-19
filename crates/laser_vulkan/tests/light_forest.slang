@@ -2,9 +2,10 @@ import light_tree;
 [[vk::binding(1, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<float4> film;
 [shader("raygeneration")] void raygen_main() {
     let pixel = DispatchRaysIndex().xy;
-    let n = DispatchRaysDimensions().x;
+    // 4096 个分层样本，首尾两项额外覆盖整个选择器的端点。
+    let bits = pixel.x == 0u ? 0u : pixel.x == 4095u ? 0xffffffffu : (pixel.x << 20u) + (1u << 19u);
     let p = float3(2, 2, 1);
-    let s = light_tree::select_light(p, (float(pixel.x) + 0.5) / float(n));
+    let s = light_tree::select_light_bits(p, bits);
     let reverse = light_tree::light_pmf(p, s.instance, s.quad);
     let bad = light_tree::light_pmf(p, 0xffffff, 0xffffffff);
     bool normalized = true;

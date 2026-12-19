@@ -99,8 +99,8 @@ func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rn
 
 func photon_sample_lamp(float3 reference, offline_pt::PathSampler rng, uint depth, PhotonWave wave)
     -> PhotonLamp {
-    return photon_lamp_point(light_tree::select_light(reference, rng.sample_1d(0u, depth)), rng,
-                             depth, wave);
+    return photon_lamp_point(light_tree::select_light_bits(reference, rng.sample_bits(0u, depth)),
+                             rng, depth, wave);
 }
 
 func photon_emission_pdf(float cosine, bool sided) -> float {
@@ -370,8 +370,8 @@ func photon_launch(uint2 pixel, uint2 frame, uint seed, offline_pt::PathSampler 
             let u = rng.sample_2d(0u, 0u);
             let phi = 2. * math::PI * u.y;
             let cone = vcm::EmissionCone(lamp.point.position, guide.target);
-            let aimed = cone.width > 0. && choice.sample_1d(0u, 0u) < 0.5;
-            let side = lamp.sided || rng.sample_1d(1u, 0u) < 0.5 ? 1. : -1.;
+            let aimed = cone.width > 0. && choice.sample_bits(0u, 0u) < 0x80000000u;
+            let side = lamp.sided || rng.sample_bits(1u, 0u) < 0x80000000u ? 1. : -1.;
             let basis =
                 openpbr::kernel::frame_from_normal(aimed ? cone.axis : lamp.point.normal * side);
             let cosine = aimed ? 1. - cone.width * u.x : sqrt(1. - u.x);

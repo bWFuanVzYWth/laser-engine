@@ -66,7 +66,8 @@ public func sample_local(pt::SurfacePoint from, sampling::CyclesPure rng, uint d
     light = {};
     if (!light_tree::has_lights())
         return {};
-    let selected = light_tree::select_light(from.position, rng.sample_1d(domain | LIGHT_SELECT));
+    let selected =
+        light_tree::select_light_bits(from.position, rng.sample_bits(domain | LIGHT_SELECT));
     if (selected.pmf <= 0.)
         return {};
     // 单位方形的两个半区各映射到一个真实三角形。用该三角形的雅可比换算面积密度。

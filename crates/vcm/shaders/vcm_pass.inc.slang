@@ -270,9 +270,7 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
     let seed = params.iteration.frame.w;
     let rng = offline_pt::PathSampler(pixel, index, seed, 64u);
     let connection_rng = offline_pt::PathSampler(pixel, index, seed ^ 0xa511e9b3u, 64u);
-    let path_u = connection_rng.sample_1d(SPLIT, 1u);
-    let light_path =
-        min(uint(path_u * float(params.iteration.cache.x)), params.iteration.cache.x - 1u);
+    let light_path = connection_rng.sample_index(SPLIT, 1u, params.iteration.cache.x);
     let direction = offline_pt::pinhole_direction(pixel, size, rng.sample_2d(BSDF_UV, 0u),
                                                   params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);
@@ -310,8 +308,7 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
             L.hero += vcm_merge(eye, prefix, remaining, wave, surface, disk);
             if (light_count > 0u && remaining > 1u) {
                 // 只抽有效槽，完整路径长度通过顶点的真实深度检查。
-                let u = connection_rng.sample_1d(SPLIT, t);
-                let slot = min(uint(u * float(light_count)), light_count - 1u);
+                let slot = connection_rng.sample_index(SPLIT, t, light_count);
                 L.hero += float(light_count) * vcm_connect(eye, prefix, light_base + slot,
                                                            remaining - 1u, wave, surface, disk);
             }

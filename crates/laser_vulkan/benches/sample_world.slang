@@ -6,9 +6,8 @@ import light_tree;
     uint2 xy = DispatchRaysIndex().xy;
     uint h = (xy.y * DispatchRaysDimensions().x + xy.x) * 747796405u + 2891336453u;
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-    float u = float((h ^ (h >> 22)) >> 8) / 16777216.;
     let receiver = float3(float2(xy) * (256. / float2(DispatchRaysDimensions().xy)), 0.5);
-    let light = light_tree::select_light(receiver, u);
+    let light = light_tree::select_light_bits(receiver, h ^ (h >> 22));
     let area = length(cross(light.b - light.a, light.c - light.a)) +
                length(cross(light.c - light.a, light.d - light.a));
     film[xy] = float4(frac(light.a.x * 0.13), frac(light.a.y * 0.13),

@@ -102,8 +102,14 @@ fn dispatch<const N: usize>(
 fn cycles_matches_upstream() -> Result<(), Box<dyn Error>> {
     // 本地 Blender 0dc747e6a92 原始 Pure 的 48 点排布参考值。
     let rows = dispatch::<4>("cycles.slang", [1, 1], 2)?;
-    assert_eq!(rows[0], [1050346895, 1047281425, 1046307599, 0]);
-    assert_eq!(rows[1], [1055516230, 1063663660, 1034791860, 0]);
+    assert_eq!(rows[0][..3], [1050346895, 1047281425, 1046307599]);
+    assert_eq!(rows[1][..3], [1055516230, 1063663660, 1034791860]);
+    for [_, _, continuous, bits] in rows {
+        assert_eq!(
+            (bits as f32 * (1.0 / 4294967808.0_f32)).to_bits(),
+            continuous
+        );
+    }
     Ok(())
 }
 

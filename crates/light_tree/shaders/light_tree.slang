@@ -76,9 +76,10 @@ public struct LightSample {
     public float pmf, winding;
     public float3 a, b, c, d;
 };
-static const uint SELECTORS = 1u << 24;
+static const uint SELECTOR_BITS = 24;
+static const uint SELECTORS = 1u << SELECTOR_BITS;
 
-// 旧版 24 位选择器在两个子树之间划分，给每个正功率叶至少一个格点。
+// 24 位选择器在两个子树之间划分，给每个正功率叶至少一个格点。
 // 最后一级继续使用实例分得的区间，因此一个随机数及最终区间长度足以描述整条路径。
 uint split(float2 distance2, float2 power, uint2 leaves, uint count) {
     let scale = max(distance2.x, distance2.y);
@@ -192,12 +193,13 @@ LightSample decode_light(Placement placement, uint rank, float pmf) {
     }
     return result;
 }
-public LightSample select_light(float3 receiver, float u) {
+/// 使用原始 32 位样本的高 24 位，所有选择槽各有 256 个原像。
+public LightSample select_light_bits(float3 receiver, uint bits) {
     LightSample result = {};
     let fixedTree = world[0];
     let movingTree = world[1];
     let slots = static_slots(receiver, fixedTree, movingTree);
-    uint selector = min(uint(u * SELECTORS), SELECTORS - 1);
+    uint selector = bits >> (32u - SELECTOR_BITS);
     let fixed = selector < slots;
     let top = fixed ? fixedTree : movingTree;
     if (top.count == 0)

@@ -371,7 +371,7 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
     let roulette_scale = rcp(medium.ior * medium.ior);
     let sun_fraction = photon_sun_fraction();
     let count = params.iteration.cache.x;
-    let path = min(uint(connections.sample_1d(0u, 0u) * float(count)), count - 1u);
+    let path = connections.sample_index(0u, 0u, count);
     let guide = emission_guide(path);
     let first_slot = path * params.iteration.cache.y;
     let info = photons.Load(vcm::vcm_address(first_slot) + 44u);
@@ -422,8 +422,7 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
             }
             radiance += beta * vcm_gather(prepared, prefix, remaining, radius, full_eta, accepted);
             if (!caustics && light_count > 0u && remaining > 1u) {
-                let u = connections.sample_1d(1u, depth);
-                let slot = first_slot + min(uint(u * float(light_count)), light_count - 1u);
+                let slot = first_slot + connections.sample_index(1u, depth, light_count);
                 radiance +=
                     beta * float(light_count) *
                     vcm_connect(prepared, prefix, slot, remaining - 1u, wave, medium, full_eta);
