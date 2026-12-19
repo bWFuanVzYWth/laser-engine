@@ -82,14 +82,14 @@ pub enum DrawOp {
         /// [DrawList::faces] 中的范围。
         range: Range<usize>,
         /// 公共裁剪。
-        clip: Rect,
+        clip: Bounds,
     },
     /// 同裁剪的形状批次。
     Shapes {
         /// [`DrawList::shapes`] 中的实例范围。
         range: Range<u32>,
         /// 逻辑像素裁剪区域。
-        clip: Rect,
+        clip: Bounds,
     },
     /// 一组共同着色的轮廓。
     Path {
@@ -100,7 +100,7 @@ pub enum DrawOp {
         /// 预乘填充色。
         color: Color,
         /// 逻辑像素裁剪区域。
-        clip: Rect,
+        clip: Bounds,
     },
     /// 同图片与裁剪的纹理批次。
     Images {
@@ -109,7 +109,7 @@ pub enum DrawOp {
         /// 此批次共用的图片身份。
         image: ImageKey,
         /// 逻辑像素裁剪区域。
-        clip: Rect,
+        clip: Bounds,
     },
     #[cfg(feature = "text")]
     /// 同裁剪的文字请求。
@@ -117,7 +117,7 @@ pub enum DrawOp {
         /// [`DrawList::glyphs`] 中的请求范围。
         range: Range<u32>,
         /// 逻辑像素裁剪区域。
-        clip: Rect,
+        clip: Bounds,
     },
 }
 
@@ -264,8 +264,11 @@ impl DrawList {
     }
 
     /// 借用列表并设置初始逻辑裁剪；不在此处校验几何。
-    pub fn canvas(&mut self, clip: Rect) -> Canvas<'_> {
-        Canvas { list: self, clip }
+    pub fn canvas(&mut self, clip: impl Into<Bounds>) -> Canvas<'_> {
+        Canvas {
+            list: self,
+            clip: clip.into(),
+        }
     }
 
     /// 校验几何、颜色和 glyph 密度；不解析图片键、字体键或 GPU 兼容性。
@@ -362,7 +365,7 @@ fn valid_path(segments: &[OutlineSegment], style: PathStyle) -> bool {
 /// 几何与颜色的完整有效性由 [`DrawList::validate`] 在输入边界检查。
 pub struct Canvas<'a> {
     list: &'a mut DrawList,
-    clip: Rect,
+    clip: Bounds,
 }
 
 impl<'a> Canvas<'a> {
@@ -424,12 +427,12 @@ impl<'a> Canvas<'a> {
     pub fn new(list: &'a mut DrawList) -> Self {
         Self {
             list,
-            clip: Rect::new(-16_777_216.0, -16_777_216.0, 33_554_432.0, 33_554_432.0),
+            clip: Rect::new(-16_777_216.0, -16_777_216.0, 33_554_432.0, 33_554_432.0).into(),
         }
     }
 
     /// 借用一个与父裁剪求交的子画布，结束借用后父裁剪仍有效。
-    pub fn clipped(&mut self, rect: Rect) -> Canvas<'_> {
+    pub fn clipped(&mut self, rect: impl Into<Bounds>) -> Canvas<'_> {
         Canvas {
             list: self.list,
             clip: self.clip.intersection(rect),
@@ -592,6 +595,26 @@ mod tests {
         let p = Point::new(10.0, 5.0);
         assert!(!Rect::new(0.0, 0.0, 10.0, 10.0).contains(p));
         assert!(Rect::new(10.0, 0.0, 10.0, 10.0).contains(p));
+    }
+
+    #[test]
+    fn nested_clip_preserves_fractional_endpoints() {
+        let outer = Rect::new(0., 0., 99.9, 99.9);
+        let inner = Rect::new(16.3, 16.3, 100., 100.);
+        let mut list = DrawList::new();
+        let mut canvas = list.canvas(outer);
+        let mut child = canvas.clipped(inner);
+        child.fill_rect(Rect::new(outer.right(), 20., 1., 1.), Color::WHITE);
+        child.fill_rect(inner, Color::WHITE);
+        assert_eq!(list.shapes.len(), 1);
+        let DrawOp::Shapes { clip, .. } = list.ops[0] else {
+            panic!()
+        };
+        assert_eq!(clip.max, Point::new(outer.right(), outer.bottom()));
+        assert_eq!(clip.intersection(inner), clip);
+        assert!(!clip.contains(Point::new(outer.right(), 20.)));
+        assert!(!clip.contains(Point::new(20., outer.bottom())));
+        assert!(clip.contains(inner.origin()));
     }
 
     #[test]

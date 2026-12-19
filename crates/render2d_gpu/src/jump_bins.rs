@@ -362,6 +362,14 @@ struct Output<'a> {
     filter: ReconstructionFilter,
     device: bool,
 }
+// 沿用事件的 Q26 高度。左闭右开，负起点裁到第 0 行，再由调用者限制到当前分带。
+fn tile_rows(lo: i64, hi: i64, halo: i64) -> std::ops::Range<usize> {
+    const STEP: u64 = 16 * SCALE as u64;
+    let first = (lo.max(halo) - halo) as u64 / STEP;
+    let end = (hi.saturating_add(halo).max(0) as u64).div_ceil(STEP);
+    first as usize..end as usize
+}
+
 fn rows(
     f: Output<'_>,
     extent: [u32; 2],
@@ -383,14 +391,14 @@ fn rows(
     f.jump_stats.reduced = spans.len();
     let height = if q == 1 { 16 } else { 76 };
     let mut by_row: Vec<Vec<_>> = (range.clone()).map(|_| Vec::new()).collect();
+    let halo_ticks = (halo * SCALE) as i64;
     // 跨行只复制引用。裁短后的完整控制点仅在当前块行存活。
     for s in spans.iter() {
-        let first = ((s.lo as f64 / SCALE - halo) / 16.) as usize;
-        let end = (((s.hi as f64 / SCALE + halo) / 16.).ceil() as usize).min(range.end);
+        let rows = tile_rows(s.lo, s.hi, halo_ticks);
         for row in by_row
             .iter_mut()
-            .take(end.saturating_sub(range.start))
-            .skip(first.saturating_sub(range.start))
+            .take(rows.end.saturating_sub(range.start))
+            .skip(rows.start.saturating_sub(range.start))
         {
             row.push(s);
         }
@@ -649,6 +657,22 @@ fn finish(f: &mut Frame2d, extent: [u32; 2], pairs: usize) -> Result<(), Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn row_support_uses_half_open_ticks() {
+        let step = 16 * SCALE as i64;
+        for halo in [0, 3 * SCALE as i64 / 2] {
+            assert_eq!(tile_rows(0, 1, halo), 0..1);
+            assert_eq!(tile_rows(step + halo, 2 * step - halo, halo), 1..2);
+            assert_eq!(tile_rows(step + halo - 1, 2 * step - halo + 1, halo), 0..3);
+            let last = 135 * step;
+            assert_eq!(tile_rows(last - 1, last, halo).start, 134);
+            assert_eq!(
+                tile_rows(last - 1, last, halo).end,
+                135 + usize::from(halo > 0)
+            );
+        }
+    }
+
     #[test]
     fn excessive_band_overlap_leaves_the_frame_untouched() {
         let mut frame = Frame2d {

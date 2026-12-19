@@ -276,12 +276,12 @@ fn glyph_instance(g: render2d::GlyphRequest, t: glyph::Glyph) -> Result<Instance
         params: [1., f32::from_bits(t.table), t.bands as f32, 0.],
     })
 }
-fn scissor(clip: Rect, scale: f32, extent: [u32; 2]) -> Option<[u32; 4]> {
-    let x = (clip.x * scale).floor() as u32;
-    let y = (clip.y * scale).floor() as u32;
-    let r = ((clip.right() * scale).ceil() as u32).min(extent[0]);
-    let b = ((clip.bottom() * scale).ceil() as u32).min(extent[1]);
-    (!clip.is_empty() && r > x && b > y).then(|| [x, y, r - x, b - y])
+fn scissor([left, top, right, bottom]: [f32; 4], extent: [u32; 2]) -> Option<[u32; 4]> {
+    let x = left.floor() as u32;
+    let y = top.floor() as u32;
+    let r = (right.ceil() as u32).min(extent[0]);
+    let b = (bottom.ceil() as u32).min(extent[1]);
+    (left < right && top < bottom && r > x && b > y).then(|| [x, y, r - x, b - y])
 }
 impl Frame2d {
     /// 允许支持设备分桶的后端使用紧凑横向区间。影响下次准备，不能混用两种布局。
@@ -468,7 +468,13 @@ impl Frame2d {
                 | DrawOp::Glyphs { clip, .. } => *clip,
                 DrawOp::Images { .. } => return Err(Error::Image),
             };
-            let Some(physical) = scissor(clip, scale, extent) else {
+            let bounds = [
+                clip.min.x * scale,
+                clip.min.y * scale,
+                clip.max.x * scale,
+                clip.max.y * scale,
+            ];
+            let Some(physical) = scissor(bounds, extent) else {
                 continue;
             };
             let start = self.instances.len() as u32;
@@ -521,12 +527,6 @@ impl Frame2d {
             if end == start {
                 continue;
             }
-            let bounds = [
-                clip.x * scale,
-                clip.y * scale,
-                clip.right() * scale,
-                clip.bottom() * scale,
-            ];
             let clip = physical;
             if let Some(last) = self
                 .batches

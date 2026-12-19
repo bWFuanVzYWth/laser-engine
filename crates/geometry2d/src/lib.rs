@@ -79,19 +79,12 @@ impl Rect {
 
     /// 半开区域，避免相邻控件共边同时命中。
     pub fn contains(self, point: Point) -> bool {
-        point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
+        Bounds::from(self).contains(point)
     }
 
-    /// 求交；无交集时返回零尺寸，调用者须提供有效矩形。
-    pub fn intersection(self, other: Self) -> Self {
-        let x = self.x.max(other.x);
-        let y = self.y.max(other.y);
-        Self::new(
-            x,
-            y,
-            (self.right().min(other.right()) - x).max(0.0),
-            (self.bottom().min(other.bottom()) - y).max(0.0),
-        )
+    /// 返回半开交集的端点。继续裁剪时保留端点，避免从宽高重建右下界。
+    pub fn intersection(self, other: impl Into<Bounds>) -> Bounds {
+        Bounds::from(self).intersection(other)
     }
 
     /// 向内收缩，正值最多收至中心；负值向外扩张。
@@ -109,6 +102,67 @@ impl Rect {
     /// 左上角逻辑位置。
     pub const fn origin(self) -> Point {
         Point::new(self.x, self.y)
+    }
+}
+
+/// 逻辑坐标下的半开裁剪范围。有效端点有限且按轴有序，允许空集。
+/// 布局使用 [`Rect`]，裁剪、命中与提交共用同一对端点。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bounds {
+    /// 包含的左上界。
+    pub min: Point,
+    /// 不包含的右下界。
+    pub max: Point,
+}
+
+impl From<Rect> for Bounds {
+    fn from(rect: Rect) -> Self {
+        Self {
+            min: rect.origin(),
+            max: Point::new(rect.right(), rect.bottom()),
+        }
+    }
+}
+
+impl Bounds {
+    /// 检查端点有限且未反转。
+    pub fn valid(self) -> bool {
+        [self.min.x, self.min.y, self.max.x, self.max.y]
+            .into_iter()
+            .all(f32::is_finite)
+            && self.min.x <= self.max.x
+            && self.min.y <= self.max.y
+    }
+
+    /// 任一轴无跨度即为空集。
+    pub fn is_empty(self) -> bool {
+        self.min.x >= self.max.x || self.min.y >= self.max.y
+    }
+
+    /// 与布局矩形使用相同的半开命中规则。
+    pub fn contains(self, p: Point) -> bool {
+        self.min.x <= p.x && p.x < self.max.x && self.min.y <= p.y && p.y < self.max.y
+    }
+
+    /// 仅选择已有端点。未重叠的轴折叠到零宽度。
+    pub fn intersection(self, other: impl Into<Self>) -> Self {
+        let other = other.into();
+        let min = Point::new(self.min.x.max(other.min.x), self.min.y.max(other.min.y));
+        let max = Point::new(
+            self.max.x.min(other.max.x).max(min.x),
+            self.max.y.min(other.max.y).max(min.y),
+        );
+        Self { min, max }
+    }
+
+    /// 转回布局尺寸时宽高可能舍入。后续裁剪应继续使用原端点。
+    pub fn to_rect(self) -> Rect {
+        Rect::new(
+            self.min.x,
+            self.min.y,
+            self.max.x - self.min.x,
+            self.max.y - self.min.y,
+        )
     }
 }
 

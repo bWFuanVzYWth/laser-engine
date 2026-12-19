@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use render2d::text::{TextDocument, TextLayout, TextSelection, TextStyle, TextSystem};
-use render2d::{Canvas, DrawList};
+use render2d::{Bounds, Canvas, DrawList};
 
 use crate::route::{Behavior, BehaviorKind, InteractionSnapshot};
 use crate::{
@@ -223,7 +223,7 @@ struct Node {
     offset: Point,
     size: [f32; 2],
     bounds: Rect,
-    clip: Rect,
+    clip: Bounds,
     cursor: f32,
     kind: NodeKind,
     widget: Option<(WidgetId, ActionId)>,
@@ -309,7 +309,7 @@ impl Ui {
             offset: Point::new(0.0, 0.0),
             size: [info.bounds.width, info.bounds.height],
             bounds: info.bounds,
-            clip: info.bounds,
+            clip: info.bounds.into(),
             cursor: 0.0,
             kind: NodeKind::Container {
                 flow: Flow::Absolute,
@@ -570,7 +570,7 @@ impl<'ui, 'frame> UiBuilder<'ui, 'frame> {
             offset: Point::default(),
             size: style.size,
             bounds: Rect::default(),
-            clip: Rect::default(),
+            clip: Bounds::default(),
             cursor: 0.0,
             kind,
             widget,
@@ -753,16 +753,16 @@ impl<'ui, 'frame> UiBuilder<'ui, 'frame> {
                     canvas.border(node.bounds, style.radius, 1.0, accent);
                 }
             }
+            let text_clip = if matches!(node.kind, NodeKind::Text { .. }) {
+                node.clip.intersection(viewport)
+            } else {
+                node.clip
+            };
             if let Some(identity) = &node.text {
                 let layout = text
                     .and_then(|owner| owner.resolve(identity))
                     .ok_or(BuildError::InvalidLayout)?;
-                let text_clip = if matches!(node.kind, NodeKind::Text { .. }) {
-                    viewport
-                } else {
-                    node.clip
-                };
-                let mut canvas = canvas.clipped(text_clip);
+                let mut canvas = draw.canvas(text_clip);
                 if let NodeKind::Text {
                     selection: selected,
                     caret,
@@ -831,7 +831,7 @@ impl<'ui, 'frame> UiBuilder<'ui, 'frame> {
                         origin: text_origin,
                         caret,
                         scroll_x,
-                        viewport: viewport.intersection(node.clip),
+                        viewport: text_clip,
                     },
                     SemanticValue::TextRevision(revision),
                 ),

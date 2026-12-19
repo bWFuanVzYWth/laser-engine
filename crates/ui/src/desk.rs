@@ -1,7 +1,7 @@
 //! 固定布局工具面板。绘制和命中共享逻辑坐标、裁剪与顺序。
 //! 调用方在呈现后发布命中表，拖动期间保留按下时的区域，不保存业务回调。
 use render2d::{
-    Color, DrawList, Point, Rect,
+    Bounds, Color, DrawList, Point, Rect,
     text::{TextStyle, TextSystem},
 };
 
@@ -15,7 +15,7 @@ pub fn gray(v: u8) -> Color {
 pub struct Hit<A> {
     pub action: A,
     pub rect: Rect,
-    clip: Rect,
+    clip: Bounds,
     range: [f32; 2],
 }
 impl<A> Hit<A> {
@@ -277,14 +277,14 @@ mod tests {
         let lower = Hit {
             rect,
             action: 1,
-            clip: rect,
+            clip: rect.into(),
             range: [-5., 5.],
         };
         let hits = [
             lower,
             Hit {
                 action: 2,
-                clip: rect.inset(5.),
+                clip: rect.inset(5.).into(),
                 ..lower
             },
         ];

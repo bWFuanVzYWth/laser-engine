@@ -566,7 +566,7 @@ pub fn build(
         sw,
         sh,
     );
-    let shown = viewport.intersection(image);
+    let shown = viewport.intersection(image).to_rect();
     let split = shown.x + shown.width * m.split;
     if m.compare && !shown.is_empty() {
         ui.clip = viewport;

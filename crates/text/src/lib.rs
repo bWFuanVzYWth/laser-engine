@@ -1058,7 +1058,7 @@ mod tests {
                 tile.width as f32,
                 tile.height as f32,
             );
-            assert_eq!(tile.intersection(bounds), tile);
+            assert_eq!(tile.intersection(bounds), tile.into());
         }
     }
 

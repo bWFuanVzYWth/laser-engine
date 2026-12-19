@@ -7,7 +7,9 @@ use input::{
 };
 use render2d::text::{TextCursor, TextLayout, TextSystem};
 
-use crate::{ActionId, BuildError, Limits, Point, Rect, SnapshotId, SpaceEpoch, ViewId, WidgetId};
+use crate::{
+    ActionId, Bounds, BuildError, Limits, Point, Rect, SnapshotId, SpaceEpoch, ViewId, WidgetId,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// 上层决定是否继续分发或先重建布局的路由结果。
@@ -219,7 +221,7 @@ pub struct SemanticNode<'a> {
     /// 完整逻辑边界，可能超出祖先裁剪。
     pub bounds: Rect,
     /// 边界与祖先裁剪的交集，可为空。
-    pub visible_bounds: Rect,
+    pub visible_bounds: Bounds,
     /// 是否允许建立新的交互 owner。
     pub enabled: bool,
     /// 发布时的只读值，不代表尚未重建的当前模型。
@@ -254,7 +256,7 @@ impl SemanticSnapshot<'_> {
             role: behavior.role(),
             name: &self.snapshot.names[behavior.name.clone()],
             bounds: behavior.bounds,
-            visible_bounds: behavior.bounds.intersection(behavior.clip),
+            visible_bounds: behavior.clip,
             enabled: behavior.enabled,
             value: behavior.value,
             range: match behavior.kind {
@@ -275,7 +277,7 @@ pub(crate) enum BehaviorKind {
         origin: Point,
         caret: TextCursor,
         scroll_x: f32,
-        viewport: Rect,
+        viewport: Bounds,
     },
 }
 
@@ -283,7 +285,8 @@ pub(crate) struct Behavior {
     pub widget: WidgetId,
     pub action: ActionId,
     pub bounds: Rect,
-    pub clip: Rect,
+    /// 构建阶段已与自身布局和全部祖先裁剪求交。
+    pub clip: Bounds,
     pub enabled: bool,
     pub name: std::ops::Range<usize>,
     pub value: SemanticValue,
@@ -300,7 +303,7 @@ impl Behavior {
         }
     }
     fn contains(&self, point: Point) -> bool {
-        self.bounds.contains(point) && self.clip.contains(point)
+        self.clip.contains(point)
     }
     fn event<'a>(&self, command: CommandRef<'a>, op: UiOp<'a>) -> UiEvent<'a> {
         UiEvent {
@@ -537,7 +540,7 @@ impl Ui {
             caret.height,
         )
         .intersection(*viewport);
-        (!rect.is_empty()).then_some(rect)
+        (!rect.is_empty()).then(|| rect.to_rect())
     }
     /// 借用最后发布的语义快照；尚未发布或关闭语义发现时为 `None`。
     /// 失效不会删除旧快照，消费者须结合 [`Self::needs_layout`] 判断是否可操作。
@@ -1076,7 +1079,7 @@ impl Ui {
                 (current.unwrap_or(count - 1) + offset) % count
             };
             let behavior = &self.snapshot.behaviors[index];
-            if behavior.enabled && !behavior.bounds.intersection(behavior.clip).is_empty() {
+            if behavior.enabled && !behavior.clip.is_empty() {
                 self.set_focus(behavior.widget, command.source, cancels)?;
                 break;
             }
@@ -1110,7 +1113,9 @@ mod platform_tests {
         let limits = Limits::default();
         let mut ui = Ui::new(ViewId::new(1), limits).unwrap();
         let mut storage = UiStorage::new(limits).unwrap();
-        let mut build = ui.begin(&mut storage, info()).unwrap();
+        let mut build_info = info();
+        build_info.bounds.width = 99.9;
+        let mut build = ui.begin(&mut storage, build_info).unwrap();
         let node = build
             .button(
                 build.root(),
@@ -1119,14 +1124,16 @@ mod platform_tests {
                 ControlStyle::default(),
             )
             .unwrap();
-        build.offset(node, Point::new(90.0, 20.0)).unwrap();
+        build.offset(node, Point::new(16.3, 20.0)).unwrap();
         publish(build.finish().unwrap());
         let snapshot = ui.semantics().unwrap();
         assert_eq!(snapshot.space(), SpaceEpoch::new(7));
-        assert_eq!(
-            snapshot.iter().next().unwrap().visible_bounds,
-            Rect::new(90.0, 20.0, 10.0, 32.0)
-        );
+        let visible = snapshot.iter().next().unwrap().visible_bounds;
+        assert_eq!(visible.min, Point::new(16.3, 20.0));
+        assert_eq!(visible.max, Point::new(99.9, 52.0));
+        let hit = &ui.snapshot.behaviors[0];
+        assert!(hit.contains(visible.min));
+        assert!(!hit.contains(Point::new(99.9, 30.0)));
     }
 
     #[test]
