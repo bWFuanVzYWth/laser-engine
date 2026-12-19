@@ -22,7 +22,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              pub const VIEW_FOG_BYTES_PER_PIXEL: u32 = (2 * SPECTRAL_CHANNELS).div_ceil(4) * 16;\n"
         ),
     )?;
+    println!("cargo:rerun-if-env-changed=LASER_VOXEL_MATERIAL_DIR");
+    let material_dir = match std::env::var("LASER_VOXEL_MATERIAL_DIR") {
+        Ok(dir) => dir,
+        Err(std::env::VarError::NotPresent) => {
+            format!("{}/shaders/default", env!("CARGO_MANIFEST_DIR"))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    println!("cargo:rustc-env=VOXEL_MATERIAL_DIR={material_dir}");
     let modules = [
+        (material_dir.as_str(), "voxel_pigment"),
         (atmosphere::SHADER_DIR, "atmosphere_sampling"),
         (atmosphere::SHADER_DIR, "atmosphere_volume"),
         (atmosphere::SHADER_DIR, "atmosphere_view_fog"),

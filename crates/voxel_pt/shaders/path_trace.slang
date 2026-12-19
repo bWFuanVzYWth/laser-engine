@@ -13,6 +13,7 @@ import camera;
 import color;
 import emitter;
 import dielectric;
+import voxel_pigment;
 import lighting;
 import material_trace;
 import pt;

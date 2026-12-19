@@ -7,6 +7,8 @@ mod spectral_sampling;
 pub use air::Air;
 /// 与本 crate 的光追管线和消融测试共用的 Slang 模块目录。
 pub const SHADER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+/// 与生产管线采用同一透射模型的 Slang 模块目录，供单独编译的探针使用。
+pub const MATERIAL_SHADER_DIR: &str = env!("VOXEL_MATERIAL_DIR");
 // 阶段函数全部内联进 raygen，生产管线不安装 callable SBT。
 voxel_surface::ray_programs!();
 

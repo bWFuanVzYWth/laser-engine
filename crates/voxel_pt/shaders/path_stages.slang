@@ -35,7 +35,7 @@ func pigment_filter(MaterialHit hit, SpectralPacket nm) -> SpectralPacket {
         return SpectralPacket(1.);
     let base = color::LinearBt2020(hit.color).to_linear_bt709().value();
     let t = saturate(lerp(float3(1.), sqrt(saturate(base)), a) / max(1. - a * a, 1e-6));
-    return spectral::reflectance(saturate(emitter::rec2020(t)), nm);
+    return spectral::reflectance(saturate(emitter::rec2020(pigment_transmission(t))), nm);
 }
 
 // 阶段二：只消费已解码值。PBR 至多查询一次能量表；完整状态在此函数返回前结束。
