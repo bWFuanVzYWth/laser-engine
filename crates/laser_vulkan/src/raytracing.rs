@@ -123,7 +123,7 @@ fn build_acceleration_structure(
 }
 
 const AABB_QUERY_BINDING: u32 = 36;
-const AABB_QUERY_STRIDE: u64 = 32;
+const AABB_QUERY_STRIDE: u64 = 24;
 
 /// 独占固定容量的 AABB 查询结构。工作区由调用方的 raygen 或 compute 逐轮填充。
 pub(crate) struct AabbQuery {
@@ -259,6 +259,11 @@ impl AabbQuery {
             + self.tlas.storage.as_ref().unwrap().size
             + self.instance.size
             + self.scratch.size
+    }
+
+    // 调用方已等到最后一次建树与查询完成。只有 64 B 实例还可能有待提交的上传。
+    pub(crate) fn release_after_frame(self, gpu: &mut Gpu) {
+        gpu.retire(self.instance);
     }
 
     pub(crate) fn workspace_end(&self) -> u64 {
@@ -897,6 +902,30 @@ pub struct RtPipeline {
 }
 
 impl RtPipeline {
+    pub(crate) fn check_extents(gpu: &Gpu, variants: &RayProgramVariants<'_>) -> Result<()> {
+        for [width, height] in [variants.main_extent, variants.pre_trace_extent]
+            .into_iter()
+            .flatten()
+        {
+            let limits =
+                unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }.limits;
+            let max_axis = |axis: usize| {
+                limits.max_compute_work_group_count[axis]
+                    .saturating_mul(limits.max_compute_work_group_size[axis])
+            };
+            if width == 0
+                || height == 0
+                || width > max_axis(0)
+                || height > max_axis(1)
+                || u64::from(width) * u64::from(height)
+                    > u64::from(gpu.rt_properties.max_ray_dispatch_invocation_count)
+            {
+                return Err(Error::InvalidInput("invalid ray dispatch extent"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_hit_record(&self, record: u32) -> Result<()> {
         if record >= self.hit_count {
             return Err(Error::InvalidInput("hit record outside pipeline SBT"));
@@ -935,28 +964,7 @@ impl RtPipeline {
                 vk::DescriptorType::STORAGE_BUFFER,
             ];
             let multipass = !variants.following.is_empty();
-            for [width, height] in [variants.main_extent, variants.pre_trace_extent]
-                .into_iter()
-                .flatten()
-            {
-                let limits = gpu
-                    .instance
-                    .get_physical_device_properties(gpu.physical)
-                    .limits;
-                let max_axis = |axis: usize| {
-                    limits.max_compute_work_group_count[axis]
-                        .saturating_mul(limits.max_compute_work_group_size[axis])
-                };
-                if width == 0
-                    || height == 0
-                    || width > max_axis(0)
-                    || height > max_axis(1)
-                    || u64::from(width) * u64::from(height)
-                        > u64::from(gpu.rt_properties.max_ray_dispatch_invocation_count)
-                {
-                    return Err(Error::InvalidInput("invalid ray dispatch extent"));
-                }
-            }
+            Self::check_extents(gpu, variants)?;
             if variants.single.is_some()
                 && (!multipass
                     || variants.aabb_query.is_some()

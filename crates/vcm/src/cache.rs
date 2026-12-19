@@ -3,7 +3,7 @@ use laser_vulkan::{Error, RayProgramVariants, Result};
 
 const VERTEX_BYTES: u64 = 64;
 const CONNECTION_BYTES: u64 = 16;
-const BOUNDS_BYTES: u64 = 32;
+const BOUNDS_BYTES: u64 = 24;
 
 /// `vcm::Iteration` 的宿主布局。必须放在渲染 uniform 的起始位置，
 /// 供两个 raygen 读取同一轮的样本编号和半径。

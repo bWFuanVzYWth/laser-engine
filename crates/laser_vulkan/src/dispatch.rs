@@ -802,7 +802,9 @@ impl RayDispatch {
         uniform_bytes: usize,
         output: crate::RayOutput<'a>,
         shader_debug_info: bool,
+        requested: crate::RayFeatures,
         select: impl FnOnce(
+            crate::RayFeatures,
             QueryLimits<'_>,
         ) -> Result<(RayProgramVariants<'shader>, Option<&'shader [u8]>)>,
     ) -> Result<Self> {
@@ -814,10 +816,10 @@ impl RayDispatch {
             &[],
             uniform_bytes,
             output,
-            crate::RayFeatures::default(),
+            requested,
             shader_debug_info,
             true,
-            |_, gpu| select(QueryLimits::new(gpu)?),
+            |features, gpu| select(features, QueryLimits::new(gpu)?),
         )
     }
 
@@ -1836,6 +1838,48 @@ impl RayDispatch {
             this.bindings_dirty = true;
             Ok(())
         })
+    }
+
+    /// 在已安装的临时查询程序上切换容量。保留着色器与 SBT，仅采用计划中的派发尺寸和 AABB 布局。
+    /// 等待成功后先释放旧工作区，再按实际可用显存规划，避免两档同时驻留。计划或分配失败时
+    /// 恢复挂起的原程序。调用方必须同时替换着色器参数并重启累积。
+    pub fn resize_query_workspace<'a, T>(
+        &mut self,
+        plan: impl FnOnce(QueryLimits<'_>) -> Result<(RayProgramVariants<'a>, u64, T)>,
+    ) -> Result<T> {
+        if self.suspended.is_none() || self.aabb_query.is_none() {
+            return Err(Error::InvalidInput("no temporary query pipeline"));
+        }
+        self.complete_frame()?;
+        self.aabb_query
+            .take()
+            .unwrap()
+            .release_after_frame(&mut self.gpu);
+        self.shader_history = None;
+        let result = self.prepare(|this| {
+            let (program, bytes, value) = plan(this.query_limits()?)?;
+            let (offset, count) = program
+                .aabb_query
+                .ok_or(Error::InvalidInput("missing query table"))?;
+            RtPipeline::check_extents(&this.gpu, &program)?;
+            let query = crate::raytracing::AabbQuery::new(&mut this.gpu, offset, count)?;
+            let history = Self::shader_workspace(&this.gpu, &this.pipeline, Some(&query), bytes)?;
+            query.bind(&this.gpu, this.pipeline.set);
+            this.aabb_query = Some(query);
+            this.shader_history = Some(history);
+            this.pipeline.main_extent = program
+                .main_extent
+                .map(|[width, height]| vk::Extent2D { width, height });
+            this.pipeline.pre_trace_extent = program
+                .pre_trace_extent
+                .map(|[width, height]| vk::Extent2D { width, height });
+            this.bindings_dirty = true;
+            Ok(value)
+        });
+        if result.is_err() {
+            self.end_query_pipeline()?;
+        }
+        result
     }
 
     /// 等待查询帧完成后恢复原程序。失败时保留查询模式。尺寸改变后调用方须重配分辨率相关工作区。

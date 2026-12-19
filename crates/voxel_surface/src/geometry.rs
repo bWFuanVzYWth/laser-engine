@@ -123,7 +123,7 @@ fn light_quad(index: usize, vertices: Quad, emission: f32, flags: u32) -> Option
         vertices,
         quad: index as u32,
         power,
-        user_data: flags,
+        user_data: flags & SINGLE_SIDED,
     })
 }
 
@@ -358,7 +358,14 @@ impl Mesh {
                     };
                     gain = gain.max(emitted);
                 }
-                light_quad(i, quad, gain, self.words[1 + i])
+                let flags = self.words[1 + i];
+                let mut light = light_quad(i, quad, gain, flags)?;
+                // 矩形 U 轴高位承载外侧玻璃中心 (x14,y14,valid)，灯树保留第 25 位给单面标志。
+                if flags & TILED != 0 {
+                    let medium = records[8 * i + 3] >> 2;
+                    light.user_data |= (medium & 0x1ff_ffff) | ((medium >> 25) << 26);
+                }
+                Some(light)
             })
             .collect()
     }
@@ -1161,6 +1168,38 @@ mod tests {
         let lights = mesh.lights(None);
         assert_eq!(lights.len(), 1);
         assert_eq!((lights[0].quad, lights[0].power), (0, 2.0));
+    }
+
+    #[test]
+    fn light_medium_keeps_both_texel_coordinates_and_sidedness() {
+        let medium = (1 << 28) | (0x3abb << 14) | 0x3745;
+        let quad = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+        for sided in [0, SINGLE_SIDED] {
+            let mesh = Mesh {
+                words: vec![
+                    1,
+                    TILED | sided | 0xffffff,
+                    0,
+                    1,
+                    1,
+                    1 | (medium << 2),
+                    2,
+                    0,
+                    0,
+                    0,
+                ],
+                positions: vec![quad],
+                indices: vec![],
+                emission: vec![1.],
+            };
+            let data = mesh.lights(None)[0].user_data;
+            assert_eq!(data & SINGLE_SIDED, sided);
+            assert_eq!((data & 0x1ff_ffff) | ((data >> 26) << 25), medium);
+            assert_eq!(
+                quad_lights(&[quad], &[1.], &[sided | 0xf0ff_ffff])[0].user_data,
+                sided
+            );
+        }
     }
 
     #[test]

@@ -91,25 +91,25 @@ void photon_pigment(inout MaterialHit hit, float3 view, offline_pt::PathSampler 
 }
 #elif PHOTON_EMIT
 func vcm_store(uint slot, uint info, MaterialHit hit, float3 view, float beta, vcm::Prefix prefix,
-               float eta2, float padding) {
+               float padding) {
     let p = hit.endpoint;
     let address = vcm::vcm_address(slot);
     photons.Store4(address, asuint(float4(p.position, beta)));
     photons.Store4(address + 16u, asuint(float4(p.normal, p.offset)));
     photons.Store4(address + 32u, uint4(asuint(view), info));
-    photons.Store4(address + 48u,
-                   asuint(float4(prefix.adjacent, prefix.connections, prefix.merges, eta2)));
+    // 后续连接和合并只使用 connections + merges。光侧核面积只在连接成功时重算。
+    photons.Store4(address + 48u, asuint(float4(prefix.adjacent, prefix.connection_ratio(),
+                                                hit.metalness, hit.thin)));
     photons.Store4(vcm_material(slot), asuint(float4(hit.normal_or_extinction, hit.ior)));
-    let payload = photon_material_base() + 32u * slot;
+    let payload = photon_material_base() + 16u * slot;
     photons.Store4(payload, asuint(float4(hit.color, hit.roughness)));
-    photons.Store2(payload + 16u, asuint(float2(hit.metalness, hit.thin)));
     let bounds = params.iteration.cache.w + vcm::VCM_BOUNDS_BYTES * slot;
     photons.Store3(bounds, asuint(p.position - padding));
     photons.Store3(bounds + 12u, asuint(p.position + padding));
 }
 
 func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
-    var slots = vcm::LightSlots(params.iteration, path);
+    var slots = vcm::LightSlots(4u, path);
     let frame = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
     let rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xe825a4d7u);
@@ -121,8 +121,8 @@ func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
     var ray = launch.ray;
     var beta = launch.beta;
     if (beta > 0.) {
-        let roulette_scale = rcp(beta);
-        var medium = PhotonMedium(1., 0.);
+        var medium = launch_medium(lamp, ray.Direction, wave);
+        let roulette_scale = (medium.ior * medium.ior) / beta;
         float unused = 0.;
         var hit = photon_trace(ray, wave, medium, 0., beta, unused, false);
         let edge = hit.endpoint.position - lamp.point.position;
@@ -154,7 +154,7 @@ func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
                                (delta_chain && depth > 1u ? CAUSTIC_SLOT : 0u);
                     let slot = slots.reserve(beta, rng.sample_1d(3u, depth), info);
                     if (slot != 0xffffffffu)
-                        vcm_store(slot, info, hit, view, beta, prefix, eta2,
+                        vcm_store(slot, info, hit, view, beta, prefix,
                                   merge_radius.bounds_padding(radius));
                 }
                 if (depth == limit)
@@ -188,7 +188,8 @@ func vcm_light_path(uint path, PhotonWave wave, vcm::RadiusField merge_radius) {
     let wave = photon_wave();
     let merge_radius = vcm::RadiusField(params.iteration);
     let light_paths = params.iteration.cache.x;
-    [loop] for (uint path = pixel.y * size.x + pixel.x; path < light_paths; path += size.x * size.y)
+    let path = pixel.y * size.x + pixel.x;
+    if (path < light_paths)
         vcm_light_path(path, wave, merge_radius);
 }
 #else
@@ -197,27 +198,35 @@ func vcm_attenuation(PhotonMedium medium, float r2) -> float {
     return exp(-medium.extinction * sqrt(r2));
 }
 
+func vcm_shadow(pt::SurfacePoint from, pt::TriangleEndpoint to, float weight) -> SpectralShadow {
+    let ray = pt::connection_ray(from, to);
+    if (!ray.hasValue)
+        return {};
+    let r = ray.value;
+    return SpectralShadow(r.origin, r.direction, SpectralPacket(weight), r.t_max);
+}
+
 func vcm_direct(PreparedSurface eye, vcm::Prefix prefix, PhotonLamp lamp, PhotonMedium medium,
-                float full_eta, float sun_fraction, EmissionGuide guide) -> float {
+                float full_eta, float sun_fraction, EmissionGuide guide) -> SpectralShadow {
     if (!(lamp.density > 0. && lamp.radiance > 0.))
-        return 0.;
+        return {};
     let p = eye.point.endpoint;
     let edge = lamp.point.position - p.position;
     let r2 = dot(edge, edge);
     if (!(r2 > 0.))
-        return 0.;
+        return {};
     let direction = edge * rsqrt(r2);
     let cosine = dot(lamp.point.normal, -direction);
     let base_pdf = photon_emission_pdf(cosine, lamp.sided);
     if (!(base_pdf > 0.))
-        return 0.;
+        return {};
     let emission_pdf =
         vcm::EmissionCone(lamp.point.position, guide.target).pdf(-direction, base_pdf);
     if (!(emission_pdf > 0.))
-        return 0.;
+        return {};
     let f = photon_evaluate(eye, direction, false);
-    if (!(f.response > 0.) || !photon_visible(p, lamp.point))
-        return 0.;
+    if (!(f.response > 0.))
+        return {};
     let geometry = abs(cosine) / r2;
     let eta2 = vcm_reflective_eta2(eye.point, direction, full_eta);
     let trace_pdf = (1. - sun_fraction) *
@@ -227,78 +236,80 @@ func vcm_direct(PreparedSurface eye, vcm::Prefix prefix, PhotonLamp lamp, Photon
         vcm_square(geometry * f.pdf / lamp.density) +
         vcm_square(trace_pdf / lamp.density * emission_pdf * abs(dot(p.normal, direction)) / r2) *
             prefix.connection_sum(eta2, f.reverse);
-    return vcm_attenuation(medium, r2) * f.response * lamp.radiance * geometry /
-           (lamp.density * (1. + competitors));
+    let weight = vcm_attenuation(medium, r2) * f.response * lamp.radiance * geometry /
+                 (lamp.density * (1. + competitors));
+    return vcm_shadow(p, lamp.point, weight);
 }
 
-func vcm_sun(PreparedSurface eye, sampling::Sobol rng, PhotonMedium medium, PhotonWave wave,
-             uint depth, vcm::Prefix prefix, float full_eta, float sun_fraction,
-             EmissionGuide guide) -> float {
+func vcm_sun(PreparedSurface eye, sampling::Sobol rng, PhotonMedium medium, uint depth,
+             vcm::Prefix prefix, float full_eta, float sun_fraction, EmissionGuide guide)
+    -> SpectralShadow {
     if (!(sun_fraction > 0.) || medium.extinction > 0.)
-        return 0.;
+        return {};
     let direction = lighting::sun_direction(params.sun, rng, depth << 3u);
     if (!photon_in_sun(direction))
-        return 0.;
+        return {};
     let f = photon_evaluate(eye, direction, false);
     if (!(f.response > 0.))
-        return 0.;
+        return {};
     let ray = photon_spawn(eye.point.endpoint, direction);
-    let light = SpectralShadow(ray.Origin, ray.Direction, SpectralPacket(1.), ray.TMax);
-    let incoming = visible_light(light, wave.key, true);
     let pdf = lighting::sun_pdf();
     let first_area = photon_sun_first_pdf(eye.point.endpoint, direction, guide);
     let eta2 = vcm_reflective_eta2(eye.point, direction, full_eta);
     let competitors = vcm_square(f.pdf / pdf) + vcm_square(sun_fraction * first_area) *
                                                     prefix.connection_sum(eta2, f.reverse);
-    return f.response * packet_lane(incoming, 0) / (pdf * (1. + competitors));
+    let weight = f.response / (pdf * (1. + competitors));
+    return SpectralShadow(ray.Origin, ray.Direction, SpectralPacket(weight), ray.TMax);
 }
 
 func vcm_connect(PreparedSurface eye, vcm::Prefix prefix, uint slot, uint remaining,
-                 PhotonWave wave, PhotonMedium medium, float full_eta) -> float {
+                 PhotonWave wave, PhotonMedium medium, float full_eta) -> SpectralShadow {
     let address = vcm::vcm_address(slot);
     let info = photons.Load4(address + 32u);
     if ((info.w & 255u) >= remaining)
-        return 0.;
+        return {};
     let flux = asfloat(photons.Load4(address));
     let n = asfloat(photons.Load4(address + 16u));
     let edge = flux.xyz - eye.point.endpoint.position;
     let r2 = dot(edge, edge);
     if (!(r2 > 0.))
-        return 0.;
+        return {};
     let direction = edge * rsqrt(r2);
     let f_eye = photon_evaluate(eye, direction, false);
     if (!(f_eye.response > 0.))
-        return 0.;
+        return {};
     let target = pt::TriangleEndpoint(flux.xyz, n.xyz, n.w, float3(0.));
-    if (!photon_visible(eye.point.endpoint, target))
-        return 0.;
-    let address_material = photon_material_base() + 32u * slot;
+    let address_material = photon_material_base() + 16u * slot;
     let normal_ior = asfloat(photons.Load4(vcm_material(slot)));
     let rgb_roughness = asfloat(photons.Load4(address_material));
-    let metal_thin = asfloat(photons.Load2(address_material + 16u));
+    let terms = asfloat(photons.Load4(address + 48u));
     MaterialHit hit = {};
     hit.endpoint = pt::SurfacePoint(flux.xyz, n.xyz, n.w);
     hit.normal_or_extinction = normal_ior.xyz;
     hit.ior = normal_ior.w;
     hit.color = rgb_roughness.xyz;
     hit.roughness = rgb_roughness.w;
-    hit.metalness = metal_thin.x;
-    hit.thin = metal_thin.y;
+    hit.metalness = terms.z;
+    hit.thin = terms.w;
     let surface = prepare_surface(hit, asfloat(info.xyz), wave.nm);
     let f_light = photon_evaluate(surface, -direction, true);
     if (!(f_light.response > 0.))
-        return 0.;
-    let terms = asfloat(photons.Load4(address + 48u));
-    let light_prefix = vcm::Prefix(terms.x, terms.y, terms.z);
+        return {};
+    let light_prefix = vcm::Prefix(terms.x, terms.y, 0.);
     let from_eye = f_eye.pdf * pt::surface_density_jacobian(edge, n.xyz);
     let from_light = f_light.pdf * pt::surface_density_jacobian(-edge, eye.point.endpoint.normal);
     let eta2 = vcm_reflective_eta2(eye.point, direction, full_eta);
-    let light_eta2 = dot(n.xyz, surface.point.view) * dot(n.xyz, -direction) > 0. ? terms.w : 0.;
+    let light_radius = vcm::RadiusField(params.iteration).at(flux.xyz);
+    let light_eta2 =
+        dot(n.xyz, surface.point.view) * dot(n.xyz, -direction) > 0.
+            ? vcm_square(vcm_area(n.xyz, surface.point.view, vcm_full_eta(light_radius)))
+            : 0.;
     let competitors =
         vcm_square(from_eye) * light_prefix.connection_sum(light_eta2, f_light.reverse) +
         vcm_square(from_light) * prefix.connection_sum(eta2, f_eye.reverse);
-    return vcm_attenuation(medium, r2) * flux.w * f_eye.response * f_light.response /
-           (r2 * (1. + competitors));
+    let weight = vcm_attenuation(medium, r2) * flux.w * f_eye.response * f_light.response /
+                 (r2 * (1. + competitors));
+    return vcm_shadow(eye.point.endpoint, target, weight);
 }
 
 func vcm_gather(PreparedSurface eye, vcm::Prefix prefix, uint remaining, float radius,
@@ -344,8 +355,8 @@ func vcm_gather(PreparedSurface eye, vcm::Prefix prefix, uint remaining, float r
             continue;
         accepted += (info.w & 256u) != 0u ? float2(1., 0.) : float2(0., 1.);
         let eta = full_eta * ellipse.minor_ratio;
-        let terms = asfloat(photons.Load3(address + 48u));
-        let light_prefix = vcm::Prefix(terms.x, terms.y, terms.z);
+        let terms = asfloat(photons.Load2(address + 48u));
+        let light_prefix = vcm::Prefix(terms.x, terms.y, 0.);
         let denominator =
             eta * eta + light_prefix.merging_sum(f.pdf) + prefix.merging_sum(f.reverse);
         sum += flux.w * (f.response / abs(dot(p.normal, incoming))) * (eta / denominator);
@@ -410,31 +421,37 @@ func vcm_camera(PhotonWave wave, vcm::RadiusField merge_radius, out float2 accep
         let connectible = photon_connectible(hit, prepared);
         let radius = connectible ? merge_radius.at(hit.endpoint.position) : 0.;
         let full_eta = vcm_full_eta(radius);
+        // 在首个阴影查询前消耗完整材质和 BSDF，跨 RT 只保留候选射线与权重。
+        SpectralShadow direct = {}, sunlight = {}, connection = {};
+        float gathered = 0.;
         if (connectible) {
             let remaining = limit + 1u - depth;
+            gathered = vcm_gather(prepared, prefix, remaining, radius, full_eta, accepted);
             if (!caustics) {
                 let lamp = photon_sample_lamp(hit.endpoint.position, lamps, depth, wave);
-                radiance += beta * vcm_direct(prepared, prefix, lamp, medium, full_eta,
-                                              sun_fraction, guide);
-                radiance += beta * vcm_sun(prepared, solar, medium, wave, depth, prefix, full_eta,
-                                           sun_fraction, guide);
-            }
-            radiance += beta * vcm_gather(prepared, prefix, remaining, radius, full_eta, accepted);
-            if (!caustics && light_count > 0u && remaining > 1u) {
-                let slot = first_slot + connections.sample_index(1u, depth, light_count);
-                radiance +=
-                    beta * float(light_count) *
-                    vcm_connect(prepared, prefix, slot, remaining - 1u, wave, medium, full_eta);
+                direct = vcm_direct(prepared, prefix, lamp, medium, full_eta, sun_fraction, guide);
+                sunlight =
+                    vcm_sun(prepared, solar, medium, depth, prefix, full_eta, sun_fraction, guide);
+                if (light_count > 0u && remaining > 1u) {
+                    let slot = first_slot + connections.sample_index(1u, depth, light_count);
+                    connection =
+                        vcm_connect(prepared, prefix, slot, remaining - 1u, wave, medium, full_eta);
+                }
             }
         }
         let step = photon_scatter<openpbr::TransportMode.Radiance>(
             hit, view, prepared, wave, rng, depth, beta, roulette_scale, medium);
-        beta = step.beta;
-        if (!(beta > 0.))
-            break;
         let eta2 = connectible && !step.delta
                        ? vcm_reflective_eta2(prepared.point, step.direction, full_eta)
                        : 0.;
+        radiance += beta * packet_lane(visible_light(direct, wave.key, false), 0);
+        radiance += beta * packet_lane(visible_light(sunlight, wave.key, true), 0);
+        radiance += beta * gathered;
+        radiance +=
+            beta * float(light_count) * packet_lane(visible_light(connection, wave.key, false), 0);
+        beta = step.beta;
+        if (!(beta > 0.))
+            break;
         float sun_weight = 1.;
         if (!caustics && sun_fraction > 0. && (step.delta || connectible) &&
             medium.extinction == 0. && photon_in_sun(step.direction)) {

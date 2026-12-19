@@ -4,7 +4,7 @@ namespace vcm {
 // 与宿主 Cache 对应。顶点、连接附加数据和 AABB 分表，同一槽号可直接寻址。
 public static const uint VCM_VERTEX_BYTES = 64u;
 public static const uint VCM_CONNECTION_BYTES = 16u;
-public static const uint VCM_BOUNDS_BYTES = 32u;
+public static const uint VCM_BOUNDS_BYTES = 24u;
 
 public func vcm_address(uint slot) -> uint {
     return VCM_VERTEX_BYTES * slot;
@@ -61,8 +61,9 @@ public struct LightSlots {
     private float4 priority, flux;
     private float threshold;
 
-    public __init(Iteration iteration, uint path) {
-        capacity = iteration.cache.y;
+    /// 容量在管线中固定时可展开槽位选择。必须与宿主的每路径槽数一致。
+    public __init(uint slots, uint path) {
+        capacity = slots;
         base = path * capacity;
         count = 0u;
         first_info = 0xffffffffu;

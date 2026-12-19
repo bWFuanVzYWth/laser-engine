@@ -26,7 +26,12 @@
 
 ## VCM
 
-[水焦散示例](examples/spectral_caustics/README.md#离线-vcm)和 [VCM 核心](crates/vcm/src/lib.rs)已可运行。Prime PT 的离屏应用已有可选的静态相机路径，支持太阳、局部灯和独立相机探测。游戏默认构建未启用，生产接入仍暂缓。
+[水焦散示例](examples/spectral_caustics/README.md#离线-vcm)和 [VCM 核心](crates/vcm/src/lib.rs)已可运行。Prime PT 的离屏应用已有可选的静态相机路径，支持太阳、局部灯和独立相机探测。游戏已开放实验性离线 VCM，沿用设备预算、相机探测和色散。
+
+- [ ] **Prime PT VCM 的 HWSS 与萤火虫分析**。当前一轮共用单波长。分离彩噪与极亮离群样本，按路径类型、波长和策略记录贡献尾部。评估 HWSS 在色散分支、缓存和双向 MIS 中的正确性、方差与吞吐。
+
+- [ ] **阳光镜面链接入 Prime PT VCM**。在相机子路径命中日盘项内引入 [PT 镜面链提案](crates/voxel_pt/shaders/trace_specular_chain.slang)，保留该项原有 VCM 权重。未覆盖的方向仍由 BSDF 采样。用单次反射、穿玻璃、全反射和水下场景对照均值与等时方差，检查与连接、合并重复计能或漏计。
+- [ ] **场景提供介质边界**。覆盖部分接触的玻璃板、浸水灯和任意嵌套。场景保证界面两侧和发射起点介质唯一、方向一致，接触区域按需拆分。双向追踪只保存当前介质，不引入介质栈。按[光学回归用例](examples/spectral_caustics/README.md#光学回归)验证正反向传输。
 
 ### 性能与容量
 

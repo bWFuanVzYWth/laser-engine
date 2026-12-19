@@ -98,33 +98,56 @@ pub struct Params {
     pub view_fog: u64,
 }
 
-/// 离屏 VCM 的发射、相机、透明测试与独立相机探测程序。
+/// 体素 VCM 的发射、相机、透明测试与独立相机探测程序。
+/// 调用方须用每条光路四个顶点槽创建缓存，且每个槽追加 16 字节材质。
 #[cfg(feature = "vcm")]
-pub fn vcm_program() -> (
+pub fn vcm_program(
+    features: laser_vulkan::RayFeatures,
+) -> (
     laser_vulkan::RayProgram<'static>,
     &'static [&'static [u8]; 1],
     &'static [u8],
     &'static [u8],
 ) {
     macro_rules! stage {
-        ($name:literal) => {{
+        ($name:literal, $suffix:literal) => {{
             let bytes: &'static [u8] =
-                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_", $name, ".spv"));
+                include_bytes!(concat!(env!("OUT_DIR"), "/vcm_", $name, $suffix, ".spv"));
             bytes
         }};
     }
+    macro_rules! stages {
+        ($tag:literal) => {
+            (
+                stage!("emit", $tag),
+                &const { [stage!("gather", $tag)] },
+                stage!("probe", $tag),
+            )
+        };
+    }
+    let (raygen, camera, probe) = match (features.opacity_micromap, features.shader_reorder) {
+        (false, false) => stages!(""),
+        (false, true) => stages!("_ser"),
+        (true, false) => stages!("_omm"),
+        (true, true) => stages!("_omm_ser"),
+    };
+    let any_hit = if features.opacity_micromap {
+        stage!("any_hit", "_omm")
+    } else {
+        stage!("any_hit", "")
+    };
     (
         laser_vulkan::RayProgram {
             callables: &[],
-            raygen: stage!("emit"),
-            miss: stage!("miss"),
-            closest_hit: stage!("hit"),
+            raygen,
+            miss: stage!("miss", ""),
+            closest_hit: stage!("hit", ""),
             specialization: &[],
             debug_info: cfg!(shader_debug_info),
         },
-        &const { [stage!("gather")] },
-        stage!("any_hit"),
-        stage!("probe"),
+        camera,
+        any_hit,
+        probe,
     )
 }
 

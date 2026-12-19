@@ -78,13 +78,14 @@ func trace_light_vertices(uint path, Wavelength wave, float light_area, RadiusFi
     if (light.material != MISS)
         prefix = vcm::Prefix.from_light(light.pdf, light.previous_jacobian, light_area);
 
-    var slots = LightSlots(params.iteration, path);
+    var slots = LightSlots(params.iteration.cache.y, path);
     let limit = min(params.iteration.frame.y, vcm::MAX_BOUNCES);
-    [loop] for (uint depth = 1u; depth <= limit && light.material != MISS &&
-                                 light.material != LIGHT && light.beta > 0.;
+    [loop] for (uint depth = 1u; depth <= limit && light.material != MISS && light.beta > 0.;
                 ++depth) {
         var eta_squared = 0.;
-        if (light.material < LIGHT && reflectance(light.material, wave) > 0.) {
+        if (light.material < GLASS) {
+            if (!(reflectance(light.material, wave) > 0.))
+                break;
             let disk = MergeDisk(radius.at(light.point.position));
             var surface = merge_surface(light.primitive);
             if (!merge_near_boundary(surface, light.point.position, disk.radius))
@@ -287,10 +288,9 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
     // 首次相机命中处的零前缀去掉了 t=1 的相机连接策略。
     var prefix : vcm::Prefix = {};
     [loop] for (uint t = 2u; eye.material != MISS && eye.beta > 0.; ++t) {
-        if (eye.material == LIGHT) {
+        // 发光与反射相互独立。命中灯面后仍按其反射率决定是否继续。
+        if (eye.material == LIGHT)
             radiance += vcm_hit(eye, prefix, wave, rcp(area));
-            break;
-        }
         if (t >= limit)
             break;
         var surface : MergeSurface = {};
@@ -318,7 +318,7 @@ func vcm_camera(uint2 pixel, uint2 size, PassWavelength spectral, RadiusField ra
         eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, t, pdf);
         if (eye.material != MISS && eye.beta > 0.) {
             // 相机子路径反向构造时，下一条边提供此前合并顶点的光侧入射方向。
-            let eta_squared = previous.material < LIGHT
+            let eta_squared = previous.material < GLASS
                                   ? vcm_eta_squared(previous, surface, -eye.incoming, disk)
                                   : 0.;
             prefix = vcm_prefix(prefix, previous, eye, wave, pdf, eta_squared);

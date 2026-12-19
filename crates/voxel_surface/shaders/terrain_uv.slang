@@ -38,7 +38,7 @@ public func select_uv(uint *rules, uint offset, uint *rect, uint2 cell, UvRules 
         return offset;
     let axes = loadAligned<4>((uint2 *)(rect + 3));
     var pos = asint(loadAligned<4>((uint3 *)(rect + 5)));
-    pos[axes.x] += int(cell.x);
+    pos[axes.x & 3u] += int(cell.x);
     pos[axes.y] += int(cell.y);
     var state = position_seed(pos);
     while (node[0] != FIXED_UV) {

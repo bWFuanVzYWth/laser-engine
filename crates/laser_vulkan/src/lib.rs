@@ -159,7 +159,7 @@ impl<'a> RayProgramVariants<'a> {
     }
 
     /// 在首次后续 raygen 前，从工作区固定容量构建供绑定 36 查询的 AABB 加速结构。
-    /// AABB 为连续六个 f32，记录步长 32 字节。主 raygen 或其后的 compute
+    /// AABB 为连续六个 f32，记录步长 24 字节。主 raygen 或其后的 compute
     /// 必须逐帧初始化整张表，空记录的 min.x 写 NaN。
     pub fn with_aabb_query(mut self, workspace_offset: u64, capacity: u32) -> Self {
         self.aabb_query = Some((workspace_offset, capacity));

@@ -79,15 +79,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if suffix == "emit" {
                 mode.push("-DPHOTON_EMIT=1");
             }
-            shader_build::compile_entry(
-                &layout,
-                "shaders/offline_vcm.slang",
-                entry,
-                stage,
-                "spirv_1_5",
-                &mode,
-                &format!("vcm_{suffix}.spv"),
-            )?;
+            let omm_module = format!("{}/opacity_micromap.slang", voxel_surface::SHADER_DIR);
+            for (omm, ser, tag) in [
+                (false, false, ""),
+                (false, true, "_ser"),
+                (true, false, "_omm"),
+                (true, true, "_omm_ser"),
+            ] {
+                if (ser && stage != "raygeneration")
+                    || (omm && !matches!(stage, "raygeneration" | "anyhit"))
+                {
+                    continue;
+                }
+                let mut options = mode.clone();
+                if omm {
+                    options.push(&omm_module);
+                }
+                if ser {
+                    options.extend([
+                        "-DMATERIAL_SER=1",
+                        "-capability",
+                        "spvShaderInvocationReorderEXT",
+                    ]);
+                }
+                shader_build::compile_entry(
+                    &layout,
+                    "shaders/offline_vcm.slang",
+                    entry,
+                    stage,
+                    "spirv_1_5",
+                    &options,
+                    &format!("vcm_{suffix}{tag}.spv"),
+                )?;
+            }
         }
     }
     Ok(())

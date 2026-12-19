@@ -79,6 +79,8 @@ impl Renderer {
         }
         let max_bounces = options.bounces.unwrap_or(if use_vcm {
             vcm::MAX_BOUNCES
+        } else if options.scene == Scene::LightGuide {
+            64
         } else if options.scene == Scene::WaterCaustic {
             9
         } else {
@@ -96,7 +98,7 @@ impl Renderer {
         if use_vcm && spp_per_frame != 1 {
             return Err("VCM requires one camera sample per iteration (--spp-per-frame 1)".into());
         }
-        let cornell_glass = options.scene == Scene::CornellGlass;
+        let cornell_spectra = options.scene != Scene::WaterCaustic;
         let (triangles, mut storage, camera, lamp, optics) = match options.scene {
             Scene::CornellGlass => (
                 cornell::glass::geometry(false).triangles,
@@ -114,6 +116,24 @@ impl Renderer {
                 },
                 [cornell::glass::IOR, 64.2],
             ),
+            Scene::LightGuide | Scene::Pinhole => {
+                let (triangles, camera, lamp) = if options.scene == Scene::LightGuide {
+                    crate::optics_tests::light_guide()
+                } else {
+                    crate::optics_tests::pinhole()
+                };
+                let mut spectra = cornell::spectra::SAMPLES.to_vec();
+                for [albedo, _] in &mut spectra {
+                    albedo[1] = 0.; // 将红墙通道用作零反射率的遮光板。
+                }
+                (
+                    triangles,
+                    Cow::Owned(spectra.into_iter().flatten().collect()),
+                    camera,
+                    lamp,
+                    [1.5, 64.2],
+                )
+            }
             Scene::WaterCaustic => {
                 let water = water_scene::geometry()?;
                 (
@@ -126,7 +146,7 @@ impl Renderer {
             }
         };
         let boundary_base = if use_vcm {
-            vcm::append_merge_boundaries(&triangles, storage.to_mut(), |material| material < 3.)
+            vcm::append_merge_boundaries(&triangles, storage.to_mut(), |material| material < 4.)
         } else {
             0
         };
@@ -146,7 +166,7 @@ impl Renderer {
                 )
             })
             .transpose()?;
-        let specialization = [spp_per_frame, u32::from(cornell_glass)];
+        let specialization = [spp_per_frame, u32::from(cornell_spectra)];
         let program = RayProgram {
             callables: &[],
             raygen: if use_vcm {

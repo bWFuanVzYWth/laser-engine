@@ -1,3 +1,4 @@
+mod optics_tests;
 mod renderer;
 mod water_scene;
 
@@ -22,6 +23,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 enum Scene {
     WaterCaustic,
     CornellGlass,
+    LightGuide,
+    Pinhole,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -36,7 +39,7 @@ enum Technique {
     after_help = "窗口按 R 重置累积，Esc 退出。"
 )]
 struct Options {
-    /// 选择水面焦散或 Cornell Box 玻璃兔与龙。
+    /// 选择水面、Cornell 玻璃、贴灯光导或小孔投影。
     #[arg(long, value_enum, default_value_t = Scene::WaterCaustic)]
     scene: Scene,
     /// 离屏渲染
@@ -60,7 +63,7 @@ struct Options {
     /// 图像高度
     #[arg(long, default_value_t = 640, value_parser = clap::value_parser!(u32).range(1..))]
     height: u32,
-    /// 最大反弹数。VCM 默认及上限为 256。PT 在水面焦散默认 9，在 Cornell Box 默认 12。
+    /// 最大反弹数。VCM 默认及上限为 256。PT 在水面焦散默认 9，在 Cornell Box 和小孔默认 12，光导默认 64。
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     bounces: Option<u32>,
     /// 保存显示图像（.png）或线性 HDR（.exr）
@@ -107,6 +110,8 @@ struct App {
 impl Options {
     fn title(&self) -> &'static str {
         match self.scene {
+            Scene::LightGuide => "Light Guide | 贴灯光导",
+            Scene::Pinhole => "Pinhole | 小孔投影",
             Scene::CornellGlass => "Cornell Box | 玻璃兔与龙",
             Scene::WaterCaustic => "Water Caustic | 水面焦散",
         }
@@ -233,6 +238,8 @@ fn main() -> Result<()> {
     }
     if options.headless {
         match options.scene {
+            Scene::LightGuide => println!("renderer_kind light_guide"),
+            Scene::Pinhole => println!("renderer_kind pinhole"),
             Scene::CornellGlass => println!("renderer_kind cornell_glass_streaming"),
             Scene::WaterCaustic => println!("renderer_kind water_caustic"),
         }

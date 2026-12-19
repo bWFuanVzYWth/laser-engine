@@ -9,13 +9,13 @@ import closure_reflection;
 [[vk::binding(36, 0)]] RaytracingAccelerationStructure photon_bounds;
 #endif
 
-// 每槽使用原来的 16 字节连接区，外加 32 字节材质数据。探测点紧随其后。
+// 每槽使用原来的 16 字节连接区，外加 16 字节材质数据。探测点紧随其后。
 func photon_material_base() -> uint {
     return params.iteration.cache.w + vcm::VCM_BOUNDS_BYTES * params.iteration.cache.z;
 }
 
 func probe_base() -> uint {
-    return photon_material_base() + 32u * params.iteration.cache.z;
+    return photon_material_base() + 16u * params.iteration.cache.z;
 }
 
 // 发射仍从 16 点组采样。扩大求密度的范围，减少只落在本组圆盘外的高权重光子。
@@ -78,6 +78,7 @@ struct PhotonLamp {
     float density, conditional_area_pdf, radiance;
     uint instance, quad;
     bool sided;
+    uint medium;
 };
 
 func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rng, uint depth,
@@ -100,6 +101,7 @@ func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rn
     lamp.point = pt::triangle_endpoint(light.a, b, c, bary);
     lamp.point.normal *= light.winding;
     lamp.sided = (light.userData & SINGLE_SIDED) != 0;
+    lamp.medium = (light.userData & 0x1ffffffu) | ((light.userData >> 26u) << 25u);
     lamp.conditional_area_pdf = uv_pdf / twice_area;
     lamp.density = light.pmf * lamp.conditional_area_pdf;
     lamp.instance = light.instance;
@@ -193,19 +195,6 @@ func photon_solar_radiance(PhotonWave wave) -> float {
                     ? spectral::native_spectrum(params.air.solar_spectrum, wave.nm)
                     : spectral::emission(float3(params.air.simple_sun), wave.nm);
     return packet_lane(value, 0);
-}
-
-func photon_visible(pt::Ray ray) -> bool {
-    MaterialHit hit = {PathStatus.Shadow};
-    let shadow = RayDesc(ray.origin, 0., ray.direction, ray.t_max);
-    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-             0xff, 0, 1, 0, shadow, hit);
-    return hit.status == PathStatus.Miss;
-}
-
-func photon_visible(pt::SurfacePoint a, pt::TriangleEndpoint b) -> bool {
-    let ray = pt::connection_ray(a, b);
-    return ray.hasValue && photon_visible(ray.value);
 }
 
 func photon_spawn(pt::SurfacePoint point, float3 direction) -> RayDesc {
@@ -340,6 +329,18 @@ func photon_connectible(MaterialHit hit, PreparedSurface surface) -> bool {
 }
 
 #if PHOTON_EMIT
+// 发光面与整格玻璃相接时，相机从玻璃中直接命中灯面。反向路径也从玻璃中
+// 出发，没有额外的空气界面、颜料或透射事件。
+func launch_medium(PhotonLamp lamp, float3 direction, PhotonWave wave) -> PhotonMedium {
+    if ((lamp.medium & (1u << 28)) == 0u || dot(lamp.point.normal, direction) <= 0.)
+        return PhotonMedium(1., 0.);
+    SurfaceSample sample = {};
+    sample.pixel = int2(lamp.medium & 0x3fffu, (lamp.medium >> 14) & 0x3fffu);
+    float4 pigment;
+    return photon_medium(dielectric::boundary(sample, dielectric::entry_at(sample), true, pigment),
+                         wave);
+}
+
 struct PhotonLaunch {
     RayDesc ray;
     PhotonLamp lamp;
