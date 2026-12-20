@@ -137,7 +137,7 @@ func vcm_light_path(uint index, PhotonBand band, vcm::RadiusField merge_radius) 
     let frame = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
     let rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xe825a4d7u);
-    let launch = photon_launch(path, frame, seed, rng, wave);
+    let launch = photon_launch(path, band.count, frame, seed, rng, wave);
     let emit_sun = launch.sun;
     let lamp = launch.lamp;
     let trace_pdf = launch.trace_pdf;

@@ -365,11 +365,16 @@ struct PhotonLaunch {
     bool sun;
 };
 
-func photon_launch(uint path, uint2 frame, uint seed, offline_pt::PathSampler rng, PhotonWave wave)
-    -> PhotonLaunch {
+func photon_launch(uint path, uint count, uint2 frame, uint seed, offline_pt::PathSampler rng,
+                   PhotonWave wave) -> PhotonLaunch {
     let lamp_rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xc1b94193u);
     let sun_fraction = photon_sun_fraction();
-    let emit_sun = rng.sample_1d(2u, 0u) < sun_fraction;
+    // 编号仅在本波长内有效。两类并存时各占连续一半，幂次预算下各自保留完整 Sobol 分层。
+    // 奇数预算仍按原概率抽取，避免取整改变发射与反向 MIS 共用的 1/2 权重。
+    let emit_sun =
+        sun_fraction == 1. ||
+        (sun_fraction > 0. &&
+         ((count & 1u) == 0 ? path < (count >> 1u) : rng.sample_1d(2u, 0u) < sun_fraction));
     RayDesc ray = {};
     PhotonLamp lamp = {};
     float beta = 0., trace_pdf = 0., first_pdf = 0.;
