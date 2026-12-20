@@ -29,8 +29,13 @@ public struct PathSampler {
         return sequence.sample_3d();
     }
 
-    /// VCM 相机、探测与发射必须使用相同迭代号和种子。与相机 xy 共用索引，
-    /// 只把 z 的扰乱键换成全帧共享的键，保证连接两端的波长相同。
+    /// 四波长 PT 使用独立的包内位置，不能直接把单波长 z 加 1/4 循环展开。
+    public func wavelength_packet() -> float {
+        return sequence.wavelength_packet();
+    }
+
+    /// VCM 发射、相机、连接、合并和归并用同一个迭代号和种子。与相机 xy 共用索引，
+    /// z 使用全帧共享的数字移位。单波长每 2^k 轮的对齐块各覆盖一遍 2^k 层（k ≤ 24）。
     public static func shared_wavelength(uint2 iteration, uint seed) -> float {
         let global = sampling::Sobol::progressive(0u, iteration, seed ^ 0x25b84ef1u);
         return global.sample_3d().z;

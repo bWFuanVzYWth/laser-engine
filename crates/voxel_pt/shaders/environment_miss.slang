@@ -4,6 +4,11 @@ func set_environment_query(inout MaterialHit hit, WavelengthSample sample, float
     hit.ior = pdf;
 }
 func environment_wavelengths(MaterialHit hit) -> SpectralPacket {
+#if DISPERSION_PASS
+    // 两个入口共享 miss。前缀传入 [0,1) 的分层键，后缀传入 nm，只消费第一个槽。
+    if (hit.roughness > 2.)
+        return SpectralPacket(hit.roughness);
+#endif
     return spectral::wavelengths(hit.roughness);
 }
 // 只写 N 个有效槽位，不构造/回写九项临时数组。

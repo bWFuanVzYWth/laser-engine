@@ -34,8 +34,9 @@ func photon_band(uint lane) -> PhotonBand {
         return {0u, n, u, 0.};
     let base = n >> 2u;
     let extra = n & 3u;
-    return {lane * base + min(lane, extra), base + uint(lane < extra),
-            min((float(lane) + u) * 0.25, asfloat(0x3f7fffffu)),
+    // 四层对照按层编号固定分区，舍去区内最低两位，避免高分区的 FP32 加法跨层。
+    let phase = floor(u * 4194304.) * 0x1p-24;
+    return {lane * base + min(lane, extra), base + uint(lane < extra), float(lane) * 0.25 + phase,
             (float(lane) * 2. - 3.) * (params.scene_extent.y + 1.)};
 }
 

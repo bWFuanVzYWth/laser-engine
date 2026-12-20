@@ -187,7 +187,7 @@ public func to_linear_bt709(SpectralPacket radiance, SpectralPacket nm) -> float
 /// 由采样键消费同一波长包；PBRT 复用 CDF 值求 PDF。
 public func sampled_to_linear_bt709(SpectralPacket radiance, SpectralPacket nm, float u) -> float3 {
 #if SPECTRAL_CHANNELS == 4
-    let up = frac(u + float4(0., 0.25, 0.5, 0.75));
+    let up = color::spectrum::packet_cdf(u);
     let pdf = color::spectrum::visible_sample_pdf(up);
     let x = observer(nm.x).xyz;
     let y = observer(nm.y).xyz;

@@ -3136,6 +3136,7 @@ dependencies = [
 name = "sampling"
 version = "0.1.0"
 dependencies = [
+ "color",
  "pollster 1.0.3",
  "shader_build",
  "wgpu",

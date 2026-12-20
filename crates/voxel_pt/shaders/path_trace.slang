@@ -1,3 +1,10 @@
+#ifndef DISPERSION_PASS
+#define DISPERSION_PASS 0
+#endif
+#if DISPERSION_PASS
+import dispersion;
+import visible_wavelengths;
+#endif
 import mers_hwss;
 import spectrum_packet;
 #include "spectrum_config.slangh"
@@ -95,9 +102,14 @@ func visible_emitter(SpectralShadow light, WavelengthSample sample,
 }
 
 #include "path_stages.slang"
+#if DISPERSION_PASS != 3
+#if DISPERSION_PASS
+#include "dispersion_boundary.slang"
+#endif
 #include "stage_dispatch.slang"
 #include "stage_functions.slang"
 #include "trace_specular_chain.slang"
+#endif
 
 void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr, bool emission_mis,
                 bool chain) {
@@ -278,9 +290,15 @@ void decode_hit(out MaterialHit hit, BuiltInTriangleIntersectionAttributes attr,
     IgnoreHit();
 }
 
-#if !OPTICAL_GUIDES
+#if !OPTICAL_GUIDES && DISPERSION_PASS != 3
 #include "path_vertex.slang"
-func trace_path(uint frame) -> float3 {
+#endif
+#if DISPERSION_PASS
+#include "dispersion_path.slang"
+#else
+#if !OPTICAL_GUIDES
+func trace_path(uint frame)
+    ->float3 {
     let sampler = path_sampler(frame);
 #if PRIMARY_SPLIT
     // 同一像素两条路径共用相机点、波长包和已投影的视距雾；散射和灯光使用独立索引。
@@ -354,4 +372,5 @@ func trace_path(uint frame) -> float3 {
     film[target] = float4(linear, 1.);
 #endif
 }
+#endif
 #endif

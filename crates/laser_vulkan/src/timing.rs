@@ -10,6 +10,7 @@ pub struct GpuStageTimes {
     pub guide: Duration,
     pub pre_trace: Duration,
     pub path_trace: Duration,
+    /// 单带时记录首个入口。多带交错执行时包含所有带的全部入口。
     pub first_ray_pass: Duration,
     pub ray_index_build: Duration,
     pub following_ray_passes: Duration,

@@ -19,6 +19,8 @@ fn dispatch<const N: usize>(
         .args([
             "-I",
             sampling::SHADER_DIR,
+            "-I",
+            color::SHADER_DIR,
             "-entry",
             "main",
             "-target",
@@ -242,6 +244,52 @@ fn sequence_identity_and_strata() -> Result<(), Box<dyn Error>> {
             }
         }
         assert!(seen.iter().all(|&mask| mask == 15), "prefix {n}");
+    }
+    Ok(())
+}
+
+#[test]
+fn wavelength_grids_have_a_shared_offset() -> Result<(), Box<dyn Error>> {
+    const SIDE: usize = 256;
+    const COUNT: usize = SIDE * SIDE;
+    let records = dispatch::<4>("wavelengths.slang", [COUNT as u32 / 64, 1], 3 * COUNT)?;
+    let points = records.as_chunks::<3>().0;
+    // 24 位定点网格。排序后相邻点的间隔必须精确相等，单纯统计分箱会漏掉层内抖动。
+    let grid = |values: &mut Vec<u32>| {
+        values.sort_unstable();
+        let step = (1 << 24) / values.len() as u32;
+        assert!(values[0] < step);
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(value, values[0] + i as u32 * step);
+        }
+    };
+    let key = |bits| {
+        let u = f32::from_bits(bits);
+        assert!((0.0..1.0).contains(&u));
+        let scaled = u * 16777216.0;
+        assert_eq!(scaled.fract(), 0.);
+        scaled as u32
+    };
+    let mut integral = 0.;
+    for (i, &[packet, _, [single, _, nm, inv_pdf]]) in points.iter().enumerate() {
+        assert_eq!(single, packet[i % 4]);
+        assert!((400.0..=700.0).contains(&f32::from_bits(nm)));
+        integral += f64::from(f32::from_bits(inv_pdf));
+    }
+    // 在 400..700 nm 上积分常数一，检查条件密度的区间质量。
+    assert!((integral / COUNT as f64 - 300.).abs() < 0.02);
+    for k in 0..=COUNT.ilog2() {
+        let prefix = &points[..1 << k];
+        grid(&mut prefix.iter().flat_map(|p| p[0].map(key)).collect());
+        grid(&mut prefix.iter().map(|p| key(p[2][1])).collect());
+    }
+    for side in [2, 4, 8, 16, 32, 64, 128, SIDE] {
+        for band in points.chunks_exact(SIDE * side) {
+            for x in (0..SIDE).step_by(side) {
+                let tile = band.chunks_exact(SIDE).flat_map(|row| &row[x..x + side]);
+                grid(&mut tile.flat_map(|p| p[1].map(key)).collect());
+            }
+        }
     }
     Ok(())
 }

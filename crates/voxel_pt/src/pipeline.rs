@@ -107,6 +107,42 @@ impl<'a> Stages<'a> {
         }
     }
 
+    /// 离线 PT 共用四波长前缀，进入色散介质后每个波长独立延续，最后合成一次。
+    /// 雾和命中布局沿用原生 PT。行带工作区由会话随分辨率准备。
+    pub fn offline(
+        features: RayFeatures,
+        sampling: &'a [u32; 1],
+        keys: &'a [[u32; 4]],
+        fog: bool,
+    ) -> (RayProgramVariants<'a>, Option<&'a [u8]>) {
+        const RESOLVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dispersion_resolve.spv"));
+        macro_rules! pair {
+            ($tag:literal) => {{
+                const PREFIX: &[u8] =
+                    include_bytes!(concat!(env!("OUT_DIR"), "/dispersion_prefix", $tag, ".spv"));
+                const SUFFIX: &[u8] =
+                    include_bytes!(concat!(env!("OUT_DIR"), "/dispersion_suffix", $tag, ".spv"));
+                (PREFIX, &[SUFFIX, RESOLVE])
+            }};
+        }
+        let (prefix, following) = match (features.opacity_micromap, features.shader_reorder) {
+            (false, false) => pair!(""),
+            (false, true) => pair!("_ser"),
+            (true, false) => pair!("_omm"),
+            (true, true) => pair!("_omm_ser"),
+        };
+        let mut stages = Self::path_trace(features, FrameMode::Single, false, fog);
+        stages.program.specialization = sampling;
+        stages.program.raygen = prefix;
+        stages.program.miss = include_bytes!(concat!(env!("OUT_DIR"), "/dispersion_miss.spv"));
+        let (program, any_hit) = stages.specialize(keys);
+        // 4K 以内尽量整帧派发。更大的目标按每带 8 Mi 像素或设备上限均分。
+        (
+            program.with_banded_ray_passes(following, [[2, 2], [1, 1]], 8 * 1024 * 1024, 92),
+            any_hit,
+        )
+    }
+
     /// 为实时窗口同时准备双路径和单路径入口。单路径复用相同的命中、导引和雾阶段。
     /// 无 RR 时两者均用 HDR 载荷，单路径直接显示须将 history_frames 置零。
     /// 默认执行双路径，提交前使用 FrameMode::PrimarySplit.prepare_extent 准备临时辐射缓冲。

@@ -1,5 +1,8 @@
 // 仅成功构造下一条射线时返回 true。原点、波长与雾投影在两条首面路径中一致。
 func trace_vertex(sampling::Sobol sampler, uint bounce, float initial_ior, inout PathState path,
+#if DISPERSION_PASS == 1
+                  inout DispersionFork fork,
+#endif
                   inout RayDesc ray, inout SpectralPacket radiance) -> bool {
 #if PRIMARY_SPLIT
     let primary_split = bounce == 0;
@@ -16,8 +19,12 @@ func trace_vertex(sampling::Sobol sampler, uint bounce, float initial_ior, inout
         set_environment_query(hit, path.wavelength_sample, sky_only ? -1. : path.bsdf_pdf);
         trace_material(ray, hit);
         // 叠加层从同一起点量距，只衰减本层贡献。最终命中或环境才提交本段吞吐。
+#if DISPERSION_PASS == 2
+        let arrived = path.throughput * exp(-path.extinction * hit.distance);
+#else
         let arrived = path.throughput *
                       spectral::transmittance(path.extinction, path.wavelengths, hit.distance);
+#endif
         if (hit.status != PathStatus.Overlay || overlay == 31) {
             path.throughput = arrived;
             break;
@@ -53,7 +60,12 @@ func trace_vertex(sampling::Sobol sampler, uint bounce, float initial_ior, inout
             return false;
         if (specular_chain_enabled())
             path.chain.dielectric();
+#if DISPERSION_PASS == 1
+        if (split_boundary(hit, sampler, bounce, path, ray, fork))
+            return false;
+#else
         stage_dielectric(primary_split, hit, sampler, bounce, path, ray);
+#endif
     } else {
         if (!stage_surface(primary_split, hit, sampler, bounce, path, ray, radiance))
             return false;

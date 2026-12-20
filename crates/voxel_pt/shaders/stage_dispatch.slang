@@ -10,7 +10,13 @@ func stage_dielectric(bool primary_split, MaterialHit hit, sampling::Sobol rng, 
                       inout PathState path, inout RayDesc ray) {
     let normal =
         dot(ray.Direction, hit.endpoint.normal) < 0. ? hit.endpoint.normal : -hit.endpoint.normal;
+#if DISPERSION_PASS == 2
+    let target = index_at_wave(hit.ior, path.wavelengths);
+    let ratio = dispersed_ratio(hit, path.in_glass, path.medium_ior, target);
+#else
+    let target = hit.ior;
     let ratio = dielectric::ratio(path.medium_ior, hit.ior, hit.thin);
+#endif
     // 与粗糙表面一致，第 0 路反射，第 1 路进入材质。离散事件只需选半区，不消耗随机维度。
     let u = primary_split ? (PRIMARY_SPLIT_LANE == 0 ? 0.75 : 0.25)
                           : rng.sample_1d((bounce << 3) | BSDF_COMPONENT);
@@ -18,10 +24,16 @@ func stage_dielectric(bool primary_split, MaterialHit hit, sampling::Sobol rng, 
     float3 outgoing;
     float weight, pdf;
     if (dielectric::scatter(ray.Direction, normal, ratio, u, primary_split, true, outgoing, weight,
-                            pdf)) {
+                            pdf, target)) {
         path.throughput = path.throughput * pigment_filter(hit, path.wavelengths);
-        path.extinction = medium_extinction(hit.normal_or_extinction, hit.ior);
-        path.medium_ior = hit.ior;
+        let medium = medium_extinction(hit.normal_or_extinction, hit.ior);
+#if DISPERSION_PASS == 2
+        path.in_glass = hit.ior == 1.5;
+        path.extinction = spectral::evaluate_coefficient(medium, path.wavelengths);
+#else
+        path.extinction = medium;
+#endif
+        path.medium_ior = target;
     }
     path.throughput = path.throughput * weight;
     path.bsdf_pdf = 0.;
@@ -59,8 +71,13 @@ func stage_surface(bool primary_split, MaterialHit hit, sampling::Sobol rng, uin
     let chain_beta = path.throughput * vertex.chain;
     var lamp_beta = path.throughput * vertex.lamp;
     var sun_beta = path.throughput * vertex.sun;
+#if DISPERSION_PASS == 2
+    if (path.extinction != 0.) {
+        let sigma = path.extinction;
+#else
     if (path.extinction.scale != 0.) {
         let sigma = spectral::evaluate_coefficient(path.extinction, path.wavelengths);
+#endif
         let distance = shadow.limit * length(shadow.direction);
         lamp_beta = lamp_beta * exp(-sigma * distance);
         sun_beta = sun_beta * exp(-sigma * lighting::FAR_DISTANCE);

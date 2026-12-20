@@ -1,5 +1,7 @@
 # 光谱 Cornell Box
 
+四波长 PT 在实测表的 400–700 nm 区间内按条件 PBRT CDF 采样，使用[数字移位](../../crates/sampling/README.md#光谱采样保证)分层。四个通道共享几何与散射方向。
+
 ## 原始漫反射方块
 
 ```powershell

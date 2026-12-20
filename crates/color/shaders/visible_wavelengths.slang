@@ -42,10 +42,27 @@ public func visible_sample_pdf<let N : int>(vector<float, N> u) -> vector<float,
 public func visible_sample_pdf(float u) -> float {
     return visible_sample_pdf<1>(u).x;
 }
+/// 仅提供 400–700 nm 光谱表的场景使用条件分布。常数分别为 F(400) 和 F(700)−F(400)，
+/// F(nm) = (0.85691062 − tanh(0.0072 × (538 − nm))) / 1.82750197。
+/// 返回波长和以 nm 为测度的逆密度。截取区间后须将原逆密度乘以该区间的概率质量。
+public func sample_visible_400_700(float u, out float inverse_pdf) -> float {
+    const float mass = 0.8656668431;
+    let full = fma(u, mass, 0.0536346497);
+    inverse_pdf = mass / visible_sample_pdf(full);
+    return clamp(sample_visible_wavelength(full), 400., 700.);
+}
+/// 先把偏移折回再相加。24 位 CDF 键直接加至 [1,2) 再取 frac 会因 FP32 舍入丢一位。
+/// 包、标量后缀和传感器 PDF 共用同一旋转；对 j/4 和 24 位键，结果可精确表示。
+public func rotate_cdf<let N : int>(float u, vector<float, N> offset) -> vector<float, N> {
+    return u + select(u >= 1. - offset, offset - 1., offset);
+}
+public func packet_cdf(float u) -> float4 {
+    return rotate_cdf<4>(u, float4(0., 0.25, 0.5, 0.75));
+}
 /// PBRT 的四波长可见光采样：在 CDF 空间循环移位，整个路径固定波长包。
 /// u 属于 [0,1)，FP32 端点夹取仅防止逆 CDF 舍入越出 360..830 nm。
 public func sample_visible_wavelengths(float u) -> float4 {
-    let up = frac(u + float4(0., 0.25, 0.5, 0.75));
+    let up = packet_cdf(u);
     return visible_nm(up);
 }
 /// 各通道以 nm 为测度的边缘 PDF；颜色积分须逐通道除以它，不能混入方向 MIS。

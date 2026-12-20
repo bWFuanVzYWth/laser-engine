@@ -1,5 +1,6 @@
 module cornell_box;
 import offline_pt;
+import visible_wavelengths;
 import pt;
 import brdf;
 import math;
@@ -93,24 +94,22 @@ struct WavelengthSample {
 
 // Wilkie 等，Hero Wavelength Spectral Sampling (2014)，式 (5) 的波长旋转。
 // https://doi.org/10.1111/cgf.12419
-// 此处主波长在 [400, 700) nm 均匀采样；Lambert 方向 PDF 与波长无关，四通道共享方向。
-// 共享分位数影响方差，但每个通道仍有正确的边际密度。色散路径还需考虑条件方向密度与联合 MIS。
+// 以 400–700 nm 上归一化的 PBRT CDF 展开四层。Lambert 方向 PDF 与波长无关。
 func sample_wavelengths(float hero_u) -> WavelengthSample {
-    // Cornell Box 等时间测试中，四层均匀采样的全图线性 RGB RMSE 最低。
-    // TODO: 在复杂几何、多光源和窄带光谱场景中复测 pbrt 与 AP0 重要性采样。
     WavelengthSample wavelengths;
+    let packet = color::spectrum::packet_cdf(hero_u);
     [unroll] for (uint lane = 0; lane < 4; ++lane) {
-        // 通道 0 为主波长，其余按 75 nm 等距偏移，越过上界时绕回。
-        let wavelength_u = frac(hero_u + float(lane) * 0.25);
-        let offset_nm = wavelength_u * 300.0;
+        float inverse_pdf;
+        let nm = color::spectrum::sample_visible_400_700(packet[lane], inverse_pdf);
+        let offset_nm = nm - 400.;
         let row = min(uint(offset_nm), 299u);
         let t = offset_nm - float(row);
         let i = row * 2u;
         wavelengths.reflectance[lane] = lerp(scene_data[i], scene_data[i + 2u], t);
-        // 均匀密度的倒数 300 nm 除以四通道得到 75 nm，再用全可见域的 CIE Y 积分归一化。
-        wavelengths.observer[lane] =
-            lerp(scene_data[i + 1u].xyz, scene_data[i + 3u].xyz, t) * (75.0 / 106.856895);
-        let lamp_index = wavelength_u * 3.0;
+        // 逆密度只补偿一次，四通道取平均，仍按全可见域 CIE Y 积分归一化。
+        wavelengths.observer[lane] = lerp(scene_data[i + 1u].xyz, scene_data[i + 3u].xyz, t) *
+                                     (inverse_pdf / (4. * 106.856895));
+        let lamp_index = offset_nm * 0.01;
         let band = min(uint(lamp_index), 2u);
         wavelengths.emission[lane] =
             lerp(params.light_emission[band], params.light_emission[band + 1u],
@@ -311,10 +310,11 @@ func trace_path(float3 direction, offline_pt::PathSampler sampler, WavelengthSam
     let size = DispatchRaysDimensions().xy;
     let index = params.frame.xz;
     let sampler = offline_pt::PathSampler(pixel, index, params.frame.w);
-    let camera = sampler.camera_sample();
-    let direction = offline_pt::pinhole_direction(pixel, size, camera.xy, params.camera_forward.xyz,
+    // 独立置换相机索引，避免联合相机的第一维与四波长包内位置共用同一反转索引。
+    let jitter = sampler.sample_2d(0u, 0u);
+    let direction = offline_pt::pinhole_direction(pixel, size, jitter, params.camera_forward.xyz,
                                                   params.camera_right.xyz, params.camera_up.xyz);
-    let wavelengths = sample_wavelengths(camera.z);
+    let wavelengths = sample_wavelengths(sampler.wavelength_packet());
     let spectrum = trace_path(direction, sampler, wavelengths);
     let radiance = spectral_to_rgb(wavelengths, spectrum);
     offline_pt::accumulate(accumulation, pixel, index, radiance);

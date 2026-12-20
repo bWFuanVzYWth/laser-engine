@@ -86,6 +86,20 @@ public func gap_reflection(float cosine) -> float {
     float transmitted;
     return reflectance(1. / 1.5, abs(cosine), true, transmitted);
 }
+// Snell 切向分量不变，法向增量 c-ct 有理化。ct 是 eta*cos(theta_t)。
+float3 refracted(float3 direction, float3 normal, float eta, float c, float ct) {
+    return normalize(direction + normal * ((1. - eta) * (1. + eta) / (c + ct)));
+}
+
+/// 从空气进入水或玻璃时按已选事件恢复方向。eta > 1，无全反射。
+public float3 entry_direction(float3 direction, float3 normal, float eta, bool transmit) {
+    if (!transmit)
+        return normalize(reflect(direction, normal));
+    let c = abs(dot(direction, normal));
+    let ct = sqrt(fma(c, c, (eta - 1.) * (eta + 1.)));
+    return refracted(direction, normal, eta, c, ct);
+}
+
 /// direction 为单位入射方向，normal 朝向入射侧。eta 为目标与当前 IOR 之比，0 标记平行夹层。
 /// 返回是否透射。weight 已含辐亮度模式的折射修正，pdf 是所选离散事件的质量。
 public func scatter(float3 direction, float3 normal, float eta, float u, bool equal_branch_mass,
@@ -100,11 +114,11 @@ public func scatter(float3 direction, float3 normal, float eta, float u, bool eq
     let transmit = u < p.y;
     pdf = transmit ? p.y : p.x;
     if (transmit) {
-        // Snell 切向分量不变，法向增量 c-ct 有理化。平行夹层的出射方向和净 IOR 不变。
+        // 平行夹层的出射方向和净 IOR 不变。
         if (gap || n == 1.)
             outgoing = direction;
         else
-            outgoing = normalize(direction + normal * ((1. - n) * (1. + n) / (c + ct)));
+            outgoing = refracted(direction, normal, n, c, ct);
         weight = (1. - r) / (pdf * (gap ? 1. : n * n));
     } else {
         outgoing = normalize(reflect(direction, normal));

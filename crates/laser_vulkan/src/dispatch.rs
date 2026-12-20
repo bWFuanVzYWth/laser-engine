@@ -21,6 +21,8 @@ struct HostImages {
 // 非活动的管线保留 SBT 和 RR 资源，场景、测光和当前尺寸的 film 只有一份。
 #[cfg(all(windows, feature = "streamline"))]
 struct Alternate {
+    native: bool,
+    realtime_format: vk::Format,
     pipeline: RtPipeline,
     reconstruction: Option<crate::reconstruction::Reconstruction>,
 }
@@ -821,6 +823,16 @@ impl RayDispatch {
             true,
             |features, gpu| select(features, QueryLimits::new(gpu)?),
         )
+    }
+
+    /// 从分带光追切换到查询前，等待在途帧并释放本轮临时区，再获取设备预算。
+    /// 即使没有安装查询程序，下一轮光追也能按当前尺寸重新分配。
+    pub fn prepare_query_limits(&mut self) -> Result<QueryLimits<'_>> {
+        if self.pipeline.bands.is_some() {
+            self.complete_frame()?;
+            self.shader_history = None;
+        }
+        self.query_limits()
     }
 
     /// 获取当前设备的查询预算。只在新建查询管线时采集，不能跨帧假设剩余显存不变。
@@ -1732,6 +1744,9 @@ impl RayDispatch {
     /// 调用者按自己的分辨率分配并初始化；每次光追提交前同步上一帧的读写。
     pub fn allocate_shader_history(&mut self, bytes: u64) -> Result<u64> {
         self.complete_frame()?;
+        if self.pipeline.bands.is_some() {
+            return Err(Error::InvalidInput("banded rays own their workspace"));
+        }
         let next =
             Self::shader_workspace(&self.gpu, &self.pipeline, self.aabb_query.as_ref(), bytes)?;
         let address = next.address();
@@ -1825,6 +1840,10 @@ impl RayDispatch {
             )?;
             let query = crate::raytracing::AabbQuery::new(&mut this.gpu, offset, capacity)?;
             query.bind(&this.gpu, pipeline.set);
+            // 行带只保存单轮临时数据。恢复管线后按实际尺寸重新准备。
+            if this.pipeline.bands.is_some() {
+                this.shader_history = None;
+            }
             let history =
                 Self::shader_workspace(&this.gpu, &pipeline, Some(&query), workspace_bytes)?;
             this.suspended = Some(Box::new(SuspendedTrace {
@@ -1894,9 +1913,12 @@ impl RayDispatch {
         self.gpu.retire((
             std::mem::replace(&mut self.pipeline, saved.pipeline),
             std::mem::replace(&mut self.params, saved.params),
-            std::mem::replace(&mut self.shader_history, saved.history),
-            self.aabb_query.take(),
         ));
+        // 与原地改档一致。只有实例初始化上传可能仍在待提交批次中。
+        self.shader_history = saved.history;
+        if let Some(query) = self.aabb_query.take() {
+            query.release_after_frame(&mut self.gpu);
+        }
         self.single_pass = saved.single_pass;
         self.pre_trace_enabled = saved.pre_trace_enabled;
         self.bindings_dirty = true;
@@ -1969,7 +1991,7 @@ impl RayDispatch {
         Ok(())
     }
 
-    /// 为无窗口 RR 会话安装可切换的全分辨率 RGBA32F 单路径管线，失败时原管线可继续使用。
+    /// 为无窗口会话安装可切换的全分辨率 RGBA32F 离线管线，失败时原管线可继续使用。
     /// 两套程序必须共享 uniform、几何、属性布局和同序的 SBT 命中键。场景与曝光历史始终只有一份。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn install_native_pipeline(
@@ -1979,12 +2001,11 @@ impl RayDispatch {
         transform: drt::DisplayTransform,
     ) -> Result<()> {
         if self.alternate.is_some()
-            || self.film.format != vk::Format::R16G16B16A16_SFLOAT
             || self.swapchain.is_some()
             || self.aabb_query.is_some()
             || self.opaque != any_hit.is_none()
             || program.hit_constants.len().max(1) != self.pipeline.hit_count as usize
-            || !program.following.is_empty()
+            || (!program.following.is_empty() && program.bands.is_none())
             || program.guides.is_some()
         {
             return Err(Error::InvalidInput("incompatible native pipeline"));
@@ -1999,6 +2020,8 @@ impl RayDispatch {
                 false,
             )?;
             this.alternate = Some(Box::new(Alternate {
+                native: false,
+                realtime_format: this.film.format,
                 pipeline,
                 reconstruction: None,
             }));
@@ -2006,43 +2029,48 @@ impl RayDispatch {
         })
     }
 
-    /// 切换原生 HDR 和 RR。完成在途帧后替换 film，关闭泛光，调用方须重置累积和 RR 历史。
+    /// 切换离线 HDR 和实时管线。完成在途帧后按需替换 film，关闭泛光，调用方须重置累积和 RR 历史。
     /// 失败保留当前模式。切回多路径前须按当前尺寸重新准备工作区。
     #[cfg(all(windows, feature = "streamline"))]
     pub fn set_native_pipeline(&mut self, native: bool) -> Result<()> {
         if self.suspended.is_some() || self.alternate.is_none() {
             return Err(Error::InvalidInput("missing native pipeline"));
         }
+        let other = self.alternate.as_ref().expect("installed pipeline");
+        if native == other.native {
+            return Ok(());
+        }
         let format = if native {
             vk::Format::R32G32B32A32_SFLOAT
         } else {
-            vk::Format::R16G16B16A16_SFLOAT
+            other.realtime_format
         };
-        if self.film.format == format {
-            return Ok(());
-        }
         self.complete_frame()?;
         self.prepare(|this| {
-            let next = Film::new(
-                &mut this.gpu,
-                this.film.extent,
-                format,
-                true,
-                this.film.composite.is_some(),
-            )?;
-            #[cfg(feature = "overlay")]
-            if let Some(overlay) = &mut this.overlay {
-                overlay.detach();
+            if this.film.format != format {
+                let next = Film::new(
+                    &mut this.gpu,
+                    this.film.extent,
+                    format,
+                    true,
+                    this.film.composite.is_some(),
+                )?;
+                #[cfg(feature = "overlay")]
+                if let Some(overlay) = &mut this.overlay {
+                    overlay.detach();
+                }
+                #[cfg(feature = "circular-bloom")]
+                {
+                    this.bloom_enabled = false;
+                    this.bloom = None;
+                }
+                this.gpu.retire(std::mem::replace(&mut this.film, next));
             }
-            #[cfg(feature = "circular-bloom")]
-            {
-                this.bloom_enabled = false;
-                this.bloom = None;
-            }
+            this.shader_history = None;
             let other = this.alternate.as_mut().expect("installed pipeline");
+            other.native = native;
             std::mem::swap(&mut this.pipeline, &mut other.pipeline);
             std::mem::swap(&mut this.reconstruction, &mut other.reconstruction);
-            this.gpu.retire(std::mem::replace(&mut this.film, next));
             this.single_pass = false;
             this.bindings_dirty = true;
             Ok(())
@@ -2613,6 +2641,186 @@ impl RayDispatch {
         Ok(FrameStatus::Skipped)
     }
 
+    // 自有临时区不需要保留上一帧。换尺寸时先释放旧分配，避免两份大缓冲同时驻留。
+    fn prepare_ray_bands(&mut self, extent: vk::Extent2D) -> Result<Option<u32>> {
+        let Some(bands) = &self.pipeline.bands else {
+            return Ok(None);
+        };
+        let (rows, bytes) = bands.plan(extent.width, extent.height)?;
+        if self
+            .shader_history
+            .as_ref()
+            .is_none_or(|buffer| buffer.size != bytes)
+        {
+            self.shader_history = None;
+            self.shader_history = Some(Self::shader_workspace(
+                &self.gpu,
+                &self.pipeline,
+                None,
+                bytes,
+            )?);
+        }
+        Ok(Some(rows))
+    }
+
+    unsafe fn trace_sequence(&self, cmd: vk::CommandBuffer, trace_extent: vk::Extent2D) {
+        let gpu = &self.gpu;
+        let (main, following) = if self.single_pass {
+            (
+                self.pipeline.single.as_ref().expect("selected at setup"),
+                &[][..],
+            )
+        } else {
+            (&self.pipeline.main, self.pipeline.following.as_slice())
+        };
+        main.trace(gpu, cmd, self.pipeline.main_extent.unwrap_or(trace_extent));
+        if let Some(timer) = &self.stage_timer {
+            timer.stamp(gpu, cmd, 8);
+            if following.is_empty() {
+                timer.stamp(gpu, cmd, 9);
+            }
+        }
+        for (index, pass) in following.iter().enumerate() {
+            let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
+            let dependency = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            let mut source = stage;
+            if let Some((_, pipeline, group)) = self
+                .pipeline
+                .compute_before
+                .filter(|(before, _, _)| *before == index)
+            {
+                let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
+                gpu.device.cmd_pipeline_barrier(
+                    cmd,
+                    stage,
+                    compute,
+                    vk::DependencyFlags::empty(),
+                    &[dependency],
+                    &[],
+                    &[],
+                );
+                gpu.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                gpu.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline.layout,
+                    0,
+                    &[self.pipeline.set],
+                    &[],
+                );
+                if self.pipeline.compute_dispatches.is_empty() {
+                    gpu.device.cmd_dispatch(
+                        cmd,
+                        trace_extent.width.div_ceil(group[0]),
+                        trace_extent.height.div_ceil(group[1]),
+                        1,
+                    );
+                } else {
+                    for (step, dispatch) in self.pipeline.compute_dispatches.iter().enumerate() {
+                        if step != 0 {
+                            gpu.device.cmd_pipeline_barrier(
+                                cmd,
+                                compute,
+                                compute,
+                                vk::DependencyFlags::empty(),
+                                &[dependency],
+                                &[],
+                                &[],
+                            );
+                        }
+                        gpu.device.cmd_push_constants(
+                            cmd,
+                            self.pipeline.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            bytemuck::bytes_of(&dispatch.constants),
+                        );
+                        let [x, y, z] = dispatch.groups;
+                        gpu.device.cmd_dispatch(cmd, x, y, z);
+                    }
+                }
+                source |= compute;
+            }
+            if index == 0
+                && let (Some(query), Some(history)) = (&self.aabb_query, &self.shader_history)
+            {
+                query.record(gpu, cmd, history.address());
+            }
+            gpu.device.cmd_pipeline_barrier(
+                cmd,
+                source,
+                stage,
+                vk::DependencyFlags::empty(),
+                &[dependency],
+                &[],
+                &[],
+            );
+            if index == 0
+                && let Some(timer) = &self.stage_timer
+            {
+                timer.stamp(gpu, cmd, 9);
+            }
+            let extent = self
+                .pipeline
+                .following_extents
+                .get(index)
+                .copied()
+                .unwrap_or([trace_extent.width, trace_extent.height, 1]);
+            pass.trace_layers(gpu, cmd, extent);
+        }
+    }
+
+    unsafe fn trace_bands(
+        &self,
+        cmd: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        bands: &crate::RayBands,
+        band_rows: u32,
+    ) {
+        let gpu = &self.gpu;
+        let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
+        let dependency = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        for y in (0..extent.height).step_by(band_rows as usize) {
+            let rows = band_rows.min(extent.height - y);
+            let constants = [extent.width, extent.height, y, rows];
+            gpu.device.cmd_push_constants(
+                cmd,
+                self.pipeline.layout,
+                vk::ShaderStageFlags::RAYGEN_KHR,
+                96,
+                bytemuck::cast_slice(&constants),
+            );
+            let passes = std::iter::once((&self.pipeline.main, &[1, 1]))
+                .chain(self.pipeline.following.iter().zip(&bands.scales));
+            for (index, (pass, &[x_scale, y_scale])) in passes.enumerate() {
+                if index != 0 || y != 0 {
+                    gpu.device.cmd_pipeline_barrier(
+                        cmd,
+                        stage,
+                        stage,
+                        vk::DependencyFlags::empty(),
+                        &[dependency],
+                        &[],
+                        &[],
+                    );
+                }
+                pass.trace_layers(gpu, cmd, [extent.width * x_scale, rows * y_scale, 1]);
+                if index == 0
+                    && rows == extent.height
+                    && let Some(timer) = &self.stage_timer
+                {
+                    timer.stamp(gpu, cmd, 8);
+                    timer.stamp(gpu, cmd, 9);
+                }
+            }
+        }
+    }
+
     fn submit_frame(
         &mut self,
         uniforms: &[u8],
@@ -2622,13 +2830,15 @@ impl RayDispatch {
         if self.minimized {
             return self.skip_frame();
         }
+        self.complete_frame()?;
+        let trace_extent = self.trace_extent()?;
+        let band_rows = self.prepare_ray_bands(trace_extent)?;
         if !self.single_pass && !self.pipeline.following.is_empty() && self.shader_history.is_none()
         {
             return Err(Error::InvalidInput(
                 "multi-pass ray program requires shader history",
             ));
         }
-        self.complete_frame()?;
         unsafe {
             if uniforms.len() as u64 != self.params.size {
                 return Err(Error::InvalidInput("uniform block size changed"));
@@ -2756,7 +2966,6 @@ impl RayDispatch {
                 &[self.pipeline.set],
                 &[],
             );
-            let trace_extent = self.trace_extent()?;
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 0);
             }
@@ -2803,112 +3012,17 @@ impl RayDispatch {
                 timer.stamp(gpu, cmd, 3);
                 timer.stamp(gpu, cmd, 4);
             }
-            let (main, following) = if self.single_pass {
-                (
-                    self.pipeline.single.as_ref().expect("selected at setup"),
-                    &[][..],
-                )
-            } else {
-                (&self.pipeline.main, self.pipeline.following.as_slice())
-            };
-            main.trace(gpu, cmd, self.pipeline.main_extent.unwrap_or(trace_extent));
-            if let Some(timer) = &self.stage_timer {
-                timer.stamp(gpu, cmd, 8);
-                if following.is_empty() {
-                    timer.stamp(gpu, cmd, 9);
-                }
-            }
-            for (index, pass) in following.iter().enumerate() {
-                let stage = vk::PipelineStageFlags::RAY_TRACING_SHADER_KHR;
-                let dependency = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-                let mut source = stage;
-                if let Some((_, pipeline, group)) = self
-                    .pipeline
-                    .compute_before
-                    .filter(|(before, _, _)| *before == index)
-                {
-                    let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
-                    gpu.device.cmd_pipeline_barrier(
-                        cmd,
-                        stage,
-                        compute,
-                        vk::DependencyFlags::empty(),
-                        &[dependency],
-                        &[],
-                        &[],
-                    );
-                    gpu.device
-                        .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    gpu.device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipeline.layout,
-                        0,
-                        &[self.pipeline.set],
-                        &[],
-                    );
-                    if self.pipeline.compute_dispatches.is_empty() {
-                        gpu.device.cmd_dispatch(
-                            cmd,
-                            trace_extent.width.div_ceil(group[0]),
-                            trace_extent.height.div_ceil(group[1]),
-                            1,
-                        );
-                    } else {
-                        for (step, dispatch) in self.pipeline.compute_dispatches.iter().enumerate()
-                        {
-                            if step != 0 {
-                                gpu.device.cmd_pipeline_barrier(
-                                    cmd,
-                                    compute,
-                                    compute,
-                                    vk::DependencyFlags::empty(),
-                                    &[dependency],
-                                    &[],
-                                    &[],
-                                );
-                            }
-                            gpu.device.cmd_push_constants(
-                                cmd,
-                                self.pipeline.layout,
-                                vk::ShaderStageFlags::COMPUTE,
-                                0,
-                                bytemuck::bytes_of(&dispatch.constants),
-                            );
-                            let [x, y, z] = dispatch.groups;
-                            gpu.device.cmd_dispatch(cmd, x, y, z);
-                        }
-                    }
-                    source |= compute;
-                }
-                if index == 0
-                    && let (Some(query), Some(history)) = (&self.aabb_query, &self.shader_history)
-                {
-                    query.record(gpu, cmd, history.address());
-                }
-                gpu.device.cmd_pipeline_barrier(
-                    cmd,
-                    source,
-                    stage,
-                    vk::DependencyFlags::empty(),
-                    &[dependency],
-                    &[],
-                    &[],
-                );
-                if index == 0
+            if let (Some(bands), Some(rows)) = (&self.pipeline.bands, band_rows) {
+                self.trace_bands(cmd, trace_extent, bands, rows);
+                // 多带时各阶段交错，计时器将整段计入主路径。
+                if rows < trace_extent.height
                     && let Some(timer) = &self.stage_timer
                 {
+                    timer.stamp(gpu, cmd, 8);
                     timer.stamp(gpu, cmd, 9);
                 }
-                let extent = self
-                    .pipeline
-                    .following_extents
-                    .get(index)
-                    .copied()
-                    .unwrap_or([trace_extent.width, trace_extent.height, 1]);
-                pass.trace_layers(gpu, cmd, extent);
+            } else {
+                self.trace_sequence(cmd, trace_extent);
             }
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 5);

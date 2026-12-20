@@ -352,8 +352,29 @@ func eye_contribution(End eye, uint t, uint limit, Wavelength wave, float light_
                         (eye_cosine * light_area * geometry) * power_weight(ratio * ratio);
 }
 
+// 单向 PT 和 VCM 共用同一光谱表范围、条件密度与 CIE 归一化。
+struct PassWavelength {
+    Wavelength material;
+    float3 observer;
+};
+
+func sample_wavelength(float u) -> PassWavelength {
+    float inverse_pdf;
+    float nm;
+    if (CORNELL_GLASS) {
+        nm = color::spectrum::sample_visible_400_700(u, inverse_pdf);
+    } else {
+        nm = color::spectrum::sample_visible_wavelength(u);
+        inverse_pdf = rcp(color::spectrum::visible_sample_pdf(u));
+    }
+    return {wavelength_material(nm), xyz_observer(nm) * (inverse_pdf / 106.856895)};
+}
+
 #if defined(VCM_EMIT) || defined(VCM_GATHER)
-#include "vcm_wavelength.inc.slang"
+func pass_wavelength() -> PassWavelength {
+    let frame = params.iteration.frame;
+    return sample_wavelength(offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w));
+}
 
 func vcm_surface_row(uint primitive) -> uint4 {
     return asuint(spectra[params.boundary_base + primitive]);
@@ -394,9 +415,8 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
     var eye = read_end(trace(params.camera_origin.xyz, ray, 1e20), -ray, 1.);
     if (eye.material == MISS)
         return float3(0.);
-    let u = camera.z;
-    let nm = CORNELL_GLASS ? mad(u, 300., 400.) : color::spectrum::sample_visible_wavelength(u);
-    let wave = wavelength_material(nm);
+    let spectral = sample_wavelength(camera.z);
+    let wave = spectral.material;
     let limit = params.iteration.frame.y + 2u;
     let light_area = length(cross(params.light_u.xyz, params.light_v.xyz));
     float radiance = 0.;
@@ -407,9 +427,7 @@ func sample_xyz(uint2 pixel, uint2 size, uint2 index) -> float3 {
         float pdf;
         eye = advance_sampled<openpbr::TransportMode.Radiance>(eye, wave, rng, t, pdf);
     }
-    if (CORNELL_GLASS)
-        return xyz_observer(nm) * (radiance * (300. / 106.856895));
-    return xyz_observer(nm) * (radiance / (106.856895 * color::spectrum::visible_sample_pdf(u)));
+    return spectral.observer * radiance;
 }
 
 [shader("raygeneration")] func raygen_main() {

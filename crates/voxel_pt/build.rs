@@ -51,6 +51,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     voxel_surface::compile_ray_programs("shaders/path_trace.slang", &modules, true)?;
 
+    // 独立编译宽度 1 的后缀。命中程序沿用 PT，miss 同时接受采样键和单波长。
+    let omm_module = format!("{}/opacity_micromap.slang", voxel_surface::SHADER_DIR);
+    for (name, pass) in [("prefix", 1), ("suffix", 2), ("resolve", 3), ("miss", 1)] {
+        let define = format!("-DDISPERSION_PASS={pass}");
+        for (omm, ser, tag) in [
+            (false, false, ""),
+            (false, true, "_ser"),
+            (true, false, "_omm"),
+            (true, true, "_omm_ser"),
+        ] {
+            if matches!(name, "miss" | "resolve") && !tag.is_empty() {
+                continue;
+            }
+            let mut options = vec![
+                "-I",
+                voxel_surface::SHADER_DIR,
+                "-emit-spirv-directly",
+                &define,
+            ];
+            for (dir, _) in modules {
+                options.extend(["-I", dir]);
+            }
+            if pass == 2 {
+                options.push("-DSPECTRAL_CHANNELS=1");
+            }
+            if omm {
+                options.push(&omm_module);
+            }
+            if ser {
+                options.extend([
+                    "-DMATERIAL_SER=1",
+                    "-capability",
+                    "spvShaderInvocationReorderEXT",
+                ]);
+            }
+            let (entry, stage) = if name == "miss" {
+                ("miss_main", "miss")
+            } else {
+                ("raygen_main", "raygeneration")
+            };
+            shader_build::compile_entry(
+                &layout,
+                "shaders/path_trace.slang",
+                entry,
+                stage,
+                "spirv_1_5",
+                &options,
+                &format!("dispersion_{name}{tag}.spv"),
+            )?;
+        }
+    }
+
     #[cfg(feature = "vcm")]
     {
         let mut flags = vec![

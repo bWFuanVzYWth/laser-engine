@@ -51,7 +51,12 @@ struct WavelengthSample {
 // pdf_weights之和为1；closest-hit不接收这些数据。
 struct PathState {
     SpectralPacket wavelengths, throughput, pdf_weights;
+#if DISPERSION_PASS == 2
+    float extinction;
+    bool in_glass;
+#else
     spectral::CoefficientSpectrum extinction;
+#endif
     WavelengthSample wavelength_sample;
     float3 previous_point;
     float medium_ior;

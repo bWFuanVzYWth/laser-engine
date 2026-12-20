@@ -1,5 +1,7 @@
 # 体素路径追踪
 
+离线快照使用 [四波长前缀与色散后缀](DISPERSION.md)，入口为 `Stages::offline`。
+
 [引擎总览](../../README.md) · [着色阶段与数据布局](STAGES.md)
 
 应用提供场景、相机、图集和设备或窗口，按需直接依赖下列 crate。引擎构建不读取任何游戏资源。
@@ -26,7 +28,7 @@
 | `Single` | `history_frames = 0` 输出当前样本，静态累积时传入此前已接受的帧数 | 每帧提供一条路径的结果，时间历史由 RR 管理 |
 | `PrimarySplit` | 两次派发共用相机点和波长包，输出本帧两路的线性均值 | 求均值后再转换到 RR 的颜色空间并钳制 |
 
-原生静态累积使用 `Single`。需要在两种采样模式间切换时，`Stages::interactive` 可同时准备两个入口，随后用 `RayDispatch::set_single_pass` 选择，切换时由调用方重置历史。首帧前和输出尺寸变化后调用 `FrameMode::prepare_extent`。双路径模式在绑定 10 上为每个输出像素预留 16 字节，切换 RR 质量时可复用。准备失败后不能按新尺寸提交。
+固定折射率的静态累积使用 `Single`。需要色散的离线累积使用 `Stages::offline`，其分带工作区由会话自动准备。需要在两种采样模式间切换时，`Stages::interactive` 可同时准备两个入口，随后用 `RayDispatch::set_single_pass` 选择，切换时由调用方重置历史。首帧前和输出尺寸变化后调用 `FrameMode::prepare_extent`。双路径模式在绑定 10 上为每个输出像素预留 16 字节，切换 RR 质量时可复用。准备失败后不能按新尺寸提交。
 
 从 `Params::new` 开始，填入相机、太阳、材质地址和本帧设置。启用 RR 时，先用 `Params::prepare_rr` 确定输入大小，再调用 `Params::prepare_fog`。宿主独占进程内的 [Streamline](../streamline/README.md) 会话并传入自己的应用标识。
 

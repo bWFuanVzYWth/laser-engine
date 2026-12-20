@@ -52,7 +52,11 @@ func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPa
             continue;
         }
         if (!scatter) {
+#if DISPERSION_PASS == 2
+            let density = value.pdf;
+#else
             let density = dot(posterior, value.pdf);
+#endif
             let mis = keep_sampling ? pt::power_heuristic(light.pdf, density) : 1.;
             let response = value.response * (mis / light.pdf);
             if (slot == 0)
@@ -70,7 +74,11 @@ func execute_vertex(bool primary_split, MaterialHit hit, float3 view, SpectralPa
         let support = openpbr::kernel::geometric_event_support(geometric, view, outgoing, events);
         if (!all(bool2(valid, support)))
             continue;
+#if DISPERSION_PASS == 2
+        let density = value.pdf;
+#else
         let density = spectral::advance_density(posterior, value.pdf);
+#endif
         if (!(density > 0.))
             continue;
         result.scatter_factor = value.response / density;

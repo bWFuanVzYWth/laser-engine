@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shader_build::configure_native_link();
     let modules = [
         (offline_pt::SHADER_DIR, "offline_pt"),
+        (laser_engine::color::SHADER_DIR, "visible_wavelengths"),
         (laser_engine::pt::SHADER_DIR, "pt"),
         (laser_engine::sampling::SHADER_DIR, "sampling"),
         (laser_engine::shader_math::SHADER_DIR, "math"),

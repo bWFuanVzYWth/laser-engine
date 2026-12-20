@@ -90,6 +90,9 @@ impl Evidence {
                 "driverVersionRaw":props.driver_version,"apiVersionRaw":props.api_version,
                 "pipelines":pipelines,"stages":stages,"debugInfo":p.debug_info,
                 "raygenSpecialization":p.specialization,"indexedRaygenPasses":variants.indexed_passes,
+                "rayBands":variants.bands.as_ref().map(|b| json!({
+                    "maxPixels":b.max_pixels,"stride":b.stride,"scales":b.scales.as_ref()
+                })),
                 "hitConstants":rows,
                 "anyHitConstantPrefix":variants.any_hit_constants,
                 "computeBefore":variants.compute_before.map(|(i,_,group)|json!({"index":i,"group":group})),

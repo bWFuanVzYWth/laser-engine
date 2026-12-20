@@ -106,16 +106,35 @@ public struct Sobol {
         let seeds = seed ^ uint2(0xe0aaaf76u, 0x94964d4eu);
         return float2(sobol_bits::owen_reversed(pair, seeds)) * CYCLES_SCALE;
     }
-    /// 唯一的联合三维组。直接用索引生成前三维，仅分别扰乱坐标。
-    /// 同一索引可对 xy 和 z 使用不同身份，仍保留三维分层。不能把它重复用作多个独立域。
-    public func bits_3d() -> uint3 {
-        let xyz = uint3(index, sobol_bits::reversed_y(index), sobol_bits::reversed_z(index));
-        let keys = uint3(cycles_hash(salt), cycles_hash(salt ^ 1u), cycles_hash(salt ^ 2u));
-        return sobol_bits::owen_reversed(xyz, keys);
+    // 数字移位只对每一位异或固定的键。固定 salt 时，若一组坐标仅低 k 位遍历所有组合，
+    // 则反转后的高 k 位各出现一次，剩余位完全相同，即 CDF 上带共同偏移的等距网格。
+    private func wavelength_phase(uint coordinate) -> uint {
+        return reversebits(coordinate) ^ cycles_hash(0x40000002u ^ salt);
     }
-    /// 取联合三维组的连续坐标。
+
+    /// 四波长共路径采样键。高两位只选 hero 所在的四分区；低 22 位是四个通道共用的区内位置。
+    /// 离线固定像素从零起的 2^k 轮，或实时同帧对齐的 2^m × 2^m Morton 块（k=2m），
+    /// 在 k ≤ 22 时展开后各占 4×2^k 个等宽 CDF 层之一，层内偏移相同。
+    /// 不保证滑动窗口、任意前缀、单独 hero 的同等覆盖，也不保证逆 CDF 后的 nm 等距。
+    public func wavelength_packet() -> float {
+        let hero = sample_bits(0x40000001u) & 0xc0000000u;
+        let phase = wavelength_phase(index) >> 2u;
+        return float((hero | phase) >> 8u) * 0x1p-24;
+    }
+
+    /// 联合相机组。xy 保持 Owen 扰乱，波长使用第三维的数字移位。
+    /// reversed_z 在低 k 位上是可逆的三角变换，保持幂次前缀的等距集合。
+    /// 这里若直接复用 index，波长会与相机 x 的高位绑定。VCM 只替换 z 的键。
+    public func bits_3d() -> uint3 {
+        let xy = uint2(index, sobol_bits::reversed_y(index));
+        let keys = uint2(cycles_hash(salt), cycles_hash(salt ^ 1u));
+        return uint3(sobol_bits::owen_reversed(xy, keys),
+                     wavelength_phase(sobol_bits::reversed_z(index)));
+    }
+    /// z 取高 24 位，固定键下从第零轮起的 2^k 个单波长样本在 k ≤ 24 时精确等距且小于 1。
     public func sample_3d() -> float3 {
-        return float3(bits_3d()) * CYCLES_SCALE;
+        let bits = bits_3d();
+        return float3(float2(bits.xy) * CYCLES_SCALE, float(bits.z >> 8u) * 0x1p-24);
     }
 };
 // 保留原四参数构造与 Cycles Pure 参考序列。

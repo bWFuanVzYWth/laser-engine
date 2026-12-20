@@ -103,6 +103,7 @@ pub struct RayProgramVariants<'a> {
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) aabb_query: Option<(u64, u32)>,
     pub(crate) following: &'a [&'a [u8]],
+    pub(crate) bands: Option<RayBands>,
     pub(crate) following_extents: Vec<[u32; 3]>,
 
     pub(crate) single: Option<&'a [u8]>,
@@ -110,6 +111,44 @@ pub struct RayProgramVariants<'a> {
     pub(crate) pre_trace: Option<([&'a [u8]; 3], bool)>,
     pub(crate) any_hit_constants: usize,
     pub(crate) hit_constants: std::slice::ChunksExact<'a, u32>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RayBands {
+    max_pixels: u32,
+    max_extent: [u32; 2],
+    stride: u32,
+    scales: Box<[[u32; 2]]>,
+}
+
+impl RayBands {
+    // 在创建管线时把设备限制投影回主入口的像素域。逐帧只做整数除法。
+    fn constrain(&mut self, storage: u32, invocations: u32, extent: [u32; 2]) -> Result<()> {
+        self.max_pixels = self.max_pixels.min(storage / self.stride);
+        self.max_extent = extent;
+        for &[x, y] in &self.scales {
+            if x == 0 || y == 0 {
+                return Err(Error::InvalidInput("empty ray band scale"));
+            }
+            self.max_pixels = self.max_pixels.min(invocations / x / y);
+            self.max_extent[0] = self.max_extent[0].min(extent[0] / x);
+            self.max_extent[1] = self.max_extent[1].min(extent[1] / y);
+        }
+        Ok(())
+    }
+
+    fn plan(&self, width: u32, height: u32) -> Result<(u32, u64)> {
+        if width == 0 || height == 0 || width > self.max_extent[0] {
+            return Err(Error::InvalidInput("invalid ray band extent"));
+        }
+        let capacity = self.max_extent[1].min(self.max_pixels / width);
+        if capacity == 0 {
+            return Err(Error::InvalidInput("ray band cannot fit one row"));
+        }
+        // 用最少的行带均分，避免最后几行独占整个阶段。
+        let rows = height.div_ceil(height.div_ceil(capacity));
+        Ok((rows, u64::from(rows * width) * u64::from(self.stride)))
+    }
 }
 
 /// 多阶段光追中一次固定尺寸的计算派发，参数以四个 u32 推送给 shader。
@@ -131,6 +170,7 @@ impl<'a> RayProgram<'a> {
             program: self,
             indexed_passes: false,
             following: &[],
+            bands: None,
             following_extents: Vec::new(),
             single: None,
             main_extent: None,
@@ -164,9 +204,31 @@ impl<'a> RayProgramVariants<'a> {
     /// 按序追加全屏 raygen pass，复用 miss、hit 和描述符。相邻 pass 之间同步 shader 读写。
     /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
     pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
+        self.bands = None;
         self.following_extents.clear();
         self.following = following;
         self.indexed_passes = false;
+        self
+    }
+
+    /// 按水平行带执行完整的纯射线序列。主入口每像素一次，后续入口各自按 xy 倍数派发。
+    /// 每带最多 max_pixels 个像素，同时受设备派发和存储上限约束，放不下一行则拒绝提交。
+    /// 绑定 10 由会话按单带像素数乘 stride 字节分配。raygen 在 push constant 偏移 96
+    /// 读取 [全宽, 全高, 首行, 实际行数]。行带之间不能依赖临时区的内容。
+    pub fn with_banded_ray_passes<const N: usize>(
+        mut self,
+        following: &'a [&'a [u8]; N],
+        scales: [[u32; 2]; N],
+        max_pixels: u32,
+        stride: u32,
+    ) -> Self {
+        self = self.with_ray_passes(following);
+        self.bands = Some(RayBands {
+            max_pixels,
+            max_extent: [u32::MAX; 2],
+            stride,
+            scales: Box::new(scales),
+        });
         self
     }
 
@@ -284,3 +346,33 @@ pub struct BorrowedDevice {
 }
 
 pub use dispatch::{RayGeometry, TemplateBuilder};
+
+#[cfg(test)]
+mod band_tests {
+    use super::RayBands;
+
+    #[test]
+    fn ray_bands_cover_every_row_and_bound_scaled_launches() {
+        let mut bands = RayBands {
+            max_pixels: 8 * 1024 * 1024,
+            max_extent: [u32::MAX; 2],
+            stride: 92,
+            scales: Box::new([[2, 2], [1, 1]]),
+        };
+        bands.constrain(u32::MAX, u32::MAX, [65536; 2]).unwrap();
+        assert_eq!(bands.plan(3840, 2160).unwrap(), (2160, 763_084_800));
+        assert_eq!(bands.plan(7680, 4320).unwrap(), (1080, 763_084_800));
+        assert!(bands.plan(32769, 1).is_err());
+        bands.constrain(92 * 100, 4 * 91, [256, 26]).unwrap();
+        assert!(bands.plan(92, 1).is_err());
+        for width in 1..=91 {
+            for height in 1..=64 {
+                let (rows, bytes) = bands.plan(width, height).unwrap();
+                assert!(bytes <= 9200 && rows <= 13 && width * rows <= 91);
+                let count = height.div_ceil(rows);
+                assert_eq!(count, height.div_ceil(13.min(91 / width)));
+                assert!((count - 1) * rows < height && height <= count * rows);
+            }
+        }
+    }
+}

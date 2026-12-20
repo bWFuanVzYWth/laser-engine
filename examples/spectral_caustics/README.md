@@ -73,7 +73,7 @@ VCM 的缓存布局、索引、边界处理和 MIS 位于 [VCM crate](../../crat
 cargo run --locked --release -p spectral_caustics -- --scene cornell-glass
 ```
 
-复用 `cornell_box_glass` 的几何、相机、墙面光谱和余弦面积灯。波长在 400–700 nm 内采样。
+复用 `cornell_box_glass` 的几何、相机、墙面光谱和余弦面积灯。波长通过数字移位在 400–700 nm 的条件 PBRT CDF 上分层。PT 和 VCM 都使用该区间概率质量除以原密度作为逆密度。
 
 ## Water Caustic
 

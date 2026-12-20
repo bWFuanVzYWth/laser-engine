@@ -882,6 +882,7 @@ pub struct RtPipeline {
     pub(crate) single: Option<RayPass>,
     pub(crate) main_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
+    pub(crate) bands: Option<crate::RayBands>,
     pub(crate) following_extents: Vec<[u32; 3]>,
 
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
@@ -971,6 +972,36 @@ impl RtPipeline {
             ];
             let multipass = !variants.following.is_empty();
             Self::check_extents(gpu, variants)?;
+            if let Some(bands) = &variants.bands
+                && (!multipass
+                    || bands.max_pixels == 0
+                    || bands.stride == 0
+                    || variants.main_extent.is_some()
+                    || variants.guides.is_some()
+                    || variants.compute_before.is_some()
+                    || variants.aabb_query.is_some()
+                    || variants.single.is_some())
+            {
+                return Err(Error::InvalidInput("incompatible banded ray sequence"));
+            }
+            let mut bands = variants.bands.clone();
+            if let Some(plan) = &mut bands {
+                let mut memory = vk::PhysicalDeviceMaintenance3Properties::default();
+                let mut properties =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut memory);
+                gpu.instance
+                    .get_physical_device_properties2(gpu.physical, &mut properties);
+                let limits = properties.properties.limits;
+                plan.constrain(
+                    u64::from(limits.max_storage_buffer_range)
+                        .min(memory.max_memory_allocation_size) as u32,
+                    gpu.rt_properties.max_ray_dispatch_invocation_count,
+                    std::array::from_fn(|axis| {
+                        limits.max_compute_work_group_count[axis]
+                            .saturating_mul(limits.max_compute_work_group_size[axis])
+                    }),
+                )?;
+            }
             if variants.single.is_some()
                 && (!multipass
                     || variants.aabb_query.is_some()
@@ -1183,13 +1214,24 @@ impl RtPipeline {
                 16
             };
             let push_size = meter_bytes.max(dispatch_bytes);
-            let push = [vk::PushConstantRange::default()
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(push_size)];
+            let push = [
+                vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .size(push_size),
+                vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR)
+                    .offset(96)
+                    .size(16),
+            ];
+            const {
+                assert!(crate::metering::PUSH_SIZE <= 96);
+            }
+            let ranges =
+                &push[usize::from(push_size == 0)..1 + usize::from(variants.bands.is_some())];
             let layout = gpu.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
-                    .push_constant_ranges(if push_size != 0 { &push } else { &[] }),
+                    .push_constant_ranges(ranges),
                 None,
             )?;
 
@@ -1326,6 +1368,7 @@ impl RtPipeline {
                     .main_extent
                     .map(|[width, height]| vk::Extent2D { width, height }),
                 following,
+                bands,
                 following_extents: variants.following_extents.clone(),
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
