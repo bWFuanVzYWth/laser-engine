@@ -14,6 +14,20 @@ pt::LightDirection sample_chain(pt::AxisSpecularChain light, pt::SurfacePoint po
     return light.sample(disk, rng.sample_2d(domain | 1u), ior, normal, fold);
 }
 
+MaterialHit chain_intersection(RayDesc ray) {
+    MaterialHit hit = {};
+    for (uint overlay = 0; overlay < 32; ++overlay) {
+        hit.status = PathStatus.SpecularChain;
+        hit.emission_mis = 0;
+        // 链也会命中不同的材质特化。和主路径一样按命中对象重排后再解码。
+        trace_material(ray, hit);
+        if (hit.status != PathStatus.Overlay)
+            break;
+        ray.TMin = asfloat(asuint(hit.distance) + 1);
+    }
+    return hit;
+}
+
 // 逆推只提出起始方向。真实几何决定拓扑，包含水、全反射、裁切纹素与染色吸收。
 // 只消费终点太阳盘，因此无需计算中间发光或沿途天空，也不需要保存顶点数组。
 SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoint point,
@@ -23,16 +37,7 @@ SpectralPacket trace_specular_chain(pt::AxisSpecularChain light, pt::SurfacePoin
     var ior = path.medium_ior;
     var extinction = path.extinction;
     [loop] for (uint d = bounce + 1; d < path_ray_limit(); ++d) {
-        MaterialHit hit = {};
-        for (uint overlay = 0; overlay < 32; ++overlay) {
-            hit.status = PathStatus.SpecularChain;
-            hit.emission_mis = 0;
-            // 链也会命中不同的材质特化。和主路径一样按命中对象重排后再解码。
-            trace_material(ray, hit);
-            if (hit.status != PathStatus.Overlay)
-                break;
-            ray.TMin = asfloat(asuint(hit.distance) + 1);
-        }
+        let hit = chain_intersection(ray);
         let escaped = hit.status == PathStatus.Miss && d > bounce + 1 &&
                       ray.Direction.y > params.air.horizon && light.hits_light(ray.Direction);
         if (hit.status != PathStatus.Dielectric && !escaped)

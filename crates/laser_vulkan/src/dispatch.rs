@@ -1862,6 +1862,11 @@ impl RayDispatch {
                 .aabb_query
                 .ok_or(Error::InvalidInput("missing query table"))?;
             RtPipeline::check_extents(&this.gpu, &program)?;
+            if program.following_extents != this.pipeline.following_extents {
+                return Err(Error::InvalidInput(
+                    "workspace resize cannot replace ray schedule",
+                ));
+            }
             let query = crate::raytracing::AabbQuery::new(&mut this.gpu, offset, count)?;
             let history = Self::shader_workspace(&this.gpu, &this.pipeline, Some(&query), bytes)?;
             query.bind(&this.gpu, this.pipeline.set);
@@ -2904,7 +2909,13 @@ impl RayDispatch {
                 {
                     timer.stamp(gpu, cmd, 9);
                 }
-                pass.trace(gpu, cmd, trace_extent);
+                let extent = self
+                    .pipeline
+                    .following_extents
+                    .get(index)
+                    .copied()
+                    .unwrap_or([trace_extent.width, trace_extent.height, 1]);
+                pass.trace_layers(gpu, cmd, extent);
             }
             if let Some(timer) = &self.stage_timer {
                 timer.stamp(gpu, cmd, 5);

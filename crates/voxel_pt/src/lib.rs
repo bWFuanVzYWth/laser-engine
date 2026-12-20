@@ -269,3 +269,42 @@ mod tests {
 }
 
 include!(concat!(env!("OUT_DIR"), "/fog_layout.rs"));
+
+/// 单波长全辐射相机，替换 `vcm_program` 的通用相机。发射与探测仍须启用第 3 位，
+/// 计数、焦散隔离和分项选择必须关闭。色散和日盘镜面链仍可逐帧设置。
+#[cfg(feature = "vcm")]
+pub fn vcm_mono_camera(features: laser_vulkan::RayFeatures) -> &'static [&'static [u8]; 1] {
+    macro_rules! camera {
+        ($tag:literal) => {
+            &const { [include_bytes!(concat!(env!("OUT_DIR"), "/vcm_mono", $tag, ".spv")) as &[u8]] }
+        };
+    }
+    match (features.opacity_micromap, features.shader_reorder) {
+        (false, false) => camera!(""),
+        (false, true) => camera!("_ser"),
+        (true, false) => camera!("_omm"),
+        (true, true) => camera!("_omm_ser"),
+    }
+}
+
+/// 分层相机与逐像素归并。两通道依次按四层、单层执行。
+#[cfg(feature = "vcm")]
+pub fn vcm_layered_camera(features: laser_vulkan::RayFeatures) -> &'static [&'static [u8]; 2] {
+    macro_rules! stages {
+        ($tag:literal) => {{
+            &const {
+                [
+                    include_bytes!(concat!(env!("OUT_DIR"), "/vcm_layered", $tag, ".spv"))
+                        as &[u8],
+                    include_bytes!(concat!(env!("OUT_DIR"), "/vcm_resolve.spv")) as &[u8],
+                ]
+            }
+        }};
+    }
+    match (features.opacity_micromap, features.shader_reorder) {
+        (false, false) => stages!(""),
+        (false, true) => stages!("_ser"),
+        (true, false) => stages!("_omm"),
+        (true, true) => stages!("_omm_ser"),
+    }
+}

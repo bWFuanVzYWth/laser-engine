@@ -883,6 +883,8 @@ pub struct RtPipeline {
     pub(crate) main_extent: Option<vk::Extent2D>,
     pub(crate) pre_trace_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
+    pub(crate) following_extents: Vec<[u32; 3]>,
+
     pub(crate) compute_before: Option<(usize, vk::Pipeline, [u32; 2])>,
     pub(crate) compute_dispatches: Vec<crate::RayComputeDispatch>,
     #[cfg(all(windows, feature = "streamline"))]
@@ -903,9 +905,11 @@ pub struct RtPipeline {
 
 impl RtPipeline {
     pub(crate) fn check_extents(gpu: &Gpu, variants: &RayProgramVariants<'_>) -> Result<()> {
-        for [width, height] in [variants.main_extent, variants.pre_trace_extent]
+        for [width, height, depth] in [variants.main_extent, variants.pre_trace_extent]
             .into_iter()
             .flatten()
+            .map(|[x, y]| [x, y, 1])
+            .chain(variants.following_extents.iter().copied())
         {
             let limits =
                 unsafe { gpu.instance.get_physical_device_properties(gpu.physical) }.limits;
@@ -917,8 +921,11 @@ impl RtPipeline {
                 || height == 0
                 || width > max_axis(0)
                 || height > max_axis(1)
+                || depth == 0
+                || depth > max_axis(2)
                 || u64::from(width) * u64::from(height)
                     > u64::from(gpu.rt_properties.max_ray_dispatch_invocation_count)
+                        / u64::from(depth)
             {
                 return Err(Error::InvalidInput("invalid ray dispatch extent"));
             }
@@ -1323,6 +1330,7 @@ impl RtPipeline {
                     .main_extent
                     .map(|[width, height]| vk::Extent2D { width, height }),
                 following,
+                following_extents: variants.following_extents.clone(),
                 compute_before: compute
                     .map(|(i, p, g)| (i, scopeguard::ScopeGuard::into_inner(p), g)),
                 compute_dispatches: variants.compute_dispatches.to_vec(),
@@ -1682,6 +1690,9 @@ impl RayPass {
     }
 
     pub(crate) unsafe fn trace(&self, gpu: &Gpu, cmd: vk::CommandBuffer, extent: vk::Extent2D) {
+        self.trace_layers(gpu, cmd, [extent.width, extent.height, 1]);
+    }
+    pub(crate) unsafe fn trace_layers(&self, gpu: &Gpu, cmd: vk::CommandBuffer, extent: [u32; 3]) {
         gpu.device
             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, self.raw);
         gpu.rt.cmd_trace_rays(
@@ -1690,9 +1701,9 @@ impl RayPass {
             &self.miss,
             &self.hit,
             &self.callable,
-            extent.width,
-            extent.height,
-            1,
+            extent[0],
+            extent[1],
+            extent[2],
         );
     }
 }

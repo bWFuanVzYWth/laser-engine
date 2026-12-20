@@ -28,16 +28,48 @@ struct EmissionGuide {
     float4 target;
 };
 
-func emission_guide(uint path) -> EmissionGuide {
+func emission_guide(uint path, uint count) -> EmissionGuide {
     if (params.probe_count == 0u)
         return {0u, 0u, float4(params.camera.origin.xyz, 0.)};
     let index = path % params.probe_count;
     let point = asfloat(photons.Load4(probe_base() + 16u * index));
     // 每次遍历探测数组都重新分块。探测点或本轮光路先用尽时，尾块只计实际分配的光路。
     let offset = index % SUN_PDF_PROBES;
-    let remaining = min(params.probe_count - index, params.iteration.cache.x - path);
+    let remaining = min(params.probe_count - index, count - path);
     return {index, min(SUN_PDF_PROBES, offset + remaining),
             point.w > 0. ? point : float4(params.camera.origin.xyz, 0.)};
+}
+
+// 四个可见光 CDF 分层共享随机数，每个波长拥有连续的一段光路。
+// 分层内的引导、VC 配对、VM 归一化和 MIS 一律使用本层的路径数。
+struct PhotonBand {
+    uint first, count;
+    float u;
+    float shift;
+};
+
+func photon_width() -> uint {
+    return (vcm_camera_mode() & SINGLE_WAVE) != 0u ? 1u : 4u;
+}
+
+func photon_band(uint lane) -> PhotonBand {
+    let n = params.iteration.cache.x;
+    let frame = params.iteration.frame;
+    let u = offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w);
+    if (photon_width() == 1u)
+        return {0u, n, u, 0.};
+    let base = n >> 2u;
+    let extra = n & 3u;
+    return {lane * base + min(lane, extra), base + uint(lane < extra),
+            min((float(lane) + u) * 0.25, asfloat(0x3f7fffffu)),
+            (float(lane) * 2. - 3.) * (params.scene_extent.y + 1.)};
+}
+
+func launch_band(uint path) -> PhotonBand {
+    let n = params.iteration.cache.x;
+    uint lane = 0u;
+    [unroll] for (uint i = 1u; i < 4u; ++i) lane += uint(path >= i * (n >> 2u) + min(i, n & 3u));
+    return photon_band(lane);
 }
 
 struct PhotonWave {
@@ -51,10 +83,8 @@ struct PhotonWave {
     }
 };
 
-func photon_wave() -> PhotonWave {
-    // 探测、发射和成像共用同一个波长，不受相机分组与路径编号影响。
-    let frame = params.iteration.frame;
-    WavelengthSample key = {offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w)};
+func photon_wave(float u) -> PhotonWave {
+    WavelengthSample key = {u};
     let nm = spectral::wavelengths(key.u);
     let wavelength = packet_lane(nm, 0);
     // 缺少材质实测数据，沿用 spectral_caustics 两个场景的 Abbe 数。
@@ -75,10 +105,16 @@ func photon_medium(float4 medium, PhotonWave wave) -> PhotonMedium {
 
 struct PhotonLamp {
     pt::TriangleEndpoint point;
-    float density, conditional_area_pdf, radiance;
+    float density, conditional_area_pdf;
+#if PHOTON_EMIT
+    float radiance;
     uint instance, quad;
     bool sided;
     uint medium;
+#else
+    lighting::EmitterPoint emitter;
+    bool sided;
+#endif
 };
 
 func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rng, uint depth,
@@ -101,14 +137,21 @@ func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rn
     lamp.point = pt::triangle_endpoint(light.a, b, c, bary);
     lamp.point.normal *= light.winding;
     lamp.sided = (light.userData & SINGLE_SIDED) != 0;
+#if PHOTON_EMIT
     lamp.medium = (light.userData & 0x1ffffffu) | ((light.userData >> 26u) << 25u);
+#endif
     lamp.conditional_area_pdf = uv_pdf / twice_area;
     lamp.density = light.pmf * lamp.conditional_area_pdf;
+#if PHOTON_EMIT
     lamp.instance = light.instance;
     lamp.quad = light.quad;
     let rgb =
         emitter::radiance(face, light.instance, 2u * light.quad + uint(!first), bary, mapping);
     lamp.radiance = packet_lane(spectral::emission(rgb, wave.nm), 0);
+#else
+    // 相机端仅传递原提案的三角形和重心坐标，可见后由 EmitterShadow 取发光谱。
+    lamp.emitter = {light.instance, 2u * light.quad + uint(!first), bary};
+#endif
     return lamp;
 }
 
@@ -211,14 +254,14 @@ func photon_trace(RayDesc ray, PhotonWave wave, PhotonMedium medium, float sun_w
         trace_material(ray, hit);
         let attenuation = exp(-medium.extinction * hit.distance);
         if (hit.status == PathStatus.Overlay) {
-            if (eye)
+            if (eye && vcm_output(VcmTerm.Environment))
                 radiance +=
                     beta * attenuation * packet_lane(spectral::emission(hit.color, wave.nm), 0);
             ray.TMin = asfloat(asuint(hit.distance) + 1u);
             continue;
         }
         beta *= attenuation;
-        if (eye && hit.status == PathStatus.Miss)
+        if (eye && vcm_output(VcmTerm.Environment) && hit.status == PathStatus.Miss)
             radiance += beta * packet_lane(load_environment(hit), 0);
         return hit;
     }
@@ -230,7 +273,14 @@ struct PhotonBsdf {
     float response, pdf, reverse;
 };
 
-func photon_evaluate(PreparedSurface prepared, float3 outgoing, bool importance) -> PhotonBsdf {
+enum PhotonEvaluation {
+    Eye,
+    Light,
+    Chain
+};
+
+func photon_evaluate(PreparedSurface prepared, float3 outgoing, PhotonEvaluation mode)
+    -> PhotonBsdf {
     let p = prepared.point;
     let frame = openpbr::kernel::frame_from_normal(p.normal);
     let wi = openpbr::kernel::to_local(frame, p.view);
@@ -242,9 +292,12 @@ func photon_evaluate(PreparedSurface prepared, float3 outgoing, bool importance)
     let response = packet_lane(f.response, 0);
     if (!(response > 0.))
         return {};
+    if (mode == PhotonEvaluation.Chain)
+        return {response, 0., 0.};
     let reverse = openpbr::hwss::reverse_pdf(EnergyLut(), wi, wo, prepared.bsdf, false);
-    let correction =
-        importance ? pt::importance_shading_normal_factor(p.view, outgoing, g, p.normal) : 1.;
+    let correction = mode == PhotonEvaluation.Light
+                         ? pt::importance_shading_normal_factor(p.view, outgoing, g, p.normal)
+                         : 1.;
     return {response * correction, packet_lane(f.pdf, 0), packet_lane(reverse, 0)};
 }
 
@@ -254,30 +307,27 @@ struct PhotonScatter {
     bool delta;
 };
 
-func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 view,
-                                                       PreparedSurface prepared, PhotonWave wave,
-                                                       offline_pt::PathSampler rng, uint depth,
-                                                       float beta, float roulette_scale,
-                                                       inout PhotonMedium medium) -> PhotonScatter {
+func photon_dielectric<let mode : openpbr::TransportMode>(MaterialHit hit, float3 view,
+                                                          PhotonWave wave, float u, float beta,
+                                                          inout PhotonMedium medium)
+    -> PhotonScatter {
     PhotonScatter result = {};
-    let importance = mode == openpbr::TransportMode.Importance;
     let g = hit.endpoint.normal;
-    if (hit.status == PathStatus.Dielectric && hit.thin != 0. && medium.ior == wave.glass_ior &&
-        hit.ior == 1.5) {
+    if (hit.thin != 0. && medium.ior == wave.glass_ior && hit.ior == 1.5) {
         float3 outgoing;
         float weight, pdf;
-        let transmitted = dielectric::scatter(-view, g, 0., rng.sample_1d(1u, depth), false, true,
-                                              outgoing, weight, pdf, wave.glass_ior);
+        let transmitted = dielectric::scatter(-view, g, 0., u, false, true, outgoing, weight, pdf,
+                                              wave.glass_ior);
         if (transmitted)
             medium = photon_medium(float4(hit.normal_or_extinction, hit.ior), wave);
         // 两侧等折射率，正反方向余弦相同，概率质量相同，eta 因子相消。
         result = {outgoing, beta * weight, pdf, pdf, true};
-    } else if (hit.status == PathStatus.Dielectric) {
+    } else {
         let frame = openpbr::kernel::frame_from_normal(dot(g, view) > 0. ? g : -g);
         let wi = openpbr::kernel::to_local(frame, view);
         let fresnel = openpbr::closure::dielectric_fresnel(wave.ior(hit.ior) / medium.ior);
         let proposal = openpbr::kernel::refractive_delta_sample<false, mode>(
-            wi, rng.sample_1d(1u, depth), fresnel, openpbr::kernel::LOBE_ALL);
+            wi, u, fresnel, openpbr::kernel::LOBE_ALL);
         if (!(proposal.pdf > 0.))
             return result;
         let transmitted = proposal.wo.z < 0.;
@@ -290,6 +340,20 @@ func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 v
         result = {openpbr::kernel::to_world(frame, proposal.wo),
                   beta * proposal.response.value.x / proposal.pdf, proposal.pdf,
                   transmitted ? reverse.y : reverse.x, true};
+    }
+    return result;
+}
+
+func photon_scatter<let mode : openpbr::TransportMode>(MaterialHit hit, float3 view,
+                                                       PreparedSurface prepared, PhotonWave wave,
+                                                       offline_pt::PathSampler rng, uint depth,
+                                                       float beta, float roulette_scale,
+                                                       inout PhotonMedium medium) -> PhotonScatter {
+    PhotonScatter result = {};
+    let importance = mode == openpbr::TransportMode.Importance;
+    let g = hit.endpoint.normal;
+    if (hit.status == PathStatus.Dielectric) {
+        result = photon_dielectric<mode>(hit, view, wave, rng.sample_1d(1u, depth), beta, medium);
     } else {
         let frame = openpbr::kernel::frame_from_normal(prepared.point.normal);
         let wi = openpbr::kernel::to_local(frame, view);

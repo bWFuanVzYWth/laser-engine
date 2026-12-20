@@ -104,6 +104,8 @@ pub struct RayProgramVariants<'a> {
     pub(crate) compute_dispatches: &'a [RayComputeDispatch],
     pub(crate) aabb_query: Option<(u64, u32)>,
     pub(crate) following: &'a [&'a [u8]],
+    pub(crate) following_extents: Vec<[u32; 3]>,
+
     pub(crate) single: Option<&'a [u8]>,
     pub(crate) guides: Option<[&'a [u8]; 3]>,
     pub(crate) pre_trace: Option<([&'a [u8]; 3], bool)>,
@@ -130,6 +132,7 @@ impl<'a> RayProgram<'a> {
             program: self,
             indexed_passes: false,
             following: &[],
+            following_extents: Vec::new(),
             single: None,
             main_extent: None,
             pre_trace_extent: None,
@@ -169,15 +172,28 @@ impl<'a> RayProgramVariants<'a> {
     /// 按序追加全屏 raygen pass，复用 miss、hit 和描述符。相邻 pass 之间同步 shader 读写。
     /// 多 pass 可通过绑定 10 读写 allocate_shader_history 分配的工作区。
     pub fn with_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
+        self.following_extents.clear();
         self.following = following;
         self.indexed_passes = false;
+        self
+    }
+
+    /// 指定后续各射线通道的固定三维派发尺寸。通道间仍同步读写。
+    /// 尺寸不跟随窗口改变，所用工作区须覆盖整个派发范围。
+    pub fn with_sized_ray_passes<const N: usize>(
+        mut self,
+        following: &'a [&'a [u8]; N],
+        extents: [[u32; 3]; N],
+    ) -> Self {
+        self = self.with_ray_passes(following);
+        self.following_extents = extents.into();
         self
     }
 
     /// 为多次派发共用的 raygen 追加从零开始的通道号，SpecId 紧接原有常量。
     /// 单次派发替代入口、导引与前置通道不接收通道号。
     pub fn with_indexed_ray_passes(mut self, following: &'a [&'a [u8]]) -> Self {
-        self.following = following;
+        self = self.with_ray_passes(following);
         self.indexed_passes = true;
         self
     }

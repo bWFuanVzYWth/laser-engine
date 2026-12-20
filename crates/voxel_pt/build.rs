@@ -70,10 +70,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("miss_main", "miss", "miss"),
             ("any_hit_main", "anyhit", "any_hit"),
             ("raygen_main", "raygeneration", "gather"),
+            ("raygen_main", "raygeneration", "mono"),
             ("raygen_main", "raygeneration", "emit"),
             ("raygen_main", "raygeneration", "probe"),
+            ("raygen_main", "raygeneration", "layered"),
+            ("raygen_main", "raygeneration", "resolve"),
         ] {
             let mut mode = flags.clone();
+            if suffix == "mono" {
+                mode.push("-DPHOTON_MONO=1");
+            }
+            if suffix == "layered" {
+                mode.push("-DPHOTON_LAYERED=1");
+            }
+            if suffix == "resolve" {
+                mode.push("-DPHOTON_RESOLVE=1");
+            }
             if suffix == "probe" {
                 mode.push("-DPHOTON_PROBE=1");
             } else if suffix == "emit" {
@@ -86,7 +98,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (true, false, "_omm"),
                 (true, true, "_omm_ser"),
             ] {
-                if (ser && stage != "raygeneration")
+                if (suffix == "resolve" && !tag.is_empty())
+                    || (ser && stage != "raygeneration")
                     || (omm && !matches!(stage, "raygeneration" | "anyhit"))
                 {
                     continue;
