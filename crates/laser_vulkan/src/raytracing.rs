@@ -881,7 +881,6 @@ pub struct RtPipeline {
     pub(crate) main: RayPass,
     pub(crate) single: Option<RayPass>,
     pub(crate) main_extent: Option<vk::Extent2D>,
-    pub(crate) pre_trace_extent: Option<vk::Extent2D>,
     pub(crate) following: Vec<RayPass>,
     pub(crate) following_extents: Vec<[u32; 3]>,
 
@@ -905,9 +904,9 @@ pub struct RtPipeline {
 
 impl RtPipeline {
     pub(crate) fn check_extents(gpu: &Gpu, variants: &RayProgramVariants<'_>) -> Result<()> {
-        for [width, height, depth] in [variants.main_extent, variants.pre_trace_extent]
+        for [width, height, depth] in variants
+            .main_extent
             .into_iter()
-            .flatten()
             .map(|[x, y]| [x, y, 1])
             .chain(variants.following_extents.iter().copied())
         {
@@ -1323,9 +1322,6 @@ impl RtPipeline {
                 device: gpu.device.clone(),
                 main,
                 single,
-                pre_trace_extent: variants
-                    .pre_trace_extent
-                    .map(|[width, height]| vk::Extent2D { width, height }),
                 main_extent: variants
                     .main_extent
                     .map(|[width, height]| vk::Extent2D { width, height }),

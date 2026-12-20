@@ -12,7 +12,7 @@ public struct Params {
 #if OFFLINE_PHOTONS
     public vcm::Iteration iteration;
     public float3 scene_center;
-    public uint probe_count;
+    public uint _padding;
     public float3 scene_extent;
     public uint vcm_diagnostics;
 #endif

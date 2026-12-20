@@ -2,7 +2,6 @@ module vcm;
 
 __include cache;
 __include mis;
-__include guidance;
 
 namespace vcm {
 // 与宿主 MAX_BOUNCES 一致，用于限制单条 GPU 路径的工作量。

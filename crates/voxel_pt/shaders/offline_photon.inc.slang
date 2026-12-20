@@ -5,43 +5,17 @@ import dispersion;
 import closure_reflection;
 
 [[vk::binding(10, 0)]] RWByteAddressBuffer photons;
-#if !PHOTON_EMIT && !PHOTON_PROBE
+#if !PHOTON_EMIT
 [[vk::binding(36, 0)]] RaytracingAccelerationStructure photon_bounds;
 #endif
 
-// 每槽使用原来的 16 字节连接区，外加 16 字节材质数据。探测点紧随其后。
+// 每槽使用原来的 16 字节连接区，外加 16 字节材质数据。
 func photon_material_base() -> uint {
     return params.iteration.cache.w + vcm::VCM_BOUNDS_BYTES * params.iteration.cache.z;
 }
 
-func probe_base() -> uint {
-    return photon_material_base() + 16u * params.iteration.cache.z;
-}
-
-// 发射仍从 16 点组采样。扩大求密度的范围，减少只落在本组圆盘外的高权重光子。
-static const uint SUN_PDF_PROBES = 256u;
-
-// 光路编号确定太阳提议和灯树查询点。相机配对时恢复相同条件，
-// 发射、直接连接与命中光源共用该密度，合并使用光子自身的前缀。
-struct EmissionGuide {
-    uint index, count;
-    float4 target;
-};
-
-func emission_guide(uint path, uint count) -> EmissionGuide {
-    if (params.probe_count == 0u)
-        return {0u, 0u, float4(params.camera.origin.xyz, 0.)};
-    let index = path % params.probe_count;
-    let point = asfloat(photons.Load4(probe_base() + 16u * index));
-    // 每次遍历探测数组都重新分块。探测点或本轮光路先用尽时，尾块只计实际分配的光路。
-    let offset = index % SUN_PDF_PROBES;
-    let remaining = min(params.probe_count - index, count - path);
-    return {index, min(SUN_PDF_PROBES, offset + remaining),
-            point.w > 0. ? point : float4(params.camera.origin.xyz, 0.)};
-}
-
 // 四个可见光 CDF 分层共享随机数，每个波长拥有连续的一段光路。
-// 分层内的引导、VC 配对、VM 归一化和 MIS 一律使用本层的路径数。
+// 分层内的 VC 配对、VM 归一化和 MIS 一律使用本层的路径数。
 struct PhotonBand {
     uint first, count;
     float u;
@@ -155,12 +129,6 @@ func photon_lamp_point(light_tree::LightSample light, offline_pt::PathSampler rn
     return lamp;
 }
 
-func photon_sample_lamp(float3 reference, offline_pt::PathSampler rng, uint depth, PhotonWave wave)
-    -> PhotonLamp {
-    return photon_lamp_point(light_tree::select_light_bits(reference, rng.sample_bits(0u, depth)),
-                             rng, depth, wave);
-}
-
 func photon_emission_pdf(float cosine, bool sided) -> float {
     return (sided ? max(cosine, 0.) : 0.5 * abs(cosine)) * math::FRAC_1_PI;
 }
@@ -210,27 +178,11 @@ func photon_sun_base_pdf(SunPlane plane, float2 uv) -> float {
     return rcp(inv_pdf.x * inv_pdf.y);
 }
 
-func photon_sun_launch_pdf(SunPlane plane, float2 uv, EmissionGuide guide) -> float {
-    let fallback = photon_sun_base_pdf(plane, uv);
-    if (params.probe_count == 0u)
-        return fallback;
-    let first = guide.index - guide.index % SUN_PDF_PROBES;
-    float sum = 0.;
-    [loop] for (uint i = 0u; i < guide.count; i += vcm::PROBE_GROUP) {
-        let address = probe_base() + 16u * (first + i);
-        let mix = vcm::SunGuide(address, plane.origin, plane.u, plane.v);
-        // 最后一组可能只分到部分光路，但每条仍会从完整的 16 个圆盘中采样。
-        let paths = min(vcm::PROBE_GROUP, guide.count - i);
-        sum += float(paths) * mix.pdf(photons, uv, fallback);
-    }
-    return sum / float(guide.count);
-}
-
-func photon_sun_first_pdf(pt::SurfacePoint point, float3 toward_sun, EmissionGuide guide) -> float {
+func photon_sun_first_pdf(pt::SurfacePoint point, float3 toward_sun) -> float {
     let plane = photon_sun_plane(toward_sun);
     let offset = point.position - plane.origin;
     let uv = float2(dot(offset, plane.u), dot(offset, plane.v));
-    return photon_sun_launch_pdf(plane, uv, guide) * abs(dot(point.normal, toward_sun));
+    return photon_sun_base_pdf(plane, uv) * abs(dot(point.normal, toward_sun));
 }
 
 func photon_solar_radiance(PhotonWave wave) -> float {
@@ -412,9 +364,8 @@ struct PhotonLaunch {
     bool sun;
 };
 
-func photon_launch(uint path, uint2 frame, uint seed, offline_pt::PathSampler rng, PhotonWave wave,
-                   EmissionGuide guide) -> PhotonLaunch {
-    let choice = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xa2b4ef16u);
+func photon_launch(uint path, uint2 frame, uint seed, offline_pt::PathSampler rng, PhotonWave wave)
+    -> PhotonLaunch {
     let lamp_rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xc1b94193u);
     let sun_fraction = photon_sun_fraction();
     let emit_sun = rng.sample_1d(2u, 0u) < sun_fraction;
@@ -428,38 +379,31 @@ func photon_launch(uint path, uint2 frame, uint seed, offline_pt::PathSampler rn
             let plane = photon_sun_plane(direction);
             let random = rng.sample_2d(3u, 0u);
             let angle = atan(plane.lower) + random * plane.angle_span;
-            var uv = clamp(plane.camera_uv + PHOTON_SUN_CAUCHY_SCALE * tan(angle), -plane.extent,
+            let uv = clamp(plane.camera_uv + PHOTON_SUN_CAUCHY_SCALE * tan(angle), -plane.extent,
                            plane.extent);
-            if (params.probe_count > 0u) {
-                let first = guide.index - guide.index % vcm::PROBE_GROUP;
-                let mix = vcm::SunGuide(probe_base() + 16u * first, plane.origin, plane.u, plane.v);
-                uv = mix.sample(photons, choice.sample_1d(0u, 0u), random, uv);
-            }
             ray = {plane.origin + uv.x * plane.u + uv.y * plane.v, 0., -direction,
                    lighting::FAR_DISTANCE};
             trace_pdf = sun_fraction * lighting::sun_pdf();
-            first_pdf = photon_sun_launch_pdf(plane, uv, guide);
+            first_pdf = photon_sun_base_pdf(plane, uv);
             beta = photon_solar_radiance(wave) / (trace_pdf * first_pdf);
         }
     } else {
-        lamp = photon_sample_lamp(guide.target.xyz, lamp_rng, 0u, wave);
+        let light =
+            light_tree::select_light_bits(params.camera.origin.xyz, lamp_rng.sample_bits(0u, 0u));
+        lamp = photon_lamp_point(light, lamp_rng, 0u, wave);
         trace_pdf = (1. - sun_fraction) * lamp.density;
         if (lamp.radiance > 0. && trace_pdf > 0.) {
             let u = rng.sample_2d(0u, 0u);
             let phi = 2. * math::PI * u.y;
-            let cone = vcm::EmissionCone(lamp.point.position, guide.target);
-            let aimed = cone.width > 0. && choice.sample_bits(0u, 0u) < 0x80000000u;
             let side = lamp.sided || rng.sample_bits(1u, 0u) < 0x80000000u ? 1. : -1.;
-            let basis =
-                openpbr::kernel::frame_from_normal(aimed ? cone.axis : lamp.point.normal * side);
-            let cosine = aimed ? 1. - cone.width * u.x : sqrt(1. - u.x);
+            let basis = openpbr::kernel::frame_from_normal(lamp.point.normal * side);
+            let cosine = sqrt(1. - u.x);
             let direction = openpbr::kernel::to_world(
                 basis,
                 float3(sqrt(max(0., 1. - cosine * cosine)) * float2(cos(phi), sin(phi)), cosine));
             let projected = dot(lamp.point.normal, direction);
-            let cosine_pdf = photon_emission_pdf(projected, lamp.sided);
-            first_pdf = cone.pdf(direction, cosine_pdf);
-            if (cosine_pdf > 0. && first_pdf > 0.)
+            first_pdf = photon_emission_pdf(projected, lamp.sided);
+            if (first_pdf > 0.)
                 beta = lamp.radiance * abs(projected) / (trace_pdf * first_pdf);
             ray = photon_spawn(pt::surface_point(lamp.point), direction);
         }

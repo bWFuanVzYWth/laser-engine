@@ -64,7 +64,7 @@ func vcm_material(uint slot) -> uint {
     return vcm::vcm_address(params.iteration.cache.z) + vcm::VCM_CONNECTION_BYTES * slot;
 }
 
-// 相机、光子和探测路径逐点抽取同一混合材质。单独使用高位采样域，
+// 相机和光子路径逐点抽取同一混合材质。单独使用高位采样域，
 // 在连接、合并和方向采样之前决定，后续 PDF 都以选中的材质为条件。
 void photon_pigment(inout MaterialHit hit, float3 view, offline_pt::PathSampler rng, uint depth) {
     let a = hit.pigment_alpha();
@@ -78,7 +78,7 @@ func lane_address(uint lane) -> uint {
     let size = DispatchRaysDimensions().xy;
     let pixel = DispatchRaysIndex().xy;
     let stride = (vcm_camera_mode() & VCM_COUNTS) != 0u ? 8u : 4u;
-    return probe_base() + 16u * params.probe_count +
+    return photon_material_base() + 16u * params.iteration.cache.z +
            stride * ((lane * size.y + pixel.y) * size.x + pixel.x);
 }
 #endif
@@ -101,45 +101,6 @@ func lane_address(uint lane) -> uint {
     let pixel = DispatchRaysIndex().xy;
     let target = uint2(pixel.x, DispatchRaysDimensions().y - 1u - pixel.y);
     offline_pt::accumulate(film, target, params.iteration.frame.xz, sum / float(width));
-}
-#elif PHOTON_PROBE
-// 独立于相机成像和发射序列。在真实材质上随机游走，穿过镜面链后仍可留下探测点。
-[shader("raygeneration")] func raygen_main() {
-    let pixel = DispatchRaysIndex().xy;
-    let index = pixel.y * DispatchRaysDimensions().x + pixel.x;
-    if (index >= params.probe_count)
-        return;
-    let frame = params.iteration.frame;
-    let rng = offline_pt::PathSampler::light_path(index, frame.xz, frame.w ^ 0x574fe31bu);
-    let ndc = rng.sample_2d(0u, 0u) * 2. - 1.;
-    let camera = params.camera;
-    var ray =
-        RayDesc(camera.origin.xyz, 0.0001,
-                normalize(camera.forward.xyz + ndc.x * camera.right.xyz - ndc.y * camera.up.xyz),
-                lighting::FAR_DISTANCE);
-    // 探测只决定提议密度，四个分层共用全谱探测。
-    let wave = photon_wave(offline_pt::PathSampler::shared_wavelength(frame.xz, frame.w));
-    var medium = photon_medium(camera.origin.w > 0. ? dielectric::water() : dielectric::AIR, wave);
-    let roulette_scale = rcp(medium.ior * medium.ior);
-    float beta = 1., unused = 0.;
-    var probe = vcm::Probe();
-    [loop] for (uint depth = 1u; depth <= frame.y && beta > 0.; ++depth) {
-        var hit = photon_trace(ray, wave, medium, 0., beta, unused, false);
-        if (hit.status == PathStatus.Miss || !(beta > 0.))
-            break;
-        let view = -ray.Direction;
-        photon_pigment(hit, view, rng, depth);
-        PreparedSurface prepared = {};
-        if (hit.status == PathStatus.Scatter)
-            prepared = prepare_surface(hit, view, wave.nm);
-        if (photon_connectible(hit, prepared))
-            probe.consider(camera.origin.xyz, hit.endpoint.position, rng.sample_1d(3u, depth));
-        let step = photon_scatter<openpbr::TransportMode.Radiance>(
-            hit, view, prepared, wave, rng, depth, beta, roulette_scale, medium);
-        beta = step.beta;
-        ray = photon_spawn(hit.endpoint, step.direction);
-    }
-    photons.Store4(probe_base() + index * 16u, asuint(probe.target));
 }
 #elif PHOTON_EMIT
 func vcm_store(uint slot, uint info, MaterialHit hit, float3 view, float beta, vcm::Prefix prefix,
@@ -176,7 +137,7 @@ func vcm_light_path(uint index, PhotonBand band, vcm::RadiusField merge_radius) 
     let frame = params.iteration.frame.xz;
     let seed = params.iteration.frame.w;
     let rng = offline_pt::PathSampler::light_path(path, frame, seed ^ 0xe825a4d7u);
-    let launch = photon_launch(path, frame, seed, rng, wave, emission_guide(path, band.count));
+    let launch = photon_launch(path, frame, seed, rng, wave);
     let emit_sun = launch.sun;
     let lamp = launch.lamp;
     let trace_pdf = launch.trace_pdf;
@@ -282,7 +243,7 @@ struct LampDirection {
     float r2, cosine, emission_pdf;
 };
 
-func lamp_direction(float3 position, PhotonLamp lamp, EmissionGuide guide) -> LampDirection {
+func lamp_direction(float3 position, PhotonLamp lamp) -> LampDirection {
     if (!(lamp.density > 0.))
         return {};
     let edge = lamp.point.position - position;
@@ -294,12 +255,11 @@ func lamp_direction(float3 position, PhotonLamp lamp, EmissionGuide guide) -> La
     let base_pdf = photon_emission_pdf(cosine, lamp.sided);
     if (!(base_pdf > 0.))
         return {};
-    return {direction, r2, cosine,
-            vcm::EmissionCone(lamp.point.position, guide.target).pdf(-direction, base_pdf)};
+    return {direction, r2, cosine, base_pdf};
 }
 
 func vcm_direct(ShadingPoint eye, vcm::Prefix prefix, PhotonLamp lamp, PhotonMedium medium,
-                float full_eta, float sun_fraction, EmissionGuide guide, LampDirection sample,
+                float full_eta, float sun_fraction, float launch_pmf, LampDirection sample,
                 PhotonBsdf f) -> SpectralShadow {
     if (!(f.response > 0.))
         return {};
@@ -310,10 +270,7 @@ func vcm_direct(ShadingPoint eye, vcm::Prefix prefix, PhotonLamp lamp, PhotonMed
     let emission_pdf = sample.emission_pdf;
     let geometry = abs(cosine) / r2;
     let eta2 = vcm_reflective_eta2(eye, direction, full_eta);
-    let trace_pdf = (1. - sun_fraction) *
-                    light_tree::light_pmf(guide.target.xyz, lamp.emitter.instance,
-                                          lamp.emitter.primitive >> 1u) *
-                    lamp.conditional_area_pdf;
+    let trace_pdf = (1. - sun_fraction) * launch_pmf * lamp.conditional_area_pdf;
     let competitors =
         vcm_square(geometry * f.pdf / lamp.density) +
         vcm_square(trace_pdf / lamp.density * emission_pdf * abs(dot(p.normal, direction)) / r2) *
@@ -324,12 +281,12 @@ func vcm_direct(ShadingPoint eye, vcm::Prefix prefix, PhotonLamp lamp, PhotonMed
 }
 
 func vcm_sun(ShadingPoint eye, float3 direction, PhotonBsdf f, vcm::Prefix prefix, float full_eta,
-             float sun_fraction, EmissionGuide guide) -> SpectralShadow {
+             float sun_fraction) -> SpectralShadow {
     if (!(f.response > 0.))
         return {};
     let ray = photon_spawn(eye.endpoint, direction);
     let pdf = lighting::sun_pdf();
-    let first_area = photon_sun_first_pdf(eye.endpoint, direction, guide);
+    let first_area = photon_sun_first_pdf(eye.endpoint, direction);
     let eta2 = vcm_reflective_eta2(eye, direction, full_eta);
     let competitors = vcm_square(f.pdf / pdf) + vcm_square(sun_fraction * first_area) *
                                                     prefix.connection_sum(eta2, f.reverse);
@@ -480,10 +437,10 @@ struct SolarChain {
 
 // 太阳投影已含出射余弦。镜面末跳没有本地直接采光或合并，仍须计入此前的竞争策略。
 func continuation_sun_weight(pt::SurfacePoint point, PhotonScatter step, vcm::Prefix prefix,
-                             float eta2, float sun_fraction, EmissionGuide guide) -> float {
+                             float eta2, float sun_fraction) -> float {
     if (step.delta && !(prefix.connection_ratio() > 0. && step.reverse > 0.))
         return 1.;
-    let area = photon_sun_first_pdf(point, step.direction, guide);
+    let area = photon_sun_first_pdf(point, step.direction);
     if (step.delta) {
         let ratio = sun_fraction * lighting::sun_pdf() * area * (step.reverse / step.pdf);
         return rcp(1. + vcm_square(ratio) * prefix.connection_ratio());
@@ -554,15 +511,18 @@ enum EyeSample : uint {
 };
 
 func prepare_connections(PreparedSurface prepared, vcm::Prefix prefix, PhotonWave wave,
-                         PhotonMedium medium, EmissionGuide guide, float full_eta,
-                         float sun_fraction, uint count, LightPair pairing,
-                         offline_pt::PathSampler lamps, sampling::Sobol solar,
+                         PhotonMedium medium, float full_eta, float sun_fraction, uint count,
+                         LightPair pairing, offline_pt::PathSampler lamps, sampling::Sobol solar,
                          offline_pt::PathSampler connections, uint depth, uint remaining,
                          pt::LightDirection specular) -> VcmPending {
     VcmPending pending = {};
     let light_count = pairing.count();
-    let lamp = photon_sample_lamp(prepared.point.endpoint.position, lamps, depth, wave);
-    let local = lamp_direction(prepared.point.endpoint.position, lamp, guide);
+    float launch_pmf;
+    let light = light_tree::select_light_bits(prepared.point.endpoint.position,
+                                              lamps.sample_bits(0u, depth),
+                                              params.camera.origin.xyz, launch_pmf);
+    let lamp = photon_lamp_point(light, lamps, depth, wave);
+    let local = lamp_direction(prepared.point.endpoint.position, lamp);
     // 只构造一次日盘方向，支持域、BSDF、投影密度和阴影射线使用同一个值。
     let sun = lighting::sun_direction(params.sun, solar, depth << 3u);
     uint mask = uint(local.emission_pdf > 0.);
@@ -599,9 +559,9 @@ func prepare_connections(PreparedSurface prepared, vcm::Prefix prefix, PhotonWav
         else
             pending.chain = SolarChain(specular.direction, f.response / specular.pdf);
     }
-    pending.lamp = vcm_direct(prepared.point, prefix, lamp, medium, full_eta, sun_fraction, guide,
-                              local, local_f);
-    pending.sun = vcm_sun(prepared.point, sun, sun_f, prefix, full_eta, sun_fraction, guide);
+    pending.lamp = vcm_direct(prepared.point, prefix, lamp, medium, full_eta, sun_fraction,
+                              launch_pmf, local, local_f);
+    pending.sun = vcm_sun(prepared.point, sun, sun_f, prefix, full_eta, sun_fraction);
     pending.connection = vcm_connect(prepared.point, prefix, slot, candidate, connection_f, wave,
                                      medium, full_eta, count);
 
@@ -639,7 +599,7 @@ void resolve_connections(VcmPending pending, WavelengthSample key, uint light_co
 
 // 命中同一个灯面只展开一份灯树遍历，两个接收点的条件概率分别求值。
 func emitter_competitors(MaterialHit hit, float3 view, float3 previous, vcm::Prefix prefix,
-                         EmissionGuide guide, float sun_fraction) -> float {
+                         float sun_fraction) -> float {
     float competitors = 0.;
     uint mask = hit.area > 0.
                     ? uint(prefix.adjacent > 0.) | (uint(prefix.connection_ratio() > 0.) << 1u)
@@ -647,15 +607,14 @@ func emitter_competitors(MaterialHit hit, float3 view, float3 previous, vcm::Pre
     [loop] while (mask != 0u) {
         let from_eye = (mask & 1u) != 0u;
         mask &= mask - 1u;
-        let receiver = from_eye ? previous : guide.target.xyz;
+        let receiver = from_eye ? previous : params.camera.origin.xyz;
         let pmf = light_tree::light_pmf(receiver, hit.instance, hit.quad);
         if (from_eye) {
             competitors += vcm_square(pmf / hit.area) * prefix.adjacent;
         } else {
             let p = (1. - sun_fraction) * pmf / hit.area;
-            let directional = vcm::EmissionCone(hit.endpoint.position, guide.target)
-                                  .pdf(view, photon_emission_pdf(dot(hit.endpoint.normal, view),
-                                                                 hit.emission_mis == 2u));
+            let directional =
+                photon_emission_pdf(dot(hit.endpoint.normal, view), hit.emission_mis == 2u);
             competitors += vcm_square(p * directional) * prefix.connection_ratio();
         }
     }
@@ -701,7 +660,6 @@ func vcm_camera(PhotonWave wave, PhotonBand band, vcm::RadiusField merge_radius,
     float beta = 1., radiance = 0.;
     let caustics = (vcm_camera_mode() & VCM_CAUSTICS) != 0u;
     LightPair pairing = {};
-    EmissionGuide guide = {};
     VcmDeparture departure = {};
     float sun_weight = 1.;
     let chain_rng =
@@ -717,10 +675,9 @@ func vcm_camera(PhotonWave wave, PhotonBand band, vcm::RadiusField merge_radius,
         var hit = photon_trace(ray, wave, medium, sun_weight, beta, radiance, !caustics);
         if (hit.status == PathStatus.Miss || !(beta > 0.))
             break;
-        // 首条射线命中后才选光路、读取探测点和首槽，此后逐跳沿用同一配对。
+        // 首条射线命中后才选光路、读取首槽，此后逐跳沿用同一配对。
         if (depth == 1u) {
             let path = connections.sample_index(0u, 0u, count);
-            guide = emission_guide(path, count);
             let first_slot = (band.first + path) * params.iteration.cache.y;
             pairing = LightPair.load(first_slot);
         } else {
@@ -730,7 +687,7 @@ func vcm_camera(PhotonWave wave, PhotonBand band, vcm::RadiusField merge_radius,
         let view = -ray.Direction;
         let light_count = pairing.count();
         if (vcm_output(VcmTerm.Emitter) && !caustics && hit.intensity > 0.) {
-            let competitors = emitter_competitors(hit, view, previous, prefix, guide, sun_fraction);
+            let competitors = emitter_competitors(hit, view, previous, prefix, sun_fraction);
             radiance += beta *
                         packet_lane(spectral::emission(hit.color * hit.intensity, wave.nm), 0) /
                         (1. + competitors);
@@ -756,7 +713,7 @@ func vcm_camera(PhotonWave wave, PhotonBand band, vcm::RadiusField merge_radius,
                 if (use_chain)
                     specular = sample_chain(disk, hit.endpoint, view, medium.ior, hit.thin <= 0.,
                                             chain_rng, depth - 1u);
-                pending = prepare_connections(prepared, prefix, wave, medium, guide, full_eta,
+                pending = prepare_connections(prepared, prefix, wave, medium, full_eta,
                                               sun_fraction, count, pairing, lamps, solar,
                                               connections, depth, remaining, specular);
             }
@@ -780,8 +737,7 @@ func vcm_camera(PhotonWave wave, PhotonBand band, vcm::RadiusField merge_radius,
         if (step.beta > 0. && sun_weight > 0. && !caustics && sun_fraction > 0. &&
             (step.delta || connectible) && medium.extinction == 0. &&
             photon_in_sun(step.direction)) {
-            sun_weight =
-                continuation_sun_weight(hit.endpoint, step, prefix, eta2, sun_fraction, guide);
+            sun_weight = continuation_sun_weight(hit.endpoint, step, prefix, eta2, sun_fraction);
         }
         departure = vcm_depart(hit.endpoint, step, eta2);
         ray = photon_spawn(hit.endpoint, step.direction);

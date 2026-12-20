@@ -72,7 +72,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("raygen_main", "raygeneration", "gather"),
             ("raygen_main", "raygeneration", "mono"),
             ("raygen_main", "raygeneration", "emit"),
-            ("raygen_main", "raygeneration", "probe"),
             ("raygen_main", "raygeneration", "layered"),
             ("raygen_main", "raygeneration", "resolve"),
         ] {
@@ -86,9 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if suffix == "resolve" {
                 mode.push("-DPHOTON_RESOLVE=1");
             }
-            if suffix == "probe" {
-                mode.push("-DPHOTON_PROBE=1");
-            } else if suffix == "emit" {
+            if suffix == "emit" {
                 mode.push("-DPHOTON_EMIT=1");
             }
             let omm_module = format!("{}/opacity_micromap.slang", voxel_surface::SHADER_DIR);

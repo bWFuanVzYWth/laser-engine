@@ -98,7 +98,7 @@ pub struct Params {
     pub view_fog: u64,
 }
 
-/// 体素 VCM 的发射、相机、透明测试与独立相机探测程序。
+/// 体素 VCM 的发射、相机、透明测试程序。
 /// 调用方须用每条光路四个顶点槽创建缓存，且每个槽追加 16 字节材质。
 #[cfg(feature = "vcm")]
 pub fn vcm_program(
@@ -106,7 +106,6 @@ pub fn vcm_program(
 ) -> (
     laser_vulkan::RayProgram<'static>,
     &'static [&'static [u8]; 1],
-    &'static [u8],
     &'static [u8],
 ) {
     macro_rules! stage {
@@ -118,14 +117,10 @@ pub fn vcm_program(
     }
     macro_rules! stages {
         ($tag:literal) => {
-            (
-                stage!("emit", $tag),
-                &const { [stage!("gather", $tag)] },
-                stage!("probe", $tag),
-            )
+            (stage!("emit", $tag), &const { [stage!("gather", $tag)] })
         };
     }
-    let (raygen, camera, probe) = match (features.opacity_micromap, features.shader_reorder) {
+    let (raygen, camera) = match (features.opacity_micromap, features.shader_reorder) {
         (false, false) => stages!(""),
         (false, true) => stages!("_ser"),
         (true, false) => stages!("_omm"),
@@ -147,7 +142,6 @@ pub fn vcm_program(
         },
         camera,
         any_hit,
-        probe,
     )
 }
 
@@ -270,7 +264,7 @@ mod tests {
 
 include!(concat!(env!("OUT_DIR"), "/fog_layout.rs"));
 
-/// 单波长全辐射相机，替换 `vcm_program` 的通用相机。发射与探测仍须启用第 3 位，
+/// 单波长全辐射相机，替换 `vcm_program` 的通用相机。发射仍须启用第 3 位，
 /// 计数、焦散隔离和分项选择必须关闭。色散和日盘镜面链仍可逐帧设置。
 #[cfg(feature = "vcm")]
 pub fn vcm_mono_camera(features: laser_vulkan::RayFeatures) -> &'static [&'static [u8]; 1] {

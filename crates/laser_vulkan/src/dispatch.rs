@@ -1875,9 +1875,6 @@ impl RayDispatch {
             this.pipeline.main_extent = program
                 .main_extent
                 .map(|[width, height]| vk::Extent2D { width, height });
-            this.pipeline.pre_trace_extent = program
-                .pre_trace_extent
-                .map(|[width, height]| vk::Extent2D { width, height });
             this.bindings_dirty = true;
             Ok(value)
         });
@@ -2790,11 +2787,7 @@ impl RayDispatch {
                         &[],
                         &[],
                     );
-                    pass.trace(
-                        gpu,
-                        cmd,
-                        self.pipeline.pre_trace_extent.unwrap_or(trace_extent),
-                    );
+                    pass.trace(gpu, cmd, trace_extent);
                     gpu.device.cmd_pipeline_barrier(
                         cmd,
                         stage,
