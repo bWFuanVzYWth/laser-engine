@@ -10,6 +10,10 @@
 - [ ] **多线程调度**。梳理现有并行工作与串行等待，明确仍需调度的任务。二维扫描已支持[分带并行](crates/render2d_gpu/src/jump_bins.rs)。
 - [ ] **SVDAG**。继续整理和优化[存储](crates/svdag/src/lib.rs)与[只读视图](crates/svdag_view/src/lib.rs)。已有[批量操作基准](crates/svdag/benches/batch/main.rs)。
 
+### Blender 渲染插件（待设计）
+
+- [ ] 以 Prime PT 导出的动态场景为首个用例，评估接入 Blender 原生相机、时间线、视口预览和最终渲染。支持按指定时刻独立渲染单帧或序列，将场景线性 HDR 结果交给合成器。通用渲染会话与 Minecraft 场景适配的边界、插件通信方式待定。
+
 ### 二维渲染与 UI
 
 - [ ] **动态绘制**。用[4K 覆盖层基准](crates/laser_vulkan/benches/overlay.md)定位分形、密集曲线等场景的 CPU 准备开销和 GPU 长尾。跨块行分桶已改用 Q26 端点，整帧收益仍不明确。
