@@ -55,11 +55,17 @@ pub enum NoiseError {
 }
 
 /// 可只读共享的 seed 状态；没有输出或梯度缓存所有权。
-pub struct PerlinNoise {
-    pub(crate) hasher: SipHash<1, 3>,
+pub type PerlinNoise = KeyedPerlin<1, 3>;
+/// 使用 SipHash-2-4 生成梯度，保持默认 PerlinNoise 的采样与插值接口。
+pub type PerlinNoise24 = KeyedPerlin<2, 4>;
+
+/// 按 SipHash 压缩、结束轮数静态选择梯度核。每个角点只做一次哈希，
+/// 无运行时分支。固定轮数时批量采样为 O(N)，调用方可复用相邻单元梯度。
+pub struct KeyedPerlin<const C: usize, const D: usize> {
+    pub(crate) hasher: SipHash<C, D>,
 }
 
-impl PerlinNoise {
+impl<const C: usize, const D: usize> KeyedPerlin<C, D> {
     /// 建立可复用 seed 状态；不分配。
     #[must_use]
     pub const fn new(seed: (u64, u64)) -> Self {

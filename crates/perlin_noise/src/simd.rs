@@ -1,8 +1,8 @@
 use std::simd::{Select, StdFloat, f32x8, i32x8, prelude::*, u32x8, u64x8};
 
-use crate::{CornerGradients, GradientLanes, PerlinNoise};
+use crate::{CornerGradients, GradientLanes, KeyedPerlin};
 
-impl PerlinNoise {
+impl<const C: usize, const D: usize> KeyedPerlin<C, D> {
     /// 采样八个独立坐标；有效域内逐 lane 使用相同算式。
     ///
     /// 调用方须在输入边界保证有限坐标位于 `[-MAX_COORD, MAX_COORD]`。
@@ -254,6 +254,7 @@ fn select_gradient(h: u64x8) -> (f32x8, f32x8, f32x8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PerlinNoise;
     use proptest::{array::uniform8, prelude::*};
 
     const MAX_TEST_COORD: f32 = 2_097_152.0;

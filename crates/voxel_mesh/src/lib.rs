@@ -2,7 +2,11 @@
 //! 只输出区块局部坐标，纹理、着色与 GPU 资源由上层持有。
 #![forbid(unsafe_code)]
 use rectangle_decomposition::{DenseLabels64, SparseOptimalScratch64};
+use std::borrow::Borrow;
 use svdag_view::DagView;
+
+mod terrain;
+pub use terrain::TerrainGrid;
 
 /// 方块的几何和遮挡语义。同介质按方块编号判等，裁切面永远不遮挡邻面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,10 +312,15 @@ impl<'a> Chunk<'a> {
 
     /// 消费当前快照，输出中心区块的可见四边形，邻块只参与遮挡。
     pub fn mesh(self, emit: impl FnMut(Quad)) {
-        self.build(1, |_, _| unreachable!(), emit);
+        self.build(1, |_, _| -> Column { unreachable!() }, emit);
     }
 
-    fn build(self, scale: usize, source: impl Fn(i32, i32) -> [u8; 64], emit: impl FnMut(Quad)) {
+    fn build<C: Borrow<Column>>(
+        self,
+        scale: usize,
+        source: impl Fn(i32, i32) -> C,
+        emit: impl FnMut(Quad),
+    ) {
         if self.cols.len() == 1 {
             return;
         }
@@ -383,10 +392,10 @@ impl<'a> Chunk<'a> {
         if rim != 0 {
             // 四个角只归 X 边。朝向内部的界面同时负责内侧粗列的反向面。
             let n = size as i32;
-            let sample = |x, z| Column::new(0, source(x, z), self.kinds);
             let mut edge = |x: i32, z: i32| {
-                let a = sample(x, z);
-                mesh.crosses(x as usize, z as usize, &a);
+                let current = source(x, z);
+                let a = current.borrow();
+                mesh.crosses(x as usize, z as usize, a);
                 for (face, (dx, dz)) in [(-1, 0), (1, 0), (0, 0), (0, 0), (0, -1), (0, 1)]
                     .into_iter()
                     .enumerate()
@@ -397,10 +406,10 @@ impl<'a> Chunk<'a> {
                     let b = if inner {
                         col(66 * (bz as usize / scale + 1) + bx as usize / scale + 1)
                     } else if face / 2 == 1 {
-                        &a
+                        a
                     } else {
-                        neighbor = sample(bx, bz);
-                        &neighbor
+                        neighbor = source(bx, bz);
+                        neighbor.borrow()
                     };
                     let mut emit = |y, id, side| {
                         let [plane, u, v] = face_coords(face, x as usize, y, z as usize);
@@ -408,7 +417,7 @@ impl<'a> Chunk<'a> {
                     };
                     a.faces(b, face, self.kinds, self.floor, |y, id| emit(y, id, face));
                     if inner {
-                        b.faces(&a, face ^ 1, self.kinds, self.floor, |y, id| {
+                        b.faces(a, face ^ 1, self.kinds, self.floor, |y, id| {
                             emit(y, id, face ^ 1)
                         });
                     }
@@ -438,7 +447,7 @@ pub fn mesh_terrain(
     let scale = 1usize << lod;
     let center = |i| i * scale as i32 + (scale / 2) as i32;
     let chunk = Chunk::terrain(kinds, |x, z| source(center(x), center(z)));
-    chunk.build(scale, source, emit);
+    chunk.build(scale, |x, z| Column::new(0, source(x, z), kinds), emit);
 }
 
 #[cfg(test)]

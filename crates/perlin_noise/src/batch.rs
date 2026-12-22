@@ -1,6 +1,6 @@
-use crate::{MAX_COORD, NoiseError, PerlinNoise};
+use crate::{KeyedPerlin, MAX_COORD, NoiseError};
 
-impl PerlinNoise {
+impl<const C: usize, const D: usize> KeyedPerlin<C, D> {
     /// 按输入顺序采样，使用调用方提供的输出；空批合法。
     ///
     /// 整个输入校验成功后才修改输出。尾部补齐为坐标零，仍走八路内核，只复制有效 lane。
