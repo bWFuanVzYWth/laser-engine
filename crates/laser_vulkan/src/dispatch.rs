@@ -1466,6 +1466,20 @@ impl RayDispatch {
         self.prune_retired_maps();
         Ok(())
     }
+    /// 设置下次设备端展开时使用的 Vulkan 实例掩码。默认 0xff，不修改已发布的实例。
+    /// 仅限无光源模板，避免掩码与灯树不一致。未知句柄或发光模板保持原状。
+    pub fn set_instance_mask(&mut self, id: RayGeometry, mask: u8) -> Result<()> {
+        let g = self
+            .geometries
+            .get_mut(&id)
+            .ok_or(Error::InvalidInput("unknown geometry"))?;
+        if g.lights.is_some() {
+            return Err(Error::InvalidInput("masked emitter"));
+        }
+        g.instance_mask = mask;
+        Ok(())
+    }
+
     /// 在设备端展开平移实例并发布 TLAS。每个模板只需保活一份 BLAS 与属性，无 GPU 回读。
     pub fn replace_translations(
         &mut self,

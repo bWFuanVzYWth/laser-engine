@@ -204,7 +204,7 @@ func photon_trace(RayDesc ray, PhotonWave wave, PhotonMedium medium, float sun_w
         hit.status = eye ? PathStatus.Scatter : PathStatus.LightPath;
         hit.emission_mis = uint(eye);
         set_environment_query(hit, wave.key, sun_weight);
-        trace_material(ray, hit);
+        trace_material(ray, hit, 0x7fu);
         let attenuation = exp(-medium.extinction * hit.distance);
         if (hit.status == PathStatus.Overlay) {
             if (eye && vcm_output(VcmTerm.Environment))

@@ -88,7 +88,7 @@ func query_light(SpectralShadow light, WavelengthSample sample, PathStatus sourc
     TraceRay(scene,
              SURFACE_RAY_FLAGS | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
                  RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-             0xff, 0, 1, 0, ray, shadow);
+             0x7f, 0, 1, 0, ray, shadow);
     if (shadow.status != PathStatus.Miss)
         return SpectralPacket(0.);
     return spectral ? load_environment(shadow) : light.contribution;

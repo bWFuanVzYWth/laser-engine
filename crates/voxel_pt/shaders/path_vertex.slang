@@ -17,7 +17,8 @@ func trace_vertex(sampling::Sobol sampler, uint bounce, float initial_ior, inout
         // 非空介质链之后 bsdf_pdf 已归零，负值仅通知 miss 保留天空、跳过太阳盘。
         let sky_only = specular_chain_enabled() && path.chain.replaces_disk();
         set_environment_query(hit, path.wavelength_sample, sky_only ? -1. : path.bsdf_pdf);
-        trace_material(ray, hit);
+        // 最高位留给仅相机可见的几何。间接光与阴影使用低七位。
+        trace_material(ray, hit, bounce == 0 ? 0xffu : 0x7fu);
         // 叠加层从同一起点量距，只衰减本层贡献。最终命中或环境才提交本段吞吐。
 #if DISPERSION_PASS == 2
         let arrived = path.throughput * exp(-path.extinction * hit.distance);

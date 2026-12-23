@@ -186,7 +186,7 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
                 // 否则在剩余预算内用修正方向复验，避免纹素或小方块边沿一圈假遮挡。
                 if (max(abs(pixels.x), abs(pixels.y)) <= 0.01) {
                     var check : MaterialHit = {};
-                    trace_material(ray, check);
+                    trace_material(ray, check, 0x7fu);
                     if (check.status != PathStatus.Miss && check.status != PathStatus.Dielectric &&
                         !guide_mirror(check) &&
                         all(uint2(check.instance, check.quad) == target.identity)) {
@@ -201,7 +201,7 @@ func guide_previous(GuideTarget target, float3 guess, float initial_ior, bool fo
                 break;
             }
             var hit : MaterialHit = {};
-            trace_material(ray, hit);
+            trace_material(ray, hit, 0x7fu);
             if (hit.status == PathStatus.Miss)
                 return false;
             if (!guide_intersect(d, ray.Direction, hit.endpoint.position, hit.endpoint.normal))
@@ -280,7 +280,7 @@ func optical_path(GuideBoundary first, float distance, float initial_ior, bool f
     ray.Direction = next;
     for (uint count = 1; count < path_ray_limit(); ++count) {
         var hit : MaterialHit = {};
-        trace_material(ray, hit);
+        trace_material(ray, hit, 0x7fu);
         if (hit.status == PathStatus.Miss) {
             var g = rr_primary(hit, camera, incident);
             g.diffuse = g.specular = 0.5;

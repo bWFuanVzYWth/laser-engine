@@ -342,6 +342,7 @@ type TriangleBlas = AccelerationStructure;
 
 /// 由动态模板目录独占的局部几何。发布实例仅借用目录的设备地址表。
 pub(crate) struct QuadTemplate {
+    pub(crate) instance_mask: u8,
     pub(crate) quad_count: u32,
     pub(crate) lights: Option<crate::lights::Tree>,
     blas: AccelerationStructure,
@@ -393,7 +394,9 @@ impl QuadTemplate {
         [
             self.blas.address(),
             self.attributes.address(),
-            (u64::from(self.blas.instance_flags.as_raw()) << 24) | u64::from(self.hit_record),
+            (u64::from(self.instance_mask) << 56)
+                | (u64::from(self.blas.instance_flags.as_raw()) << 24)
+                | u64::from(self.hit_record),
         ]
     }
 }
@@ -619,6 +622,7 @@ impl RtScene {
             blas.instance_flags = vk::GeometryInstanceFlagsKHR::empty();
         }
         Ok(QuadTemplate {
+            instance_mask: 0xff,
             quad_count: count,
             lights: None,
             micromap: groups

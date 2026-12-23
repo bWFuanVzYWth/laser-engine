@@ -66,7 +66,7 @@ func evaluate_view_transport(uint2 pixel, uint index) -> atmosphere::ViewFog {
         TraceRay(scene,
                  SURFACE_RAY_FLAGS | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
                      RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-                 0xff, 0, 1, 0, sun_ray, shadow);
+                 0x7f, 0, 1, 0, sun_ray, shadow);
         visibility = shadow.status == PathStatus.Miss ? 1. : 0.;
     }
     // 未遮挡天空无需再次读取光学深度或源项，原有 SkyView 已含完整路径积分。

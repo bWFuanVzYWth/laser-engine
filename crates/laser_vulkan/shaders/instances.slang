@@ -46,7 +46,8 @@ struct Expansion {
             dst[row * 4 + 3] = src[1 + row];
         }
     }
-    dst[12] = i | 0xff000000;
+    // 模板最后一个字的高八位为实例可见掩码，默认对所有射线可见。
+    dst[12] = i | p.templates[model * 3 + 2].y;
     dst[13] = p.templates[model * 3 + 2].x;
     uint2 address = p.templates[model * 3];
     dst[14] = address.x;

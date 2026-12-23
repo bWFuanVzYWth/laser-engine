@@ -20,7 +20,7 @@ MaterialHit chain_intersection(RayDesc ray) {
         hit.status = PathStatus.SpecularChain;
         hit.emission_mis = 0;
         // 链也会命中不同的材质特化。和主路径一样按命中对象重排后再解码。
-        trace_material(ray, hit);
+        trace_material(ray, hit, 0x7fu);
         if (hit.status != PathStatus.Overlay)
             break;
         ray.TMin = asfloat(asuint(hit.distance) + 1);
