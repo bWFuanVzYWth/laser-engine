@@ -197,33 +197,33 @@ pub fn trace(pool: &DescriptorPool, data: &[u8]) -> Result<DynamicMessage> {
     Ok(m)
 }
 fn validate(m: &DynamicMessage) -> Result<()> {
-    if m.unknown_fields().next().is_some() {
-        return Err(format!("unreviewed fields in {}", m.descriptor().full_name()).into());
-    }
-    for f in m.descriptor().fields() {
-        if f.is_required() && !m.has_field(&f) {
-            return Err(format!("missing required field {}", f.full_name()).into());
+    fn check(m: &DynamicMessage) -> Result<()> {
+        if m.unknown_fields().next().is_some() {
+            return Err(format!("unreviewed fields in {}", m.descriptor().full_name()).into());
         }
-    }
-    fn child(v: &Value) -> Result<()> {
-        match v {
-            Value::Message(m) => validate(m)?,
-            Value::List(v) => {
-                for x in v {
-                    child(x)?;
-                }
+        for f in m.descriptor().fields() {
+            if f.is_required() && !m.has_field(&f) {
+                return Err(format!("missing required field {}", f.full_name()).into());
             }
-            Value::Map(v) => {
-                for x in v.values() {
-                    child(x)?;
-                }
-            }
-            _ => {}
-        };
+        }
         Ok(())
     }
-    for (_, v) in m.fields() {
-        child(v)?;
+    check(m)?;
+    // 后进先出，逆序入栈以保留第一个错误的位置。
+    let mut work: Vec<_> = m.fields().map(|(_, v)| v).collect();
+    work.reverse();
+    while let Some(v) = work.pop() {
+        let base = work.len();
+        match v {
+            Value::Message(m) => {
+                check(m)?;
+                work.extend(m.fields().map(|(_, v)| v));
+            }
+            Value::List(v) => work.extend(v),
+            Value::Map(v) => work.extend(v.values()),
+            _ => continue,
+        }
+        work[base..].reverse();
     }
     Ok(())
 }
@@ -274,40 +274,78 @@ pub(crate) fn bytes<'a>(m: &'a DynamicMessage, name: &str) -> &'a [u8] {
     }
 }
 pub(crate) fn brief(m: &DynamicMessage) -> Json {
-    fn value(v: &Value) -> Json {
-        match v {
-            Value::Message(m) => brief(m),
-            Value::Bytes(v) => json!({"bytes":v.len(),"sha256":sha256(v)}),
-            Value::List(v) => {
-                if v.len() <= 100 {
-                    v.iter().map(value).collect()
-                } else {
-                    json!({"count":v.len(),"first":v.iter().take(5).map(value).collect::<Vec<_>>()})
+    // 任务和已生成的子结果分开存放，按后序组装，不重复展开消息。
+    enum Task<'a> {
+        Msg(&'a DynamicMessage),
+        Val(&'a Value),
+        Done(Json),
+        Object(Vec<String>),
+        List(usize),
+    }
+    let mut work = vec![Task::Msg(m)];
+    let mut out: Vec<Json> = Vec::new();
+    while let Some(task) = work.pop() {
+        match task {
+            Task::Done(j) => out.push(j),
+            Task::Msg(m) => {
+                let mut names = Vec::new();
+                let base = work.len();
+                for (f, v) in m.fields() {
+                    names.push(f.name().to_owned());
+                    work.push(
+                        if let (prost_reflect::Kind::Enum(e), Value::EnumNumber(n)) = (f.kind(), v)
+                        {
+                            Task::Done(
+                                e.get_value(*n)
+                                    .map(|e| json!(e.name()))
+                                    .unwrap_or_else(|| json!({"unknownEnumNumber":n})),
+                            )
+                        } else {
+                            Task::Val(v)
+                        },
+                    );
                 }
+                work.push(Task::Object(names));
+                work[base..].reverse();
             }
-            Value::Map(v) => json!({"count":v.len()}),
-            Value::Bool(v) => json!(v),
-            Value::U32(v) => json!(v),
-            Value::U64(v) => json!(v),
-            Value::I32(v) => json!(v),
-            Value::I64(v) => json!(v),
-            Value::F32(v) => json!(v),
-            Value::F64(v) => json!(v),
-            Value::String(v) => json!(v),
-            Value::EnumNumber(v) => json!(v),
+            Task::Object(names) => {
+                let base = out.len() - names.len();
+                let object = names.into_iter().zip(out.drain(base..)).collect();
+                out.push(object);
+            }
+            Task::List(n) => {
+                let first = out.split_off(out.len() - if n <= 100 { n } else { 5 });
+                out.push(if n <= 100 {
+                    Json::Array(first)
+                } else {
+                    json!({"count":n,"first":first})
+                });
+            }
+            Task::Val(Value::Message(m)) => work.push(Task::Msg(m)),
+            Task::Val(Value::List(v)) => {
+                work.push(Task::List(v.len()));
+                work.extend(
+                    v.iter()
+                        .take(if v.len() <= 100 { 100 } else { 5 })
+                        .rev()
+                        .map(Task::Val),
+                )
+            }
+            Task::Val(v) => out.push(match v {
+                Value::Message(_) | Value::List(_) => unreachable!(),
+                Value::Bytes(v) => json!({"bytes":v.len(),"sha256":sha256(v)}),
+                Value::Map(v) => json!({"count":v.len()}),
+                Value::Bool(v) => json!(v),
+                Value::U32(v) => json!(v),
+                Value::U64(v) => json!(v),
+                Value::I32(v) => json!(v),
+                Value::I64(v) => json!(v),
+                Value::F32(v) => json!(v),
+                Value::F64(v) => json!(v),
+                Value::String(v) => json!(v),
+                Value::EnumNumber(v) => json!(v),
+            }),
         }
     }
-    m.fields()
-        .map(|(f, v)| {
-            let result = if let (prost_reflect::Kind::Enum(e), Value::EnumNumber(n)) = (f.kind(), v)
-            {
-                e.get_value(*n)
-                    .map(|e| json!(e.name()))
-                    .unwrap_or_else(|| json!({"unknownEnumNumber":n}))
-            } else {
-                value(v)
-            };
-            (f.name().to_owned(), result)
-        })
-        .collect()
+    out.pop().unwrap()
 }

@@ -24,32 +24,39 @@ impl Mask {
 // 控制多边形的包围盒同时包含曲线和弦。盒外用弦代替曲线不改变绕数。
 // 细分只收紧包围盒，达到深度上限仍把整个盒标记为边界。
 fn mark(c: Piece, depth: u32, boundary: &mut [u64; 64], cross: &mut [[i32; 64]; 64]) {
-    let mut lo = c.points[0];
-    let mut hi = lo;
-    for p in &c.points[1..=c.degree] {
-        for k in 0..2 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
+    let mut stack = [(c, depth); 7];
+    let mut count = 1;
+    while count > 0 {
+        count -= 1;
+        let (c, depth) = stack[count];
+        let mut lo = c.points[0];
+        let mut hi = lo;
+        for p in &c.points[1..=c.degree] {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
         }
-    }
-    if depth < 6 && hi[0] - lo[0] > 0.75 && hi[1] - lo[1] > 0.75 {
-        let (a, b) = c.split(0.5);
-        mark(a, depth + 1, boundary, cross);
-        mark(b, depth + 1, boundary, cross);
-        return;
-    }
-    // 留出 FP32 局部平移、乘加与坐标换算的舍入余量。
-    let l = lo.map(|v| ((v - 0.001) as usize).min(63));
-    let h = hi.map(|v| ((v + 0.001) as usize).min(63));
-    let span = (!0u64 << l[0]) & (!0u64 >> (63 - h[0]));
-    let a = c.points[0];
-    let b = c.points[c.degree];
-    for y in l[1]..=h[1] {
-        boundary[y] |= span;
-        let mid = y as f64 + 0.5;
-        if (a[1] <= mid) != (b[1] <= mid) {
-            let x = a[0] + (mid - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-            cross[y][(x as usize).min(63)] += if b[1] > a[1] { 1 } else { -1 };
+        if depth < 6 && hi[0] - lo[0] > 0.75 && hi[1] - lo[1] > 0.75 {
+            let (a, b) = c.split(0.5);
+            stack[count] = (b, depth + 1);
+            stack[count + 1] = (a, depth + 1);
+            count += 2;
+            continue;
+        }
+        // 留出 FP32 局部平移、乘加与坐标换算的舍入余量。
+        let l = lo.map(|v| ((v - 0.001) as usize).min(63));
+        let h = hi.map(|v| ((v + 0.001) as usize).min(63));
+        let span = (!0u64 << l[0]) & (!0u64 >> (63 - h[0]));
+        let a = c.points[0];
+        let b = c.points[c.degree];
+        for y in l[1]..=h[1] {
+            boundary[y] |= span;
+            let mid = y as f64 + 0.5;
+            if (a[1] <= mid) != (b[1] <= mid) {
+                let x = a[0] + (mid - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                cross[y][(x as usize).min(63)] += if b[1] > a[1] { 1 } else { -1 };
+            }
         }
     }
 }

@@ -59,53 +59,63 @@ pub(super) fn values(
     mut paths: &[ZOrder20x3],
     mut output: &mut [u32],
 ) -> Result<(), Error> {
-    while let Some((&first, rest)) = paths.split_first() {
-        let index = match child {
-            Child::Leaf(value) => {
-                output.fill(value);
+    // 同一层最多暂存一个右侧余段。拆分后先处理左端，保持错误返回顺序。
+    let mut stack = [const { None }; DAG_DEPTH as usize];
+    let mut size = 0;
+    let mut resumed = None;
+    loop {
+        while let Some((&first, rest)) = paths.split_first() {
+            let index = match child {
+                Child::Leaf(value) => {
+                    output.fill(value);
+                    break;
+                }
+                Child::Ptr(index) => index,
+            };
+            let level = depth.checked_sub(1).ok_or(Error::NodeMissing(index))?;
+            // 处理同一父节点的下一个前缀时，复用已经验证的只读节点。
+            let parent = if let Some(parent) = resumed.take() {
+                parent
+            } else {
+                if rest.is_empty() {
+                    output[0] = point(pools, child, depth, first)?;
+                    break;
+                }
+                node(pools, level, index)?
+            };
+            let shift = 6 * level;
+            let first_prefix = first.value() >> shift;
+            if paths.last().unwrap().value() >> shift == first_prefix {
+                child = parent.child_at(first, level);
+                depth = level;
+                continue;
+            }
+            if level == 0 {
+                for (&path, value) in paths.iter().zip(output) {
+                    match parent.child_at(path, 0) {
+                        Child::Leaf(v) => *value = v,
+                        Child::Ptr(p) => return Err(Error::NodeMissing(p)),
+                    }
+                }
                 break;
             }
-            Child::Ptr(index) => index,
-        };
-        let level = depth.checked_sub(1).ok_or(Error::NodeMissing(index))?;
-        if rest.is_empty() {
-            output[0] = point(pools, child, depth, first)?;
-            break;
-        }
-        let parent = node(pools, level, index)?;
-        let shift = 6 * level;
-        let first_prefix = first.value() >> shift;
-        if paths.last().unwrap().value() >> shift == first_prefix {
-            child = parent.child_at(first, level);
-            depth = level;
-            continue;
-        }
-        if level == 0 {
-            for (&path, value) in paths.iter().zip(output) {
-                match parent.child_at(path, 0) {
-                    Child::Leaf(v) => *value = v,
-                    Child::Ptr(p) => return Err(Error::NodeMissing(p)),
-                }
-            }
-            break;
-        }
-        while let Some((&path, rest)) = paths.split_first() {
-            let prefix = path.value() >> shift;
             let len = 1 + rest
                 .iter()
-                .take_while(|p| p.value() >> shift == prefix)
+                .take_while(|p| p.value() >> shift == first_prefix)
                 .count();
             let (group, tail) = output.split_at_mut(len);
-            values(
-                pools,
-                parent.child_at(path, level),
-                level,
-                &paths[..len],
-                group,
-            )?;
-            paths = &paths[len..];
-            output = tail;
+            stack[size] = Some((child, depth, &paths[len..], tail, Some(parent)));
+            size += 1;
+            child = parent.child_at(first, level);
+            depth = level;
+            paths = &paths[..len];
+            output = group;
         }
+        if size == 0 {
+            break;
+        }
+        size -= 1;
+        (child, depth, paths, output, resumed) = stack[size].take().unwrap();
     }
     Ok(())
 }

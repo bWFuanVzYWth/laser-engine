@@ -18,41 +18,72 @@ impl DagView<'_> {
             max: [i32; 3],
             visit: &mut impl FnMut([i32; 3], [i32; 3], u32),
         ) -> Option<()> {
-            let index = match child {
-                Child::Leaf(0) => return Some(()),
-                Child::Leaf(value) => {
-                    visit(min, max, value);
-                    return Some(());
-                }
-                Child::Ptr(index) => index.as_usize(),
-            };
-            let next = height.checked_sub(1)?;
-            let level = &dag.levels[next];
-            let node = NodeRef {
-                values: level.values.get(index)?,
-                mask: *level.masks.get(index)?,
-            };
-            let shift = next * 2;
-            let size = 1 << shift;
-            let start = |i: usize| (min[i] - origin[i]) >> shift;
-            let end = |i: usize| (max[i] - 1 - origin[i]) >> shift;
-            // 每轴两位的 Morton 槽，按裁剪范围只进入相交子树。
-            let spread = [0u8, 1, 8, 9];
-            for z in start(2)..=end(2) {
-                for y in start(1)..=end(1) {
-                    for x in start(0)..=end(0) {
-                        let slot =
-                            spread[x as usize] | spread[y as usize] << 1 | spread[z as usize] << 2;
-                        let child = node.child(slot);
-                        if child == Child::Leaf(0) {
-                            continue;
-                        }
-                        let base: [i32; 3] =
-                            std::array::from_fn(|i| origin[i] + [x, y, z][i] * size);
-                        let lo = std::array::from_fn(|i| min[i].max(base[i]));
-                        let hi = std::array::from_fn(|i| max[i].min(base[i] + size));
-                        walk(dag, child, next, base, lo, hi, visit)?;
+            // 每个未完成的祖先只保存下一个槽的游标。先遍历 x，再 y、z。
+            let mut stack =
+                [(child, height, origin, min, max, [0; 3], None); crate::DAG_DEPTH as usize + 1];
+            let mut count = 1;
+            'next: while count > 0 {
+                count -= 1;
+                let (child, height, origin, min, max, mut cursor, resumed) = stack[count];
+                let index = match child {
+                    Child::Leaf(0) => continue,
+                    Child::Leaf(value) => {
+                        visit(min, max, value);
+                        continue;
                     }
+                    Child::Ptr(index) => index.as_usize(),
+                };
+                let next = height.checked_sub(1)?;
+                let level = &dag.levels[next];
+                let node = if let Some(parent) = resumed {
+                    parent
+                } else {
+                    NodeRef {
+                        values: level.values.get(index)?,
+                        mask: *level.masks.get(index)?,
+                    }
+                };
+                let shift = next * 2;
+                let size = 1 << shift;
+                let start = |i: usize| (min[i] - origin[i]) >> shift;
+                let end = |i: usize| (max[i] - 1 - origin[i]) >> shift;
+                // 每轴两位的 Morton 槽，按裁剪范围只进入相交子树。
+                let spread = [0u8, 1, 8, 9];
+                for z in cursor[2].max(start(2))..=end(2) {
+                    for y in cursor[1].max(start(1))..=end(1) {
+                        for x in cursor[0].max(start(0))..=end(0) {
+                            let slot = spread[x as usize]
+                                | spread[y as usize] << 1
+                                | spread[z as usize] << 2;
+                            let sub = node.child(slot);
+                            if sub == Child::Leaf(0) {
+                                continue;
+                            }
+                            let base: [i32; 3] =
+                                std::array::from_fn(|i| origin[i] + [x, y, z][i] * size);
+                            let lo = std::array::from_fn(|i| min[i].max(base[i]));
+                            let hi = std::array::from_fn(|i| max[i].min(base[i] + size));
+                            match sub {
+                                Child::Leaf(value) => visit(lo, hi, value),
+                                Child::Ptr(_) => {
+                                    stack[count] = (
+                                        child,
+                                        height,
+                                        origin,
+                                        min,
+                                        max,
+                                        [x + 1, y, z],
+                                        Some(node),
+                                    );
+                                    stack[count + 1] = (sub, next, base, lo, hi, [0; 3], None);
+                                    count += 2;
+                                    continue 'next;
+                                }
+                            }
+                        }
+                        cursor[0] = 0;
+                    }
+                    cursor[1] = 0;
                 }
             }
             Some(())

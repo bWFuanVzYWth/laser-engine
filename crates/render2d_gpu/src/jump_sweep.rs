@@ -9,13 +9,16 @@ pub(super) type Rgba = [f64; 4];
 // 将原归约树的左右选择编码成高位优先的路径。去掉单子树节点时保留
 // 所有非空分叉的求值顺序，包括图层数不是二的幂的情形。
 fn paths(keys: &mut [u32], key: u32, bit: u32) {
-    match keys.len() {
-        0 => (),
-        1 => keys[0] = key,
-        n => {
-            let (left, right) = keys.split_at_mut(n / 2);
-            paths(left, key, bit >> 1);
-            paths(right, key | bit, bit >> 1);
+    let mut todo = vec![(keys, key, bit)];
+    while let Some((keys, key, bit)) = todo.pop() {
+        match keys.len() {
+            0 => (),
+            1 => keys[0] = key,
+            n => {
+                let (l, r) = keys.split_at_mut(n / 2);
+                todo.push((r, key | bit, bit >> 1));
+                todo.push((l, key, bit >> 1));
+            }
         }
     }
 }
@@ -56,51 +59,67 @@ impl<'a> States<'a> {
     }
     fn update(&mut self, root: u32, layer: usize, winding: i32) -> Result<u32, Error> {
         let key = self.keys[layer];
-        let mut n = self.arena[root as usize];
-        let diff = n.key ^ key;
-        if root == 0 || (diff == 0 && n.bit == 0) {
-            let mut w = n.slots[0] as i32 + winding;
-            // 奇偶层的前缀状态在模二加法下封闭。活动序和编辑差分仍使用有向绕数。
-            if self.parity.get(layer) == Some(&true) {
-                w &= 1;
+        // 分叉位严格下降，至多 32 层。仅保存旧根，回程重建修改路径。
+        let mut path = [0u32; 32];
+        let mut depth = 0;
+        let mut root = root;
+        let mut child = loop {
+            let n = self.arena[root as usize];
+            let diff = n.key ^ key;
+            if root == 0 || (diff == 0 && n.bit == 0) {
+                let mut w = n.slots[0] as i32 + winding;
+                // 奇偶层的前缀状态在模二加法下封闭。活动序和编辑差分仍使用有向绕数。
+                if self.parity.get(layer) == Some(&true) {
+                    w &= 1;
+                }
+                if w == 0 {
+                    break 0;
+                }
+                // 同层的相同绕数叶可跨任意历史根共享。每层仅留最近一次，按层号直取。
+                let prev = self.leaves[layer];
+                if prev != 0 && self.arena[prev as usize].slots[0] == w as u32 {
+                    break prev;
+                }
+                let leaf = self.push(Node {
+                    key,
+                    bit: 0,
+                    slots: [w as u32, 0],
+                    color: self.colors[layer].map(f64::from),
+                })?;
+                self.leaves[layer] = leaf;
+                break leaf;
             }
-            if w == 0 {
-                return Ok(0);
-            }
-            // 同层的相同绕数叶可跨任意历史根共享。每层仅留最近一次，按层号直取。
-            let prev = self.leaves[layer];
-            if prev != 0 && self.arena[prev as usize].slots[0] == w as u32 {
-                return Ok(prev);
-            }
-            let leaf = self.push(Node {
-                key,
-                bit: 0,
-                slots: [w as u32, 0],
-                color: self.colors[layer].map(f64::from),
-            })?;
-            self.leaves[layer] = leaf;
-            return Ok(leaf);
-        }
-        // bit 为二的幂或叶子的零。最高差异位高于分叉位时，必须在旧子树上方分叉。
-        if (diff >> 1) >= n.bit {
-            let bit = 1 << diff.ilog2();
-            n = Node {
-                key,
-                bit,
-                slots: [root; 2],
-                color: [0.; 4],
+            // bit 为二的幂或叶子的零。最高差异位高于分叉位时，必须在旧子树上方分叉。
+            path[depth] = root;
+            depth += 1;
+            root = if (diff >> 1) >= n.bit {
+                0
+            } else {
+                n.slots[usize::from(key & n.bit != 0)]
             };
-            n.slots[usize::from(key & bit != 0)] = 0;
+        };
+        for &root in path[..depth].iter().rev() {
+            let mut n = self.arena[root as usize];
+            let diff = n.key ^ key;
+            if (diff >> 1) >= n.bit {
+                n = Node {
+                    key,
+                    bit: 1 << diff.ilog2(),
+                    slots: [root; 2],
+                    color: [0.; 4],
+                };
+            }
+            let side = usize::from(key & n.bit != 0);
+            if child == 0 {
+                child = n.slots[1 - side];
+                continue;
+            }
+            n.slots[side] = child;
+            let [back, front] = n.slots.map(|i| self.arena[i as usize].color);
+            n.color = std::array::from_fn(|i| front[i] + (1. - front[3]) * back[i]);
+            child = self.push(n)?;
         }
-        let side = usize::from(key & n.bit != 0);
-        let child = self.update(n.slots[side], layer, winding)?;
-        if child == 0 {
-            return Ok(n.slots[1 - side]);
-        }
-        n.slots[side] = child;
-        let [back, front] = n.slots.map(|i| self.arena[i as usize].color);
-        n.color = std::array::from_fn(|i| front[i] + (1. - front[3]) * back[i]);
-        self.push(n)
+        Ok(child)
     }
 }
 #[derive(Default, Clone, Copy)]

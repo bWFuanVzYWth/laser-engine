@@ -57,66 +57,23 @@ fn balance(t: &mut Link) {
     }
 }
 
-fn insert(t: &mut Link, i: usize, id: usize) {
-    let Some(n) = t else {
-        *t = Some(leaf(vec![id]));
-        return;
-    };
-    if let Some(left) = &n.child[0] {
-        let pivot = left.size;
-        if i <= pivot {
-            insert(&mut n.child[0], i, id)
-        } else {
-            insert(&mut n.child[1], i - pivot, id)
-        }
-        balance(t);
-    } else {
-        if n.ids.len() == BLOCK {
-            let mut right = n.ids.split_off(BLOCK / 2);
-            let mut left = std::mem::take(&mut n.ids);
-            if i <= left.len() {
-                left.insert(i, id)
-            } else {
-                right.insert(i - left.len(), id)
-            }
-            n.child = [Some(leaf(left)), Some(leaf(right))];
-        } else {
-            n.ids.insert(i, id);
-        }
-        n.update();
-    }
-}
-fn remove(t: &mut Link, i: usize) -> usize {
-    let n = t.as_mut().unwrap();
-    let Some(left) = &n.child[0] else {
-        let id = n.ids.remove(i);
-        if n.ids.is_empty() {
-            *t = None;
-        } else {
-            n.update();
-        }
-        return id;
-    };
-    let pivot = left.size;
-    let k = usize::from(i >= pivot);
-    let old = remove(&mut n.child[k], i - k * pivot);
-    if n.child[k].is_none() {
-        *t = n.child[1 - k].take();
-    } else if let [Some(l), Some(r)] = &mut n.child
-        && l.height == 1
-        && r.height == 1
-        && l.size + r.size <= BLOCK / 2
-    {
-        l.ids.append(&mut r.ids);
-        l.update();
-        *t = n.child[0].take();
-    } else {
-        balance(t);
-    }
-    old
-}
+// 每层取出一个父节点，回程重新接上已平衡的子树。复用 O(log n) 祖先栈。
 #[derive(Default)]
-pub(super) struct Order(Link);
+pub(super) struct Order(Link, Vec<(Box<Node>, usize)>);
+impl Drop for Order {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            self.1.push((root, 0));
+        }
+        while let Some((mut node, _)) = self.1.pop() {
+            for child in &mut node.child {
+                if let Some(n) = child.take() {
+                    self.1.push((n, 0))
+                }
+            }
+        }
+    }
+}
 impl Order {
     pub(super) fn rank(&self, mut before: impl FnMut(usize) -> bool) -> usize {
         let mut t = &self.0;
@@ -162,11 +119,68 @@ impl Order {
         }
         unreachable!()
     }
+    fn edit(&mut self, mut i: usize, insert: Option<usize>) -> Option<usize> {
+        let Some(mut n) = self.0.take() else {
+            self.0 = Some(leaf(vec![insert.unwrap()]));
+            return None;
+        };
+        while let Some(left) = &n.child[0] {
+            let pivot = left.size;
+            let k = usize::from(i > pivot || (insert.is_none() && i == pivot));
+            i -= k * pivot;
+            let next = n.child[k].take().unwrap();
+            self.1.push((n, k));
+            n = next;
+        }
+        let old = if let Some(id) = insert {
+            if n.ids.len() == BLOCK {
+                let mut right = n.ids.split_off(BLOCK / 2);
+                let mut left = std::mem::take(&mut n.ids);
+                if i <= left.len() {
+                    left.insert(i, id)
+                } else {
+                    right.insert(i - left.len(), id)
+                }
+                n.child = [Some(leaf(left)), Some(leaf(right))];
+            } else {
+                n.ids.insert(i, id)
+            }
+            None
+        } else {
+            Some(n.ids.remove(i))
+        };
+        let mut t = if n.ids.is_empty() && n.child[0].is_none() {
+            None
+        } else {
+            n.update();
+            Some(n)
+        };
+        while let Some((mut p, k)) = self.1.pop() {
+            p.child[k] = t;
+            if p.child[k].is_none() {
+                t = p.child[1 - k].take()
+            } else if insert.is_none()
+                && let [Some(l), Some(r)] = &mut p.child
+                && l.height == 1
+                && r.height == 1
+                && l.size + r.size <= BLOCK / 2
+            {
+                l.ids.append(&mut r.ids);
+                l.update();
+                t = p.child[0].take()
+            } else {
+                t = Some(p);
+                balance(&mut t)
+            }
+        }
+        self.0 = t;
+        old
+    }
     pub(super) fn insert(&mut self, i: usize, id: usize) {
-        insert(&mut self.0, i, id)
+        self.edit(i, Some(id));
     }
     pub(super) fn remove(&mut self, i: usize) -> usize {
-        remove(&mut self.0, i)
+        self.edit(i, None).unwrap()
     }
 }
 #[cfg(test)]

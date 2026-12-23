@@ -125,58 +125,102 @@ impl Decoder<'_> {
         start: usize,
         first: u8,
     ) -> Result<(), Error> {
-        let index = match child {
-            Child::Leaf(value) => {
-                if side == self.stride {
-                    self.output.fill(value);
-                } else if side == 4 {
-                    self.fill::<AXIS>(4, start, value);
+        // 每级消耗两位坐标。只挂起尚有兄弟的父块，最多十层，不分配堆内存。
+        let mut stack =
+            [(child, level, side, start, first, 0usize, None); crate::hashdag::DAG_DEPTH as usize];
+        let mut pending = Some(stack[0]);
+        let mut depth = 0;
+        'walk: loop {
+            let (child, level, side, start, first, resume, cached) =
+                if let Some(task) = pending.take() {
+                    task
+                } else if depth > 0 {
+                    depth -= 1;
+                    stack[depth]
                 } else {
-                    self.fill::<AXIS>(side, start, value);
-                }
-                return Ok(());
-            }
-            Child::Ptr(index) => index,
-        };
-        let level = level.checked_sub(1).ok_or(Error::NodeMissing(index))?;
-        let node = self.dag.pools[usize::from(level)]
-            .get(index)
-            .ok_or(Error::NodeMissing(index))?;
-        let normal = if AXIS == VOLUME { 2 } else { AXIS as u8 };
-        let shift = 2 * level;
-        let width = side >> shift;
-        let layers = if AXIS == VOLUME { width } else { 1 };
-        for z in 0..layers {
-            let slice = if AXIS == VOLUME {
-                z
-            } else {
-                (self.plane >> shift) & (width - 1)
-            };
-            for y in 0..width {
-                let offset = start + (((z * self.stride + y) * self.stride) << shift);
-                let slot = |x| read_slot::slot(first, normal, x, y as u8, slice as u8);
-                if level == 0 && node.mask.bits() == 0 {
-                    let words = node.values.words();
-                    if width == 4 {
-                        // 完整末层的首槽必为零，固定它可消去逐元素的下标检查。
-                        let src = |x| {
-                            words[usize::from(read_slot::slot(0, normal, x, y as u8, slice as u8))]
-                        };
-                        self.output[offset..offset + 4].copy_from_slice(&[
-                            src(0),
-                            src(1),
-                            src(2),
-                            src(3),
-                        ]);
+                    break;
+                };
+            let index = match child {
+                Child::Leaf(value) => {
+                    if side == self.stride {
+                        self.output.fill(value);
+                    } else if side == 4 {
+                        self.fill::<AXIS>(4, start, value);
                     } else {
-                        let src = |x| words[usize::from(slot(x))];
-                        self.output[offset..offset + 2].copy_from_slice(&[src(0), src(1)]);
+                        self.fill::<AXIS>(side, start, value);
                     }
+                    continue;
+                }
+                Child::Ptr(index) => index,
+            };
+            let level = level.checked_sub(1).ok_or(Error::NodeMissing(index))?;
+            let node = if let Some(parent) = cached {
+                parent
+            } else {
+                self.dag.pools[usize::from(level)]
+                    .get(index)
+                    .ok_or(Error::NodeMissing(index))?
+            };
+            let normal = if AXIS == VOLUME { 2 } else { AXIS as u8 };
+            let shift = 2 * level;
+            let width = side >> shift;
+            let layers = if AXIS == VOLUME { width } else { 1 };
+            let mut next = resume;
+            for z in resume / (width * width)..layers {
+                let slice = if AXIS == VOLUME {
+                    z
                 } else {
-                    for x in 0..width {
-                        let child = node.child(slot(x as u8));
-                        self.block::<AXIS>(child, level, 1 << shift, offset + (x << shift), 0)?;
+                    (self.plane >> shift) & (width - 1)
+                };
+                for y in (next / width) % width..width {
+                    let offset = start + (((z * self.stride + y) * self.stride) << shift);
+                    let slot = |x| read_slot::slot(first, normal, x, y as u8, slice as u8);
+                    if level == 0 && node.mask.bits() == 0 {
+                        let words = node.values.words();
+                        if width == 4 {
+                            // 完整末层的首槽必为零，固定它可消去逐元素的下标检查。
+                            let src = |x| {
+                                words[usize::from(read_slot::slot(
+                                    0,
+                                    normal,
+                                    x,
+                                    y as u8,
+                                    slice as u8,
+                                ))]
+                            };
+                            self.output[offset..offset + 4].copy_from_slice(&[
+                                src(0),
+                                src(1),
+                                src(2),
+                                src(3),
+                            ]);
+                        } else {
+                            let src = |x| words[usize::from(slot(x))];
+                            self.output[offset..offset + 2].copy_from_slice(&[src(0), src(1)]);
+                        }
+                    } else {
+                        for x in next % width..width {
+                            let sub = node.child(slot(x as u8));
+                            let pos = offset + (x << shift);
+                            if let Child::Leaf(value) = sub {
+                                if level == 1 {
+                                    self.fill::<AXIS>(4, pos, value)
+                                } else {
+                                    self.fill::<AXIS>(1 << shift, pos, value)
+                                }
+                            } else {
+                                let cursor = (z * width + y) * width + x + 1;
+                                if cursor < layers * width * width {
+                                    stack[depth] =
+                                        (child, level + 1, side, start, first, cursor, Some(node));
+                                    depth += 1;
+                                }
+                                pending = Some((sub, level, 1 << shift, pos, 0, 0, None));
+                                continue 'walk;
+                            }
+                        }
                     }
+                    next = 0;
                 }
             }
         }

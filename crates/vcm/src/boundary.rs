@@ -42,34 +42,39 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 }
 
 fn append_tree(edges: &mut [[[f32; 3]; 2]], rows: &mut Vec<[f32; 4]>) {
-    let index = rows.len();
-    if let [[a, b]] = edges {
-        rows.push([a[0], a[1], a[2], 0.]);
-        rows.push([b[0], b[1], b[2], 1.]);
-        return;
-    }
-
-    let mut low = [f32::INFINITY; 3];
-    let mut high = [f32::NEG_INFINITY; 3];
-    for p in edges.iter().flatten() {
-        for axis in 0..3 {
-            low[axis] = low[axis].min(p[axis]);
-            high[axis] = high[axis].max(p[axis]);
+    // 二叉树 n 个叶恰好占 2n-1 个节点，每节点两行。可直接写入子树结束地址。
+    let mut pending = vec![edges];
+    while let Some(edges) = pending.pop() {
+        let index = rows.len();
+        if let [[a, b]] = edges {
+            rows.push([a[0], a[1], a[2], 0.]);
+            rows.push([b[0], b[1], b[2], 1.]);
+            continue;
         }
+
+        let mut low = [f32::INFINITY; 3];
+        let mut high = [f32::NEG_INFINITY; 3];
+        for p in edges.iter().flatten() {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(p[axis]);
+                high[axis] = high[axis].max(p[axis]);
+            }
+        }
+        let axis = (0..3)
+            .max_by(|&a, &b| (high[a] - low[a]).total_cmp(&(high[b] - low[b])))
+            .expect("three axes");
+        let middle = edges.len() / 2;
+        edges.select_nth_unstable_by(middle, |[a, b], [c, d]| {
+            (a[axis] + b[axis]).total_cmp(&(c[axis] + d[axis]))
+        });
+        rows.extend([[0.; 4]; 2]);
+        let end = index + 4 * edges.len() - 2;
+        let (left, right) = edges.split_at_mut(middle);
+        pending.push(right);
+        pending.push(left);
+        rows[index] = [low[0], low[1], low[2], f32::from_bits(end as u32)];
+        rows[index + 1] = [high[0], high[1], high[2], 0.];
     }
-    let axis = (0..3)
-        .max_by(|&a, &b| (high[a] - low[a]).total_cmp(&(high[b] - low[b])))
-        .expect("three axes");
-    let middle = edges.len() / 2;
-    edges.select_nth_unstable_by(middle, |[a, b], [c, d]| {
-        (a[axis] + b[axis]).total_cmp(&(c[axis] + d[axis]))
-    });
-    rows.extend([[0.; 4]; 2]);
-    let (left, right) = edges.split_at_mut(middle);
-    append_tree(left, rows);
-    append_tree(right, rows);
-    rows[index] = [low[0], low[1], low[2], f32::from_bits(rows.len() as u32)];
-    rows[index + 1] = [high[0], high[1], high[2], 0.];
 }
 
 /// 将 VCM 几何记录追加到场景只读缓冲，返回按 float4 寻址的首行。
